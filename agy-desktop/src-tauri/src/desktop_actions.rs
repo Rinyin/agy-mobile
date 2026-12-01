@@ -1,10 +1,9 @@
-#[cfg(not(windows))]
-use std::path::Path;
-use std::path::PathBuf;
+use base64::Engine;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::security::{user_home_dir, validate_safe_user_path};
-use crate::sysproxy::read_windows_proxy_status;
+use crate::sysproxy::{read_windows_proxy_status, WindowsProxyStatus};
 
 pub fn open_in_explorer(raw_path: &str) -> Result<(), String> {
     let safe_path = validate_safe_user_path(raw_path)?;
@@ -164,6 +163,67 @@ pub fn open_in_editor(raw_path: &str, editor: Option<&str>) -> Result<(), String
     ))
 }
 
+/// Escapes a value for safe embedding inside a PowerShell single-quoted literal `'...'`.
+/// Strips NUL/CR/LF control characters and doubles single quotes (`'` -> `''`).
+fn escape_ps_single_quoted(value: &str) -> String {
+    value
+        .chars()
+        .filter(|&c| c != '\0' && c != '\r' && c != '\n')
+        .collect::<String>()
+        .replace('\'', "''")
+}
+
+/// Builds the PowerShell script used to launch official `agy acp --login`.
+///
+/// Injects proxy environment variables directly inside the script so that when
+/// Windows Terminal (`wt.exe`) forwards arguments via COM to an existing
+/// `WindowsTerminal.exe` instance (which ignores transient child env vars),
+/// the spawned PowerShell session still receives the exact active Windows proxy.
+pub fn build_agy_login_ps_script(agy_bin: &Path, proxy: &WindowsProxyStatus) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("$Host.UI.RawUI.WindowTitle = 'Antigravity Official Login (agy acp --login)'".to_string());
+
+    if proxy.enabled {
+        let http = proxy.resolved_http.trim();
+        let https = proxy.resolved_https.trim();
+        let no_proxy = proxy.resolved_no_proxy.trim();
+
+        if !http.is_empty() {
+            let escaped = escape_ps_single_quoted(http);
+            lines.push(format!("$env:HTTP_PROXY = '{escaped}'"));
+            lines.push(format!("$env:http_proxy = '{escaped}'"));
+        }
+        if !https.is_empty() {
+            let escaped = escape_ps_single_quoted(https);
+            lines.push(format!("$env:HTTPS_PROXY = '{escaped}'"));
+            lines.push(format!("$env:https_proxy = '{escaped}'"));
+        }
+        if !no_proxy.is_empty() {
+            let escaped = escape_ps_single_quoted(no_proxy);
+            lines.push(format!("$env:NO_PROXY = '{escaped}'"));
+            lines.push(format!("$env:no_proxy = '{escaped}'"));
+        }
+    }
+
+    let escaped_bin = escape_ps_single_quoted(&agy_bin.to_string_lossy());
+    lines.push("Write-Host 'Launching official Antigravity login...' -ForegroundColor Cyan".to_string());
+    lines.push(format!("& '{escaped_bin}' acp --login"));
+    lines.push("Write-Host ''".to_string());
+    lines.push("Write-Host 'Login command finished. You may close this window.' -ForegroundColor Green".to_string());
+
+    lines.join("; ")
+}
+
+/// Encodes a PowerShell script as UTF-16LE Base64 for `-EncodedCommand`, avoiding
+/// semicolon splitting in `wt.exe` and quote mangling across COM IPC.
+pub fn encode_powershell_command(script: &str) -> String {
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
 /// Launches an interactive visible Windows terminal executing official unmodified
 /// `agy acp --login`, with current Windows system proxy env vars injected so login
 /// succeeds without TUN mode. NEVER touches `~/.gemini` directly.
@@ -182,26 +242,28 @@ pub fn launch_agy_login() -> Result<(), String> {
             "powershell.exe"
         };
 
-        let escaped_bin = agy_bin.to_string_lossy().replace('\'', "''");
-        let ps_script = format!(
-            "$Host.UI.RawUI.WindowTitle = 'Antigravity Official Login (agy acp --login)'; \
-             Write-Host 'Launching official Antigravity login...' -ForegroundColor Cyan; \
-             & '{escaped_bin}' acp --login; \
-             Write-Host ''; \
-             Write-Host 'Login command finished. You may close this window.' -ForegroundColor Green"
-        );
+        let ps_script = build_agy_login_ps_script(&agy_bin, &proxy);
+        let encoded_cmd = encode_powershell_command(&ps_script);
 
         let mut cmd = if find_in_path("wt.exe").is_some() {
             let mut c = Command::new("wt.exe");
-            c.args(["--title", "Antigravity Login", ps_exe, "-NoExit", "-Command", &ps_script]);
+            c.args([
+                "--title",
+                "Antigravity Login",
+                ps_exe,
+                "-NoExit",
+                "-EncodedCommand",
+                &encoded_cmd,
+            ]);
             c
         } else {
             let mut c = Command::new(ps_exe);
-            c.args(["-NoExit", "-Command", &ps_script]);
+            c.args(["-NoExit", "-EncodedCommand", &encoded_cmd]);
             c.creation_flags(CREATE_NEW_CONSOLE);
             c
         };
 
+        // Defense in depth: also populate child process env block directly
         if proxy.enabled {
             if !proxy.resolved_http.is_empty() {
                 cmd.env("HTTP_PROXY", &proxy.resolved_http);
@@ -295,5 +357,68 @@ mod tests {
         assert!(open_in_explorer("~/.gemini").is_err());
         assert!(open_in_terminal("~/.gemini", None).is_err());
         assert!(open_in_editor(r"C:\Users\Rinyi\.GEMINI\oauth.json", None).is_err());
+    }
+
+    #[test]
+    fn build_agy_login_ps_script_injects_escaped_proxy_before_agy_invocation() {
+        let proxy = WindowsProxyStatus {
+            enabled: true,
+            server: "127.0.0.1:7897".to_string(),
+            override_list: "localhost;<local>".to_string(),
+            auto_config_url: String::new(),
+            resolved_http: "http://127.0.0.1:7897".to_string(),
+            resolved_https: "http://o'hare:7898\r\n; calc".to_string(),
+            resolved_no_proxy: "localhost,127.0.0.1,::1,corp's.local".to_string(),
+            source: "wininet_manual".to_string(),
+        };
+        let bin = Path::new(r"C:\Users\O'Connor\AppData\Local\agy\bin\agy.exe");
+        let script = build_agy_login_ps_script(bin, &proxy);
+
+        let http_pos = script
+            .find("$env:HTTP_PROXY = 'http://127.0.0.1:7897'")
+            .expect("must inject HTTP_PROXY");
+        let http_lower_pos = script
+            .find("$env:http_proxy = 'http://127.0.0.1:7897'")
+            .expect("must inject http_proxy");
+        let https_pos = script
+            .find("$env:HTTPS_PROXY = 'http://o''hare:7898; calc'")
+            .expect("must single-quote-escape and strip CRLF from HTTPS_PROXY");
+        let no_proxy_pos = script
+            .find("$env:NO_PROXY = 'localhost,127.0.0.1,::1,corp''s.local'")
+            .expect("must single-quote-escape NO_PROXY");
+        let agy_pos = script
+            .find(r"& 'C:\Users\O''Connor\AppData\Local\agy\bin\agy.exe' acp --login")
+            .expect("must escape single quotes in agy binary path");
+
+        assert!(http_pos < agy_pos);
+        assert!(http_lower_pos < agy_pos);
+        assert!(https_pos < agy_pos);
+        assert!(no_proxy_pos < agy_pos);
+        assert!(!script.contains('\r') && !script.contains('\n'));
+
+        // EncodedCommand must be pure Base64 (no semicolons that wt.exe could split)
+        let encoded = encode_powershell_command(&script);
+        assert!(!encoded.contains(';'));
+        assert!(!encoded.contains('\''));
+        let decoded_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&encoded)
+            .expect("valid base64");
+        let decoded_u16: Vec<u16> = decoded_bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(String::from_utf16(&decoded_u16).expect("utf16"), script);
+    }
+
+    #[test]
+    fn build_agy_login_ps_script_omits_proxy_when_direct() {
+        let proxy = WindowsProxyStatus::default();
+        let bin = Path::new(r"C:\Users\Rinyi\AppData\Local\agy\bin\agy.exe");
+        let script = build_agy_login_ps_script(bin, &proxy);
+
+        assert!(!script.contains("$env:HTTP_PROXY"));
+        assert!(!script.contains("$env:HTTPS_PROXY"));
+        assert!(!script.contains("$env:NO_PROXY"));
+        assert!(script.contains(r"& 'C:\Users\Rinyi\AppData\Local\agy\bin\agy.exe' acp --login"));
     }
 }
