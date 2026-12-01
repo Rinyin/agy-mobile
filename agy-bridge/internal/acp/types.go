@@ -12,6 +12,10 @@ const (
 	ClientName    = "agy-mobile-bridge"
 	ClientVersion = "1.0.0"
 	ProtocolVer   = 1
+
+	// EffectiveMaxContextWindow is Antigravity's real forced-compaction context ceiling
+	// (512 KiB = 524,288 tokens), even when upstream ACP reports a 1M (1,048,576) window.
+	EffectiveMaxContextWindow int64 = 512 * 1024
 )
 
 // InitializeParams is sent during ACP handshake.
@@ -393,9 +397,10 @@ func (u *PromptUsage) UnmarshalJSON(data []byte) error {
 
 // UsageUpdate captures normalized context window occupancy from `session/update` (`usage_update`).
 type UsageUpdate struct {
-	UsedTokens        int64   `json:"used_tokens"`
-	ContextWindowSize int64   `json:"context_window_size"`
-	UsagePercent      float64 `json:"usage_percent"`
+	UsedTokens           int64   `json:"used_tokens"`
+	ContextWindowSize    int64   `json:"context_window_size"`
+	RawContextWindowSize int64   `json:"raw_context_window_size,omitempty"`
+	UsagePercent         float64 `json:"usage_percent"`
 }
 
 // PromptResult represents the final response from `session/prompt`.
@@ -664,38 +669,54 @@ func NormalizeSessionUpdate(paramsRaw json.RawMessage) (*NormalizedUpdate, bool)
 
 	case "usage_update":
 		used := extractInt64(upd, "used", "usedTokens", "used_tokens")
-		size := extractInt64(upd, "size", "contextWindowSize", "context_window_size", "limit", "maxTokens", "max_tokens")
-		if used == 0 && size == 0 {
+		rawSize := extractInt64(upd, "size", "contextWindowSize", "context_window_size", "limit", "maxTokens", "max_tokens")
+		if used == 0 && rawSize == 0 {
 			if nestedRaw, ok := firstRaw(upd, "usage"); ok {
 				var nested map[string]json.RawMessage
 				if json.Unmarshal(nestedRaw, &nested) == nil {
 					used = extractInt64(nested, "used", "usedTokens", "used_tokens")
-					size = extractInt64(nested, "size", "contextWindowSize", "context_window_size", "limit", "maxTokens", "max_tokens")
+					rawSize = extractInt64(nested, "size", "contextWindowSize", "context_window_size", "limit", "maxTokens", "max_tokens")
 				}
 			}
 		}
+		effectiveSize := rawSize
+		var preservedRawSize int64
+		if rawSize > EffectiveMaxContextWindow {
+			preservedRawSize = rawSize
+			effectiveSize = EffectiveMaxContextWindow
+		}
 		var pct float64
-		if size > 0 && used > 0 {
-			pct = math.Round((float64(used)/float64(size))*10000) / 100
+		if effectiveSize > 0 && used > 0 {
+			pct = math.Round((float64(used)/float64(effectiveSize))*10000) / 100
+			if pct > 100 {
+				pct = 100
+			}
 		}
 		res.Kind = "usage_update"
 		res.Usage = &UsageUpdate{
-			UsedTokens:        used,
-			ContextWindowSize: size,
-			UsagePercent:      pct,
+			UsedTokens:           used,
+			ContextWindowSize:    effectiveSize,
+			RawContextWindowSize: preservedRawSize,
+			UsagePercent:         pct,
 		}
 		res.EmitEvent = true
-		res.Payload = map[string]any{
+		usageMap := map[string]any{
+			"used_tokens":         used,
+			"context_window_size": effectiveSize,
+			"usage_percent":       pct,
+		}
+		payload := map[string]any{
 			"kind":                "usage_update",
 			"used_tokens":         used,
-			"context_window_size": size,
+			"context_window_size": effectiveSize,
 			"usage_percent":       pct,
-			"usage": map[string]any{
-				"used_tokens":         used,
-				"context_window_size": size,
-				"usage_percent":       pct,
-			},
+			"usage":               usageMap,
 		}
+		if preservedRawSize > 0 {
+			usageMap["raw_context_window_size"] = preservedRawSize
+			payload["raw_context_window_size"] = preservedRawSize
+		}
+		res.Payload = payload
 		return res, true
 
 	case "available_commands_update":

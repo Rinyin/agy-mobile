@@ -97,7 +97,6 @@ import com.agymobile.model.PendingPermission
 import com.agymobile.model.PromptMode
 import com.agymobile.model.QueuedPromptItem
 import com.agymobile.model.SessionConfigOptions
-import com.agymobile.model.SessionStatus
 import com.agymobile.model.SessionSummary
 import com.agymobile.state.AgyUiState
 import com.agymobile.state.WorkspaceTab
@@ -151,8 +150,7 @@ fun ChatScreen(
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
 
-    val isTurnActive = activeSession?.parsedStatus == SessionStatus.RUNNING ||
-        activeSession?.parsedStatus == SessionStatus.WAITING_PERMISSION
+    val isTurnActive = uiState.isActiveSessionRunning
 
     var plusMenuPage by remember(sessionKey) { mutableStateOf<ComposerPlusMenuPage?>(null) }
 
@@ -471,7 +469,8 @@ private fun ComposerQuickMicroStrip(
     onSelectTab: (WorkspaceTab) -> Unit,
     onOpenContextUsage: () -> Unit
 ) {
-    val hasSwarmOrSubagents = uiState.activeAgentActivity?.hasAnyActivity == true ||
+    val effectiveActivity = uiState.effectiveActiveAgentActivity
+    val hasSwarmOrSubagents = effectiveActivity?.hasAnyActivity == true ||
         session.hasSwarm ||
         session.subagentCount > 0
     val hasProject = session.projectId.isNotBlank()
@@ -499,7 +498,7 @@ private fun ComposerQuickMicroStrip(
         ) {
             if (hasSwarmOrSubagents) {
                 AgentActivityChip(
-                    activity = uiState.activeAgentActivity,
+                    activity = effectiveActivity,
                     session = session,
                     onClick = onOpenAgentActivity
                 )

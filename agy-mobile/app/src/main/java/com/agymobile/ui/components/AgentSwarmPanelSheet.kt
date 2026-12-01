@@ -92,14 +92,25 @@ fun AgentActivityChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val hasSwarm = activity?.hasSwarm == true || session?.hasSwarm == true
-    val subagentCount = maxOf(activity?.subagents?.size ?: 0, session?.subagentCount ?: 0)
+    val isSessionActive = session?.isActive == true
+    val effectiveActivity = if (isSessionActive) activity else activity?.reconciledForIdle()
+
+    val hasSwarm = effectiveActivity?.hasSwarm == true || session?.hasSwarm == true
+    val subagentCount = maxOf(effectiveActivity?.subagents?.size ?: 0, session?.subagentCount ?: 0)
     if (!hasSwarm && subagentCount == 0) return
 
-    val swarmWorking = activity?.swarm?.workingCount ?: (session?.swarmWorkingCount ?: 0)
-    val swarmMembers = activity?.swarm?.activeMemberCount ?: (session?.swarmMemberCount ?: 0)
-    val runningSubagents = activity?.runningSubagentCount ?: (session?.runningSubagentCount ?: 0)
-    val isActiveNow = swarmWorking > 0 || runningSubagents > 0
+    val swarmWorking = if (isSessionActive) {
+        effectiveActivity?.swarm?.workingCount ?: (session?.effectiveSwarmWorkingCount ?: 0)
+    } else {
+        0
+    }
+    val swarmMembers = effectiveActivity?.swarm?.activeMemberCount ?: (session?.swarmMemberCount ?: 0)
+    val runningSubagents = if (isSessionActive) {
+        effectiveActivity?.runningSubagentCount ?: (session?.effectiveRunningSubagentCount ?: 0)
+    } else {
+        0
+    }
+    val isActiveNow = isSessionActive && (swarmWorking > 0 || runningSubagents > 0)
 
     val label = when {
         hasSwarm && swarmWorking > 0 -> "Swarm · $swarmWorking 工作中"
@@ -151,7 +162,13 @@ fun AgentActivityChip(
                     .size(6.dp)
                     .alpha(dotAlpha)
                     .clip(CircleShape)
-                    .background(if (isActiveNow) agyColors.running else agyColors.online)
+                    .background(
+                        if (isActiveNow) {
+                            agyColors.running
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                        }
+                    )
             )
             Text(
                 text = label,
@@ -186,6 +203,7 @@ fun AgentActivityChip(
 fun AgentSwarmPanelSheet(
     activity: AgentActivity?,
     isLoading: Boolean,
+    isSessionRunning: Boolean = false,
     activeSessionId: String? = null,
     onOpenSubagentSession: (childSessionId: String, displayName: String, role: String) -> Unit = { _, _, _ -> },
     onRefresh: () -> Unit,
@@ -194,14 +212,17 @@ fun AgentSwarmPanelSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var selectedTab by rememberSaveable { mutableStateOf(AgentPanelTab.OVERVIEW) }
 
-    val swarm = activity?.swarm
-    val subagents = activity?.subagents.orEmpty()
+    val effectiveActivity = if (isSessionRunning) activity else activity?.reconciledForIdle()
+    val swarm = effectiveActivity?.swarm
+    val subagents = effectiveActivity?.subagents.orEmpty()
     val messages = swarm?.messages.orEmpty()
 
     val headerTitle = swarm?.title?.ifBlank { null } ?: "子代理与 Swarm"
     val headerSubtitle = buildList {
         if (swarm != null && (swarm.members.isNotEmpty() || swarm.active)) {
-            add("${swarm.workingCount} 工作中")
+            if (isSessionRunning && swarm.workingCount > 0) {
+                add("${swarm.workingCount} 工作中")
+            }
             add("${swarm.activeMemberCount} 成员")
             if (swarm.boardHead > 0) add("#${swarm.boardHead}")
         }

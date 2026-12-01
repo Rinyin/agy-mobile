@@ -18,6 +18,7 @@ import com.agymobile.model.QueuedPromptItem
 import com.agymobile.model.QuotaSnapshot
 import com.agymobile.model.ServerProfile
 import com.agymobile.model.SessionConfigOptions
+import com.agymobile.model.SessionStatus
 import com.agymobile.model.SessionSummary
 
 enum class WorkspaceTab {
@@ -131,6 +132,16 @@ data class AgyUiState(
 
     val activeSession: SessionSummary?
         get() = sessions.firstOrNull { it.sessionId == activeSessionId }
+
+    val isActiveSessionRunning: Boolean
+        get() = activeSession?.parsedStatus?.isActive == true
+
+    val effectiveActiveAgentActivity: AgentActivity?
+        get() {
+            val raw = activeAgentActivity ?: activeSession?.agentActivity ?: return null
+            val status = activeSession?.parsedStatus ?: SessionStatus.IDLE
+            return raw.reconciledForSessionStatus(status)
+        }
 
     val activeContextUsage: ContextUsage?
         get() = activeSession?.contextUsage

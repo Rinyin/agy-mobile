@@ -10,6 +10,7 @@ import com.agymobile.model.ContextUsage
 import com.agymobile.model.EventEnvelope
 import com.agymobile.model.ProjectSummary
 import com.agymobile.model.ServerProfile
+import com.agymobile.model.SessionStatus
 import com.agymobile.model.SessionSummary
 import kotlinx.serialization.json.JsonObject
 
@@ -158,7 +159,9 @@ data class SessionEntity(
     val updatedAt: String = ""
 ) {
     fun toDomain(): SessionSummary {
+        val parsedStatus = SessionStatus.fromWire(status)
         val decodedActivity = decodeAgentActivity(agentActivityJson)
+            ?.reconciledForSessionStatus(parsedStatus)
         return SessionSummary(
             sessionId = sessionId,
             projectId = projectId,
@@ -171,9 +174,17 @@ data class SessionEntity(
             mode = mode,
             contextUsage = decodeContextUsage(contextUsageJson),
             subagentCount = decodedActivity?.subagents?.size ?: subagentCount,
-            runningSubagentCount = decodedActivity?.runningSubagentCount ?: runningSubagentCount,
+            runningSubagentCount = if (parsedStatus.isActive) {
+                decodedActivity?.runningSubagentCount ?: runningSubagentCount
+            } else {
+                0
+            },
             hasSwarm = decodedActivity?.hasSwarm ?: hasSwarm,
-            swarmWorkingCount = decodedActivity?.swarm?.workingCount ?: swarmWorkingCount,
+            swarmWorkingCount = if (parsedStatus.isActive) {
+                decodedActivity?.swarm?.workingCount ?: swarmWorkingCount
+            } else {
+                0
+            },
             swarmMemberCount = decodedActivity?.swarm?.activeMemberCount ?: swarmMemberCount,
             agentActivity = decodedActivity,
             createdAt = createdAt,
@@ -207,7 +218,8 @@ data class SessionEntity(
         }
 
         fun fromDomain(serverId: String, session: SessionSummary): SessionEntity {
-            val act = session.agentActivity
+            val parsedStatus = session.parsedStatus
+            val act = session.agentActivity?.reconciledForSessionStatus(parsedStatus)
             return SessionEntity(
                 serverId = serverId,
                 sessionId = session.sessionId,
@@ -222,9 +234,17 @@ data class SessionEntity(
                 contextUsageJson = encodeContextUsage(session.contextUsage),
                 agentActivityJson = encodeAgentActivity(act),
                 subagentCount = act?.subagents?.size ?: session.subagentCount,
-                runningSubagentCount = act?.runningSubagentCount ?: session.runningSubagentCount,
+                runningSubagentCount = if (parsedStatus.isActive) {
+                    act?.runningSubagentCount ?: session.runningSubagentCount
+                } else {
+                    0
+                },
                 hasSwarm = act?.hasSwarm ?: session.hasSwarm,
-                swarmWorkingCount = act?.swarm?.workingCount ?: session.swarmWorkingCount,
+                swarmWorkingCount = if (parsedStatus.isActive) {
+                    act?.swarm?.workingCount ?: session.swarmWorkingCount
+                } else {
+                    0
+                },
                 swarmMemberCount = act?.swarm?.activeMemberCount ?: session.swarmMemberCount,
                 createdAt = session.createdAt,
                 updatedAt = session.updatedAt

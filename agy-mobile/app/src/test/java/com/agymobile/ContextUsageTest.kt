@@ -48,14 +48,17 @@ class ContextUsageTest {
 
         assertEquals(11283L, usage.usedTokens)
         assertEquals(1048576L, usage.contextWindowSize)
-        assertEquals(1.08, usage.computedPercent, 0.01)
+        assertEquals(ContextUsage.EFFECTIVE_MAX_CONTEXT_WINDOW_TOKENS, usage.effectiveContextWindowSize)
+        assertTrue(usage.isCappedFromLargerWindow)
+        // Recomputed against effective 512K limit (11283 / 524288 * 100 = 2.15%), never trusting 1M percentage
+        assertEquals(2.15, usage.computedPercent, 0.01)
         assertEquals(11250L, usage.inputTokens)
         assertEquals(33L, usage.outputTokens)
         assertEquals(4096L, usage.cachedReadTokens)
         assertEquals(512L, usage.cachedWriteTokens)
         assertEquals(31L, usage.thoughtTokens)
         assertEquals(11283L, usage.totalTokens)
-        assertEquals(1048576L - 11283L, usage.remainingTokens)
+        assertEquals(ContextUsage.EFFECTIVE_MAX_CONTEXT_WINDOW_TOKENS - 11283L, usage.remainingTokens)
         assertTrue(usage.hasWindowData)
         assertTrue(usage.hasBreakdownData)
 
@@ -198,7 +201,10 @@ class ContextUsageTest {
         )
 
         val merged = turn1.mergeWith(turn2Breakdown)
-        assertEquals(1_048_576L, merged.contextWindowSize)
+        assertEquals(ContextUsage.EFFECTIVE_MAX_CONTEXT_WINDOW_TOKENS, merged.contextWindowSize)
+        assertEquals(ContextUsage.EFFECTIVE_MAX_CONTEXT_WINDOW_TOKENS, merged.effectiveContextWindowSize)
+        assertEquals(1_048_576L, merged.rawContextWindowSize)
+        assertTrue(merged.isCappedFromLargerWindow)
         assertEquals(15_000L, merged.inputTokens)
         assertEquals(200L, merged.outputTokens)
         assertEquals(0L, merged.cachedReadTokens)
@@ -215,9 +221,64 @@ class ContextUsageTest {
         )
         val afterWindow = merged.mergeWith(pureWindowUpdate)
         assertEquals(15_200L, afterWindow.usedTokens)
+        assertEquals(ContextUsage.EFFECTIVE_MAX_CONTEXT_WINDOW_TOKENS, afterWindow.effectiveContextWindowSize)
+        assertEquals(1_048_576L, afterWindow.rawContextWindowSize)
+        assertTrue(afterWindow.isCappedFromLargerWindow)
         assertEquals(15_000L, afterWindow.inputTokens)
         assertEquals(200L, afterWindow.outputTokens)
         assertEquals(0L, afterWindow.cachedReadTokens)
         assertEquals(0L, afterWindow.thoughtTokens)
+    }
+
+    @Test
+    fun `caps 1M nominal context window to 512K effective limit while preserving smaller windows`() {
+        // Legacy/unmodified 1M payload: 262,144 used out of 1,048,576 -> 50% of 512K (524,288)
+        val rawOneMillion = ContextUsage(
+            usedTokens = 262_144L,
+            contextWindowSize = 1_048_576L,
+            usagePercent = 25.0
+        )
+        assertEquals(524_288L, rawOneMillion.effectiveContextWindowSize)
+        assertTrue(rawOneMillion.isCappedFromLargerWindow)
+        assertEquals(50.0, rawOneMillion.computedPercent, 0.001)
+        assertEquals(0.5f, rawOneMillion.fraction, 0.001f)
+        assertEquals(262_144L, rawOneMillion.remainingTokens)
+
+        // Bridge v0.3.3 already-normalized payload with raw_context_window_size preserved
+        val bridgeNormalized = AgyJson.decodeFromString(
+            ContextUsage.serializer(),
+            """
+            {
+              "used_tokens": 292000,
+              "context_window_size": 524288,
+              "raw_context_window_size": 1048576,
+              "usage_percent": 55.7
+            }
+            """.trimIndent()
+        )
+        assertEquals(524_288L, bridgeNormalized.effectiveContextWindowSize)
+        assertEquals(1_048_576L, bridgeNormalized.rawContextWindowSize)
+        assertTrue(bridgeNormalized.isCappedFromLargerWindow)
+        assertEquals(55.7, bridgeNormalized.computedPercent, 0.05)
+        assertEquals(524_288L - 292_000L, bridgeNormalized.remainingTokens)
+
+        // Smaller window (< 512K) stays untouched and is NOT marked capped
+        val smallerWindow = ContextUsage(
+            usedTokens = 100_000L,
+            contextWindowSize = 200_000L
+        )
+        assertEquals(200_000L, smallerWindow.effectiveContextWindowSize)
+        assertFalse(smallerWindow.isCappedFromLargerWindow)
+        assertEquals(50.0, smallerWindow.computedPercent, 0.001)
+        assertEquals(100_000L, smallerWindow.remainingTokens)
+
+        // Overflow past 512K clamps cleanly to 100% / 0 remaining
+        val past512K = ContextUsage(
+            usedTokens = 600_000L,
+            contextWindowSize = 1_048_576L
+        )
+        assertEquals(100.0, past512K.computedPercent, 0.001)
+        assertEquals(1.0f, past512K.fraction, 0.001f)
+        assertEquals(0L, past512K.remainingTokens)
     }
 }

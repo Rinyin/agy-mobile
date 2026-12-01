@@ -403,7 +403,7 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
         if (showContextUsageSheet && uiState.activeSession != null) {
             ContextUsageSheet(
                 usage = uiState.activeContextUsage,
-                isSessionRunning = uiState.activeSession?.parsedStatus == SessionStatus.RUNNING,
+                isSessionRunning = uiState.isActiveSessionRunning,
                 isSendingPrompt = uiState.isSendingPrompt,
                 onCompactContext = {
                     showContextUsageSheet = false
@@ -420,8 +420,9 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
         // Subagent Tracker & Swarm Panel BottomSheet
         if (showAgentActivitySheet && uiState.activeSession != null) {
             AgentSwarmPanelSheet(
-                activity = uiState.activeAgentActivity,
+                activity = uiState.effectiveActiveAgentActivity,
                 isLoading = uiState.isLoadingActivity,
+                isSessionRunning = uiState.isActiveSessionRunning,
                 activeSessionId = uiState.activeSessionId,
                 onOpenSubagentSession = { childId, displayName, role ->
                     showAgentActivitySheet = false
@@ -1482,6 +1483,7 @@ private fun DrawerSessionRow(
                         )
                     }
                 }
+                val isSessionActive = session.isActive
                 val meta = buildList {
                     when {
                         hasPending -> add("待审批")
@@ -1489,8 +1491,10 @@ private fun DrawerSessionRow(
                         status == SessionStatus.ERROR -> add("异常")
                     }
                     if (session.hasSwarm) {
-                        if (session.swarmWorkingCount > 0) {
-                            add("Swarm ${session.swarmWorkingCount}工作中")
+                        if (isSessionActive && session.effectiveSwarmWorkingCount > 0) {
+                            add("Swarm ${session.effectiveSwarmWorkingCount}工作中")
+                        } else if (session.swarmMemberCount > 0) {
+                            add("Swarm · ${session.swarmMemberCount}成员")
                         } else {
                             add("Swarm")
                         }

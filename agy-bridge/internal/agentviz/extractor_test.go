@@ -404,3 +404,270 @@ func TestTracker_ConcurrentRaceSafety(t *testing.T) {
 		t.Fatalf("unexpected concurrent result: %+v", act.Swarm)
 	}
 }
+
+func TestSwarmCompletionDoneSignal_PostAndReadBoard(t *testing.T) {
+	t0 := time.Date(2026, 12, 2, 4, 30, 0, 0, time.UTC)
+
+	t.Run("post_message [done] marks swarm inactive and transitions working to waiting", func(t *testing.T) {
+		act := NewActivity()
+		ApplyToolEvent(act, ToolEvent{
+			ToolCallID: "s1",
+			ToolName:   "swarm",
+			Status:     "completed",
+			RawInput:   json.RawMessage(`{"action":"status"}`),
+			RawOutput: json.RawMessage(`{
+				"title": "Release Swarm",
+				"head": 5,
+				"members": [
+					{"name":"coordinator","state":"working","last_post_seq":4},
+					{"name":"bridge-sec","state":"working","last_post_seq":5},
+					{"name":"old-worker","state":"stopped","last_post_seq":2},
+					{"name":"gone-worker","state":"killed","last_post_seq":1}
+				]
+			}`),
+		}, t0)
+
+		if !act.Swarm.Active || Summary(act).SwarmWorkingCount != 2 {
+			t.Fatalf("expected active swarm with 2 working, got active=%v sum=%+v", act.Swarm.Active, Summary(act))
+		}
+
+		// Official swarm completion marker (no @mention, starts with [done])
+		changed := ApplyToolEvent(act, ToolEvent{
+			ToolCallID: "p1",
+			ToolName:   "post_message",
+			Status:     "completed",
+			RawInput:   json.RawMessage(`{"text":"[done] Released v0.3.2 cleanly."}`),
+			RawOutput:  json.RawMessage(`{"status":"posted","seq":6}`),
+		}, t0.Add(time.Second))
+		if !changed {
+			t.Fatal("expected changed=true on [done] post_message")
+		}
+		if act.Swarm.Active {
+			t.Fatal("expected Swarm.Active == false after [done] completion post")
+		}
+
+		states := map[string]string{}
+		for _, m := range act.Swarm.Members {
+			states[m.Name] = m.State
+		}
+		if states["coordinator"] != "waiting" || states["bridge-sec"] != "waiting" {
+			t.Errorf("expected working members transitioned to waiting, got %+v", states)
+		}
+		if states["old-worker"] != "stopped" || states["gone-worker"] != "killed" {
+			t.Errorf("expected stopped and killed preserved, got %+v", states)
+		}
+		sum := Summary(act)
+		if sum.SwarmWorkingCount != 0 || sum.SwarmMemberCount != 3 {
+			t.Errorf("unexpected summary after [done]: %+v", sum)
+		}
+	})
+
+	t.Run("read_board [done] at head marks inactive, historical [done] before newer work does not", func(t *testing.T) {
+		act := NewActivity()
+		ApplyToolEvent(act, ToolEvent{
+			ToolCallID: "a1",
+			ToolName:   "swarm",
+			Status:     "completed",
+			RawInput:   json.RawMessage(`{"action":"add","name":"probe","brief":"run probe"}`),
+		}, t0)
+
+		// Historical [done] at seq 5 followed by new assignment at seq 6 (head=6): must stay active/working.
+		ApplyToolEvent(act, ToolEvent{
+			ToolCallID: "rb1",
+			ToolName:   "read_board",
+			Status:     "completed",
+			RawOutput: json.RawMessage(`{
+				"head": 6,
+				"messages": [
+					{"seq":5,"agent":"coordinator","text":"[done] Milestone 1 finished","kind":"post"},
+					{"seq":6,"agent":"coordinator","text":"@probe Start milestone 2 and post @coordinator [done] when finished","kind":"post"}
+				]
+			}`),
+		}, t0.Add(time.Second))
+		if !act.Swarm.Active || Summary(act).SwarmWorkingCount != 1 {
+			t.Fatalf("historical [done] should not clear newer active work: active=%v sum=%+v", act.Swarm.Active, Summary(act))
+		}
+
+		// Final [done] at latest head=7: must mark swarm inactive and probe waiting.
+		ApplyToolEvent(act, ToolEvent{
+			ToolCallID: "rb2",
+			ToolName:   "read_board",
+			Status:     "completed",
+			RawOutput: json.RawMessage(`{
+				"head": 7,
+				"messages": [
+					{"seq":7,"agent":"coordinator","text":"[done] All milestones completed","kind":"post"}
+				]
+			}`),
+		}, t0.Add(2*time.Second))
+		if act.Swarm.Active || Summary(act).SwarmWorkingCount != 0 {
+			t.Fatalf("expected inactive swarm and 0 working after final [done], got active=%v sum=%+v", act.Swarm.Active, Summary(act))
+		}
+	})
+}
+
+func TestReadBoardMemberDone_TransitionsWorkingMember(t *testing.T) {
+	act := NewActivity()
+	t0 := time.Date(2026, 12, 2, 4, 35, 0, 0, time.UTC)
+
+	ApplyToolEvent(act, ToolEvent{
+		ToolCallID: "st1",
+		ToolName:   "swarm",
+		Status:     "completed",
+		RawInput:   json.RawMessage(`{"action":"status"}`),
+		RawOutput: json.RawMessage(`{
+			"head": 10,
+			"members": [
+				{"name":"coordinator","state":"working","last_post_seq":8},
+				{"name":"bridge-sec","state":"working","last_post_seq":10},
+				{"name":"verifier","state":"working","last_post_seq":12},
+				{"name":"retired","state":"killed","last_post_seq":3}
+			]
+		}`),
+	}, t0)
+
+	// 1. Coordinator brief/post mentioning "[done]" inside instructions must NOT transition coordinator.
+	// 2. Stale verifier [done] at seq=9 (< LastPostSeq=12) must NOT transition verifier.
+	// 3. bridge-sec "@coordinator @verifier [done] ..." at seq=10 (>= LastPostSeq=10) MUST transition bridge-sec -> waiting.
+	// 4. killed member remains killed even if a [done] post appears.
+	ApplyToolEvent(act, ToolEvent{
+		ToolCallID: "rb1",
+		ToolName:   "read_board",
+		Status:     "completed",
+		RawOutput: json.RawMessage(`{
+			"head": 13,
+			"messages": [
+				{"seq":9,"agent":"verifier","text":"@coordinator [done] old milestone","kind":"post"},
+				{"seq":10,"agent":"bridge-sec","text":"@coordinator @verifier [done] ReconcileIdle ready","kind":"post"},
+				{"seq":11,"agent":"coordinator","text":"@verifier Please audit and post @coordinator [done] when green","kind":"brief"},
+				{"seq":13,"agent":"retired","text":"@coordinator [done] goodbye","kind":"post"}
+			]
+		}`),
+	}, t0.Add(time.Second))
+
+	states := map[string]string{}
+	for _, m := range act.Swarm.Members {
+		states[m.Name] = m.State
+	}
+	if states["bridge-sec"] != "waiting" {
+		t.Errorf("expected bridge-sec transitioned to waiting, got %q", states["bridge-sec"])
+	}
+	if states["coordinator"] != "working" {
+		t.Errorf("expected coordinator still working (brief quoting [done]), got %q", states["coordinator"])
+	}
+	if states["verifier"] != "working" {
+		t.Errorf("expected verifier still working (stale seq 9 < 12), got %q", states["verifier"])
+	}
+	if states["retired"] != "killed" {
+		t.Errorf("expected killed member preserved, got %q", states["retired"])
+	}
+}
+
+func TestReconcileIdle_SessionLoadReplayAndPreservesStates(t *testing.T) {
+	tr := NewTracker(nil)
+	t0 := time.Date(2026, 12, 2, 4, 40, 0, 0, time.UTC)
+
+	// Simulate session/load replay of an idle historical session:
+	// - swarm add sets members working while swarm status has empty rawOutput
+	// - stopped and killed members exist
+	// - async invoke_subagent left running + failed + killed subagents exist
+	tr.Apply(ToolEvent{
+		ToolCallID: "r1",
+		ToolName:   "other",
+		Title:      "Run swarm",
+		Status:     "completed",
+		RawInput:   json.RawMessage(`{"action":"add","name":"bridge-sec","brief":"build agentviz"}`),
+	}, t0)
+	tr.Apply(ToolEvent{
+		ToolCallID: "r2",
+		ToolName:   "other",
+		Title:      "Run swarm",
+		Status:     "completed",
+		RawInput:   json.RawMessage(`{"action":"status"}`),
+		RawOutput: json.RawMessage(`{
+			"head": 4,
+			"members": [
+				{"name":"bridge-sec","state":"working"},
+				{"name":"paused-one","state":"stopped"},
+				{"name":"killed-one","state":"killed"}
+			]
+		}`),
+	}, t0.Add(time.Second))
+	tr.Apply(ToolEvent{
+		ToolCallID: "sub1",
+		ToolName:   "invoke_subagent",
+		Status:     "completed",
+		RawInput:   json.RawMessage(`{"role":"runner","prompt":"run check"}`),
+		RawOutput:  json.RawMessage(`{"conversation_id":"conv_1","status":"running"}`),
+	}, t0.Add(2*time.Second))
+	tr.Apply(ToolEvent{
+		ToolCallID: "sub2",
+		ToolName:   "invoke_subagent",
+		Status:     "failed",
+		RawInput:   json.RawMessage(`{"role":"broken","prompt":"fail"}`),
+	}, t0.Add(3*time.Second))
+	tr.Apply(ToolEvent{
+		ToolCallID: "sub3",
+		ToolName:   "invoke_subagent",
+		Status:     "running",
+		RawInput:   json.RawMessage(`{"role":"cancelled","prompt":"cancel"}`),
+		RawOutput:  json.RawMessage(`{"conversation_id":"conv_3","status":"running"}`),
+	}, t0.Add(4*time.Second))
+	tr.Apply(ToolEvent{
+		ToolCallID: "m1",
+		ToolName:   "manage_subagents",
+		Status:     "completed",
+		RawInput:   json.RawMessage(`{"action":"kill","conversation_id":"conv_3"}`),
+	}, t0.Add(5*time.Second))
+
+	beforeSum := tr.Summary()
+	if beforeSum.SwarmWorkingCount != 1 || beforeSum.RunningSubagentCount != 1 {
+		t.Fatalf("expected 1 working member and 1 running subagent before reconcile, got %+v", beforeSum)
+	}
+
+	// ReconcileIdle on Tracker
+	tReconcile := t0.Add(10 * time.Second)
+	if !tr.ReconcileIdle(tReconcile) {
+		t.Fatal("expected ReconcileIdle to return true on first call")
+	}
+
+	act := tr.Activity()
+	if act.Swarm == nil || act.Swarm.Active {
+		t.Fatalf("expected Swarm.Active == false after ReconcileIdle, got %+v", act.Swarm)
+	}
+	if act.UpdatedAt != tReconcile.Format(time.RFC3339) || act.Swarm.UpdatedAt != tReconcile.Format(time.RFC3339) {
+		t.Errorf("expected UpdatedAt updated to %s, got act=%q swarm=%q", tReconcile.Format(time.RFC3339), act.UpdatedAt, act.Swarm.UpdatedAt)
+	}
+
+	memberStates := map[string]string{}
+	for _, m := range act.Swarm.Members {
+		memberStates[m.Name] = m.State
+	}
+	if memberStates["bridge-sec"] != "waiting" || memberStates["paused-one"] != "stopped" || memberStates["killed-one"] != "killed" {
+		t.Errorf("unexpected member states after ReconcileIdle: %+v", memberStates)
+	}
+
+	subStates := map[string]string{}
+	for _, s := range act.Subagents {
+		subStates[s.Role] = s.Status
+	}
+	if subStates["runner"] != "completed" || subStates["broken"] != "failed" || subStates["cancelled"] != "killed" {
+		t.Errorf("unexpected subagent states after ReconcileIdle: %+v", subStates)
+	}
+
+	afterSum := tr.Summary()
+	if afterSum.SwarmWorkingCount != 0 || afterSum.RunningSubagentCount != 0 || !afterSum.HasSwarm || afterSum.SwarmMemberCount != 2 || afterSum.SubagentCount != 3 {
+		t.Fatalf("unexpected Summary after ReconcileIdle: %+v", afterSum)
+	}
+
+	// Second call must be idempotent (returns false and leaves UpdatedAt unchanged).
+	if tr.ReconcileIdle(tReconcile.Add(time.Minute)) {
+		t.Fatal("expected second ReconcileIdle call to return false")
+	}
+	if tr.Activity().UpdatedAt != tReconcile.Format(time.RFC3339) {
+		t.Errorf("expected UpdatedAt unchanged on no-op ReconcileIdle")
+	}
+	if ReconcileIdle(nil, tReconcile) {
+		t.Fatal("expected ReconcileIdle(nil) to return false")
+	}
+}

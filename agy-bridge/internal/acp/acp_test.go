@@ -502,8 +502,39 @@ func TestNormalizeUsageUpdateAndPromptUsage(t *testing.T) {
 	if !ok || !norm.EmitEvent || norm.Kind != "usage_update" || norm.Usage == nil {
 		t.Fatalf("expected normalized usage_update, got %+v ok=%v", norm, ok)
 	}
-	if norm.Usage.UsedTokens != 11283 || norm.Usage.ContextWindowSize != 1048576 || norm.Usage.UsagePercent != 1.08 {
-		t.Fatalf("unexpected usage_update values: %+v", norm.Usage)
+	if norm.Usage.UsedTokens != 11283 || norm.Usage.ContextWindowSize != EffectiveMaxContextWindow || norm.Usage.RawContextWindowSize != 1048576 || norm.Usage.UsagePercent != 2.15 {
+		t.Fatalf("unexpected 512K-capped usage_update values: %+v", norm.Usage)
+	}
+	if norm.Payload["context_window_size"] != EffectiveMaxContextWindow || norm.Payload["raw_context_window_size"] != int64(1048576) {
+		t.Fatalf("unexpected usage_update payload window fields: %+v", norm.Payload)
+	}
+
+	// Smaller window (< 512K) must stay untouched without raw_context_window_size.
+	rawSmall, _ := json.Marshal(map[string]any{
+		"sessionId": "s-usage",
+		"update": map[string]any{
+			"sessionUpdate": "usage_update",
+			"used":          50000,
+			"size":          200000,
+		},
+	})
+	normSmall, ok := NormalizeSessionUpdate(rawSmall)
+	if !ok || normSmall.Usage == nil || normSmall.Usage.ContextWindowSize != 200000 || normSmall.Usage.RawContextWindowSize != 0 || normSmall.Usage.UsagePercent != 25 {
+		t.Fatalf("expected <512K window untouched, got %+v", normSmall)
+	}
+
+	// Usage exceeding 512K ceiling clamps usage_percent to 100.
+	rawOver, _ := json.Marshal(map[string]any{
+		"sessionId": "s-usage",
+		"update": map[string]any{
+			"sessionUpdate": "usage_update",
+			"used":          600000,
+			"size":          1048576,
+		},
+	})
+	normOver, ok := NormalizeSessionUpdate(rawOver)
+	if !ok || normOver.Usage == nil || normOver.Usage.ContextWindowSize != EffectiveMaxContextWindow || normOver.Usage.UsagePercent != 100 {
+		t.Fatalf("expected over-512K usage clamped to 100%%, got %+v", normOver)
 	}
 
 	// Zero size must produce usage_percent == 0 without NaN/Inf.

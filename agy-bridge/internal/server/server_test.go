@@ -148,6 +148,84 @@ func TestHelperServerMockACP(t *testing.T) {
 				})
 				continue
 			}
+			if p.SessionID == "hist-swarm-idle-1" {
+				// Mirror real agy acp session/load replay of a historical Swarm session (no rawOutput on kind:"other" tools).
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": p.SessionID,
+						"update": map[string]any{
+							"sessionUpdate": "tool_call",
+							"toolCallId":    "tc-hist-title",
+							"name":          "swarm",
+							"title":         "Run swarm",
+							"status":        "completed",
+							"rawInput":      map[string]any{"action": "title", "title": "Historical Swarm"},
+						},
+					},
+				})
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": p.SessionID,
+						"update": map[string]any{
+							"sessionUpdate": "tool_call",
+							"toolCallId":    "tc-hist-add-mon",
+							"name":          "swarm",
+							"title":         "Run swarm",
+							"status":        "completed",
+							"rawInput":      map[string]any{"action": "add", "name": "monitor", "brief": "Watch swarm"},
+						},
+					},
+				})
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": p.SessionID,
+						"update": map[string]any{
+							"sessionUpdate": "tool_call",
+							"toolCallId":    "tc-hist-add-w1",
+							"name":          "swarm",
+							"title":         "Run swarm",
+							"status":        "completed",
+							"rawInput":      map[string]any{"action": "add", "name": "worker-1", "brief": "Do work"},
+						},
+					},
+				})
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": p.SessionID,
+						"update": map[string]any{
+							"sessionUpdate": "tool_call",
+							"toolCallId":    "tc-hist-kill-w1",
+							"name":          "swarm",
+							"title":         "Run swarm",
+							"status":        "completed",
+							"rawInput":      map[string]any{"action": "kill", "name": "worker-1"},
+						},
+					},
+				})
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": p.SessionID,
+						"update": map[string]any{
+							"sessionUpdate": "tool_call",
+							"toolCallId":    "tc-hist-sub",
+							"name":          "invoke_subagent",
+							"title":         "Run invoke_subagent",
+							"status":        "running",
+							"rawInput":      map[string]any{"name": "auditor", "prompt": "Audit"},
+						},
+					},
+				})
+			}
 			// Replay historical user_message_chunk and agent_message_chunk during session/load.
 			send(map[string]any{
 				"jsonrpc": "2.0",
@@ -929,7 +1007,7 @@ func TestEndToEndRESTAuthFilesGitPermissionsAndWSReplay(t *testing.T) {
 			_ = json.Unmarshal(ev.Payload, &p)
 			if p["kind"] == "usage_update" {
 				sawUsageUpdate = true
-				if p["used_tokens"].(float64) != 11283 || p["context_window_size"].(float64) != 1048576 || p["usage_percent"].(float64) != 1.08 {
+				if p["used_tokens"].(float64) != 11283 || p["context_window_size"].(float64) != float64(store.EffectiveMaxContextWindow) || p["raw_context_window_size"].(float64) != 1048576 || p["usage_percent"].(float64) != 2.15 {
 					t.Fatalf("unexpected usage_update payload: %+v", p)
 				}
 			}
@@ -942,7 +1020,7 @@ func TestEndToEndRESTAuthFilesGitPermissionsAndWSReplay(t *testing.T) {
 		Usage *store.ContextUsage `json:"usage"`
 	}
 	_ = json.Unmarshal(allEvents[len(allEvents)-1].Payload, &completedPayload)
-	if completedPayload.Usage == nil || completedPayload.Usage.InputTokens != 11250 || completedPayload.Usage.ThoughtTokens != 31 || completedPayload.Usage.ContextWindowSize != 1048576 || completedPayload.Usage.UsagePercent != 1.08 {
+	if completedPayload.Usage == nil || completedPayload.Usage.InputTokens != 11250 || completedPayload.Usage.ThoughtTokens != 31 || completedPayload.Usage.ContextWindowSize != store.EffectiveMaxContextWindow || completedPayload.Usage.RawContextWindowSize != 1048576 || completedPayload.Usage.UsagePercent != 2.15 {
 		t.Fatalf("unexpected turn.completed usage: %+v", completedPayload.Usage)
 	}
 
@@ -989,7 +1067,7 @@ func TestEndToEndRESTAuthFilesGitPermissionsAndWSReplay(t *testing.T) {
 	if snapPayload.LatestSeq < allEvents[len(allEvents)-1].Seq {
 		t.Fatalf("expected sync.snapshot payload.latest_seq >= %d, got %d", allEvents[len(allEvents)-1].Seq, snapPayload.LatestSeq)
 	}
-	if len(snapPayload.SessionsSummary) == 0 || snapPayload.SessionsSummary[0].ContextUsage == nil || snapPayload.SessionsSummary[0].ContextUsage.UsagePercent != 1.08 {
+	if len(snapPayload.SessionsSummary) == 0 || snapPayload.SessionsSummary[0].ContextUsage == nil || snapPayload.SessionsSummary[0].ContextUsage.UsagePercent != 2.15 {
 		t.Fatalf("expected context_usage in sync.snapshot sessions_summary, got %+v", snapPayload.SessionsSummary)
 	}
 
@@ -1465,11 +1543,13 @@ func TestAgentVizSwarmSubagentTracking(t *testing.T) {
 				Status string `json:"status"`
 			} `json:"subagents"`
 			Swarm *struct {
+				Active    bool   `json:"active"`
 				Title     string `json:"title"`
 				GoalTitle string `json:"goal_title"`
 				Members   []struct {
-					Name string `json:"name"`
-					Task string `json:"task"`
+					Name  string `json:"name"`
+					State string `json:"state"`
+					Task  string `json:"task"`
 				} `json:"members"`
 				Threads []struct {
 					Title string `json:"title"`
@@ -1485,17 +1565,18 @@ func TestAgentVizSwarmSubagentTracking(t *testing.T) {
 	_ = json.NewDecoder(ra.Body).Decode(&actResp)
 	_ = ra.Body.Close()
 
-	if len(actResp.Activity.Subagents) != 1 || actResp.Activity.Subagents[0].Status != "running" {
-		t.Fatalf("unexpected subagents: %+v", actResp.Activity.Subagents)
+	// Turn completed cleanly -> idle reconciliation clears stale running/working states.
+	if len(actResp.Activity.Subagents) != 1 || actResp.Activity.Subagents[0].Status != "completed" {
+		t.Fatalf("expected reconciled completed subagent after turn completion, got %+v", actResp.Activity.Subagents)
 	}
-	if actResp.Activity.Swarm == nil || actResp.Activity.Swarm.Title != "AgyMobile Build" || actResp.Activity.Swarm.GoalTitle != "Ship v0.3" {
-		t.Fatalf("unexpected swarm: %+v", actResp.Activity.Swarm)
+	if actResp.Activity.Swarm == nil || actResp.Activity.Swarm.Title != "AgyMobile Build" || actResp.Activity.Swarm.GoalTitle != "Ship v0.3" || actResp.Activity.Swarm.Active {
+		t.Fatalf("expected inactive reconciled swarm after turn completion, got %+v", actResp.Activity.Swarm)
 	}
 	if len(actResp.Activity.Swarm.Members) == 0 || len(actResp.Activity.Swarm.Threads) != 1 || len(actResp.Activity.Swarm.Messages) == 0 {
 		t.Fatalf("expected swarm members/threads/messages, got %+v", actResp.Activity.Swarm)
 	}
 
-	// Verify GET /api/v1/sessions summary counters reflect agentviz state.
+	// Verify GET /api/v1/sessions summary counters reflect idle reconciled agentviz state.
 	rs := doReq(t, "GET", ts.URL+"/api/v1/sessions", token, nil, "")
 	var sList struct {
 		Sessions []store.Session `json:"sessions"`
@@ -1506,7 +1587,7 @@ func TestAgentVizSwarmSubagentTracking(t *testing.T) {
 	for _, s := range sList.Sessions {
 		if s.SessionID == sid {
 			found = true
-			if s.SubagentCount != 1 || s.RunningSubagentCount != 1 || !s.HasSwarm || s.SwarmMemberCount < 1 {
+			if s.Status != store.StatusIdle || s.SubagentCount != 1 || s.RunningSubagentCount != 0 || !s.HasSwarm || s.SwarmMemberCount < 1 || s.SwarmWorkingCount != 0 {
 				t.Fatalf("unexpected session activity summary counters: %+v", s)
 			}
 		}
@@ -1927,5 +2008,93 @@ func TestActivateChildSubagentAndSwarmSession(t *testing.T) {
 	}
 	if _, err := srv.store.GetSession(context.Background(), "tc-missing-in-acp"); err == nil {
 		t.Fatalf("failed child activation should have rolled back SQLite row")
+	}
+}
+
+func TestIdleSwarmSessionLoadReplayReconcilesToNotRunning(t *testing.T) {
+	ts, srv, token, projDir := setupTestServer(t)
+
+	// Seed an idle historical session (0 local events so activate triggers session/load replay).
+	const sid = "hist-swarm-idle-1"
+	if err := srv.store.UpsertSession(context.Background(), store.Session{
+		SessionID: sid,
+		ProjectID: "demo",
+		Cwd:       projDir,
+		Pool:      store.PoolStandard,
+		Title:     "Historical Swarm",
+		Status:    store.StatusIdle,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Activate triggers session/load replay of historical swarm add (monitor + killed worker) & running subagent.
+	rAct := doReq(t, "POST", ts.URL+"/api/v1/sessions/"+sid+"/activate", token, nil, "")
+	if rAct.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(rAct.Body)
+		t.Fatalf("expected 200 activate hist-swarm-idle-1, got %d: %s", rAct.StatusCode, string(body))
+	}
+	var actResp struct {
+		Session *store.Session `json:"session"`
+	}
+	_ = json.NewDecoder(rAct.Body).Decode(&actResp)
+	_ = rAct.Body.Close()
+
+	if actResp.Session == nil || actResp.Session.Status != store.StatusIdle {
+		t.Fatalf("expected session status=idle after session/load replay, got %+v", actResp.Session)
+	}
+	if !actResp.Session.HasSwarm || actResp.Session.SwarmMemberCount != 1 || actResp.Session.SwarmWorkingCount != 0 || actResp.Session.RunningSubagentCount != 0 {
+		t.Fatalf("expected reconciled idle swarm counts (working=0 running=0), got %+v", actResp.Session)
+	}
+
+	// GET /activity must report swarm.active=false, monitor=waiting, worker-1=killed, subagent=completed.
+	ra := doReq(t, "GET", ts.URL+"/api/v1/sessions/"+sid+"/activity", token, nil, "")
+	if ra.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 GET /activity, got %d", ra.StatusCode)
+	}
+	var activityOut struct {
+		Activity struct {
+			Subagents []struct {
+				Role   string `json:"role"`
+				Status string `json:"status"`
+			} `json:"subagents"`
+			Swarm *struct {
+				Active  bool `json:"active"`
+				Members []struct {
+					Name  string `json:"name"`
+					State string `json:"state"`
+				} `json:"members"`
+			} `json:"swarm"`
+		} `json:"activity"`
+	}
+	_ = json.NewDecoder(ra.Body).Decode(&activityOut)
+	_ = ra.Body.Close()
+
+	if activityOut.Activity.Swarm == nil || activityOut.Activity.Swarm.Active {
+		t.Fatalf("expected swarm.active=false on idle replayed session, got %+v", activityOut.Activity.Swarm)
+	}
+	states := make(map[string]string)
+	for _, m := range activityOut.Activity.Swarm.Members {
+		states[m.Name] = m.State
+	}
+	if states["monitor"] != "waiting" || states["worker-1"] != "killed" {
+		t.Fatalf("expected monitor=waiting and worker-1=killed, got %+v", states)
+	}
+	if len(activityOut.Activity.Subagents) != 1 || activityOut.Activity.Subagents[0].Status != "completed" {
+		t.Fatalf("expected subagent reconciled to completed, got %+v", activityOut.Activity.Subagents)
+	}
+
+	// GET /sessions must also confirm status=idle, swarm_working_count=0, running_subagent_count=0.
+	rs := doReq(t, "GET", ts.URL+"/api/v1/sessions", token, nil, "")
+	var sList struct {
+		Sessions []store.Session `json:"sessions"`
+	}
+	_ = json.NewDecoder(rs.Body).Decode(&sList)
+	_ = rs.Body.Close()
+	for _, s := range sList.Sessions {
+		if s.SessionID == sid {
+			if s.Status != store.StatusIdle || s.SwarmWorkingCount != 0 || s.RunningSubagentCount != 0 {
+				t.Fatalf("GET /sessions reported stale active state on idle swarm: %+v", s)
+			}
+		}
 	}
 }

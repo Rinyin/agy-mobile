@@ -308,29 +308,39 @@ func (s *Server) onACPUpdate(pool string, upd *acp.NormalizedUpdate) {
 	}
 	if upd.Usage != nil && upd.SessionID != "" {
 		patch := store.ContextUsage{
-			UsedTokens:        upd.Usage.UsedTokens,
-			ContextWindowSize: upd.Usage.ContextWindowSize,
-			UsagePercent:      upd.Usage.UsagePercent,
+			UsedTokens:           upd.Usage.UsedTokens,
+			ContextWindowSize:    upd.Usage.ContextWindowSize,
+			RawContextWindowSize: upd.Usage.RawContextWindowSize,
+			UsagePercent:         upd.Usage.UsagePercent,
 		}
 		merged, err := s.store.UpdateSessionContextUsage(ctx, upd.SessionID, patch)
 		if err == nil && merged != nil {
-			s.emitEvent(upd.SessionID, "session.update", map[string]any{
+			payload := map[string]any{
 				"kind":                "usage_update",
 				"used_tokens":         merged.UsedTokens,
 				"context_window_size": merged.ContextWindowSize,
 				"usage_percent":       merged.UsagePercent,
 				"usage":               merged,
-			})
+			}
+			if merged.RawContextWindowSize > 0 {
+				payload["raw_context_window_size"] = merged.RawContextWindowSize
+			}
+			s.emitEvent(upd.SessionID, "session.update", payload)
 			return
 		}
+		store.NormalizeContextUsage(&patch)
 		patch.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-		s.emitEvent(upd.SessionID, "session.update", map[string]any{
+		payload := map[string]any{
 			"kind":                "usage_update",
 			"used_tokens":         patch.UsedTokens,
 			"context_window_size": patch.ContextWindowSize,
 			"usage_percent":       patch.UsagePercent,
 			"usage":               patch,
-		})
+		}
+		if patch.RawContextWindowSize > 0 {
+			payload["raw_context_window_size"] = patch.RawContextWindowSize
+		}
+		s.emitEvent(upd.SessionID, "session.update", payload)
 		return
 	}
 	if upd.EmitEvent {
@@ -378,6 +388,34 @@ func (s *Server) getOrLoadActivityTracker(ctx context.Context, sessionID string)
 	}
 	s.activityTrackers[sessionID] = fresh
 	return fresh
+}
+
+func (s *Server) hasActiveTurn(sessionID string) bool {
+	s.turnsMu.Lock()
+	_, ok := s.activeTurns[sessionID]
+	s.turnsMu.Unlock()
+	return ok
+}
+
+// reconcileIdleSessionActivity clears stale "working"/"running" Swarm & subagent states
+// when a session has no active turn (e.g., after session/load replay, turn completion/failure,
+// cancel, or GET /activity on a legacy idle DB row).
+func (s *Server) reconcileIdleSessionActivity(ctx context.Context, sessionID string, broadcast bool) *agentviz.AgentActivity {
+	tracker := s.getOrLoadActivityTracker(ctx, sessionID)
+	if tracker.ReconcileIdle(time.Now().UTC()) {
+		snap := tracker.Activity()
+		if rawJSON, err := agentviz.MarshalActivity(snap); err == nil {
+			_ = s.store.UpdateSessionAgentActivityJSON(ctx, sessionID, rawJSON)
+		}
+		if broadcast {
+			s.emitEvent(sessionID, "session.update", map[string]any{
+				"kind":     "agent_activity_update",
+				"activity": snap,
+			})
+		}
+		return snap
+	}
+	return tracker.Activity()
 }
 
 func (s *Server) onACPServerStatus(agyReady bool, authStatus string) {
@@ -789,6 +827,9 @@ func (s *Server) handleActivateSession(w http.ResponseWriter, r *http.Request) {
 	_ = s.store.UpdateSessionConfig(ctx, sessionID, meta.CurrentModel, meta.CurrentThinkingLevel, meta.CurrentModeID)
 	if sess.Title == "" && req.Title != "" {
 		_ = s.store.UpdateSessionTitle(ctx, sessionID, req.Title)
+	}
+	if !s.hasActiveTurn(sessionID) && sess.Status != store.StatusRunning && sess.Status != store.StatusWaitingPermission {
+		s.reconcileIdleSessionActivity(ctx, sessionID, true)
 	}
 	if refreshed, err := s.store.GetSession(ctx, sessionID); err == nil {
 		sess = refreshed
@@ -1205,14 +1246,24 @@ func (s *Server) handleGetSessionActivity(w http.ResponseWriter, r *http.Request
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 
-	if _, err := s.store.GetSession(ctx, sessionID); errors.Is(err, store.ErrNotFound) {
+	sess, err := s.store.GetSession(ctx, sessionID)
+	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("session %q not found", sessionID))
 		return
 	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
+		return
+	}
 
-	tracker := s.getOrLoadActivityTracker(ctx, sessionID)
+	var act *agentviz.AgentActivity
+	if !s.hasActiveTurn(sessionID) && sess.Status != store.StatusRunning && sess.Status != store.StatusWaitingPermission {
+		act = s.reconcileIdleSessionActivity(ctx, sessionID, false)
+	} else {
+		act = s.getOrLoadActivityTracker(ctx, sessionID).Activity()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"activity":       tracker.Activity(),
+		"activity":       act,
 		"queued_prompts": s.promptQueue.List(sessionID),
 	})
 }
@@ -1330,6 +1381,7 @@ func (s *Server) runTurn(turnCtx context.Context, turnCancel context.CancelFunc,
 
 		dbCtx, dbCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = s.store.UpdateSessionStatus(dbCtx, sess.SessionID, store.StatusIdle)
+		s.reconcileIdleSessionActivity(dbCtx, sess.SessionID, true)
 		var mergedUsage *store.ContextUsage
 		if res != nil && res.Usage != nil {
 			patch := store.ContextUsage{
@@ -1428,6 +1480,7 @@ func (s *Server) finishTurnFailed(sessionID, turnID string, err error) {
 
 	dbCtx, dbCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	_ = s.store.UpdateSessionStatus(dbCtx, sessionID, status)
+	s.reconcileIdleSessionActivity(dbCtx, sessionID, true)
 	dbCancel()
 
 	s.emitEvent(sessionID, "turn.failed", map[string]any{
@@ -1451,6 +1504,7 @@ func (s *Server) handleCancelSession(w http.ResponseWriter, r *http.Request) {
 	_ = s.acpMgr.Cancel(ctx, sessionID)
 	s.cancelActiveTurn(sessionID, true)
 	_ = s.store.UpdateSessionStatus(ctx, sessionID, store.StatusIdle)
+	s.reconcileIdleSessionActivity(ctx, sessionID, true)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"cancelled":  true,

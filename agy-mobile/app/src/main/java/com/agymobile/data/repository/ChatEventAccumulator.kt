@@ -577,11 +577,7 @@ object ChatEventAccumulator {
         } else {
             combined
         }
-        return if (stamped.usagePercent <= 0.0 && stamped.contextWindowSize > 0L) {
-            stamped.copy(usagePercent = stamped.computedPercent)
-        } else {
-            stamped
-        }
+        return stamped.normalized()
     }
 
     fun extractAgentActivity(payload: JsonObject): AgentActivity? {

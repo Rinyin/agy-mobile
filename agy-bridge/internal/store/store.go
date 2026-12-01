@@ -13,8 +13,13 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"agy-bridge/internal/acp"
 	"agy-bridge/internal/agentviz"
 )
+
+// EffectiveMaxContextWindow is Antigravity's real forced-compaction context ceiling
+// (512 KiB = 524,288 tokens), even when upstream ACP reports a 1M (1,048,576) window.
+const EffectiveMaxContextWindow int64 = acp.EffectiveMaxContextWindow
 
 var (
 	ErrNotFound = errors.New("record not found")
@@ -36,24 +41,63 @@ const (
 
 // ContextUsage represents a session's context window occupancy and latest turn token breakdown.
 type ContextUsage struct {
-	UsedTokens        int64   `json:"used_tokens"`
-	ContextWindowSize int64   `json:"context_window_size"`
-	UsagePercent      float64 `json:"usage_percent"`
-	InputTokens       int64   `json:"input_tokens"`
-	OutputTokens      int64   `json:"output_tokens"`
-	CachedReadTokens  int64   `json:"cached_read_tokens"`
-	CachedWriteTokens int64   `json:"cached_write_tokens"`
-	ThoughtTokens     int64   `json:"thought_tokens"`
-	TotalTokens       int64   `json:"total_tokens"`
-	UpdatedAt         string  `json:"updated_at"`
+	UsedTokens           int64   `json:"used_tokens"`
+	ContextWindowSize    int64   `json:"context_window_size"`
+	RawContextWindowSize int64   `json:"raw_context_window_size,omitempty"`
+	UsagePercent         float64 `json:"usage_percent"`
+	InputTokens          int64   `json:"input_tokens"`
+	OutputTokens         int64   `json:"output_tokens"`
+	CachedReadTokens     int64   `json:"cached_read_tokens"`
+	CachedWriteTokens    int64   `json:"cached_write_tokens"`
+	ThoughtTokens        int64   `json:"thought_tokens"`
+	TotalTokens          int64   `json:"total_tokens"`
+	UpdatedAt            string  `json:"updated_at"`
 }
 
-// ComputeUsagePercent computes rounded 2-decimal percentage (0 when window <= 0 or used <= 0).
+// ComputeUsagePercent computes rounded 2-decimal percentage clamped to [0, 100]
+// (0 when window <= 0 or used <= 0).
 func ComputeUsagePercent(used, window int64) float64 {
 	if window <= 0 || used <= 0 {
 		return 0
 	}
-	return math.Round((float64(used)/float64(window))*10000) / 100
+	pct := math.Round((float64(used)/float64(window))*10000) / 100
+	if pct < 0 {
+		return 0
+	}
+	if pct > 100 {
+		return 100
+	}
+	return pct
+}
+
+// NormalizeContextUsage caps ContextWindowSize at EffectiveMaxContextWindow (512K),
+// preserves the original larger window in RawContextWindowSize, and recomputes
+// UsagePercent cleanly clamped to [0, 100].
+func NormalizeContextUsage(u *ContextUsage) {
+	if u == nil {
+		return
+	}
+	if u.ContextWindowSize > EffectiveMaxContextWindow {
+		if u.RawContextWindowSize <= 0 {
+			u.RawContextWindowSize = u.ContextWindowSize
+		}
+		u.ContextWindowSize = EffectiveMaxContextWindow
+	}
+	used := u.UsedTokens
+	if used <= 0 && u.TotalTokens > 0 {
+		used = u.TotalTokens
+	}
+	if u.ContextWindowSize > 0 {
+		u.UsagePercent = ComputeUsagePercent(used, u.ContextWindowSize)
+	} else {
+		if u.UsagePercent < 0 {
+			u.UsagePercent = 0
+		} else if u.UsagePercent > 100 {
+			u.UsagePercent = 100
+		} else {
+			u.UsagePercent = math.Round(u.UsagePercent*100) / 100
+		}
+	}
 }
 
 // Session represents a stored ACP session row.
@@ -290,7 +334,9 @@ func (s *Store) UpsertSession(ctx context.Context, sess Session) error {
 
 	var usageJSON string
 	if sess.ContextUsage != nil {
-		if b, err := json.Marshal(sess.ContextUsage); err == nil {
+		normalized := *sess.ContextUsage
+		NormalizeContextUsage(&normalized)
+		if b, err := json.Marshal(&normalized); err == nil {
 			usageJSON = string(b)
 		}
 	}
@@ -485,6 +531,15 @@ func (s *Store) UpdateSessionContextUsage(ctx context.Context, sessionID string,
 
 	if patch.ContextWindowSize > 0 {
 		cur.ContextWindowSize = patch.ContextWindowSize
+		if patch.RawContextWindowSize > 0 {
+			cur.RawContextWindowSize = patch.RawContextWindowSize
+		} else if patch.ContextWindowSize <= EffectiveMaxContextWindow {
+			cur.RawContextWindowSize = 0
+		} else {
+			cur.RawContextWindowSize = patch.ContextWindowSize
+		}
+	} else if patch.RawContextWindowSize > 0 {
+		cur.RawContextWindowSize = patch.RawContextWindowSize
 	}
 	if patch.UsedTokens > 0 {
 		cur.UsedTokens = patch.UsedTokens
@@ -505,13 +560,10 @@ func (s *Store) UpdateSessionContextUsage(ctx context.Context, sessionID string,
 		}
 	}
 
-	if cur.ContextWindowSize > 0 {
-		cur.UsagePercent = ComputeUsagePercent(cur.UsedTokens, cur.ContextWindowSize)
-	} else if patch.UsagePercent > 0 {
-		cur.UsagePercent = math.Round(patch.UsagePercent*100) / 100
-	} else {
-		cur.UsagePercent = 0
+	if cur.ContextWindowSize <= 0 && patch.UsagePercent > 0 {
+		cur.UsagePercent = patch.UsagePercent
 	}
+	NormalizeContextUsage(&cur)
 
 	if patch.UpdatedAt != "" {
 		cur.UpdatedAt = patch.UpdatedAt
@@ -633,14 +685,63 @@ func (s *Store) CountActiveSessionsByProject(ctx context.Context) (map[string]in
 	return counts, rows.Err()
 }
 
-// ResetStaleRunningSessions marks any sessions left in running/waiting_permission from a previous crash as idle.
+// ResetStaleRunningSessions marks any sessions left in running/waiting_permission from a previous crash as idle
+// and reconciles stale "working"/"running" Swarm/subagent states in persisted agent_activity_json.
 func (s *Store) ResetStaleRunningSessions(ctx context.Context) error {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err := s.db.ExecContext(ctx,
+	now := time.Now().UTC()
+	nowStr := now.Format(time.RFC3339Nano)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin reset stale sessions tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx,
 		`UPDATE sessions SET status = 'idle', updated_at = ? WHERE status IN ('running', 'waiting_permission');`,
-		now,
-	)
-	return err
+		nowStr,
+	); err != nil {
+		return fmt.Errorf("reset stale session statuses: %w", err)
+	}
+
+	rows, err := tx.QueryContext(ctx, `SELECT session_id, agent_activity_json FROM sessions WHERE agent_activity_json != '';`)
+	if err != nil {
+		return fmt.Errorf("scan session agent activity for idle reset: %w", err)
+	}
+	type pendingUpdate struct {
+		sessionID string
+		rawJSON   string
+	}
+	var updates []pendingUpdate
+	for rows.Next() {
+		var sid, raw string
+		if err := rows.Scan(&sid, &raw); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan session agent activity row: %w", err)
+		}
+		act := agentviz.UnmarshalActivity(raw)
+		if agentviz.ReconcileIdle(act, now) {
+			if marshaled, merr := agentviz.MarshalActivity(act); merr == nil {
+				updates = append(updates, pendingUpdate{sessionID: sid, rawJSON: marshaled})
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	for _, u := range updates {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE sessions SET agent_activity_json = ?, updated_at = ? WHERE session_id = ?;`,
+			u.rawJSON, nowStr, u.sessionID,
+		); err != nil {
+			return fmt.Errorf("persist reconciled agent activity for %s: %w", u.sessionID, err)
+		}
+	}
+
+	return tx.Commit()
 }
 
 // AppendEvent inserts a new event into the global monotonic stream and returns the saved Event.
@@ -923,6 +1024,7 @@ func scanSession(r rowScanner) (Session, error) {
 	if usageJSON != "" {
 		var u ContextUsage
 		if err := json.Unmarshal([]byte(usageJSON), &u); err == nil {
+			NormalizeContextUsage(&u)
 			sess.ContextUsage = &u
 		}
 	}
@@ -936,7 +1038,11 @@ func scanSession(r rowScanner) (Session, error) {
 }
 
 func populateActivitySummary(sess *Session, activityJSON string) {
-	sum := agentviz.Summary(agentviz.UnmarshalActivity(activityJSON))
+	act := agentviz.UnmarshalActivity(activityJSON)
+	if sess.Status != StatusRunning && sess.Status != StatusWaitingPermission {
+		agentviz.ReconcileIdle(act, time.Time{})
+	}
+	sum := agentviz.Summary(act)
 	sess.SubagentCount = sum.SubagentCount
 	sess.RunningSubagentCount = sum.RunningSubagentCount
 	sess.HasSwarm = sum.HasSwarm

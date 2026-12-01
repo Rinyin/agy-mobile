@@ -49,6 +49,7 @@ import com.agymobile.model.RespondPermissionResponse
 import com.agymobile.model.ServerProfile
 import com.agymobile.model.SessionActivityResponse
 import com.agymobile.model.SessionConfigOptions
+import com.agymobile.model.SessionStatus
 import com.agymobile.model.SessionSummary
 import com.agymobile.model.SessionUpdateKind
 import com.agymobile.service.ActiveTaskMonitorService
@@ -249,8 +250,10 @@ class AgyRepository(
                             cfgFlow.value = cfg
                         }
                     }
+                    val sessionStatus = SessionStatus.fromWire(sessionRow?.status)
                     val cachedActivity = sessionRow?.let { SessionEntity.decodeAgentActivity(it.agentActivityJson) }
-                    val resolvedActivity = snap.latestAgentActivity ?: cachedActivity
+                    val resolvedActivity = (snap.latestAgentActivity ?: cachedActivity)
+                        ?.reconciledForSessionStatus(sessionStatus)
                     if (resolvedActivity != null && agentActivity.value == null) {
                         agentActivity.value = resolvedActivity
                     }
@@ -266,6 +269,7 @@ class AgyRepository(
             ensureHydrated()
             val shouldFlushDbNow = withContext(Dispatchers.Default) {
                 mutex.withLock {
+                    val prevActivity = accumulator.latestAgentActivity
                     val changed = accumulator.append(envelope)
                     if (envelope.type == EventType.TURN_STARTED) {
                         pruneConfirmedOptimisticsLocked()
@@ -276,10 +280,9 @@ class AgyRepository(
                             pendingMaxSeq = envelope.seq
                         }
                     }
-                    accumulator.latestAgentActivity?.let { act ->
-                        if (agentActivity.value != act) {
-                            agentActivity.value = act
-                        }
+                    val nextActivity = accumulator.latestAgentActivity
+                    if (nextActivity != null && nextActivity !== prevActivity && agentActivity.value != nextActivity) {
+                        agentActivity.value = nextActivity
                     }
                     if (immediateUi) {
                         uiFlushJob?.cancel()
@@ -400,6 +403,15 @@ class AgyRepository(
             if (activity != null) {
                 agentActivity.value = activity
             }
+        }
+
+        fun reconcileActivityForIdle(): AgentActivity? {
+            val current = agentActivity.value ?: return null
+            val reconciled = current.reconciledForIdle()
+            if (reconciled != current) {
+                agentActivity.value = reconciled
+            }
+            return reconciled
         }
 
         suspend fun flushPendingPersist() {
@@ -678,7 +690,7 @@ class AgyRepository(
         resp.session?.let { incomingSession ->
             val merged = mergeSessionsWithCachedMetadata(serverId, listOf(incomingSession)).first()
             sessionDao.upsert(merged)
-            incomingSession.agentActivity?.let { streamFor(serverId, sessionId).updateAgentActivity(it) }
+            merged.toDomain().agentActivity?.let { streamFor(serverId, sessionId).updateAgentActivity(it) }
         }
         cfg
     }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
@@ -718,8 +730,9 @@ class AgyRepository(
         )
         val merged = mergeSessionsWithCachedMetadata(serverId, listOf(summary)).first()
         sessionDao.upsert(merged)
-        summary.agentActivity?.let { streamFor(serverId, childSessionId).updateAgentActivity(it) }
-        merged.toDomain()
+        val domain = merged.toDomain()
+        domain.agentActivity?.let { streamFor(serverId, childSessionId).updateAgentActivity(it) }
+        domain
     }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
 
     override suspend fun syncSessionEvents(serverId: String, sessionId: String): Result<Unit> = runCatching {
@@ -767,8 +780,17 @@ class AgyRepository(
             acc.latestContextUsage?.let { usage ->
                 mergeSessionContextUsage(serverId, sessionId, usage, usage.updatedAt)
             }
-            acc.latestAgentActivity?.let { activity ->
+            val sessionStatus = SessionStatus.fromWire(sessionDao.getById(serverId, sessionId)?.status)
+            acc.latestAgentActivity?.let { rawActivity ->
+                val activity = rawActivity.reconciledForSessionStatus(sessionStatus)
+                controller.updateAgentActivity(activity)
                 persistSessionAgentActivity(serverId, sessionId, activity, activity.updatedAt)
+            } ?: run {
+                if (!sessionStatus.isActive) {
+                    controller.reconcileActivityForIdle()?.let { reconciled ->
+                        persistSessionAgentActivity(serverId, sessionId, reconciled, reconciled.updatedAt)
+                    }
+                }
             }
         }
         Unit
@@ -782,7 +804,9 @@ class AgyRepository(
         val resp = restClient.getSessionActivity(server.baseUrl, token, sessionId)
         val controller = streamFor(serverId, sessionId)
         controller.replaceQueuedPrompts(resp.queuedPrompts)
-        resp.activity?.let { act ->
+        val sessionStatus = SessionStatus.fromWire(sessionDao.getById(serverId, sessionId)?.status)
+        resp.activity?.let { rawAct ->
+            val act = rawAct.reconciledForSessionStatus(sessionStatus)
             controller.updateAgentActivity(act)
             persistSessionAgentActivity(serverId, sessionId, act, act.updatedAt)
         }
@@ -1371,12 +1395,17 @@ class AgyRepository(
                             it.serverId == serverId && it.sessionId == sid
                         }
                         if (!stillWaiting) {
-                            sessionDao.updateStatus(
-                                serverId = serverId,
-                                sessionId = sid,
-                                status = "running",
-                                updatedAt = envelope.ts.ifBlank { Instant.now().toString() }
-                            )
+                            val existingRow = sessionDao.getById(serverId, sid)
+                            if (existingRow != null &&
+                                SessionStatus.fromWire(existingRow.status) == SessionStatus.WAITING_PERMISSION
+                            ) {
+                                sessionDao.updateStatus(
+                                    serverId = serverId,
+                                    sessionId = sid,
+                                    status = "running",
+                                    updatedAt = envelope.ts.ifBlank { Instant.now().toString() }
+                                )
+                            }
                         }
                     }
                 }
@@ -1398,6 +1427,7 @@ class AgyRepository(
                         status = "idle",
                         updatedAt = ts
                     )
+                    reconcileSessionActivityOnIdle(serverId, envelope.sessionId, controller, ts)
                     ChatEventAccumulator.extractContextUsage(envelope.payload, ts)?.let { usage ->
                         mergeSessionContextUsage(serverId, envelope.sessionId, usage, ts)
                     }
@@ -1433,12 +1463,14 @@ class AgyRepository(
                     val message = (envelope.payload["message"] as? JsonPrimitive)?.contentOrNull.orEmpty()
                     val isCancelled = errorCode.equals("CANCELLED", ignoreCase = true) ||
                         errorCode.equals("CANCELED", ignoreCase = true)
+                    val ts = envelope.ts.ifBlank { Instant.now().toString() }
                     sessionDao.updateStatus(
                         serverId = serverId,
                         sessionId = envelope.sessionId,
                         status = if (isCancelled) "idle" else "error",
-                        updatedAt = envelope.ts.ifBlank { Instant.now().toString() }
+                        updatedAt = ts
                     )
+                    reconcileSessionActivityOnIdle(serverId, envelope.sessionId, controller, ts)
                     if (errorCode == ApiErrorCode.AGY_AUTH_REQUIRED) {
                         updateAuthBannerFromStatus(serverId, "unauthenticated")
                     }
@@ -1574,9 +1606,14 @@ class AgyRepository(
             }
 
             SessionUpdateKind.AGENT_ACTIVITY_UPDATE -> {
-                val activity = ChatEventAccumulator.extractAgentActivity(body)
+                val rawActivity = ChatEventAccumulator.extractAgentActivity(body)
                     ?: ChatEventAccumulator.extractAgentActivity(envelope.payload)
-                if (activity != null) {
+                if (rawActivity != null) {
+                    val sessionStatus = SessionStatus.fromWire(
+                        sessionDao.getById(serverId, envelope.sessionId)?.status
+                    )
+                    val activity = rawActivity.reconciledForSessionStatus(sessionStatus)
+                    streamFor(serverId, envelope.sessionId).updateAgentActivity(activity)
                     persistSessionAgentActivity(serverId, envelope.sessionId, activity, ts)
                 }
             }
@@ -1619,12 +1656,28 @@ class AgyRepository(
         )
     }
 
+    private suspend fun reconcileSessionActivityOnIdle(
+        serverId: String,
+        sessionId: String,
+        controller: SessionStreamController,
+        timestamp: String
+    ) {
+        val current = controller.agentActivity.value
+            ?: sessionDao.getById(serverId, sessionId)
+                ?.let { SessionEntity.decodeAgentActivity(it.agentActivityJson) }
+            ?: return
+        val reconciled = current.reconciledForIdle()
+        controller.updateAgentActivity(reconciled)
+        persistSessionAgentActivity(serverId, sessionId, reconciled, timestamp)
+    }
+
     private suspend fun mergeSessionsWithCachedMetadata(
         serverId: String,
         summaries: List<SessionSummary>
     ): List<SessionEntity> {
         val existingById = sessionDao.getByServer(serverId).associateBy { it.sessionId }
         return summaries.map { summary ->
+            val parsedStatus = summary.parsedStatus
             val existingRow = existingById[summary.sessionId]
             val existingUsage = existingRow?.let { SessionEntity.decodeContextUsage(it.contextUsageJson) }
             val mergedUsage = when {
@@ -1633,21 +1686,33 @@ class AgyRepository(
                 summary.contextUsage != null -> summary.contextUsage
                 else -> existingUsage
             }
-            val existingActivity = existingRow?.let { SessionEntity.decodeAgentActivity(it.agentActivityJson) }
+            val normalizedSummary = if (parsedStatus.isActive) {
+                summary
+            } else {
+                sessionStreams[sessionKey(serverId, summary.sessionId)]?.reconcileActivityForIdle()
+                summary.copy(
+                    runningSubagentCount = 0,
+                    swarmWorkingCount = 0,
+                    agentActivity = summary.agentActivity?.reconciledForIdle()
+                )
+            }
+            val existingActivity = existingRow
+                ?.let { SessionEntity.decodeAgentActivity(it.agentActivityJson) }
+                ?.reconciledForSessionStatus(parsedStatus)
             val countersMatchCached = existingActivity != null &&
-                summary.subagentCount == existingActivity.subagents.size &&
-                summary.runningSubagentCount == existingActivity.runningSubagentCount &&
-                summary.hasSwarm == existingActivity.hasSwarm &&
-                summary.swarmWorkingCount == (existingActivity.swarm?.workingCount ?: 0) &&
-                summary.swarmMemberCount == (existingActivity.swarm?.activeMemberCount ?: 0)
+                normalizedSummary.subagentCount == existingActivity.subagents.size &&
+                normalizedSummary.runningSubagentCount == existingActivity.runningSubagentCount &&
+                normalizedSummary.hasSwarm == existingActivity.hasSwarm &&
+                normalizedSummary.swarmWorkingCount == (existingActivity.swarm?.workingCount ?: 0) &&
+                normalizedSummary.swarmMemberCount == (existingActivity.swarm?.activeMemberCount ?: 0)
             val mergedActivity = when {
-                summary.agentActivity != null -> summary.agentActivity
+                normalizedSummary.agentActivity != null -> normalizedSummary.agentActivity
                 countersMatchCached -> existingActivity
                 else -> null
             }
             SessionEntity.fromDomain(
                 serverId,
-                summary.copy(
+                normalizedSummary.copy(
                     contextUsage = mergedUsage,
                     agentActivity = mergedActivity
                 )

@@ -77,6 +77,9 @@ data class ContextUsage(
     @SerialName("context_window_size")
     @JsonNames("contextWindowSize", "size")
     val contextWindowSize: Long = 0L,
+    @SerialName("raw_context_window_size")
+    @JsonNames("rawContextWindowSize")
+    val rawContextWindowSize: Long = 0L,
     @SerialName("usage_percent")
     @JsonNames("usagePercent")
     val usagePercent: Double = 0.0,
@@ -102,8 +105,19 @@ data class ContextUsage(
     @JsonNames("updatedAt")
     val updatedAt: String = ""
 ) {
+    val effectiveContextWindowSize: Long
+        get() = if (contextWindowSize > EFFECTIVE_MAX_CONTEXT_WINDOW_TOKENS) {
+            EFFECTIVE_MAX_CONTEXT_WINDOW_TOKENS
+        } else {
+            contextWindowSize
+        }
+
+    val isCappedFromLargerWindow: Boolean
+        get() = rawContextWindowSize > EFFECTIVE_MAX_CONTEXT_WINDOW_TOKENS ||
+            contextWindowSize > EFFECTIVE_MAX_CONTEXT_WINDOW_TOKENS
+
     val hasWindowData: Boolean
-        get() = contextWindowSize > 0L
+        get() = effectiveContextWindowSize > 0L
 
     val hasBreakdownData: Boolean
         get() = inputTokens > 0L || outputTokens > 0L || cachedReadTokens > 0L ||
@@ -118,8 +132,8 @@ data class ContextUsage(
 
     val computedPercent: Double
         get() = when {
-            contextWindowSize > 0L -> {
-                val raw = (effectiveUsedTokens.toDouble() / contextWindowSize.toDouble()) * 100.0
+            effectiveContextWindowSize > 0L -> {
+                val raw = (effectiveUsedTokens.toDouble() / effectiveContextWindowSize.toDouble()) * 100.0
                 (round(raw * 100.0) / 100.0).coerceIn(0.0, 100.0)
             }
             usagePercent > 0.0 -> usagePercent.coerceIn(0.0, 100.0)
@@ -130,20 +144,70 @@ data class ContextUsage(
         get() = (computedPercent / 100.0).toFloat().coerceIn(0f, 1f)
 
     val remainingTokens: Long
-        get() = if (contextWindowSize > 0L) {
-            (contextWindowSize - effectiveUsedTokens).coerceAtLeast(0L)
+        get() = if (effectiveContextWindowSize > 0L) {
+            (effectiveContextWindowSize - effectiveUsedTokens).coerceAtLeast(0L)
         } else {
             0L
         }
 
     /**
+     * Normalizes windows larger than [EFFECTIVE_MAX_CONTEXT_WINDOW_TOKENS] (512K) down to 512K,
+     * preserving the original reported window in [rawContextWindowSize] and recomputing [usagePercent].
+     */
+    fun normalized(): ContextUsage {
+        val resolvedRaw = when {
+            rawContextWindowSize > 0L -> rawContextWindowSize
+            contextWindowSize > EFFECTIVE_MAX_CONTEXT_WINDOW_TOKENS -> contextWindowSize
+            else -> 0L
+        }
+        val cappedWindow = effectiveContextWindowSize
+        val recomputedPercent = if (cappedWindow > 0L) {
+            val raw = (effectiveUsedTokens.toDouble() / cappedWindow.toDouble()) * 100.0
+            (round(raw * 100.0) / 100.0).coerceIn(0.0, 100.0)
+        } else {
+            usagePercent.coerceIn(0.0, 100.0)
+        }
+        return if (
+            contextWindowSize == cappedWindow &&
+            rawContextWindowSize == resolvedRaw &&
+            usagePercent == recomputedPercent
+        ) {
+            this
+        } else {
+            copy(
+                contextWindowSize = cappedWindow,
+                rawContextWindowSize = resolvedRaw,
+                usagePercent = recomputedPercent
+            )
+        }
+    }
+
+    /**
      * Merges partial updates (`usage_update` window metrics and `turn.completed` token breakdown)
      * without clearing previously populated fields. When `incoming` carries token breakdown data,
      * all 6 breakdown fields are replaced atomically so zero values in a newer turn clear stale
-     * values from an earlier turn.
+     * values from an earlier turn. Always computes percentage against [effectiveContextWindowSize]
+     * (capped at 512K where Antigravity enforces compaction).
      */
     fun mergeWith(incoming: ContextUsage): ContextUsage {
-        val nextWindow = if (incoming.contextWindowSize > 0L) incoming.contextWindowSize else contextWindowSize
+        val candidateWindow = if (incoming.contextWindowSize > 0L) incoming.contextWindowSize else contextWindowSize
+        val nextEffectiveWindow = if (candidateWindow > EFFECTIVE_MAX_CONTEXT_WINDOW_TOKENS) {
+            EFFECTIVE_MAX_CONTEXT_WINDOW_TOKENS
+        } else {
+            candidateWindow
+        }
+        val rawFromIncoming = when {
+            incoming.rawContextWindowSize > 0L -> incoming.rawContextWindowSize
+            incoming.contextWindowSize > EFFECTIVE_MAX_CONTEXT_WINDOW_TOKENS -> incoming.contextWindowSize
+            else -> 0L
+        }
+        val rawFromCurrent = when {
+            rawContextWindowSize > 0L -> rawContextWindowSize
+            contextWindowSize > EFFECTIVE_MAX_CONTEXT_WINDOW_TOKENS -> contextWindowSize
+            else -> 0L
+        }
+        val nextRawWindow = if (rawFromIncoming > 0L) rawFromIncoming else rawFromCurrent
+
         val replaceBreakdown = incoming.hasBreakdownData
         val nextInput = if (replaceBreakdown) incoming.inputTokens else inputTokens
         val nextOutput = if (replaceBreakdown) incoming.outputTokens else outputTokens
@@ -158,8 +222,8 @@ data class ContextUsage(
             else -> 0L
         }
         val nextPercent = when {
-            nextWindow > 0L -> {
-                val raw = (nextUsed.toDouble() / nextWindow.toDouble()) * 100.0
+            nextEffectiveWindow > 0L -> {
+                val raw = (nextUsed.toDouble() / nextEffectiveWindow.toDouble()) * 100.0
                 (round(raw * 100.0) / 100.0).coerceIn(0.0, 100.0)
             }
             incoming.usagePercent > 0.0 -> incoming.usagePercent.coerceIn(0.0, 100.0)
@@ -167,7 +231,8 @@ data class ContextUsage(
         }
         return ContextUsage(
             usedTokens = nextUsed,
-            contextWindowSize = nextWindow,
+            contextWindowSize = nextEffectiveWindow,
+            rawContextWindowSize = nextRawWindow,
             usagePercent = nextPercent,
             inputTokens = nextInput,
             outputTokens = nextOutput,
@@ -180,6 +245,12 @@ data class ContextUsage(
     }
 
     companion object {
+        /**
+         * Antigravity models enforce forced context compaction at 512K (524,288) tokens even when
+         * `agy` CLI advertises a 1M nominal window.
+         */
+        const val EFFECTIVE_MAX_CONTEXT_WINDOW_TOKENS: Long = 512L * 1024L
+
         fun formatTokenCount(tokens: Long): String {
             val safe = tokens.coerceAtLeast(0L)
             return when {
@@ -276,6 +347,18 @@ data class SessionSummary(
 ) {
     val parsedStatus: SessionStatus
         get() = SessionStatus.fromWire(status)
+
+    val isActive: Boolean
+        get() = parsedStatus.isActive
+
+    val effectiveRunningSubagentCount: Int
+        get() = if (parsedStatus.isActive) runningSubagentCount else 0
+
+    val effectiveSwarmWorkingCount: Int
+        get() = if (parsedStatus.isActive) swarmWorkingCount else 0
+
+    val effectiveAgentActivity: AgentActivity?
+        get() = agentActivity?.reconciledForSessionStatus(parsedStatus)
 
     val isSandbox: Boolean
         get() = pool.equals("sandbox", ignoreCase = true)

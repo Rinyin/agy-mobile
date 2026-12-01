@@ -164,6 +164,21 @@ data class SwarmState(
 
     val activeMemberCount: Int
         get() = members.count { !it.isKilled }
+
+    /**
+     * Reconciles stale `working` / `active` Swarm states when the parent session is no longer running,
+     * preserving `stopped` and `killed` member states.
+     */
+    fun reconciledForIdle(): SwarmState {
+        val updatedMembers = members.map { member ->
+            if (member.isWorking) member.copy(state = "waiting") else member
+        }
+        return if (!active && updatedMembers == members) {
+            this
+        } else {
+            copy(active = false, members = updatedMembers)
+        }
+    }
 }
 
 /**
@@ -193,6 +208,29 @@ data class AgentActivity(
 
     val hasAnyActivity: Boolean
         get() = subagents.isNotEmpty() || hasSwarm
+
+    /**
+     * Reconciles stale `running` subagents -> `completed` and stale `working` Swarm members -> `waiting`
+     * (with `swarm.active = false`), while preserving `failed`, `killed`, and `stopped` states.
+     */
+    fun reconciledForIdle(): AgentActivity {
+        val updatedSubagents = subagents.map { sub ->
+            if (sub.isRunning) sub.copy(status = "completed") else sub
+        }
+        val updatedSwarm = swarm?.reconciledForIdle()
+        return if (updatedSubagents == subagents && updatedSwarm == swarm) {
+            this
+        } else {
+            copy(subagents = updatedSubagents, swarm = updatedSwarm)
+        }
+    }
+
+    /**
+     * Returns this activity unchanged when [status] is active (`RUNNING` / `WAITING_PERMISSION`),
+     * or an idle-reconciled copy when the parent session is `IDLE` / `ERROR`.
+     */
+    fun reconciledForSessionStatus(status: SessionStatus): AgentActivity =
+        if (status.isActive) this else reconciledForIdle()
 }
 
 /**

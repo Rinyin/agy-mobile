@@ -6,6 +6,7 @@ import com.agymobile.data.repository.AgyRepository
 import com.agymobile.model.AgentActivity
 import com.agymobile.model.AgyJson
 import com.agymobile.model.ProjectSummary
+import com.agymobile.model.SessionStatus
 import com.agymobile.model.SessionSummary
 import com.agymobile.model.SubagentInfo
 import com.agymobile.model.SwarmBoardMessage
@@ -190,5 +191,85 @@ class AgentActivityAndProjectlessTest {
         assertEquals(listOf("q_1", "q_2"), grouped["s_a"]?.map { it.queueId })
         assertEquals(listOf("q_9"), grouped["s_b"]?.map { it.queueId })
         assertEquals("s_a", grouped["s_a"]?.first()?.sessionId)
+    }
+
+    @Test
+    fun `reconciles stale working Swarm and running subagents to idle on non-active sessions`() {
+        val staleActivity = AgentActivity(
+            subagents = listOf(
+                SubagentInfo(id = "sub_run", role = "worker", status = "running"),
+                SubagentInfo(id = "sub_fail", role = "probe", status = "failed"),
+                SubagentInfo(id = "sub_kill", role = "old", status = "killed")
+            ),
+            swarm = SwarmState(
+                active = true,
+                title = "Finished Swarm",
+                members = listOf(
+                    SwarmMember(name = "android-core", state = "working"),
+                    SwarmMember(name = "verifier", state = "stopped"),
+                    SwarmMember(name = "retired", state = "killed")
+                ),
+                boardHead = 42
+            )
+        )
+
+        // Running session keeps live activity intact
+        val runningReconciled = staleActivity.reconciledForSessionStatus(SessionStatus.RUNNING)
+        assertEquals(1, runningReconciled.runningSubagentCount)
+        assertEquals(1, runningReconciled.swarm!!.workingCount)
+        assertTrue(runningReconciled.swarm!!.active)
+
+        // Idle session reconciles working -> waiting, active -> false, running -> completed
+        // while preserving failed / stopped / killed states
+        val idleReconciled = staleActivity.reconciledForSessionStatus(SessionStatus.IDLE)
+        assertEquals(0, idleReconciled.runningSubagentCount)
+        assertEquals("completed", idleReconciled.subagents[0].status)
+        assertEquals("failed", idleReconciled.subagents[1].status)
+        assertEquals("killed", idleReconciled.subagents[2].status)
+        assertFalse(idleReconciled.swarm!!.active)
+        assertEquals(0, idleReconciled.swarm!!.workingCount)
+        assertEquals(2, idleReconciled.swarm!!.activeMemberCount)
+        assertEquals("waiting", idleReconciled.swarm!!.members[0].state)
+        assertEquals("stopped", idleReconciled.swarm!!.members[1].state)
+        assertEquals("killed", idleReconciled.swarm!!.members[2].state)
+        assertTrue(idleReconciled.hasSwarm)
+
+        // Idle SessionSummary + Room SessionEntity roundtrip NEVER report stale working/running counts
+        val staleIdleSummary = SessionSummary(
+            sessionId = "s_idle_swarm",
+            status = "idle",
+            subagentCount = 3,
+            runningSubagentCount = 1,
+            hasSwarm = true,
+            swarmWorkingCount = 2,
+            swarmMemberCount = 2,
+            agentActivity = staleActivity
+        )
+        assertFalse(staleIdleSummary.isActive)
+        assertEquals(0, staleIdleSummary.effectiveRunningSubagentCount)
+        assertEquals(0, staleIdleSummary.effectiveSwarmWorkingCount)
+        assertEquals(0, staleIdleSummary.effectiveAgentActivity!!.swarm!!.workingCount)
+        assertFalse(staleIdleSummary.effectiveAgentActivity!!.swarm!!.active)
+
+        val restoredIdle = SessionEntity.fromDomain("srv_1", staleIdleSummary).toDomain()
+        assertEquals(0, restoredIdle.runningSubagentCount)
+        assertEquals(0, restoredIdle.swarmWorkingCount)
+        assertTrue(restoredIdle.hasSwarm)
+        assertEquals(2, restoredIdle.swarmMemberCount)
+        assertFalse(restoredIdle.agentActivity!!.swarm!!.active)
+        assertEquals(0, restoredIdle.agentActivity!!.swarm!!.workingCount)
+        assertEquals(0, restoredIdle.agentActivity!!.runningSubagentCount)
+
+        // AgyUiState also reconciles activeAgentActivity against activeSession status
+        val uiState = AgyUiState(
+            sessions = listOf(staleIdleSummary),
+            activeSessionId = "s_idle_swarm",
+            activeAgentActivity = staleActivity
+        )
+        assertFalse(uiState.isActiveSessionRunning)
+        assertNotNull(uiState.effectiveActiveAgentActivity)
+        assertEquals(0, uiState.effectiveActiveAgentActivity!!.runningSubagentCount)
+        assertEquals(0, uiState.effectiveActiveAgentActivity!!.swarm!!.workingCount)
+        assertFalse(uiState.effectiveActiveAgentActivity!!.swarm!!.active)
     }
 }

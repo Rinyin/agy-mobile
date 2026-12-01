@@ -73,6 +73,58 @@ func ApplyToolEvent(act *AgentActivity, ev ToolEvent, now time.Time) bool {
 	return changed
 }
 
+// ReconcileIdle reconciles stale "working" Swarm members and "running" subagents
+// when the parent ACP session is no longer running (e.g. idle/error after session/load
+// replay, bridge restart, or clean turn completion without an active swarm_wait).
+//   - Sets act.Swarm.Active = false and transitions "working" members -> "waiting"
+//     (preserving "stopped" and "killed").
+//   - Transitions "running" subagents -> "completed" (preserving "failed" and "killed").
+//
+// Returns true only if at least one field actually changed (updating timestamps accordingly).
+func ReconcileIdle(act *AgentActivity, now time.Time) bool {
+	if act == nil {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	ts := now.Format(time.RFC3339)
+
+	changed := false
+	for i := range act.Subagents {
+		if strings.EqualFold(act.Subagents[i].Status, "running") {
+			act.Subagents[i].Status = "completed"
+			act.Subagents[i].UpdatedAt = ts
+			changed = true
+		}
+	}
+
+	if act.Swarm != nil {
+		swarmChanged := false
+		if act.Swarm.Active {
+			act.Swarm.Active = false
+			swarmChanged = true
+		}
+		for i := range act.Swarm.Members {
+			if strings.EqualFold(act.Swarm.Members[i].State, "working") {
+				act.Swarm.Members[i].State = "waiting"
+				swarmChanged = true
+			}
+		}
+		if swarmChanged {
+			act.Swarm.UpdatedAt = ts
+			changed = true
+		}
+	}
+
+	if changed {
+		act.UpdatedAt = ts
+	}
+	return changed
+}
+
 // Tracker is a thread-safe stateful wrapper around ApplyToolEvent that correlates
 // tool_call inputs with subsequent tool_call_update outputs using ToolCallID.
 type Tracker struct {
@@ -148,6 +200,17 @@ func (t *Tracker) Summary() ActivitySummary {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return Summary(t.act)
+}
+
+// ReconcileIdle reconciles stale "working"/"running" states on the tracked activity
+// when the owning session is idle, clearing any pending tool-call correlation entries.
+func (t *Tracker) ReconcileIdle(now time.Time) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.pending) > 0 {
+		clear(t.pending)
+	}
+	return ReconcileIdle(t.act, now)
 }
 
 // --- Tool identification ---
@@ -555,7 +618,7 @@ func applySwarm(act *AgentActivity, ev ToolEvent, inMap, outMap map[string]any, 
 			if upsertSwarmMember(sw, SwarmMember{Name: name, State: "killed"}) {
 				changed = true
 			}
-			active := anyNonKilledMember(sw.Members)
+			active := anyWorkingMember(sw.Members)
 			if sw.Active != active {
 				sw.Active = active
 				changed = true
@@ -736,7 +799,7 @@ func applySwarmStatus(sw *SwarmState, outMap map[string]any, ts string) bool {
 			}
 		}
 		if len(sw.Members) > 0 {
-			active := anyNonKilledMember(sw.Members)
+			active := anyWorkingMember(sw.Members)
 			if sw.Active != active {
 				sw.Active = active
 				changed = true
@@ -791,12 +854,22 @@ func applyPostMessage(act *AgentActivity, ev ToolEvent, inMap, outMap map[string
 		Time:  msgTime,
 		Kind:  kind,
 	})
+	prevLastSeq := memberLastPostSeq(sw, agent)
 	if seq > sw.BoardHead {
 		sw.BoardHead = seq
 		changed = true
 	}
 	if updateMemberLastPost(sw, agent, seq, msgTime) {
 		changed = true
+	}
+	if isSwarmCompletionMessage(text) {
+		if markSwarmCompleted(sw) {
+			changed = true
+		}
+	} else if !strings.EqualFold(kind, "brief") && hasMemberDoneMarker(text) && seq >= prevLastSeq {
+		if transitionMemberWorkingToWaiting(sw, agent) {
+			changed = true
+		}
 	}
 	if changed {
 		sw.UpdatedAt = ts
@@ -836,6 +909,8 @@ func applyReadBoard(act *AgentActivity, _ ToolEvent, inMap map[string]any, outMa
 	}
 
 	if hasMsgs {
+		parsed := make([]SwarmBoardMessage, 0, len(rawMsgs))
+		maxMsgSeq := 0
 		for _, item := range rawMsgs {
 			mm, ok := item.(map[string]any)
 			if !ok {
@@ -845,25 +920,50 @@ func applyReadBoard(act *AgentActivity, _ ToolEvent, inMap map[string]any, outMa
 			if seq <= 0 {
 				continue
 			}
-			agent := getString(mm, "agent", "Agent", "sender")
-			text := truncateRunes(getString(mm, "text", "Text", "message"), maxMessageRunes)
-			msgTime := getString(mm, "time", "Time")
-			kind := firstNonEmpty(getString(mm, "kind", "Kind"), "post")
-			if upsertBoardMessage(sw, SwarmBoardMessage{
+			parsed = append(parsed, SwarmBoardMessage{
 				Seq:   seq,
-				Agent: agent,
-				Text:  text,
-				Time:  msgTime,
-				Kind:  kind,
-			}) {
+				Agent: getString(mm, "agent", "Agent", "sender"),
+				Text:  truncateRunes(getString(mm, "text", "Text", "message"), maxMessageRunes),
+				Time:  getString(mm, "time", "Time"),
+				Kind:  firstNonEmpty(getString(mm, "kind", "Kind"), "post"),
+			})
+			if seq > maxMsgSeq {
+				maxMsgSeq = seq
+			}
+		}
+		sort.Slice(parsed, func(i, j int) bool {
+			return parsed[i].Seq < parsed[j].Seq
+		})
+
+		effectiveHead := sw.BoardHead
+		if head > effectiveHead {
+			effectiveHead = head
+		}
+		if maxMsgSeq > effectiveHead {
+			effectiveHead = maxMsgSeq
+		}
+
+		for _, msg := range parsed {
+			if upsertBoardMessage(sw, msg) {
 				changed = true
 			}
-			if seq > sw.BoardHead {
-				sw.BoardHead = seq
+			if msg.Seq > sw.BoardHead {
+				sw.BoardHead = msg.Seq
 				changed = true
 			}
-			if agent != "" && updateMemberLastPost(sw, agent, seq, msgTime) {
+			prevLastSeq := memberLastPostSeq(sw, msg.Agent)
+			if msg.Agent != "" && updateMemberLastPost(sw, msg.Agent, msg.Seq, msg.Time) {
 				changed = true
+			}
+			if !strings.EqualFold(msg.Kind, "brief") && msg.Agent != "" && hasMemberDoneMarker(msg.Text) && msg.Seq >= prevLastSeq {
+				if transitionMemberWorkingToWaiting(sw, msg.Agent) {
+					changed = true
+				}
+			}
+			if isSwarmCompletionMessage(msg.Text) && msg.Seq >= effectiveHead {
+				if markSwarmCompleted(sw) {
+					changed = true
+				}
 			}
 		}
 	}
@@ -1149,13 +1249,94 @@ func upsertBoardMessage(sw *SwarmState, msg SwarmBoardMessage) bool {
 	return true
 }
 
-func anyNonKilledMember(members []SwarmMember) bool {
+func anyWorkingMember(members []SwarmMember) bool {
 	for _, m := range members {
-		if !strings.EqualFold(m.State, "killed") {
+		if strings.EqualFold(m.State, "working") {
 			return true
 		}
 	}
 	return false
+}
+
+func memberLastPostSeq(sw *SwarmState, agent string) int {
+	if sw == nil || agent == "" {
+		return 0
+	}
+	for i := range sw.Members {
+		if strings.EqualFold(sw.Members[i].Name, agent) {
+			return sw.Members[i].LastPostSeq
+		}
+	}
+	return 0
+}
+
+func transitionMemberWorkingToWaiting(sw *SwarmState, agent string) bool {
+	if sw == nil || agent == "" {
+		return false
+	}
+	for i := range sw.Members {
+		if strings.EqualFold(sw.Members[i].Name, agent) {
+			if strings.EqualFold(sw.Members[i].State, "working") {
+				sw.Members[i].State = "waiting"
+				return true
+			}
+			return false
+		}
+	}
+	return false
+}
+
+func markSwarmCompleted(sw *SwarmState) bool {
+	if sw == nil {
+		return false
+	}
+	changed := false
+	if sw.Active {
+		sw.Active = false
+		changed = true
+	}
+	for i := range sw.Members {
+		if strings.EqualFold(sw.Members[i].State, "working") {
+			sw.Members[i].State = "waiting"
+			changed = true
+		}
+	}
+	return changed
+}
+
+// isSwarmCompletionMessage reports whether text starts with the official swarm-level
+// "[done]" completion marker (with no leading @mention).
+func isSwarmCompletionMessage(text string) bool {
+	return startsWithDoneToken(strings.TrimSpace(text))
+}
+
+// hasMemberDoneMarker reports whether a member post begins with "[done]" right after
+// zero or more leading @mentions (e.g. "@coordinator [done] ...", "@verifier [done] ...").
+// Matching only the leading header avoids false positives when a coordinator prompt
+// mentions "[done]" inside instructions.
+func hasMemberDoneMarker(text string) bool {
+	s := strings.TrimSpace(text)
+	for strings.HasPrefix(s, "@") {
+		// Consume "@mention" token up to whitespace or comma.
+		idx := strings.IndexAny(s, " \t\r\n,")
+		if idx < 0 {
+			return false
+		}
+		s = strings.TrimLeft(s[idx:], " \t\r\n,")
+	}
+	return startsWithDoneToken(s)
+}
+
+func startsWithDoneToken(s string) bool {
+	const marker = "[done]"
+	if len(s) < len(marker) || !strings.EqualFold(s[:len(marker)], marker) {
+		return false
+	}
+	if len(s) == len(marker) {
+		return true
+	}
+	next := s[len(marker)]
+	return next == ' ' || next == '\t' || next == '\n' || next == '\r' || next == ':' || next == '-' || next == '.' || next == ','
 }
 
 func findSubagentIndex(subs []SubagentInfo, toolCallID, convID string) int {

@@ -15,6 +15,7 @@ import com.agymobile.model.PendingAttachment
 import com.agymobile.model.PendingPermission
 import com.agymobile.model.PromptMode
 import com.agymobile.model.QueuedPromptItem
+import com.agymobile.model.SessionStatus
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -169,10 +170,17 @@ class AgyMainViewModel(
                     sessions.isNotEmpty() -> sessions.first().sessionId
                     else -> null
                 }
+                val nextActiveStatus = sessions.firstOrNull { it.sessionId == nextSession }?.parsedStatus
+                    ?: SessionStatus.IDLE
                 _uiState.update { state ->
                     state.copy(
                         sessions = sessions,
-                        activeSessionId = nextSession
+                        activeSessionId = nextSession,
+                        activeAgentActivity = if (nextSession == currentSession) {
+                            state.activeAgentActivity?.reconciledForSessionStatus(nextActiveStatus)
+                        } else {
+                            state.activeAgentActivity
+                        }
                     )
                 }
                 if (nextSession != null && nextSession != currentSession) {
@@ -273,7 +281,11 @@ class AgyMainViewModel(
 
         activityJob = viewModelScope.launch {
             repository.observeAgentActivity(serverId, sessionId).collectLatest { activity ->
-                _uiState.update { it.copy(activeAgentActivity = activity) }
+                _uiState.update { state ->
+                    val status = state.sessions.firstOrNull { it.sessionId == sessionId }?.parsedStatus
+                        ?: SessionStatus.IDLE
+                    state.copy(activeAgentActivity = activity?.reconciledForSessionStatus(status))
+                }
             }
         }
 

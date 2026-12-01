@@ -144,7 +144,7 @@ fun ContextUsageSummaryRow(
     val valueSummary = when {
         usage != null && hasWindow -> {
             val used = ContextUsage.formatTokenCount(usage.effectiveUsedTokens)
-            val total = ContextUsage.formatTokenCount(usage.contextWindowSize)
+            val total = ContextUsage.formatTokenCount(usage.effectiveContextWindowSize)
             "${ContextUsage.formatPercent(percent)} · $used / $total"
         }
         usage != null && usage.effectiveUsedTokens > 0L -> {
@@ -337,6 +337,14 @@ fun ContextUsageSheet(
                         }
                     }
 
+                    if (usage?.isCappedFromLargerWindow == true) {
+                        Text(
+                            text = "实际有效上下文上限 512K（达到 512K 触发强制压缩）",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -351,7 +359,7 @@ fun ContextUsageSheet(
                             text = when {
                                 usage != null && hasWindow -> {
                                     "${ContextUsage.formatExactTokenCount(usage.effectiveUsedTokens)} / " +
-                                        "${ContextUsage.formatExactTokenCount(usage.contextWindowSize)} tokens"
+                                        "${ContextUsage.formatExactTokenCount(usage.effectiveContextWindowSize)} tokens"
                                 }
                                 usage != null && usage.effectiveUsedTokens > 0L -> {
                                     "${ContextUsage.formatExactTokenCount(usage.effectiveUsedTokens)} / --"
@@ -487,7 +495,11 @@ fun ContextUsageSheet(
                             tint = if (isCritical) MaterialTheme.colorScheme.error else agyColors.warning
                         )
                         Text(
-                            text = "上下文占用已达 ${ContextUsage.formatPercent(percent)}，建议执行 /compact 压缩历史上下文或新建会话，以保持准确度与响应速度。",
+                            text = if (usage?.isCappedFromLargerWindow == true) {
+                                "上下文占用已达 ${ContextUsage.formatPercent(percent)}，接近 512K 强制压缩上限，建议执行 /compact 压缩历史上下文或新建会话，以保持准确度与响应速度。"
+                            } else {
+                                "上下文占用已达 ${ContextUsage.formatPercent(percent)}，建议执行 /compact 压缩历史上下文或新建会话，以保持准确度与响应速度。"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = if (isCritical) {
                                 MaterialTheme.colorScheme.onErrorContainer
