@@ -12,6 +12,7 @@ import com.agymobile.model.ModeOption
 import com.agymobile.model.PlanStep
 import com.agymobile.model.SessionConfigOptions
 import com.agymobile.model.SessionUpdateKind
+import com.agymobile.model.ToolCallStatus
 import com.agymobile.model.parseModesElement
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -51,6 +52,7 @@ class IncrementalChatAccumulator(
 
     private val items = ArrayList<ChatItem>()
     private val toolIndexById = HashMap<String, Int>()
+    private val unsettledToolIndices = LinkedHashSet<Int>()
     private var currentTurnPlanIndex: Int? = null
     private var initialConfigSnapshot: SessionConfigOptions? = initialConfig
 
@@ -138,13 +140,19 @@ class IncrementalChatAccumulator(
     }
 
     fun snapshot(
-        optimisticMessages: List<OptimisticUserMessage> = emptyList()
+        optimisticMessages: List<OptimisticUserMessage> = emptyList(),
+        settleNonTerminal: Boolean = false
     ): AccumulatedSessionTimeline {
-        val baseItems = if (optimisticMessages.isEmpty()) {
-            items.toList()
+        val rawBase = if (settleNonTerminal) {
+            ChatEventAccumulator.reconcileItemsForIdle(items)
         } else {
-            val out = ArrayList<ChatItem>(items.size + optimisticMessages.size)
-            out.addAll(items)
+            items
+        }
+        val baseItems = if (optimisticMessages.isEmpty()) {
+            if (rawBase === items) items.toList() else rawBase
+        } else {
+            val out = ArrayList<ChatItem>(rawBase.size + optimisticMessages.size)
+            out.addAll(rawBase)
             for ((idx, opt) in optimisticMessages.withIndex()) {
                 if (!isConfirmedByServer(opt)) {
                     out.add(
@@ -187,6 +195,7 @@ class IncrementalChatAccumulator(
     private fun rebuildFromRaw() {
         items.clear()
         toolIndexById.clear()
+        unsettledToolIndices.clear()
         currentTurnPlanIndex = null
         latestConfig = initialConfigSnapshot
         latestTitle = null
@@ -216,10 +225,26 @@ class IncrementalChatAccumulator(
         }
     }
 
+    /**
+     * Settles all currently non-terminal [ChatItem.ToolCallCard] entries to [targetStatus] in O(k)
+     * (where k is the count of unsettled tool calls). Preserves already terminal (`completed`/`failed`/`cancelled`) cards.
+     */
+    private fun settleNonTerminalToolCalls(targetStatus: String) {
+        if (unsettledToolIndices.isEmpty()) return
+        for (idx in unsettledToolIndices) {
+            val item = items.getOrNull(idx)
+            if (item is ChatItem.ToolCallCard && !item.isTerminal) {
+                items[idx] = item.copy(status = targetStatus)
+            }
+        }
+        unsettledToolIndices.clear()
+    }
+
     private fun applySingleEvent(env: EventEnvelope) {
         when (env.type) {
             EventType.TURN_STARTED -> {
                 finalizeStreamingItems()
+                settleNonTerminalToolCalls(ToolCallStatus.COMPLETED)
                 currentTurnPlanIndex = null
                 val turnId = env.payload.stringField("turn_id", "turnId").orEmpty()
                 val (text, attachments) = ChatEventAccumulator.extractUserMessage(env.payload)
@@ -271,6 +296,7 @@ class IncrementalChatAccumulator(
                                 }
                             } else {
                                 finalizeStreamingItems()
+                                settleNonTerminalToolCalls(ToolCallStatus.COMPLETED)
                                 currentTurnPlanIndex = null
                                 items.add(
                                     ChatItem.UserMessage(
@@ -295,6 +321,7 @@ class IncrementalChatAccumulator(
                                 items[items.lastIndex] = last.copy(text = last.text + delta)
                             } else {
                                 finalizeStreamingItems()
+                                settleNonTerminalToolCalls(ToolCallStatus.COMPLETED)
                                 items.add(
                                     ChatItem.AgentMessage(
                                         id = "msg_${env.seq}",
@@ -318,6 +345,8 @@ class IncrementalChatAccumulator(
                                 items[items.lastIndex] = last.copy(text = last.text + delta)
                             } else {
                                 finalizeStreamingItems()
+                                // A new thinking block starts a new generation step after prior tools returned
+                                settleNonTerminalToolCalls(ToolCallStatus.COMPLETED)
                                 items.add(
                                     ChatItem.ThoughtBlock(
                                         id = "thought_${env.seq}",
@@ -332,8 +361,8 @@ class IncrementalChatAccumulator(
                     }
 
                     SessionUpdateKind.TOOL_CALL, SessionUpdateKind.TOOL_CALL_UPDATE -> {
-                        val toolId = body.stringField("tool_call_id", "toolCallId", "id")
-                            ?: env.payload.stringField("tool_call_id", "toolCallId", "id")
+                        val toolId = body.stringField("tool_call_id", "toolCallId", "call_id", "callId", "id")
+                            ?: env.payload.stringField("tool_call_id", "toolCallId", "call_id", "callId", "id")
                             ?: "tool_${env.seq}"
                         val toolName = body.stringField("tool_name", "toolName", "name", "tool")
                             ?: env.payload.stringField("tool_name", "toolName", "name", "tool")
@@ -345,9 +374,6 @@ class IncrementalChatAccumulator(
                         val title = body.stringField("title")
                             ?: env.payload.stringField("title")
                             ?: ""
-                        val status = body.stringField("status")
-                            ?: env.payload.stringField("status")
-                            ?: if (rawKind == SessionUpdateKind.TOOL_CALL) "running" else ""
                         val inputSummary = ChatEventAccumulator.extractTextOrJson(
                             body["input_summary"] ?: body["inputSummary"] ?: body["rawInput"]
                                 ?: body["arguments"] ?: body["input"]
@@ -355,6 +381,20 @@ class IncrementalChatAccumulator(
                         )
                         val output = ChatEventAccumulator.extractToolOutput(body)
                             .ifBlank { ChatEventAccumulator.extractToolOutput(env.payload) }
+                        val rawStatus = body.stringField("status")
+                            ?: env.payload.stringField("status")
+                            ?: ""
+                        val normalizedIncoming = ToolCallStatus.normalize(rawStatus)
+                        val meaningfulOutput = ChatEventAccumulator.hasMeaningfulToolOutput(output)
+                        val resolvedIncomingStatus = when {
+                            ToolCallStatus.isTerminal(normalizedIncoming) -> normalizedIncoming
+                            rawKind == SessionUpdateKind.TOOL_CALL_UPDATE && meaningfulOutput ->
+                                ToolCallStatus.COMPLETED
+                            rawStatus.isBlank() && meaningfulOutput -> ToolCallStatus.COMPLETED
+                            normalizedIncoming.isNotBlank() -> normalizedIncoming
+                            rawKind == SessionUpdateKind.TOOL_CALL -> ToolCallStatus.RUNNING
+                            else -> ""
+                        }
                         val diffPreview = body.stringField("diff_preview", "diffPreview", "diff")
                             ?: env.payload.stringField("diff_preview", "diffPreview")
 
@@ -362,17 +402,30 @@ class IncrementalChatAccumulator(
                         if (existingIdx != null && existingIdx in items.indices) {
                             val existing = items[existingIdx] as? ChatItem.ToolCallCard
                             if (existing != null) {
-                                items[existingIdx] = existing.copy(
+                                val nextStatus = when {
+                                    ToolCallStatus.isTerminal(resolvedIncomingStatus) -> resolvedIncomingStatus
+                                    existing.isTerminal -> existing.normalizedStatus
+                                    resolvedIncomingStatus.isNotBlank() -> resolvedIncomingStatus
+                                    else -> existing.normalizedStatus
+                                }
+                                val updated = existing.copy(
                                     toolName = toolName.ifBlank { existing.toolName },
                                     title = title.ifBlank { existing.title },
-                                    status = status.ifBlank { existing.status },
+                                    status = nextStatus,
                                     inputSummary = inputSummary.ifBlank { existing.inputSummary },
                                     output = ChatEventAccumulator.mergeToolOutput(existing.output, output),
                                     diffPreview = diffPreview?.ifBlank { null } ?: existing.diffPreview
                                 )
+                                items[existingIdx] = updated
+                                if (updated.isTerminal) {
+                                    unsettledToolIndices.remove(existingIdx)
+                                } else {
+                                    unsettledToolIndices.add(existingIdx)
+                                }
                             }
                         } else {
                             finalizeStreamingItems()
+                            val initialStatus = resolvedIncomingStatus.ifBlank { ToolCallStatus.RUNNING }
                             val card = ChatItem.ToolCallCard(
                                 id = "tool_$toolId",
                                 seq = env.seq,
@@ -380,13 +433,17 @@ class IncrementalChatAccumulator(
                                 toolCallId = toolId,
                                 toolName = toolName.ifBlank { title.ifBlank { "Tool" } },
                                 title = title.ifBlank { toolName },
-                                status = status.ifBlank { "running" },
+                                status = initialStatus,
                                 inputSummary = inputSummary,
                                 output = output,
                                 diffPreview = diffPreview?.ifBlank { null }
                             )
-                            toolIndexById[toolId] = items.size
+                            val newIdx = items.size
+                            toolIndexById[toolId] = newIdx
                             items.add(card)
+                            if (!card.isTerminal) {
+                                unsettledToolIndices.add(newIdx)
+                            }
                         }
                     }
 
@@ -471,13 +528,16 @@ class IncrementalChatAccumulator(
 
             EventType.TURN_COMPLETED -> {
                 finalizeStreamingItems()
+                val stopReason = env.payload.stringField("stop_reason", "stopReason").orEmpty()
+                val isCancelled = stopReason.equals("cancelled", ignoreCase = true) ||
+                    stopReason.equals("canceled", ignoreCase = true)
+                settleNonTerminalToolCalls(
+                    if (isCancelled) ToolCallStatus.CANCELLED else ToolCallStatus.COMPLETED
+                )
                 ChatEventAccumulator.extractContextUsage(env.payload, env.ts)?.let { parsed ->
                     latestContextUsage = latestContextUsage?.mergeWith(parsed) ?: parsed
                 }
-                val stopReason = env.payload.stringField("stop_reason", "stopReason").orEmpty()
-                if (stopReason.equals("cancelled", ignoreCase = true) ||
-                    stopReason.equals("canceled", ignoreCase = true)
-                ) {
+                if (isCancelled) {
                     items.add(
                         ChatItem.SystemNotice(
                             id = "cancel_${env.seq}",
@@ -494,6 +554,12 @@ class IncrementalChatAccumulator(
                 val errorCode = env.payload.stringField("error_code", "errorCode", "code").orEmpty()
                 val message = env.payload.stringField("message", "error").orEmpty()
                     .ifBlank { "执行失败 ($errorCode)" }
+                val isCancelled = errorCode.equals("CANCELLED", ignoreCase = true) ||
+                    errorCode.equals("CANCELED", ignoreCase = true) ||
+                    message.contains("cancel", ignoreCase = true)
+                settleNonTerminalToolCalls(
+                    if (isCancelled) ToolCallStatus.CANCELLED else ToolCallStatus.FAILED
+                )
                 items.add(
                     ChatItem.ErrorNotice(
                         id = "err_${env.seq}",
@@ -521,11 +587,62 @@ object ChatEventAccumulator {
     fun accumulate(
         events: List<EventEnvelope>,
         initialConfig: SessionConfigOptions? = null,
-        optimisticMessages: List<OptimisticUserMessage> = emptyList()
+        optimisticMessages: List<OptimisticUserMessage> = emptyList(),
+        settleNonTerminal: Boolean = false
     ): AccumulatedSessionTimeline {
         val acc = IncrementalChatAccumulator(initialConfig = initialConfig)
         acc.reset(events = events, initialConfig = initialConfig)
-        return acc.snapshot(optimisticMessages = optimisticMessages)
+        return acc.snapshot(
+            optimisticMessages = optimisticMessages,
+            settleNonTerminal = settleNonTerminal
+        )
+    }
+
+    /**
+     * Reconciles any dangling non-terminal [ChatItem.ToolCallCard]s to `completed` and stops
+     * streaming flags on [ChatItem.ThoughtBlock] / [ChatItem.AgentMessage] for non-active (`IDLE`/`ERROR`)
+     * sessions. Zero-allocation fast-path when all items are already settled.
+     */
+    fun reconcileItemsForIdle(items: List<ChatItem>): List<ChatItem> {
+        val needsChange = items.any { item ->
+            when (item) {
+                is ChatItem.ToolCallCard -> !item.isTerminal
+                is ChatItem.AgentMessage -> item.isStreaming
+                is ChatItem.ThoughtBlock -> item.isStreaming
+                else -> false
+            }
+        }
+        if (!needsChange) return items
+        return items.map { item ->
+            when (item) {
+                is ChatItem.ToolCallCard -> if (!item.isTerminal) {
+                    item.copy(status = ToolCallStatus.COMPLETED)
+                } else {
+                    item
+                }
+                is ChatItem.AgentMessage -> if (item.isStreaming) {
+                    item.copy(isStreaming = false)
+                } else {
+                    item
+                }
+                is ChatItem.ThoughtBlock -> if (item.isStreaming) {
+                    item.copy(isStreaming = false)
+                } else {
+                    item
+                }
+                else -> item
+            }
+        }
+    }
+
+    internal fun hasMeaningfulToolOutput(output: String): Boolean {
+        val trimmed = output.trim()
+        return trimmed.isNotEmpty() &&
+            trimmed != "{}" &&
+            trimmed != "[]" &&
+            trimmed != "\"{}\"" &&
+            trimmed != "\"[]\"" &&
+            trimmed != "null"
     }
 
     /**

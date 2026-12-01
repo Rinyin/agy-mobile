@@ -343,22 +343,33 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                         }
                     }
 
-                    // 2. Soft top fade gradient scrim under status bar so scrolled content glides smoothly
-                    Box(
+                    // 2. Opaque status-bar shield (prevents text colliding with clock/icons) + 28dp smooth fade below status bar
+                    Column(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .fillMaxWidth()
-                            .height(statusBarTop + 28.dp)
-                            .background(
-                                Brush.verticalGradient(
-                                    colorStops = arrayOf(
-                                        0.0f to bgColor.copy(alpha = 0.94f),
-                                        0.62f to bgColor.copy(alpha = 0.72f),
-                                        1.0f to Color.Transparent
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(statusBarTop)
+                                .background(bgColor)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(28.dp)
+                                .background(
+                                    Brush.verticalGradient(
+                                        colors = listOf(
+                                            bgColor,
+                                            bgColor.copy(alpha = 0.55f),
+                                            Color.Transparent
+                                        )
                                     )
                                 )
-                            )
-                    )
+                        )
+                    }
 
                     // 3. Minimalist top overlay: ONLY top-left & top-right 42dp floating balls (+ optional return-to-parent pill)
                     FloatingTopOverlay(

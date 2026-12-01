@@ -58,6 +58,20 @@ import com.agymobile.model.ChatItem
 import com.agymobile.ui.theme.AgyTheme
 import kotlinx.coroutines.delay
 
+internal fun isToolCallFailedStatus(status: String): Boolean {
+    return when (status.trim().lowercase()) {
+        "failed", "error", "cancelled", "canceled", "denied", "rejected" -> true
+        else -> false
+    }
+}
+
+internal fun isToolCallCompletedStatus(status: String): Boolean {
+    return when (status.trim().lowercase()) {
+        "completed", "complete", "done", "success", "succeeded", "ok", "finished" -> true
+        else -> false
+    }
+}
+
 /**
  * ChatGPT-style quiet single-line tool call disclosure ("已调用 <tool> ✓").
  * Borderless on the clean canvas until tapped to reveal arguments, diff, and output.
@@ -65,6 +79,7 @@ import kotlinx.coroutines.delay
 @Composable
 fun ToolCallCard(
     item: ChatItem.ToolCallCard,
+    forceSettled: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val agyColors = AgyTheme.colors
@@ -72,10 +87,14 @@ fun ToolCallCard(
     var expanded by rememberSaveable(item.id) { mutableStateOf(false) }
     val normalizedStatus = item.status.trim().lowercase()
 
-    val isRunning = normalizedStatus == "running" || normalizedStatus == "in_progress" || normalizedStatus == "started"
-    val isPending = normalizedStatus == "pending" || normalizedStatus == "waiting_permission"
-    val isFailed = normalizedStatus == "failed" || normalizedStatus == "error" || normalizedStatus == "cancelled"
-    val isCompleted = normalizedStatus == "completed" || normalizedStatus == "success" || normalizedStatus == "done"
+    val isFailed = isToolCallFailedStatus(normalizedStatus)
+    val rawCompleted = isToolCallCompletedStatus(normalizedStatus)
+    val rawRunning = normalizedStatus == "running" || normalizedStatus == "in_progress" || normalizedStatus == "started"
+    val rawPending = normalizedStatus == "pending" || normalizedStatus == "waiting_permission"
+
+    val isCompleted = !isFailed && (rawCompleted || forceSettled)
+    val isRunning = !isFailed && !isCompleted && rawRunning
+    val isPending = !isFailed && !isCompleted && !isRunning && rawPending
 
     val statusColor = when {
         isRunning -> agyColors.running
@@ -94,6 +113,13 @@ fun ToolCallCard(
         isPending -> "待审批"
         isFailed -> "调用失败"
         else -> "已调用"
+    }
+
+    val rawTitle = item.title.ifBlank { item.toolName.ifBlank { "工具" } }.trim()
+    val displayTitle = if (labelPrefix == "已调用" && rawTitle.startsWith("调用 ")) {
+        rawTitle.removePrefix("调用 ").trim().ifBlank { rawTitle }
+    } else {
+        rawTitle
     }
 
     Column(modifier = modifier.fillMaxWidth()) {
@@ -139,7 +165,7 @@ fun ToolCallCard(
             }
 
             Text(
-                text = "$labelPrefix ${item.title.ifBlank { item.toolName.ifBlank { "工具" } }}",
+                text = "$labelPrefix $displayTitle",
                 style = MaterialTheme.typography.labelLarge,
                 color = if (isFailed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,

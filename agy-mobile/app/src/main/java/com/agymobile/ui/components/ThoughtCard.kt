@@ -43,14 +43,16 @@ import com.agymobile.model.ChatItem
 @Composable
 fun ThoughtCard(
     item: ChatItem.ThoughtBlock,
+    forceSettled: Boolean = false,
     modifier: Modifier = Modifier
 ) {
+    val effectiveStreaming = item.isStreaming && !forceSettled
     var userToggled by rememberSaveable(item.id) { mutableStateOf(false) }
-    var expanded by rememberSaveable(item.id) { mutableStateOf(item.isStreaming) }
+    var expanded by rememberSaveable(item.id) { mutableStateOf(effectiveStreaming) }
 
-    LaunchedEffect(item.isStreaming) {
+    LaunchedEffect(effectiveStreaming) {
         if (!userToggled) {
-            expanded = item.isStreaming
+            expanded = effectiveStreaming
         }
     }
 
@@ -68,7 +70,7 @@ fun ThoughtCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            if (item.isStreaming) {
+            if (effectiveStreaming) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(12.dp),
                     strokeWidth = 1.6.dp,
@@ -77,7 +79,7 @@ fun ThoughtCard(
             }
 
             Text(
-                text = if (item.isStreaming) {
+                text = if (effectiveStreaming) {
                     "正在思考…"
                 } else {
                     "已思考（${item.text.length} 字）"
@@ -94,7 +96,7 @@ fun ThoughtCard(
             )
         }
 
-        if (item.isStreaming) {
+        if (effectiveStreaming) {
             if (expanded && item.text.isNotBlank()) {
                 ThoughtBodyText(
                     text = "${item.text.trimEnd()} ▍",

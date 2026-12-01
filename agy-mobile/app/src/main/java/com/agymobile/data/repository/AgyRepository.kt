@@ -52,6 +52,7 @@ import com.agymobile.model.SessionConfigOptions
 import com.agymobile.model.SessionStatus
 import com.agymobile.model.SessionSummary
 import com.agymobile.model.SessionUpdateKind
+import com.agymobile.model.ToolCallStatus
 import com.agymobile.service.ActiveTaskMonitorService
 import com.agymobile.service.NotificationHelper
 import kotlinx.coroutines.CoroutineScope
@@ -243,14 +244,17 @@ class AgyRepository(
                     val cfgFlow = configFlowFor(serverId, sessionId)
                     accumulator.reset(events = envelopes, initialConfig = cfgFlow.value)
                     pruneConfirmedOptimisticsLocked()
-                    val snap = accumulator.snapshot(optimisticMessages)
+                    val sessionStatus = SessionStatus.fromWire(sessionRow?.status)
+                    val snap = accumulator.snapshot(
+                        optimisticMessages = optimisticMessages,
+                        settleNonTerminal = !sessionStatus.isActive
+                    )
                     chatItems.value = snap.items
                     snap.latestConfig?.let { cfg ->
                         if (cfg.configOptions.isNotEmpty() || cfg.modes.isNotEmpty() || cfg.currentModeId != null) {
                             cfgFlow.value = cfg
                         }
                     }
-                    val sessionStatus = SessionStatus.fromWire(sessionRow?.status)
                     val cachedActivity = sessionRow?.let { SessionEntity.decodeAgentActivity(it.agentActivityJson) }
                     val resolvedActivity = (snap.latestAgentActivity ?: cachedActivity)
                         ?.reconciledForSessionStatus(sessionStatus)
@@ -313,7 +317,10 @@ class AgyRepository(
             }
         }
 
-        suspend fun appendSyncedEvents(events: List<EventEnvelope>): AccumulatedSessionTimeline {
+        suspend fun appendSyncedEvents(
+            events: List<EventEnvelope>,
+            settleNonTerminal: Boolean = false
+        ): AccumulatedSessionTimeline {
             ensureHydrated()
             return withContext(Dispatchers.Default) {
                 mutex.withLock {
@@ -321,7 +328,10 @@ class AgyRepository(
                     pruneConfirmedOptimisticsLocked()
                     uiFlushJob?.cancel()
                     uiFlushJob = null
-                    val snap = accumulator.snapshot(optimisticMessages)
+                    val snap = accumulator.snapshot(
+                        optimisticMessages = optimisticMessages,
+                        settleNonTerminal = settleNonTerminal
+                    )
                     chatItems.value = snap.items
                     snap.latestAgentActivity?.let { agentActivity.value = it }
                     snap
@@ -406,6 +416,10 @@ class AgyRepository(
         }
 
         fun reconcileActivityForIdle(): AgentActivity? {
+            val settledItems = ChatEventAccumulator.reconcileItemsForIdle(chatItems.value)
+            if (settledItems !== chatItems.value) {
+                chatItems.value = settledItems
+            }
             val current = agentActivity.value ?: return null
             val reconciled = current.reconciledForIdle()
             if (reconciled != current) {
@@ -775,12 +789,15 @@ class AgyRepository(
             pagesFetched++
         }
 
+        val sessionStatus = SessionStatus.fromWire(sessionDao.getById(serverId, sessionId)?.status)
         if (fetchedEnvelopes.isNotEmpty()) {
-            val acc = controller.appendSyncedEvents(fetchedEnvelopes)
+            val acc = controller.appendSyncedEvents(
+                events = fetchedEnvelopes,
+                settleNonTerminal = !sessionStatus.isActive
+            )
             acc.latestContextUsage?.let { usage ->
                 mergeSessionContextUsage(serverId, sessionId, usage, usage.updatedAt)
             }
-            val sessionStatus = SessionStatus.fromWire(sessionDao.getById(serverId, sessionId)?.status)
             acc.latestAgentActivity?.let { rawActivity ->
                 val activity = rawActivity.reconciledForSessionStatus(sessionStatus)
                 controller.updateAgentActivity(activity)
@@ -792,6 +809,8 @@ class AgyRepository(
                     }
                 }
             }
+        } else if (!sessionStatus.isActive) {
+            controller.reconcileActivityForIdle()
         }
         Unit
     }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
@@ -1343,12 +1362,16 @@ class AgyRepository(
                             ?: body["kind"] ?: body["sessionUpdate"]) as? JsonPrimitive
                         )?.contentOrNull.orEmpty().lowercase()
 
+                    val isTerminalToolUpdate = rawKind == SessionUpdateKind.TOOL_CALL_UPDATE &&
+                        ToolCallStatus.isTerminal(
+                            ((body["status"] ?: envelope.payload["status"]) as? JsonPrimitive)?.contentOrNull
+                        )
                     val isHighFreqChunk = rawKind == SessionUpdateKind.MESSAGE_CHUNK ||
                         rawKind == "agent_message_chunk" ||
                         rawKind == SessionUpdateKind.THOUGHT_CHUNK ||
                         rawKind == "agent_thought_chunk" ||
                         rawKind == SessionUpdateKind.USER_MESSAGE_CHUNK ||
-                        rawKind == SessionUpdateKind.TOOL_CALL_UPDATE
+                        (rawKind == SessionUpdateKind.TOOL_CALL_UPDATE && !isTerminalToolUpdate)
 
                     val controller = streamFor(serverId, envelope.sessionId)
                     controller.appendLiveEvent(
@@ -1662,6 +1685,7 @@ class AgyRepository(
         controller: SessionStreamController,
         timestamp: String
     ) {
+        controller.reconcileActivityForIdle()
         val current = controller.agentActivity.value
             ?: sessionDao.getById(serverId, sessionId)
                 ?.let { SessionEntity.decodeAgentActivity(it.agentActivityJson) }

@@ -210,7 +210,7 @@ fun OperationGroupCard(
 
             if (group.isActive) {
                 if (expanded) {
-                    OperationGroupBody(items = group.items)
+                    OperationGroupBody(items = group.items, forceSettled = false)
                 }
             } else {
                 AnimatedVisibility(
@@ -218,7 +218,7 @@ fun OperationGroupCard(
                     enter = expandVertically(animationSpec = tween(durationMillis = 150)),
                     exit = shrinkVertically(animationSpec = tween(durationMillis = 120))
                 ) {
-                    OperationGroupBody(items = group.items)
+                    OperationGroupBody(items = group.items, forceSettled = true)
                 }
             }
         }
@@ -226,7 +226,11 @@ fun OperationGroupCard(
 }
 
 @Composable
-private fun OperationGroupBody(items: List<ChatItem>) {
+private fun OperationGroupBody(
+    items: List<ChatItem>,
+    forceSettled: Boolean
+) {
+    val lastThoughtIdx = items.indexOfLast { it is ChatItem.ThoughtBlock }
     Column(modifier = Modifier.fillMaxWidth()) {
         HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
         Column(
@@ -235,11 +239,17 @@ private fun OperationGroupBody(items: List<ChatItem>) {
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            items.forEach { item ->
+            items.forEachIndexed { idx, item ->
                 when (item) {
-                    is ChatItem.ThoughtBlock -> ThoughtCard(item = item)
+                    is ChatItem.ThoughtBlock -> ThoughtCard(
+                        item = item,
+                        forceSettled = forceSettled || idx < items.lastIndex
+                    )
                     is ChatItem.PlanCard -> PlanCard(item = item)
-                    is ChatItem.ToolCallCard -> ToolCallCard(item = item)
+                    is ChatItem.ToolCallCard -> ToolCallCard(
+                        item = item,
+                        forceSettled = forceSettled || (lastThoughtIdx >= 0 && idx < lastThoughtIdx)
+                    )
                     else -> Unit
                 }
             }
@@ -288,7 +298,4 @@ private fun formatOperationSummary(
     }
 }
 
-private fun isToolCallFailed(status: String): Boolean {
-    val s = status.trim().lowercase()
-    return s == "failed" || s == "error" || s == "cancelled"
-}
+private fun isToolCallFailed(status: String): Boolean = isToolCallFailedStatus(status)

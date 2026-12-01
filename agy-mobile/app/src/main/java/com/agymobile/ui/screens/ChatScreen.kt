@@ -31,7 +31,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -276,6 +276,7 @@ fun ChatScreen(
                 ChatTimelineList(
                     entries = timelineEntries,
                     listState = listState,
+                    isTurnActive = isTurnActive,
                     topContentPadding = topContentPadding,
                     cachedAttachmentFiles = uiState.cachedAttachmentFiles,
                     groupExpandOverrides = groupExpandOverrides,
@@ -409,6 +410,7 @@ fun ChatScreen(
 private fun ChatTimelineList(
     entries: List<ChatTimelineEntry>,
     listState: LazyListState,
+    isTurnActive: Boolean,
     topContentPadding: Dp,
     cachedAttachmentFiles: Map<String, String>,
     groupExpandOverrides: Map<String, Boolean>,
@@ -416,6 +418,13 @@ private fun ChatTimelineList(
     onAttachmentClick: (AttachmentSummary) -> Unit,
     onInspectDiffPath: (String) -> Unit
 ) {
+    val lastActiveBoundary = remember(entries) {
+        entries.indexOfLast { entry ->
+            entry is ChatTimelineEntry.Single &&
+                (entry.item is ChatItem.AgentMessage || entry.item is ChatItem.UserMessage)
+        }
+    }
+
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
@@ -427,18 +436,22 @@ private fun ChatTimelineList(
         ),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        items(
+        itemsIndexed(
             items = entries,
-            key = { it.stableKey },
-            contentType = { it.contentType }
-        ) { entry ->
+            key = { _, entry -> entry.stableKey },
+            contentType = { _, entry -> entry.contentType }
+        ) { index, entry ->
             when (entry) {
-                is ChatTimelineEntry.Single -> ChatTimelineItem(
-                    item = entry.item,
-                    cachedAttachmentFiles = cachedAttachmentFiles,
-                    onAttachmentClick = onAttachmentClick,
-                    onInspectDiffPath = onInspectDiffPath
-                )
+                is ChatTimelineEntry.Single -> {
+                    val forceSettled = !isTurnActive || index < lastActiveBoundary
+                    ChatTimelineItem(
+                        item = entry.item,
+                        forceSettled = forceSettled,
+                        cachedAttachmentFiles = cachedAttachmentFiles,
+                        onAttachmentClick = onAttachmentClick,
+                        onInspectDiffPath = onInspectDiffPath
+                    )
+                }
                 is ChatTimelineEntry.OperationGroup -> {
                     val expanded = groupExpandOverrides[entry.groupId] ?: entry.isActive
                     OperationGroupCard(
@@ -575,6 +588,7 @@ private fun MicroNavPill(
 @Composable
 private fun ChatTimelineItem(
     item: ChatItem,
+    forceSettled: Boolean,
     cachedAttachmentFiles: Map<String, String>,
     onAttachmentClick: (AttachmentSummary) -> Unit,
     onInspectDiffPath: (String) -> Unit
@@ -586,9 +600,9 @@ private fun ChatTimelineItem(
             onAttachmentClick = onAttachmentClick
         )
         is ChatItem.AgentMessage -> AgentMessageView(item = item)
-        is ChatItem.ThoughtBlock -> ThoughtCard(item = item)
+        is ChatItem.ThoughtBlock -> ThoughtCard(item = item, forceSettled = forceSettled)
         is ChatItem.PlanCard -> PlanCard(item = item)
-        is ChatItem.ToolCallCard -> ToolCallCard(item = item)
+        is ChatItem.ToolCallCard -> ToolCallCard(item = item, forceSettled = forceSettled)
         is ChatItem.DiffSnippet -> ChatDiffSnippetCard(
             item = item,
             onInspectDiffPath = onInspectDiffPath

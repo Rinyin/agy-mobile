@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.agymobile.data.repository.AgyRepositoryContract
+import com.agymobile.data.repository.ChatEventAccumulator
 import com.agymobile.model.AttachmentPreviewState
 import com.agymobile.model.AttachmentSummary
 import com.agymobile.model.AttachmentUploadState
@@ -176,6 +177,11 @@ class AgyMainViewModel(
                     state.copy(
                         sessions = sessions,
                         activeSessionId = nextSession,
+                        chatItems = if (nextSession == currentSession && !nextActiveStatus.isActive) {
+                            ChatEventAccumulator.reconcileItemsForIdle(state.chatItems)
+                        } else {
+                            state.chatItems
+                        },
                         activeAgentActivity = if (nextSession == currentSession) {
                             state.activeAgentActivity?.reconciledForSessionStatus(nextActiveStatus)
                         } else {
@@ -268,8 +274,15 @@ class AgyMainViewModel(
 
         chatJob = viewModelScope.launch {
             repository.observeChatItems(serverId, sessionId).collectLatest { items ->
-                _uiState.update { it.copy(chatItems = items) }
-                prefetchRemoteImageThumbnails(serverId, sessionId, items)
+                val status = _uiState.value.sessions.firstOrNull { it.sessionId == sessionId }?.parsedStatus
+                    ?: SessionStatus.IDLE
+                val resolved = if (status.isActive) {
+                    items
+                } else {
+                    ChatEventAccumulator.reconcileItemsForIdle(items)
+                }
+                _uiState.update { it.copy(chatItems = resolved) }
+                prefetchRemoteImageThumbnails(serverId, sessionId, resolved)
             }
         }
 

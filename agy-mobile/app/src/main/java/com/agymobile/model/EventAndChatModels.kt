@@ -177,6 +177,36 @@ data class PlanStep(
 )
 
 /**
+ * Canonical status normalization for ACP `tool_call` / `tool_call_update` cards.
+ */
+object ToolCallStatus {
+    const val RUNNING = "running"
+    const val COMPLETED = "completed"
+    const val FAILED = "failed"
+    const val CANCELLED = "cancelled"
+
+    fun normalize(raw: String?): String = when (raw?.trim()?.lowercase().orEmpty()) {
+        "completed", "complete", "done", "success", "succeeded", "ok", "finished" -> COMPLETED
+        "failed", "failure", "error", "errored", "aborted", "denied", "rejected" -> FAILED
+        "cancelled", "canceled" -> CANCELLED
+        "running", "in_progress", "in-progress", "pending", "queued", "started", "working" -> RUNNING
+        else -> raw?.trim()?.lowercase().orEmpty()
+    }
+
+    fun isTerminal(raw: String?): Boolean = when (normalize(raw)) {
+        COMPLETED, FAILED, CANCELLED -> true
+        else -> false
+    }
+
+    fun isCompleted(raw: String?): Boolean = normalize(raw) == COMPLETED
+
+    fun isFailed(raw: String?): Boolean = when (normalize(raw)) {
+        FAILED, CANCELLED -> true
+        else -> false
+    }
+}
+
+/**
  * UI-ready chat timeline items produced by merging streaming EventEnvelopes.
  */
 @Immutable
@@ -229,11 +259,23 @@ sealed interface ChatItem {
         val toolCallId: String,
         val toolName: String,
         val title: String = "",
-        val status: String = "running",
+        val status: String = ToolCallStatus.RUNNING,
         val inputSummary: String = "",
         val output: String = "",
         val diffPreview: String? = null
-    ) : ChatItem
+    ) : ChatItem {
+        val normalizedStatus: String
+            get() = ToolCallStatus.normalize(status).ifBlank { ToolCallStatus.RUNNING }
+
+        val isTerminal: Boolean
+            get() = ToolCallStatus.isTerminal(status)
+
+        val isCompleted: Boolean
+            get() = ToolCallStatus.isCompleted(status)
+
+        val isFailed: Boolean
+            get() = ToolCallStatus.isFailed(status)
+    }
 
     @Immutable
     data class DiffSnippet(

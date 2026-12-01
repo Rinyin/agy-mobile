@@ -371,4 +371,195 @@ class ChatEventAccumulatorTest {
         assertTrue(snap.latestAgentActivity!!.hasSwarm)
         assertEquals("AgyMobile v0.3", snap.latestAgentActivity!!.swarm!!.title)
     }
+
+    @Test
+    fun `settles dangling tool calls on thought, agent message, user message, turn completed, and idle snapshot while keeping parallel tools running`() {
+        val acc = IncrementalChatAccumulator()
+        // Step 1: Parallel tool calls (tc_1 via call_id, tc_2 via callId) stay running together
+        acc.append(
+            EventEnvelope(
+                seq = 1,
+                ts = "2026-12-02T04:50:00Z",
+                sessionId = "s_tools",
+                type = EventType.SESSION_UPDATE,
+                payload = jsonObj("""{"kind":"tool_call","call_id":"tc_1","title":"Run read_board","status":"in_progress"}""")
+            )
+        )
+        acc.append(
+            EventEnvelope(
+                seq = 2,
+                ts = "2026-12-02T04:50:01Z",
+                sessionId = "s_tools",
+                type = EventType.SESSION_UPDATE,
+                payload = jsonObj("""{"kind":"tool_call","callId":"tc_2","title":"Run post_message","status":"pending","rawOutput":{}}""")
+            )
+        )
+        val whileParallel = acc.snapshot().items
+        assertEquals(2, whileParallel.size)
+        assertEquals("running", (whileParallel[0] as ChatItem.ToolCallCard).status)
+        assertEquals("running", (whileParallel[1] as ChatItem.ToolCallCard).status)
+
+        // Step 2: New ThoughtBlock starts next generation -> both prior parallel tools must settle to completed!
+        acc.append(
+            EventEnvelope(
+                seq = 3,
+                ts = "2026-12-02T04:50:02Z",
+                sessionId = "s_tools",
+                type = EventType.SESSION_UPDATE,
+                payload = jsonObj("""{"kind":"thought_chunk","text":"Checking next step"}""")
+            )
+        )
+        val afterThought = acc.snapshot().items
+        assertEquals("completed", (afterThought[0] as ChatItem.ToolCallCard).status)
+        assertEquals("completed", (afterThought[1] as ChatItem.ToolCallCard).status)
+
+        // Step 3: Tool without tool_call_update followed by AgentMessage -> settles to completed
+        acc.append(
+            EventEnvelope(
+                seq = 4,
+                ts = "2026-12-02T04:50:03Z",
+                sessionId = "s_tools",
+                type = EventType.SESSION_UPDATE,
+                payload = jsonObj("""{"kind":"tool_call","tool_call_id":"tc_3","title":"Run swarm_wait","status":"in_progress"}""")
+            )
+        )
+        acc.append(
+            EventEnvelope(
+                seq = 5,
+                ts = "2026-12-02T04:50:04Z",
+                sessionId = "s_tools",
+                type = EventType.SESSION_UPDATE,
+                payload = jsonObj("""{"kind":"message_chunk","text":"All steps finished."}""")
+            )
+        )
+        val afterAgent = acc.snapshot().items
+        assertEquals("completed", (afterAgent[3] as ChatItem.ToolCallCard).status)
+
+        // Step 4: Dangling tool before a new UserMessage (turn.started) -> settles to completed
+        acc.append(
+            EventEnvelope(
+                seq = 6,
+                ts = "2026-12-02T04:50:05Z",
+                sessionId = "s_tools",
+                type = EventType.SESSION_UPDATE,
+                payload = jsonObj("""{"kind":"tool_call","tool_call_id":"tc_4","title":"Run read_board","status":"running"}""")
+            )
+        )
+        acc.append(
+            EventEnvelope(
+                seq = 7,
+                ts = "2026-12-02T04:50:06Z",
+                sessionId = "s_tools",
+                type = EventType.TURN_STARTED,
+                payload = jsonObj("""{"turn_id":"t_next","user_message":"Continue"}""")
+            )
+        )
+        val afterNewUser = acc.snapshot().items
+        assertEquals("completed", (afterNewUser[5] as ChatItem.ToolCallCard).status)
+
+        // Step 5: Dangling tool settled by idle snapshot without mutating live active state
+        acc.append(
+            EventEnvelope(
+                seq = 8,
+                ts = "2026-12-02T04:50:07Z",
+                sessionId = "s_tools",
+                type = EventType.SESSION_UPDATE,
+                payload = jsonObj("""{"kind":"tool_call","tool_call_id":"tc_5","title":"Run swarm_wait","status":"in_progress"}""")
+            )
+        )
+        assertEquals("running", (acc.snapshot(settleNonTerminal = false).items.last() as ChatItem.ToolCallCard).status)
+        assertEquals("completed", (acc.snapshot(settleNonTerminal = true).items.last() as ChatItem.ToolCallCard).status)
+
+        // Step 6: turn.completed settles remaining running tool permanently
+        acc.append(
+            EventEnvelope(
+                seq = 9,
+                ts = "2026-12-02T04:50:08Z",
+                sessionId = "s_tools",
+                type = EventType.TURN_COMPLETED,
+                payload = jsonObj("""{"turn_id":"t_next","stop_reason":"end_turn"}""")
+            )
+        )
+        assertEquals("completed", (acc.snapshot().items.last() as ChatItem.ToolCallCard).status)
+    }
+
+    @Test
+    fun `normalizes tool call status aliases, infers completion from update output, and settles failed turns`() {
+        val events = listOf(
+            // Alias "done"
+            EventEnvelope(
+                seq = 1,
+                ts = "2026-12-02T04:51:00Z",
+                sessionId = "s_alias",
+                type = EventType.SESSION_UPDATE,
+                payload = jsonObj("""{"kind":"tool_call","tool_call_id":"a1","tool_name":"read_board","status":"running"}""")
+            ),
+            EventEnvelope(
+                seq = 2,
+                ts = "2026-12-02T04:51:01Z",
+                sessionId = "s_alias",
+                type = EventType.SESSION_UPDATE,
+                payload = jsonObj("""{"kind":"tool_call_update","tool_call_id":"a1","status":"done"}""")
+            ),
+            // Update with meaningful output and blank status -> inferred completed, and stale running update must NOT downgrade it
+            EventEnvelope(
+                seq = 3,
+                ts = "2026-12-02T04:51:02Z",
+                sessionId = "s_alias",
+                type = EventType.SESSION_UPDATE,
+                payload = jsonObj("""{"kind":"tool_call","call_id":"a2","tool_name":"post_message","status":"pending"}""")
+            ),
+            EventEnvelope(
+                seq = 4,
+                ts = "2026-12-02T04:51:03Z",
+                sessionId = "s_alias",
+                type = EventType.SESSION_UPDATE,
+                payload = jsonObj("""{"kind":"tool_call_update","callId":"a2","status":"","rawOutput":{"status":"posted","seq":140}}""")
+            ),
+            EventEnvelope(
+                seq = 5,
+                ts = "2026-12-02T04:51:04Z",
+                sessionId = "s_alias",
+                type = EventType.SESSION_UPDATE,
+                payload = jsonObj("""{"kind":"tool_call_update","call_id":"a2","status":"in_progress"}""")
+            ),
+            // Alias "ok" / "success"
+            EventEnvelope(
+                seq = 6,
+                ts = "2026-12-02T04:51:05Z",
+                sessionId = "s_alias",
+                type = EventType.SESSION_UPDATE,
+                payload = jsonObj("""{"kind":"tool_call","tool_call_id":"a3","tool_name":"check","status":"ok"}""")
+            ),
+            // Dangling running tool settled to "failed" on turn.failed
+            EventEnvelope(
+                seq = 7,
+                ts = "2026-12-02T04:51:06Z",
+                sessionId = "s_alias",
+                type = EventType.SESSION_UPDATE,
+                payload = jsonObj("""{"kind":"tool_call","tool_call_id":"a4","tool_name":"run_command","status":"in_progress"}""")
+            ),
+            EventEnvelope(
+                seq = 8,
+                ts = "2026-12-02T04:51:07Z",
+                sessionId = "s_alias",
+                type = EventType.TURN_FAILED,
+                payload = jsonObj("""{"error_code":"INTERNAL_ERROR","message":"timeout"}""")
+            )
+        )
+
+        val result = ChatEventAccumulator.accumulate(events)
+        assertEquals(5, result.items.size)
+        val a1 = result.items[0] as ChatItem.ToolCallCard
+        val a2 = result.items[1] as ChatItem.ToolCallCard
+        val a3 = result.items[2] as ChatItem.ToolCallCard
+        val a4 = result.items[3] as ChatItem.ToolCallCard
+        assertEquals("completed", a1.status)
+        assertTrue(a1.isCompleted)
+        assertEquals("completed", a2.status)
+        assertTrue(a2.output.contains("posted"))
+        assertEquals("completed", a3.status)
+        assertEquals("failed", a4.status)
+        assertTrue(a4.isFailed)
+    }
 }

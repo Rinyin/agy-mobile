@@ -649,3 +649,142 @@ func TestPoolManagerCachedTierCapture(t *testing.T) {
 		t.Fatalf("expected CachedTier updated from session/resume, got %+v", got)
 	}
 }
+
+func TestNormalizeToolCallStatusAliasesOutputInferenceAndIDs(t *testing.T) {
+	// 1. Exact forensic live wire pattern: tool_call(in_progress) -> tool_call_update(completed, no output).
+	rawStart, _ := json.Marshal(map[string]any{
+		"sessionId": "46694583",
+		"update": map[string]any{
+			"sessionUpdate": "tool_call",
+			"toolCallId":    "call_12902793099836301165",
+			"name":          "read_board",
+			"title":         "Run read_board",
+			"status":        "in_progress",
+			"rawInput":      map[string]any{"since": 170},
+		},
+	})
+	normStart, ok := NormalizeSessionUpdate(rawStart)
+	if !ok || normStart.Payload["status"] != "running" || normStart.Payload["tool_call_id"] != "call_12902793099836301165" {
+		t.Fatalf("unexpected start normalization: %+v ok=%v", normStart, ok)
+	}
+
+	rawDoneNoOut, _ := json.Marshal(map[string]any{
+		"sessionId": "46694583",
+		"update": map[string]any{
+			"sessionUpdate": "tool_call_update",
+			"toolCallId":    "call_12902793099836301165",
+			"name":          "read_board",
+			"title":         "Run read_board",
+			"status":        "completed",
+		},
+	})
+	normDone, ok := NormalizeSessionUpdate(rawDoneNoOut)
+	if !ok || normDone.Payload["status"] != "completed" || normDone.Payload["tool_call_id"] != "call_12902793099836301165" {
+		t.Fatalf("unexpected completed no-output update normalization: %+v ok=%v", normDone, ok)
+	}
+
+	// 2. Completion & failure status variant normalization.
+	for _, s := range []string{"completed", "complete", "done", "success", "succeeded", "ok", "finished", " DONE "} {
+		raw, _ := json.Marshal(map[string]any{
+			"sessionId": "s1",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call_update",
+				"callId":        "cid-comp",
+				"status":        s,
+			},
+		})
+		norm, ok := NormalizeSessionUpdate(raw)
+		if !ok || norm.Payload["status"] != "completed" || norm.Payload["tool_call_id"] != "cid-comp" {
+			t.Fatalf("status %q expected completed, got %+v", s, norm)
+		}
+	}
+	for _, s := range []string{"failed", "error", "cancelled", "canceled", "denied", "rejected"} {
+		raw, _ := json.Marshal(map[string]any{
+			"sessionId": "s1",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call_update",
+				"call_id":       "cid-fail",
+				"status":        s,
+				"rawOutput":     "permission denied",
+			},
+		})
+		norm, ok := NormalizeSessionUpdate(raw)
+		if !ok || norm.Payload["status"] != "failed" || norm.Payload["tool_call_id"] != "cid-fail" {
+			t.Fatalf("status %q with output must remain failed (never inferred completed), got %+v", s, norm)
+		}
+	}
+
+	// 3. tool_call_update with non-empty output/rawOutput/content and empty/non-terminal status infers "completed".
+	for _, tc := range []struct {
+		name   string
+		update map[string]any
+	}{
+		{
+			name: "blank status with rawOutput",
+			update: map[string]any{
+				"sessionUpdate": "tool_call_update",
+				"tool_call_id":  "cid-inf-1",
+				"rawOutput":     "command succeeded",
+			},
+		},
+		{
+			name: "in_progress status with content text",
+			update: map[string]any{
+				"sessionUpdate": "tool_call_update",
+				"id":            "cid-inf-2",
+				"status":        "in_progress",
+				"content":       []map[string]any{{"type": "content", "content": map[string]any{"type": "text", "text": "done output"}}},
+			},
+		},
+		{
+			name: "pending status with output JSON",
+			update: map[string]any{
+				"sessionUpdate": "tool_call_update",
+				"callId":        "cid-inf-3",
+				"status":        "pending",
+				"output":        map[string]any{"seq": 42},
+			},
+		},
+	} {
+		raw, _ := json.Marshal(map[string]any{"sessionId": "s1", "update": tc.update})
+		norm, ok := NormalizeSessionUpdate(raw)
+		if !ok || norm.Payload["status"] != "completed" {
+			t.Fatalf("%s: expected inferred completed, got %+v", tc.name, norm)
+		}
+	}
+
+	// 4. Placeholder empty output ({}, [], null) with non-terminal status must NOT prematurely complete.
+	for _, placeholder := range []any{"{}", "[]", "", map[string]any{}, []any{}} {
+		raw, _ := json.Marshal(map[string]any{
+			"sessionId": "s1",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call_update",
+				"toolCallId":    "cid-still-running",
+				"status":        "in_progress",
+				"rawOutput":     placeholder,
+			},
+		})
+		norm, ok := NormalizeSessionUpdate(raw)
+		if !ok || norm.Payload["status"] != "running" {
+			t.Fatalf("placeholder output %#v must stay running, got %+v", placeholder, norm)
+		}
+	}
+
+	// 5. Consistent tool_call_id extraction across all 5 aliases on tool_call too.
+	for _, key := range []string{"toolCallId", "tool_call_id", "callId", "call_id", "id"} {
+		raw, _ := json.Marshal(map[string]any{
+			"sessionId": "s1",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call",
+				key:             "id-val-" + key,
+				"name":          "read_file",
+				"status":        "done",
+				"rawOutput":     "file content",
+			},
+		})
+		norm, ok := NormalizeSessionUpdate(raw)
+		if !ok || norm.Payload["tool_call_id"] != "id-val-"+key || norm.Payload["status"] != "completed" || norm.Payload["output"] != "file content" {
+			t.Fatalf("key %q failed: %+v", key, norm)
+		}
+	}
+}

@@ -521,10 +521,10 @@ func NormalizeSessionUpdate(paramsRaw json.RawMessage) (*NormalizedUpdate, bool)
 		return res, true
 
 	case "tool_call":
-		toolCallID := extractString(upd, "toolCallId", "tool_call_id", "id")
+		toolCallID := extractString(upd, "toolCallId", "tool_call_id", "callId", "call_id", "id")
 		toolName := extractString(upd, "toolName", "tool_name", "name", "kind")
 		title := extractString(upd, "title")
-		status := defaultString(extractString(upd, "status"), "running")
+		status := defaultString(normalizeToolStatus(extractString(upd, "status")), "running")
 		if toolName == "" {
 			toolName = title
 		}
@@ -544,6 +544,13 @@ func NormalizeSessionUpdate(paramsRaw json.RawMessage) (*NormalizedUpdate, bool)
 		if rawOut, ok := firstRaw(upd, "rawOutput", "raw_output", "output"); ok {
 			rawOutputCopy = append(json.RawMessage(nil), rawOut...)
 		}
+		fullOut := extractFullToolOutput(upd)
+		if outText := extractToolOutput(upd); outText != "" {
+			payload["output"] = outText
+		}
+		if diff := extractDiffPreview(upd); diff != "" {
+			payload["diff_preview"] = diff
+		}
 		res.Kind = "tool_call"
 		res.EmitEvent = true
 		res.Payload = payload
@@ -554,22 +561,15 @@ func NormalizeSessionUpdate(paramsRaw json.RawMessage) (*NormalizedUpdate, bool)
 			Status:      status,
 			RawInput:    rawInputCopy,
 			RawOutput:   rawOutputCopy,
-			ContentText: extractFullToolOutput(upd),
+			ContentText: fullOut,
 		}
 		return res, true
 
 	case "tool_call_update":
-		toolCallID := extractString(upd, "toolCallId", "tool_call_id", "id")
+		toolCallID := extractString(upd, "toolCallId", "tool_call_id", "callId", "call_id", "id")
 		toolName := extractString(upd, "toolName", "tool_name", "name")
 		title := extractString(upd, "title")
-		status := extractString(upd, "status")
-		payload := map[string]any{
-			"kind":         "tool_call_update",
-			"tool_call_id": toolCallID,
-			"tool_name":    toolName,
-			"title":        title,
-			"status":       status,
-		}
+		status := normalizeToolStatus(extractString(upd, "status"))
 		var rawInputCopy json.RawMessage
 		if rawIn, ok := firstRaw(upd, "rawInput", "raw_input", "args", "input", "arguments"); ok {
 			rawInputCopy = append(json.RawMessage(nil), rawIn...)
@@ -579,10 +579,22 @@ func NormalizeSessionUpdate(paramsRaw json.RawMessage) (*NormalizedUpdate, bool)
 			rawOutputCopy = append(json.RawMessage(nil), rawOut...)
 		}
 		fullOut := extractFullToolOutput(upd)
-		if outText := extractToolOutput(upd); outText != "" {
+		outText := extractToolOutput(upd)
+		diff := extractDiffPreview(upd)
+		if !isTerminalToolStatus(status) && hasNonEmptyToolOutput(rawOutputCopy, fullOut, outText, diff) {
+			status = "completed"
+		}
+		payload := map[string]any{
+			"kind":         "tool_call_update",
+			"tool_call_id": toolCallID,
+			"tool_name":    toolName,
+			"title":        title,
+			"status":       status,
+		}
+		if outText != "" {
 			payload["output"] = outText
 		}
-		if diff := extractDiffPreview(upd); diff != "" {
+		if diff != "" {
 			payload["diff_preview"] = diff
 		}
 		res.Kind = "tool_call_update"
@@ -730,6 +742,45 @@ func NormalizeSessionUpdate(paramsRaw json.RawMessage) (*NormalizedUpdate, bool)
 		res.EmitEvent = false
 		return res, false
 	}
+}
+
+func normalizeToolStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return ""
+	case "completed", "complete", "done", "success", "succeeded", "ok", "finished":
+		return "completed"
+	case "failed", "failure", "error", "errored", "cancelled", "canceled", "aborted", "denied", "rejected":
+		return "failed"
+	case "running", "in_progress", "in-progress", "started", "working":
+		return "running"
+	case "pending", "queued", "waiting_permission":
+		return "pending"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+func isTerminalToolStatus(status string) bool {
+	return status == "completed" || status == "failed"
+}
+
+func hasNonEmptyToolOutput(rawOutput json.RawMessage, fullOut, outText, diff string) bool {
+	if isMeaningfulOutputString(outText) || isMeaningfulOutputString(fullOut) || strings.TrimSpace(diff) != "" {
+		return true
+	}
+	return isMeaningfulOutputString(string(rawOutput))
+}
+
+func isMeaningfulOutputString(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' {
+		var unquoted string
+		if json.Unmarshal([]byte(trimmed), &unquoted) == nil {
+			trimmed = strings.TrimSpace(unquoted)
+		}
+	}
+	return trimmed != "" && trimmed != "null" && trimmed != `""` && trimmed != "{}" && trimmed != "[]"
 }
 
 func extractUpdateContentText(upd map[string]json.RawMessage) string {
