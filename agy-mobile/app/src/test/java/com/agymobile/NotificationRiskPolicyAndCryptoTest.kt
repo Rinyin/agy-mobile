@@ -14,6 +14,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.util.Base64
 import javax.crypto.AEADBadTagException
 import javax.crypto.KeyGenerator
 
@@ -94,14 +95,14 @@ class NotificationRiskPolicyAndCryptoTest {
         assertEquals(token, AesGcmCodec.decrypt(key, enc2))
 
         // Tampering with ciphertext must fail GCM authentication tag verification
-        val tampered = enc1.dropLast(2) + if (enc1.endsWith("AA")) "BB" else "AA"
+        val rawBytes = Base64.getDecoder().decode(enc1)
+        rawBytes[rawBytes.lastIndex] = (rawBytes.last().toInt() xor 0xFF).toByte()
+        val tampered = Base64.getEncoder().encodeToString(rawBytes)
         try {
             AesGcmCodec.decrypt(key, tampered)
-            fail("Expected AEADBadTagException or IllegalArgumentException on tampered ciphertext")
+            fail("Expected AEADBadTagException on tampered ciphertext")
         } catch (_: AEADBadTagException) {
             // Expected
-        } catch (_: IllegalArgumentException) {
-            // Also acceptable if base64 padding corrupted
         }
     }
 

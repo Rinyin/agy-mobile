@@ -441,6 +441,7 @@ class AgyRepository(
         cachedEventDao.deleteBySession(serverId, sessionId)
         sessionDao.deleteById(serverId, sessionId)
         sessionConfigs.remove("$serverId::$sessionId")
+        Unit
     }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
 
     override suspend fun updateSessionConfig(

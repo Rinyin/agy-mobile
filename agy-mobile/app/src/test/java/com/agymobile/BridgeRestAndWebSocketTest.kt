@@ -13,6 +13,7 @@ import com.agymobile.model.PatchSessionConfigRequest
 import org.junit.Assert.assertFalse
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -30,6 +31,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 class BridgeRestAndWebSocketTest {
@@ -52,7 +54,7 @@ class BridgeRestAndWebSocketTest {
     }
 
     @Test
-    fun `getInfo sends Bearer header and parses server info`() = runBlocking {
+    fun `getInfo sends Bearer header and parses server info`(): Unit = runBlocking {
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
@@ -85,7 +87,7 @@ class BridgeRestAndWebSocketTest {
     }
 
     @Test
-    fun `createSession parses ACP object modes and thought_level configOptions`() = runBlocking {
+    fun `createSession parses ACP object modes and thought_level configOptions`(): Unit = runBlocking {
         server.enqueue(
             MockResponse()
                 .setResponseCode(201)
@@ -143,7 +145,7 @@ class BridgeRestAndWebSocketTest {
     }
 
     @Test
-    fun `patchSessionConfig sends thinking_level and parses refreshed options`() = runBlocking {
+    fun `patchSessionConfig sends thinking_level and parses refreshed options`(): Unit = runBlocking {
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
@@ -165,7 +167,7 @@ class BridgeRestAndWebSocketTest {
     }
 
     @Test
-    fun `parses unified API errors such as PATH_OUT_OF_BOUNDS and AGY_AUTH_REQUIRED`() = runBlocking {
+    fun `parses unified API errors such as PATH_OUT_OF_BOUNDS and AGY_AUTH_REQUIRED`(): Unit = runBlocking {
         server.enqueue(
             MockResponse()
                 .setResponseCode(403)
@@ -195,7 +197,7 @@ class BridgeRestAndWebSocketTest {
     }
 
     @Test
-    fun `parses bridge-sec GitStatus, GitDiff, and GitLog payloads`() = runBlocking {
+    fun `parses bridge-sec GitStatus, GitDiff, and GitLog payloads`(): Unit = runBlocking {
         server.enqueue(
             MockResponse().setResponseCode(200).setBody(
                 """
@@ -243,7 +245,7 @@ class BridgeRestAndWebSocketTest {
     }
 
     @Test
-    fun `uploadAttachment posts multipart file part with Bearer header`() = runBlocking {
+    fun `uploadAttachment posts multipart file part with Bearer header`(): Unit = runBlocking {
         server.enqueue(
             MockResponse().setResponseCode(201).setBody(
                 """{"attachment_id":"att_1","kind":"image","filename":"shot.png","mime_type":"image/png","size":4}"""
@@ -265,7 +267,7 @@ class BridgeRestAndWebSocketTest {
     }
 
     @Test
-    fun `WebSocket connects with after_seq and replays on reconnectNow`() = runBlocking {
+    fun `WebSocket connects with after_seq and replays on reconnectNow`(): Unit = runBlocking {
         val lastSeq = AtomicLong(15L)
 
         // First WS connection: sends seq=16
@@ -301,7 +303,7 @@ class BridgeRestAndWebSocketTest {
             val firstEvent = CompletableDeferred<Long>()
             val secondEvent = CompletableDeferred<Long>()
 
-            val collectJob = scope.launch {
+            val collectJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 wsClient.events.collect { env ->
                     lastSeq.set(env.seq)
                     if (env.seq == 16L) firstEvent.complete(env.seq)
@@ -311,13 +313,13 @@ class BridgeRestAndWebSocketTest {
 
             wsClient.start()
             assertEquals(16L, withTimeout(5_000L) { firstEvent.await() })
-            val firstReq = server.takeRequest()
+            val firstReq = server.takeRequest(5, TimeUnit.SECONDS)!!
             assertEquals("/api/v1/ws?after_seq=15", firstReq.path)
             assertEquals("Bearer ws-token", firstReq.getHeader("Authorization"))
 
             wsClient.reconnectNow()
             assertEquals(17L, withTimeout(5_000L) { secondEvent.await() })
-            val secondReq = server.takeRequest()
+            val secondReq = server.takeRequest(5, TimeUnit.SECONDS)!!
             assertEquals("/api/v1/ws?after_seq=16", secondReq.path)
 
             wsClient.stop()
