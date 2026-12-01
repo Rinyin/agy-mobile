@@ -8,9 +8,11 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -19,13 +21,17 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -36,6 +42,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BatteryChargingFull
@@ -44,19 +51,16 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.QrCodeScanner
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DrawerValue
@@ -91,7 +95,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -106,7 +113,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.agymobile.model.ConnectionState
 import com.agymobile.model.ProjectSummary
 import com.agymobile.model.ServerProfile
-import com.agymobile.model.SessionConfigOptions
 import com.agymobile.model.SessionStatus
 import com.agymobile.model.SessionSummary
 import com.agymobile.state.AgyMainViewModel
@@ -114,8 +120,8 @@ import com.agymobile.state.AgyUiState
 import com.agymobile.state.PROJECT_FILTER_NONE
 import com.agymobile.state.WorkspaceTab
 import com.agymobile.ui.components.AgentSwarmPanelSheet
+import com.agymobile.ui.components.AttachmentPreviewDialog
 import com.agymobile.ui.components.ContextUsageSheet
-import com.agymobile.ui.components.ContextUsageSummaryRow
 import com.agymobile.ui.components.PermissionApprovalSheet
 import com.agymobile.ui.theme.AgyMobileTheme
 import com.agymobile.ui.theme.AgyTheme
@@ -124,12 +130,12 @@ import kotlinx.coroutines.launch
 
 /**
  * Root Jetpack Compose entry point invoked by [com.agymobile.MainActivity].
- * Implements a calm, ChatGPT-mobile-inspired monochrome workspace with:
- * - Airy ModalNavigationDrawer (multi-server switcher, project filters, pinned sessions)
- * - Compact single-line top bar with tappable Model Pill -> dynamic Model/Thinking/Mode sheet
- * - Minimalist 3-tab underline switcher (`对话 / 变更 / 文件`)
- * - Auto-hiding Global Active Task Bar & AGY_AUTH_REQUIRED banner
- * - Graded PermissionApprovalSheet & Settings/Onboarding sheet
+ * Implements an ultra-clean full-bleed immersive monochrome workspace:
+ * - Zero solid top chrome: edge-to-edge viewport with soft top fade gradient scrim
+ * - Only two 42dp floating circular corner balls (left Drawer + pending badge, right New Session / Back to Chat)
+ * - Optional center "← 返回主会话" floating pill when inspecting a subagent / Swarm worker session
+ * - Airy ModalNavigationDrawer (multi-server switcher, workspace tab switcher, project filters, pinned sessions)
+ * - Graded PermissionApprovalSheet, AgentSwarmPanelSheet, ContextUsageSheet, AttachmentPreviewDialog & Settings sheet
  */
 @Composable
 fun AgyMobileApp(viewModel: AgyMainViewModel) {
@@ -142,7 +148,6 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
         val scope = rememberCoroutineScope()
 
         var showPairingScreen by rememberSaveable { mutableStateOf(false) }
-        var showModelConfigSheet by rememberSaveable { mutableStateOf(false) }
         var showContextUsageSheet by rememberSaveable { mutableStateOf(false) }
         var showAgentActivitySheet by rememberSaveable { mutableStateOf(false) }
         var showNewSessionDialog by rememberSaveable { mutableStateOf(false) }
@@ -156,6 +161,28 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                 snackbarHostState.showSnackbar(msg)
                 viewModel.consumeSnackbar()
             }
+        }
+
+        // System Back returns from DIFF/FILES to CHAT (when no file viewer is open), or from a subagent session to parent
+        val canBackToChat = !showPairingScreen &&
+            !drawerState.isOpen &&
+            uiState.attachmentPreview == null &&
+            uiState.activePermissionSheet == null &&
+            uiState.selectedTab != WorkspaceTab.CHAT &&
+            uiState.openedFile == null &&
+            !uiState.isLoadingFile
+        BackHandler(enabled = canBackToChat) {
+            viewModel.selectTab(WorkspaceTab.CHAT)
+        }
+
+        val canBackToParent = !showPairingScreen &&
+            !drawerState.isOpen &&
+            uiState.attachmentPreview == null &&
+            uiState.activePermissionSheet == null &&
+            uiState.selectedTab == WorkspaceTab.CHAT &&
+            uiState.parentSessionBreadcrumb != null
+        BackHandler(enabled = canBackToParent) {
+            viewModel.returnToParentSession()
         }
 
         if (showPairingScreen) {
@@ -182,6 +209,14 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                         showPairingScreen = true
                     },
                     onRequestRemoveServer = { serverPendingRemoval = it },
+                    onJumpToPendingPermission = {
+                        scope.launch { drawerState.close() }
+                        viewModel.jumpToFirstPendingPermission()
+                    },
+                    onSelectTab = { tab ->
+                        viewModel.selectTab(tab)
+                        scope.launch { drawerState.close() }
+                    },
                     onSelectProjectFilter = { viewModel.selectProjectFilter(it) },
                     onSelectSession = { sessionId ->
                         viewModel.selectSession(sessionId)
@@ -201,148 +236,151 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
         ) {
             Scaffold(
                 containerColor = MaterialTheme.colorScheme.background,
-                snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
-            ) { innerPadding ->
-                Column(
+                contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                snackbarHost = {
+                    SnackbarHost(
+                        hostState = snackbarHostState,
+                        modifier = Modifier
+                            .navigationBarsPadding()
+                            .imePadding()
+                    )
+                }
+            ) { _ ->
+                val bgColor = MaterialTheme.colorScheme.background
+                val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+
+                Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(
-                            top = innerPadding.calculateTopPadding()
-                        )
+                        .background(bgColor)
                 ) {
-                    // ChatGPT-style minimalist single-line top bar
-                    MinimalTopBar(
-                        uiState = uiState,
-                        onOpenDrawer = { scope.launch { drawerState.open() } },
-                        onOpenModelSheet = {
-                            if (uiState.activeServer != null) {
-                                showModelConfigSheet = true
-                            }
-                        },
-                        onNewSession = {
-                            if (uiState.activeServer != null) {
-                                showNewSessionDialog = true
-                            } else {
-                                showPairingScreen = true
-                            }
-                        }
-                    )
-
+                    // 1. Full-bleed edge-to-edge workspace content (100% viewport height)
                     if (uiState.servers.isEmpty()) {
                         NoServersOnboardingScreen(
                             onAddServer = { showPairingScreen = true },
                             onOpenSettings = { showSettingsSheet = true },
                             modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth()
+                                .fillMaxSize()
+                                .statusBarsPadding()
+                                .navigationBarsPadding()
+                                .padding(top = 56.dp)
                         )
                     } else {
-                        // Slim understated 3-tab underline switcher: 对话 / 变更 / 文件
-                        MinimalWorkspaceTabs(
-                            selectedTab = uiState.selectedTab,
-                            dirtyCount = uiState.activeProject?.dirtyCount ?: 0,
-                            onSelectTab = viewModel::selectTab
-                        )
-                        HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
-
-                        // AGY_AUTH_REQUIRED warning banner
-                        val showAuthBanner = !uiState.authBannerMessage.isNullOrBlank() ||
-                            uiState.activeServer?.authStatus.equals("unauthenticated", ignoreCase = true)
-                        if (showAuthBanner) {
-                            AuthRequiredBanner(
-                                message = uiState.authBannerMessage,
-                                onRecheck = viewModel::refreshServerData
+                        when (uiState.selectedTab) {
+                            WorkspaceTab.CHAT -> ChatScreen(
+                                uiState = uiState,
+                                onUpdateSessionConfig = { model, thinking, mode ->
+                                    viewModel.updateSessionConfig(
+                                        model = model,
+                                        thinkingLevel = thinking,
+                                        mode = mode
+                                    )
+                                },
+                                onRefreshSessionConfig = viewModel::refreshServerData,
+                                onSelectTab = viewModel::selectTab,
+                                onOpenContextUsageSheet = { showContextUsageSheet = true },
+                                onOpenAgentActivitySheet = {
+                                    showAgentActivitySheet = true
+                                    viewModel.refreshSessionActivity()
+                                },
+                                onAttachmentClick = viewModel::openAttachmentPreview,
+                                onPendingAttachmentClick = viewModel::openPendingAttachmentPreview,
+                                onConsumeRollbackText = { viewModel.updateComposerText("") },
+                                onStageAttachmentUri = viewModel::stageAttachmentUri,
+                                onRemoveStagedAttachment = viewModel::removeStagedAttachment,
+                                onSendPrompt = { text, mode ->
+                                    viewModel.sendPrompt(text = text, mode = mode)
+                                },
+                                onInterruptAndSend = viewModel::interruptAndSend,
+                                onCancelQueuedPrompt = viewModel::cancelQueuedPrompt,
+                                onInterruptQueuedPrompt = viewModel::interruptAndSendQueuedPrompt,
+                                onCancelTurn = viewModel::cancelActiveTurn,
+                                onOpenPermissionSheet = viewModel::openPermissionSheet,
+                                onQuickRespondPermission = viewModel::respondPermission,
+                                onInspectDiffPath = { path ->
+                                    viewModel.selectTab(WorkspaceTab.DIFF)
+                                    viewModel.loadDiff(path = path, staged = false)
+                                },
+                                onOpenNewSessionDialog = { showNewSessionDialog = true },
+                                onOpenDrawer = { scope.launch { drawerState.open() } },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                            WorkspaceTab.DIFF -> DiffScreen(
+                                uiState = uiState,
+                                onToggleStaged = viewModel::toggleDiffStaged,
+                                onSelectDiffFile = viewModel::selectDiffFile,
+                                onRefresh = { viewModel.loadDiff(staged = uiState.diffStaged) },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                            WorkspaceTab.FILES -> FilesGitScreen(
+                                uiState = uiState,
+                                onLoadTree = viewModel::loadTree,
+                                onOpenFile = viewModel::openFile,
+                                onCloseFile = viewModel::closeOpenedFile,
+                                onRefreshGit = viewModel::loadGitOverview,
+                                onInspectDiffEntry = { path, staged ->
+                                    viewModel.selectTab(WorkspaceTab.DIFF)
+                                    viewModel.loadDiff(path = path, staged = staged)
+                                },
+                                modifier = Modifier.fillMaxSize()
                             )
                         }
+                    }
 
-                        // Auto-hiding Global Active Task Bar (ONLY visible when running > 0 or pending > 0)
-                        if (uiState.hasGlobalActiveTasks) {
-                            GlobalActiveTaskPill(
-                                runningCount = uiState.globalRunningCount,
-                                pendingCount = uiState.globalPendingPermissionCount,
-                                onClick = {
-                                    if (uiState.globalPendingPermissionCount > 0) {
-                                        viewModel.jumpToFirstPendingPermission()
-                                    } else {
-                                        scope.launch { drawerState.open() }
-                                    }
-                                }
+                    // 2. Soft top fade gradient scrim under status bar so scrolled content glides smoothly
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .height(statusBarTop + 28.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    colorStops = arrayOf(
+                                        0.0f to bgColor.copy(alpha = 0.94f),
+                                        0.62f to bgColor.copy(alpha = 0.72f),
+                                        1.0f to Color.Transparent
+                                    )
+                                )
                             )
-                        }
+                    )
 
-                        // Active workspace tab content
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth()
-                        ) {
-                            when (uiState.selectedTab) {
-                                WorkspaceTab.CHAT -> ChatScreen(
-                                    uiState = uiState,
-                                    onOpenModelConfigSheet = { showModelConfigSheet = true },
-                                    onOpenContextUsageSheet = { showContextUsageSheet = true },
-                                    onOpenAgentActivitySheet = {
-                                        showAgentActivitySheet = true
-                                        viewModel.refreshSessionActivity()
-                                    },
-                                    onConsumeRollbackText = { viewModel.updateComposerText("") },
-                                    onStageAttachmentUri = viewModel::stageAttachmentUri,
-                                    onRemoveStagedAttachment = viewModel::removeStagedAttachment,
-                                    onSendPrompt = { text, mode ->
-                                        viewModel.sendPrompt(text = text, mode = mode)
-                                    },
-                                    onInterruptAndSend = viewModel::interruptAndSend,
-                                    onCancelQueuedPrompt = viewModel::cancelQueuedPrompt,
-                                    onInterruptQueuedPrompt = viewModel::interruptAndSendQueuedPrompt,
-                                    onCancelTurn = viewModel::cancelActiveTurn,
-                                    onOpenPermissionSheet = viewModel::openPermissionSheet,
-                                    onQuickRespondPermission = viewModel::respondPermission,
-                                    onInspectDiffPath = { path ->
-                                        viewModel.selectTab(WorkspaceTab.DIFF)
-                                        viewModel.loadDiff(path = path, staged = false)
-                                    },
-                                    onOpenNewSessionDialog = { showNewSessionDialog = true },
-                                    onOpenDrawer = { scope.launch { drawerState.open() } }
-                                )
-                                WorkspaceTab.DIFF -> DiffScreen(
-                                    uiState = uiState,
-                                    onToggleStaged = viewModel::toggleDiffStaged,
-                                    onSelectDiffFile = viewModel::selectDiffFile,
-                                    onRefresh = { viewModel.loadDiff(staged = uiState.diffStaged) }
-                                )
-                                WorkspaceTab.FILES -> FilesGitScreen(
-                                    uiState = uiState,
-                                    onLoadTree = viewModel::loadTree,
-                                    onOpenFile = viewModel::openFile,
-                                    onCloseFile = viewModel::closeOpenedFile,
-                                    onRefreshGit = viewModel::loadGitOverview,
-                                    onInspectDiffEntry = { path, staged ->
-                                        viewModel.selectTab(WorkspaceTab.DIFF)
-                                        viewModel.loadDiff(path = path, staged = staged)
-                                    }
-                                )
+                    // 3. Minimalist top overlay: ONLY top-left & top-right 42dp floating balls (+ optional return-to-parent pill)
+                    FloatingTopOverlay(
+                        uiState = uiState,
+                        onOpenDrawer = { scope.launch { drawerState.open() } },
+                        onReturnToParent = viewModel::returnToParentSession,
+                        onRightBallClick = {
+                            when {
+                                uiState.servers.isEmpty() -> showPairingScreen = true
+                                uiState.selectedTab != WorkspaceTab.CHAT -> viewModel.selectTab(WorkspaceTab.CHAT)
+                                else -> showNewSessionDialog = true
                             }
-                        }
+                        },
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .statusBarsPadding()
+                            .padding(top = 8.dp, start = 14.dp, end = 14.dp)
+                    )
+
+                    // 4. Floating AGY_AUTH_REQUIRED error card ONLY when server auth actually failed
+                    val showAuthBanner = uiState.servers.isNotEmpty() && (
+                        !uiState.authBannerMessage.isNullOrBlank() ||
+                            uiState.activeServer?.authStatus.equals("unauthenticated", ignoreCase = true)
+                        )
+                    if (showAuthBanner) {
+                        AuthRequiredBanner(
+                            message = uiState.authBannerMessage,
+                            onRecheck = viewModel::refreshServerData,
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .fillMaxWidth()
+                                .statusBarsPadding()
+                                .padding(top = 58.dp, start = 14.dp, end = 14.dp)
+                        )
                     }
                 }
             }
-        }
-
-        // Dynamic Model / Thinking / Execution Mode BottomSheet (ChatGPT top pill -> Sheet)
-        if (showModelConfigSheet) {
-            ModelAndSessionConfigSheet(
-                uiState = uiState,
-                onSelectModel = { viewModel.updateSessionConfig(model = it) },
-                onSelectThinking = { viewModel.updateSessionConfig(thinkingLevel = it) },
-                onSelectMode = { viewModel.updateSessionConfig(mode = it) },
-                onOpenContextUsage = {
-                    showModelConfigSheet = false
-                    showContextUsageSheet = true
-                },
-                onReconnect = viewModel::reconnectActiveServer,
-                onRefresh = viewModel::refreshServerData,
-                onDismiss = { showModelConfigSheet = false }
-            )
         }
 
         // Context Window Occupancy BottomSheet
@@ -368,8 +406,27 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
             AgentSwarmPanelSheet(
                 activity = uiState.activeAgentActivity,
                 isLoading = uiState.isLoadingActivity,
+                activeSessionId = uiState.activeSessionId,
+                onOpenSubagentSession = { childId, displayName, role ->
+                    showAgentActivitySheet = false
+                    viewModel.openSubagentSession(
+                        childSessionId = childId,
+                        displayName = displayName,
+                        role = role
+                    )
+                },
                 onRefresh = viewModel::refreshSessionActivity,
                 onDismiss = { showAgentActivitySheet = false }
+            )
+        }
+
+        // In-app Attachment Preview Dialog (full-screen zoomable image / syntax-highlighted text / external open)
+        val activeAttachmentPreview = uiState.attachmentPreview
+        if (activeAttachmentPreview != null) {
+            AttachmentPreviewDialog(
+                state = activeAttachmentPreview,
+                onCreateShareableUri = viewModel::createShareableUriForFile,
+                onDismiss = viewModel::dismissAttachmentPreview
             )
         }
 
@@ -468,187 +525,174 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
 }
 
 /**
- * ChatGPT-style minimalist single-line top bar:
- * Left: drawer icon (with subtle pending badge dot)
- * Center: tappable Model Pill (`<Model> ▾`) opening dynamic Model / Thinking / Mode sheet
- * Right: crisp compose / new-session icon
+ * Ultra-clean floating corner overlay replacing the legacy solid top bar:
+ * - Top-Left: 42dp elevated circle with ChatGPT-style 2-line menu icon (+ crisp red pending-approval badge if any)
+ * - Center: ONLY shown when inside a subagent / Swarm child session ("← 返回主会话" floating pill)
+ * - Top-Right: 42dp elevated circle (New Session compose icon in CHAT; Back-to-Chat icon in DIFF / FILES)
  */
 @Composable
-private fun MinimalTopBar(
+private fun FloatingTopOverlay(
     uiState: AgyUiState,
     onOpenDrawer: () -> Unit,
-    onOpenModelSheet: () -> Unit,
-    onNewSession: () -> Unit
+    onReturnToParent: () -> Unit,
+    onRightBallClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val agyColors = AgyTheme.colors
-    val activeSession = uiState.activeSession
-    val cfg = uiState.activeSessionConfig
-    val modelVal = cfg.modelOption?.currentValue?.ifBlank { null }
-        ?: activeSession?.model?.ifBlank { null }
-    val modelLabel = cfg.modelOption?.options?.firstOrNull { it.value == modelVal }?.label
-        ?: modelVal
-        ?: uiState.activeServer?.name?.ifBlank { null }
-        ?: "Antigravity"
-
-    val statusDotColor = when (uiState.connectionState) {
-        ConnectionState.CONNECTED -> agyColors.online
+    val pendingCount = uiState.globalPendingPermissionCount
+    val showDisconnectedDot = uiState.activeServer != null &&
+        uiState.connectionState != ConnectionState.CONNECTED
+    val disconnectedColor = when (uiState.connectionState) {
         ConnectionState.CONNECTING, ConnectionState.RECONNECTING -> agyColors.warning
         ConnectionState.AUTH_ERROR, ConnectionState.UNREACHABLE -> MaterialTheme.colorScheme.error
-        ConnectionState.DISCONNECTED -> agyColors.offline
+        else -> agyColors.offline
     }
 
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(MaterialTheme.colorScheme.surface)
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        // Left: Drawer menu button
-        Box {
-            IconButton(onClick = onOpenDrawer) {
+    Box(modifier = modifier) {
+        // Top-Left Floating Ball (Drawer + optional red pending-approval badge)
+        Box(modifier = Modifier.align(Alignment.CenterStart)) {
+            Surface(
+                shape = CircleShape,
+                color = agyColors.popoverBackground,
+                shadowElevation = 6.dp,
+                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier
+                    .size(42.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onOpenDrawer)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    TwoLineMenuIcon(
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            if (pendingCount > 0) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .size(if (pendingCount > 9) 18.dp else 16.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.error)
+                ) {
+                    Text(
+                        text = if (pendingCount > 9) "9+" else pendingCount.toString(),
+                        style = AgyTheme.codeTypography.badgeMono,
+                        color = MaterialTheme.colorScheme.onError,
+                        maxLines = 1
+                    )
+                }
+            } else if (showDisconnectedDot) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(bottom = 2.dp, end = 2.dp)
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(disconnectedColor)
+                )
+            }
+        }
+
+        // Center Floating Pill: ONLY rendered while viewing a child subagent / Swarm worker session
+        if (uiState.parentSessionBreadcrumb != null) {
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = agyColors.popoverBackground,
+                shadowElevation = 6.dp,
+                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .height(38.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .clickable(onClick = onReturnToParent)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "返回主会话",
+                        modifier = Modifier.size(15.dp),
+                        tint = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "返回主会话",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        // Top-Right Floating Ball (New Session on CHAT; 1-tap Back to Chat on DIFF / FILES)
+        val isSecondaryTab = uiState.servers.isNotEmpty() && uiState.selectedTab != WorkspaceTab.CHAT
+        Surface(
+            shape = CircleShape,
+            color = agyColors.popoverBackground,
+            shadowElevation = 6.dp,
+            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .size(42.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onRightBallClick)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
                 Icon(
-                    imageVector = Icons.Filled.Menu,
-                    contentDescription = "打开侧边栏",
+                    imageVector = if (isSecondaryTab) {
+                        Icons.Outlined.ChatBubbleOutline
+                    } else {
+                        Icons.Filled.DriveFileRenameOutline
+                    },
+                    contentDescription = if (isSecondaryTab) "返回对话" else "新建会话",
+                    modifier = Modifier.size(19.dp),
                     tint = MaterialTheme.colorScheme.onSurface
                 )
             }
-            if (uiState.globalPendingPermissionCount > 0) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(top = 10.dp, end = 10.dp)
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.error)
-                )
-            }
-        }
-
-        // Center: Tappable Model Pill (<Model> ▾)
-        Box(
-            modifier = Modifier.weight(1f),
-            contentAlignment = Alignment.Center
-        ) {
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .clickable(enabled = uiState.activeServer != null, onClick = onOpenModelSheet)
-                    .padding(horizontal = 12.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                if (uiState.activeServer != null) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(statusDotColor)
-                    )
-                }
-                Text(
-                    text = modelLabel,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.widthIn(max = 200.dp)
-                )
-                if (uiState.activeServer != null) {
-                    Icon(
-                        imageVector = Icons.Filled.KeyboardArrowDown,
-                        contentDescription = "选择模型与运行参数",
-                        modifier = Modifier.size(18.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        }
-
-        // Right: Crisp new-session compose icon
-        IconButton(onClick = onNewSession) {
-            Icon(
-                imageVector = Icons.Filled.DriveFileRenameOutline,
-                contentDescription = "新建会话",
-                modifier = Modifier.size(22.dp),
-                tint = MaterialTheme.colorScheme.onSurface
-            )
         }
     }
 }
 
-/**
- * Slim understated 3-tab monochrome underline switcher (`对话 / 变更 / 文件`).
- */
 @Composable
-private fun MinimalWorkspaceTabs(
-    selectedTab: WorkspaceTab,
-    dirtyCount: Int,
-    onSelectTab: (WorkspaceTab) -> Unit
+private fun TwoLineMenuIcon(
+    color: Color,
+    modifier: Modifier = Modifier
 ) {
-    val tabs = listOf(
-        Triple(WorkspaceTab.CHAT, "对话", 0),
-        Triple(WorkspaceTab.DIFF, "变更", dirtyCount),
-        Triple(WorkspaceTab.FILES, "文件", 0)
-    )
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(MaterialTheme.colorScheme.surface)
-            .padding(horizontal = 16.dp),
-        horizontalArrangement = Arrangement.spacedBy(24.dp)
-    ) {
-        tabs.forEach { (tab, label, badge) ->
-            val selected = tab == selectedTab
-            Column(
-                modifier = Modifier
-                    .clickable { onSelectTab(tab) }
-                    .padding(top = 6.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier.padding(bottom = 8.dp)
-                ) {
-                    Text(
-                        text = label,
-                        style = MaterialTheme.typography.labelLarge.copy(
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
-                        ),
-                        color = if (selected) {
-                            MaterialTheme.colorScheme.onSurface
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        }
-                    )
-                    if (badge > 0) {
-                        Text(
-                            text = badge.toString(),
-                            style = AgyTheme.codeTypography.badgeMono,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-                Box(
-                    modifier = Modifier
-                        .width(28.dp)
-                        .height(2.dp)
-                        .clip(RoundedCornerShape(1.dp))
-                        .background(
-                            if (selected) MaterialTheme.colorScheme.onSurface else Color.Transparent
-                        )
-                )
-            }
-        }
+    Canvas(modifier = modifier) {
+        val stroke = 1.9.dp.toPx()
+        val topY = size.height * 0.34f
+        val bottomY = size.height * 0.66f
+        val startX = size.width * 0.14f
+        drawLine(
+            color = color,
+            start = Offset(startX, topY),
+            end = Offset(size.width * 0.86f, topY),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = color,
+            start = Offset(startX, bottomY),
+            end = Offset(size.width * 0.62f, bottomY),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round
+        )
     }
 }
 
 @Composable
 private fun AuthRequiredBanner(
     message: String?,
-    onRecheck: () -> Unit
+    onRecheck: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val clipboard = LocalClipboardManager.current
     var copied by remember { mutableStateOf(false) }
@@ -661,13 +705,16 @@ private fun AuthRequiredBanner(
     }
 
     Surface(
+        shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.errorContainer,
-        modifier = Modifier.fillMaxWidth()
+        shadowElevation = 4.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.25f)),
+        modifier = modifier
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Row(
@@ -731,97 +778,13 @@ private fun AuthRequiredBanner(
             }
         }
     }
-    HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
-}
-
-/**
- * Slim floating Global Active Task Pill (shown ONLY when running > 0 or pending > 0).
- */
-@Composable
-private fun GlobalActiveTaskPill(
-    runningCount: Int,
-    pendingCount: Int,
-    onClick: () -> Unit
-) {
-    val agyColors = AgyTheme.colors
-    val hasPending = pendingCount > 0
-    val label = buildList {
-        if (runningCount > 0) add("$runningCount 个会话运行中")
-        if (pendingCount > 0) add("$pendingCount 项待审批")
-    }.joinToString(" · ")
-
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 6.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Surface(
-            shape = RoundedCornerShape(999.dp),
-            color = if (hasPending) {
-                MaterialTheme.colorScheme.errorContainer
-            } else {
-                MaterialTheme.colorScheme.surfaceContainerLow
-            },
-            border = BorderStroke(
-                width = 1.dp,
-                color = if (hasPending) {
-                    MaterialTheme.colorScheme.error.copy(alpha = 0.4f)
-                } else {
-                    MaterialTheme.colorScheme.outlineVariant
-                }
-            ),
-            modifier = Modifier
-                .clip(RoundedCornerShape(999.dp))
-                .clickable(onClick = onClick)
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (hasPending) MaterialTheme.colorScheme.error else agyColors.running
-                        )
-                )
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (hasPending) {
-                        MaterialTheme.colorScheme.onErrorContainer
-                    } else {
-                        MaterialTheme.colorScheme.onSurface
-                    }
-                )
-                if (hasPending) {
-                    Text(
-                        text = "去处理",
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = MaterialTheme.colorScheme.error
-                    )
-                }
-                Icon(
-                    imageVector = Icons.Filled.ChevronRight,
-                    contentDescription = null,
-                    modifier = Modifier.size(15.dp),
-                    tint = if (hasPending) {
-                        MaterialTheme.colorScheme.onErrorContainer
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    }
-                )
-            }
-        }
-    }
 }
 
 /**
  * Airy ChatGPT-style monochrome navigation drawer:
  * - Multi-server switcher + online status dot + "扫码添加服务器" + remove server
+ * - Optional pending-approval quick jump banner (ONLY when pending > 0)
+ * - Optional 3-tab workspace switcher (`对话 / 变更 / 文件`) when active session has a project
  * - Quiet project filter chips with Git branch & dirty count
  * - Session list with active / waiting_permission pinned at top + red pending badge + close session
  * - Sticky bottom Settings & Notifications footer
@@ -832,6 +795,8 @@ private fun AgyDrawerContent(
     onSelectServer: (String) -> Unit,
     onAddServer: () -> Unit,
     onRequestRemoveServer: (ServerProfile) -> Unit,
+    onJumpToPendingPermission: () -> Unit,
+    onSelectTab: (WorkspaceTab) -> Unit,
     onSelectProjectFilter: (String?) -> Unit,
     onSelectSession: (String) -> Unit,
     onCreateSessionClick: () -> Unit,
@@ -1060,6 +1025,83 @@ private fun AgyDrawerContent(
             }
 
             HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
+
+            // Pending approval quick-jump row (ONLY when another/current session awaits approval)
+            if (uiState.globalPendingPermissionCount > 0) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onJumpToPendingPermission)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.error)
+                        )
+                        Text(
+                            text = "${uiState.globalPendingPermissionCount} 项高危/权限待审批",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = "去处理",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.error
+                        )
+                        Icon(
+                            imageVector = Icons.Filled.ChevronRight,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                            tint = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    }
+                }
+            }
+
+            // Workspace view switcher (`对话 / 变更 / 文件`) cleanly inside Drawer when a project is active
+            val hasActiveProject = uiState.activeProject != null ||
+                uiState.activeSession?.projectId?.isNotBlank() == true
+            if (uiState.activeServer != null && hasActiveProject) {
+                val dirtyCount = uiState.activeProject?.dirtyCount ?: 0
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    DrawerWorkspaceTabPill(
+                        label = "对话",
+                        selected = uiState.selectedTab == WorkspaceTab.CHAT,
+                        onClick = { onSelectTab(WorkspaceTab.CHAT) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    DrawerWorkspaceTabPill(
+                        label = if (dirtyCount > 0) "变更 $dirtyCount" else "变更",
+                        selected = uiState.selectedTab == WorkspaceTab.DIFF,
+                        onClick = { onSelectTab(WorkspaceTab.DIFF) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    DrawerWorkspaceTabPill(
+                        label = "文件",
+                        selected = uiState.selectedTab == WorkspaceTab.FILES,
+                        onClick = { onSelectTab(WorkspaceTab.FILES) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
+            }
 
             // Project filter chips: 全部 / 无项目 (CLI) / whitelisted projects
             if (uiState.activeServer != null) {
@@ -1429,341 +1471,41 @@ private fun DrawerSessionRow(
     }
 }
 
-/**
- * ChatGPT-style sleek BottomSheet opened by tapping the top-bar Model Pill (`<Model> ▾`).
- * Dynamically populated from `uiState.activeSessionConfig` (NEVER hardcoded!).
- */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ModelAndSessionConfigSheet(
-    uiState: AgyUiState,
-    onSelectModel: (String) -> Unit,
-    onSelectThinking: (String) -> Unit,
-    onSelectMode: (String) -> Unit,
-    onOpenContextUsage: () -> Unit,
-    onReconnect: () -> Unit,
-    onRefresh: () -> Unit,
-    onDismiss: () -> Unit
+private fun DrawerWorkspaceTabPill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val cfg: SessionConfigOptions = uiState.activeSessionConfig
-    val session = uiState.activeSession
-    val agyColors = AgyTheme.colors
-
-    val modelOpt = cfg.modelOption
-    val thinkingOpt = cfg.thinkingOption
-    val modes = cfg.resolvedModes
-    val currentModel = modelOpt?.currentValue?.ifBlank { null } ?: session?.model?.ifBlank { null }
-    val currentThinking = thinkingOpt?.currentValue?.ifBlank { null } ?: session?.thinkingLevel?.ifBlank { null }
-    val currentMode = cfg.resolvedCurrentModeId ?: session?.mode?.ifBlank { null }
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surface
+    Surface(
+        shape = RoundedCornerShape(9.dp),
+        color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outlineVariant
+        ),
+        modifier = modifier
+            .clip(RoundedCornerShape(9.dp))
+            .clickable(onClick = onClick)
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 24.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(18.dp)
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.padding(vertical = 7.dp, horizontal = 6.dp)
         ) {
-            // Header + Sandbox status
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column {
-                    Text(
-                        text = "模型与运行参数",
-                        style = MaterialTheme.typography.titleLarge,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    uiState.activeServer?.let { srv ->
-                        Text(
-                            text = "${srv.name} · ${connectionStateLabel(uiState.connectionState)}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-                if (session?.isSandbox == true) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = agyColors.sandboxContainer,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Shield,
-                                contentDescription = null,
-                                modifier = Modifier.size(13.dp),
-                                tint = agyColors.sandbox
-                            )
-                            Text(
-                                text = "Sandbox 池",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = agyColors.sandbox
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Dynamic Model selector
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = modelOpt?.name?.ifBlank { "模型" } ?: "模型",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                val choices = modelOpt?.options.orEmpty()
-                if (choices.isEmpty()) {
-                    Text(
-                        text = currentModel ?: "等待激活会话后同步服务端可用模型列表",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                ),
+                color = if (selected) {
+                    MaterialTheme.colorScheme.surface
                 } else {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                    ) {
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            choices.forEachIndexed { idx, choice ->
-                                val selected = choice.value == currentModel
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            if (!selected) onSelectModel(choice.value)
-                                        }
-                                        .padding(horizontal = 14.dp, vertical = 11.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = choice.label,
-                                            style = MaterialTheme.typography.bodyMedium.copy(
-                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
-                                            ),
-                                            color = MaterialTheme.colorScheme.onSurface
-                                        )
-                                        if (choice.description.isNotBlank()) {
-                                            Text(
-                                                text = choice.description,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                    }
-                                    if (selected) {
-                                        Icon(
-                                            imageVector = Icons.Filled.Check,
-                                            contentDescription = "已选中",
-                                            modifier = Modifier.size(18.dp),
-                                            tint = MaterialTheme.colorScheme.onSurface
-                                        )
-                                    }
-                                }
-                                if (idx < choices.lastIndex) {
-                                    HorizontalDivider(
-                                        thickness = 1.dp,
-                                        color = MaterialTheme.colorScheme.outlineVariant
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Dynamic Thinking Level selector
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = thinkingOpt?.name?.ifBlank { "思考强度" } ?: "思考强度",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                val thinkingChoices = thinkingOpt?.options.orEmpty()
-                if (thinkingChoices.isEmpty()) {
-                    Text(
-                        text = currentThinking ?: "当前模型暂无可调思考深度选项",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                } else {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        thinkingChoices.forEach { choice ->
-                            val selected = choice.value == currentThinking
-                            Surface(
-                                shape = RoundedCornerShape(999.dp),
-                                color = if (selected) {
-                                    MaterialTheme.colorScheme.onSurface
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceContainerLow
-                                },
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (selected) {
-                                        MaterialTheme.colorScheme.onSurface
-                                    } else {
-                                        MaterialTheme.colorScheme.outlineVariant
-                                    }
-                                ),
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .clickable {
-                                        if (!selected) onSelectThinking(choice.value)
-                                    }
-                            ) {
-                                Text(
-                                    text = choice.label,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = if (selected) {
-                                        MaterialTheme.colorScheme.surface
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurface
-                                    },
-                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Dynamic Execution Mode selector
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = "执行模式",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                if (modes.isEmpty()) {
-                    Text(
-                        text = currentMode ?: "等待同步服务端可用执行模式",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                } else {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                    ) {
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            modes.forEachIndexed { idx, modeOpt ->
-                                val selected = modeOpt.id == currentMode
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            if (!selected) onSelectMode(modeOpt.id)
-                                        }
-                                        .padding(horizontal = 14.dp, vertical = 11.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = modeOpt.name,
-                                            style = MaterialTheme.typography.bodyMedium.copy(
-                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
-                                            ),
-                                            color = MaterialTheme.colorScheme.onSurface
-                                        )
-                                        if (modeOpt.description.isNotBlank()) {
-                                            Text(
-                                                text = modeOpt.description,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                    }
-                                    if (selected) {
-                                        Icon(
-                                            imageVector = Icons.Filled.Check,
-                                            contentDescription = "已选中",
-                                            modifier = Modifier.size(18.dp),
-                                            tint = MaterialTheme.colorScheme.onSurface
-                                        )
-                                    }
-                                }
-                                if (idx < modes.lastIndex) {
-                                    HorizontalDivider(
-                                        thickness = 1.dp,
-                                        color = MaterialTheme.colorScheme.outlineVariant
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (session != null) {
-                ContextUsageSummaryRow(
-                    usage = uiState.activeContextUsage,
-                    onClick = onOpenContextUsage
-                )
-            }
-
-            HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
-
-            // Quick connection actions
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                OutlinedButton(
-                    onClick = {
-                        onRefresh()
-                        onDismiss()
-                    },
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Refresh,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("刷新状态")
-                }
-                OutlinedButton(
-                    onClick = {
-                        onReconnect()
-                        onDismiss()
-                    },
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Dns,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("立即重连")
-                }
-            }
+                    MaterialTheme.colorScheme.onSurface
+                },
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -2292,15 +2034,6 @@ private fun NoServersOnboardingScreen(
             )
         }
     }
-}
-
-private fun connectionStateLabel(state: ConnectionState): String = when (state) {
-    ConnectionState.CONNECTED -> "已连接"
-    ConnectionState.CONNECTING -> "连接中…"
-    ConnectionState.RECONNECTING -> "重连中…"
-    ConnectionState.AUTH_ERROR -> "认证异常"
-    ConnectionState.UNREACHABLE -> "无法连接"
-    ConnectionState.DISCONNECTED -> "已断开"
 }
 
 private fun isNotificationsPermissionGranted(context: Context): Boolean {

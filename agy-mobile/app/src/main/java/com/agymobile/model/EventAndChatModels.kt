@@ -84,6 +84,9 @@ data class AttachmentSummary(
 ) {
     val isImage: Boolean
         get() = kind.equals("image", ignoreCase = true) || mimeType.startsWith("image/", ignoreCase = true)
+
+    val localUri: String?
+        get() = localPreviewUri
 }
 
 enum class AttachmentUploadState {
@@ -107,6 +110,58 @@ data class PendingAttachment(
 ) {
     val isImage: Boolean
         get() = kind.equals("image", ignoreCase = true) || mimeType.startsWith("image/", ignoreCase = true)
+
+    val localUri: String
+        get() = uriString
+}
+
+/**
+ * UI-ready state for inspecting a sent or pending chat attachment.
+ */
+@Immutable
+sealed interface AttachmentPreviewState {
+    val filename: String
+
+    @Immutable
+    data class Loading(
+        override val filename: String,
+        val kind: String,
+        val mimeType: String,
+        val sizeBytes: Long
+    ) : AttachmentPreviewState
+
+    @Immutable
+    data class ImageReady(
+        override val filename: String,
+        val mimeType: String,
+        val sizeBytes: Long,
+        val filePath: String,
+        val localUri: String? = null
+    ) : AttachmentPreviewState
+
+    @Immutable
+    data class TextReady(
+        override val filename: String,
+        val mimeType: String,
+        val sizeBytes: Long,
+        val content: String,
+        val truncated: Boolean,
+        val filePath: String? = null
+    ) : AttachmentPreviewState
+
+    @Immutable
+    data class BinaryReady(
+        override val filename: String,
+        val mimeType: String,
+        val sizeBytes: Long,
+        val filePath: String
+    ) : AttachmentPreviewState
+
+    @Immutable
+    data class Error(
+        override val filename: String,
+        val message: String
+    ) : AttachmentPreviewState
 }
 
 @Immutable

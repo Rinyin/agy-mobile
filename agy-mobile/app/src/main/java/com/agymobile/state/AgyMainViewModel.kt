@@ -1,11 +1,14 @@
 package com.agymobile.state
 
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.agymobile.data.repository.AgyRepositoryContract
+import com.agymobile.model.AttachmentPreviewState
 import com.agymobile.model.AttachmentSummary
 import com.agymobile.model.AttachmentUploadState
+import com.agymobile.model.ChatItem
 import com.agymobile.model.ConnectionState
 import com.agymobile.model.PendingAttachment
 import com.agymobile.model.PendingPermission
@@ -17,6 +20,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.UUID
 
@@ -37,6 +41,11 @@ class AgyMainViewModel(
     private var configJob: Job? = null
     private var activityJob: Job? = null
     private var queueJob: Job? = null
+    private var previewJob: Job? = null
+    private var sessionSyncJob: Job? = null
+    private var subagentOpenJob: Job? = null
+    private val inFlightThumbnailIds = mutableSetOf<String>()
+    private val failedThumbnailIds = mutableSetOf<String>()
 
     init {
         observeGlobalState()
@@ -186,14 +195,24 @@ class AgyMainViewModel(
         configJob?.cancel()
         activityJob?.cancel()
         queueJob?.cancel()
+        previewJob?.cancel()
+        previewJob = null
+        sessionSyncJob?.cancel()
+        sessionSyncJob = null
+        subagentOpenJob?.cancel()
+        subagentOpenJob = null
+        inFlightThumbnailIds.clear()
+        failedThumbnailIds.clear()
         _uiState.update {
             it.copy(
                 projects = emptyList(),
                 selectedProjectId = null,
                 sessions = emptyList(),
                 activeSessionId = null,
+                parentSessionBreadcrumb = null,
                 chatItems = emptyList(),
                 queuedPrompts = emptyList(),
+                attachmentPreview = null,
                 activeAgentActivity = null,
                 diffFiles = emptyList(),
                 rawUnifiedDiff = "",
@@ -205,15 +224,28 @@ class AgyMainViewModel(
         }
     }
 
-    private fun bindActiveSession(serverId: String, sessionId: String) {
+    private fun bindActiveSession(
+        serverId: String,
+        sessionId: String,
+        skipActivate: Boolean = false
+    ) {
         chatJob?.cancel()
         configJob?.cancel()
         activityJob?.cancel()
         queueJob?.cancel()
+        previewJob?.cancel()
+        previewJob = null
+        sessionSyncJob?.cancel()
+        if (!skipActivate) {
+            subagentOpenJob?.cancel()
+            subagentOpenJob = null
+        }
+        _uiState.update { it.copy(attachmentPreview = null) }
 
         chatJob = viewModelScope.launch {
             repository.observeChatItems(serverId, sessionId).collectLatest { items ->
                 _uiState.update { it.copy(chatItems = items) }
+                prefetchRemoteImageThumbnails(serverId, sessionId, items)
             }
         }
 
@@ -235,11 +267,16 @@ class AgyMainViewModel(
             }
         }
 
-        viewModelScope.launch {
+        sessionSyncJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoadingHistory = true) }
-            repository.activateSession(serverId, sessionId)
+            if (!skipActivate) {
+                repository.activateSession(serverId, sessionId)
+            }
+            if (!isActive) return@launch
             repository.syncSessionEvents(serverId, sessionId)
+            if (!isActive) return@launch
             repository.refreshSessionActivity(serverId, sessionId)
+            if (!isActive) return@launch
             _uiState.update { it.copy(isLoadingHistory = false) }
         }
     }
@@ -250,12 +287,21 @@ class AgyMainViewModel(
 
     fun selectServer(serverId: String) {
         if (_uiState.value.activeServerId == serverId) return
+        previewJob?.cancel()
+        previewJob = null
+        sessionSyncJob?.cancel()
+        sessionSyncJob = null
+        subagentOpenJob?.cancel()
+        subagentOpenJob = null
+        failedThumbnailIds.clear()
         _uiState.update {
             it.copy(
                 activeServerId = serverId,
                 selectedProjectId = null,
                 activeSessionId = null,
+                parentSessionBreadcrumb = null,
                 chatItems = emptyList(),
+                attachmentPreview = null,
                 diffFiles = emptyList(),
                 rawUnifiedDiff = "",
                 openedFile = null,
@@ -339,6 +385,7 @@ class AgyMainViewModel(
 
     fun reconnectActiveServer() {
         val serverId = _uiState.value.activeServerId ?: return
+        failedThumbnailIds.clear()
         viewModelScope.launch {
             repository.reconnectServerNow(serverId)
             repository.refreshServer(serverId)
@@ -347,6 +394,7 @@ class AgyMainViewModel(
 
     fun refreshServerData() {
         val serverId = _uiState.value.activeServerId ?: return
+        failedThumbnailIds.clear()
         viewModelScope.launch {
             repository.refreshServer(serverId)
         }
@@ -380,6 +428,7 @@ class AgyMainViewModel(
         _uiState.update {
             it.copy(
                 activeSessionId = sessionId,
+                parentSessionBreadcrumb = null,
                 selectedTab = WorkspaceTab.CHAT,
                 openedFile = null
             )
@@ -388,10 +437,86 @@ class AgyMainViewModel(
     }
 
     /**
+     * Opens a child Subagent or Swarm worker session page from the parent session's activity panel,
+     * preserving a breadcrumb to jump straight back to the parent session.
+     */
+    fun openSubagentSession(childSessionId: String, displayName: String, role: String = "") {
+        val cleanChildId = childSessionId.trim()
+        if (cleanChildId.isBlank()) return
+        val state = _uiState.value
+        val serverId = state.activeServerId ?: return
+        val currentSessionId = state.activeSessionId ?: return
+        if (cleanChildId == currentSessionId) return
+
+        val nextBreadcrumb = state.parentSessionBreadcrumb ?: ParentSessionBreadcrumb(
+            serverId = serverId,
+            sessionId = currentSessionId,
+            title = state.activeSession?.displayTitle ?: "主会话"
+        )
+
+        subagentOpenJob?.cancel()
+        sessionSyncJob?.cancel()
+        subagentOpenJob = viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingHistory = true) }
+            val result = repository.openSubagentSession(
+                serverId = serverId,
+                parentSessionId = currentSessionId,
+                childSessionId = cleanChildId,
+                displayName = displayName,
+                role = role
+            )
+            if (!isActive) return@launch
+            result.onSuccess {
+                _uiState.update { current ->
+                    current.copy(
+                        activeSessionId = cleanChildId,
+                        parentSessionBreadcrumb = nextBreadcrumb,
+                        selectedTab = WorkspaceTab.CHAT,
+                        openedFile = null
+                    )
+                }
+                bindActiveSession(serverId, cleanChildId, skipActivate = true)
+            }.onFailure { err ->
+                _uiState.update { current ->
+                    current.copy(
+                        isLoadingHistory = false,
+                        snackbarMessage = "无法打开子代理会话：${err.message ?: "请稍后重试"}"
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Returns from a child Subagent/Swarm worker session back to the parent session breadcrumb.
+     */
+    fun returnToParentSession() {
+        val breadcrumb = _uiState.value.parentSessionBreadcrumb ?: return
+        subagentOpenJob?.cancel()
+        subagentOpenJob = null
+        val serverChanged = _uiState.value.activeServerId != breadcrumb.serverId
+        _uiState.update {
+            it.copy(
+                activeServerId = breadcrumb.serverId,
+                activeSessionId = breadcrumb.sessionId,
+                parentSessionBreadcrumb = null,
+                selectedTab = WorkspaceTab.CHAT,
+                openedFile = null
+            )
+        }
+        if (serverChanged) {
+            bindActiveServer(breadcrumb.serverId)
+        }
+        bindActiveSession(breadcrumb.serverId, breadcrumb.sessionId)
+    }
+
+    /**
      * Routes a notification click (e.g., task completed/failed) directly to the target server & session.
      */
     fun openSession(serverId: String?, sessionId: String) {
         if (sessionId.isBlank()) return
+        subagentOpenJob?.cancel()
+        subagentOpenJob = null
         val targetServerId = serverId?.ifBlank { null } ?: _uiState.value.activeServerId ?: return
         val serverChanged = _uiState.value.activeServerId != targetServerId
         _uiState.update {
@@ -399,6 +524,7 @@ class AgyMainViewModel(
                 activeServerId = targetServerId,
                 selectedProjectId = if (serverChanged) null else it.selectedProjectId,
                 activeSessionId = sessionId,
+                parentSessionBreadcrumb = null,
                 selectedTab = WorkspaceTab.CHAT,
                 openedFile = null
             )
@@ -430,6 +556,7 @@ class AgyMainViewModel(
                 _uiState.update {
                     it.copy(
                         activeSessionId = session.sessionId,
+                        parentSessionBreadcrumb = null,
                         selectedTab = WorkspaceTab.CHAT,
                         diffFiles = emptyList(),
                         rawUnifiedDiff = "",
@@ -533,6 +660,140 @@ class AgyMainViewModel(
     fun removeStagedAttachment(localId: String) {
         _uiState.update { state ->
             state.copy(stagedAttachments = state.stagedAttachments.filterNot { it.localId == localId })
+        }
+    }
+
+    /**
+     * Opens an in-app preview (image zoom, syntax-highlighted text, or open-with binary card)
+     * for a sent chat attachment, downloading via Bearer-authenticated Bridge endpoint if needed.
+     */
+    fun openAttachmentPreview(attachment: AttachmentSummary) {
+        val state = _uiState.value
+        val serverId = state.activeServerId ?: return
+        val sessionId = state.activeSessionId ?: return
+        val displayName = attachment.filename.ifBlank { attachment.attachmentId.ifBlank { "附件" } }
+
+        previewJob?.cancel()
+        _uiState.update {
+            it.copy(
+                attachmentPreview = AttachmentPreviewState.Loading(
+                    filename = displayName,
+                    kind = attachment.kind,
+                    mimeType = attachment.mimeType,
+                    sizeBytes = attachment.size
+                )
+            )
+        }
+        previewJob = viewModelScope.launch {
+            val loaded = repository.loadAttachmentPreview(serverId, sessionId, attachment)
+            _uiState.update { current ->
+                val updatedCache = if (loaded is AttachmentPreviewState.ImageReady &&
+                    attachment.attachmentId.isNotBlank() &&
+                    loaded.filePath.isNotBlank()
+                ) {
+                    current.cachedAttachmentFiles + (attachment.attachmentId to loaded.filePath)
+                } else {
+                    current.cachedAttachmentFiles
+                }
+                current.copy(
+                    attachmentPreview = loaded,
+                    cachedAttachmentFiles = updatedCache
+                )
+            }
+        }
+    }
+
+    /**
+     * Opens an in-app preview for a staged (pending) attachment before sending.
+     */
+    fun openPendingAttachmentPreview(pending: PendingAttachment) {
+        val displayName = pending.filename.ifBlank { "待发送附件" }
+        previewJob?.cancel()
+        _uiState.update {
+            it.copy(
+                attachmentPreview = AttachmentPreviewState.Loading(
+                    filename = displayName,
+                    kind = pending.kind,
+                    mimeType = pending.mimeType,
+                    sizeBytes = pending.sizeBytes
+                )
+            )
+        }
+        previewJob = viewModelScope.launch {
+            val loaded = repository.loadPendingAttachmentPreview(pending)
+            _uiState.update { it.copy(attachmentPreview = loaded) }
+        }
+    }
+
+    fun dismissAttachmentPreview() {
+        previewJob?.cancel()
+        previewJob = null
+        _uiState.update { it.copy(attachmentPreview = null) }
+    }
+
+    fun createShareableUriForFile(filePath: String): Uri? =
+        repository.createShareableUriForFile(filePath)
+
+    fun ensureAttachmentThumbnailCached(attachment: AttachmentSummary) {
+        val state = _uiState.value
+        val serverId = state.activeServerId ?: return
+        val sessionId = state.activeSessionId ?: return
+        if (!attachment.isImage || attachment.attachmentId.isBlank()) return
+        if (!attachment.localPreviewUri.isNullOrBlank()) return
+        if (state.cachedAttachmentFiles.containsKey(attachment.attachmentId)) return
+        if (attachment.attachmentId in failedThumbnailIds) return
+        if (!inFlightThumbnailIds.add(attachment.attachmentId)) return
+
+        viewModelScope.launch {
+            try {
+                val cachedPath = repository.ensureCachedAttachmentFile(serverId, sessionId, attachment)
+                if (!cachedPath.isNullOrBlank()) {
+                    _uiState.update { current ->
+                        current.copy(
+                            cachedAttachmentFiles = current.cachedAttachmentFiles + (attachment.attachmentId to cachedPath)
+                        )
+                    }
+                } else {
+                    failedThumbnailIds.add(attachment.attachmentId)
+                }
+            } finally {
+                inFlightThumbnailIds.remove(attachment.attachmentId)
+            }
+        }
+    }
+
+    private fun prefetchRemoteImageThumbnails(
+        serverId: String,
+        sessionId: String,
+        items: List<ChatItem>
+    ) {
+        val existing = _uiState.value.cachedAttachmentFiles
+        for (item in items) {
+            if (item !is ChatItem.UserMessage) continue
+            for (att in item.attachments) {
+                if (!att.isImage || att.attachmentId.isBlank()) continue
+                if (!att.localPreviewUri.isNullOrBlank()) continue
+                if (existing.containsKey(att.attachmentId)) continue
+                if (att.attachmentId in failedThumbnailIds) continue
+                if (!inFlightThumbnailIds.add(att.attachmentId)) continue
+
+                viewModelScope.launch {
+                    try {
+                        val path = repository.ensureCachedAttachmentFile(serverId, sessionId, att)
+                        if (!path.isNullOrBlank()) {
+                            _uiState.update { current ->
+                                current.copy(
+                                    cachedAttachmentFiles = current.cachedAttachmentFiles + (att.attachmentId to path)
+                                )
+                            }
+                        } else {
+                            failedThumbnailIds.add(att.attachmentId)
+                        }
+                    } finally {
+                        inFlightThumbnailIds.remove(att.attachmentId)
+                    }
+                }
+            }
         }
     }
 

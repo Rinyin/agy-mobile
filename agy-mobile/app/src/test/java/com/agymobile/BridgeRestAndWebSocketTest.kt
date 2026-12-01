@@ -3,7 +3,9 @@ package com.agymobile
 import com.agymobile.data.remote.BridgeRestClient
 import com.agymobile.data.remote.BridgeWebSocketClient
 import com.agymobile.data.repository.AgyRepository
+import com.agymobile.data.repository.AttachmentPreviewClassifier
 import com.agymobile.model.ApiErrorCode
+import com.agymobile.model.AttachmentPreviewState
 import com.agymobile.model.BridgeApiException
 import com.agymobile.model.CreateSessionRequest
 import com.agymobile.model.DiffLineType
@@ -28,12 +30,16 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okio.Buffer
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -457,5 +463,162 @@ class BridgeRestAndWebSocketTest {
         assertEquals(100, actResp.activity!!.swarm!!.boardHead)
         assertEquals(1, actResp.queuedPrompts.size)
         assertEquals("q_88", actResp.queuedPrompts[0].queueId)
+    }
+
+    @Test
+    fun `downloads authenticated attachments and classifies image, text, truncated UTF-8, binary, and 404`(): Unit = runBlocking {
+        val tempDir = Files.createTempDirectory("agy-att-test").toFile()
+        try {
+            assertEquals(
+                "$baseUrl/api/v1/sessions/sess_1/attachments/att_img",
+                restClient.buildAttachmentUrl(baseUrl, "sess_1", "att_img")
+            )
+
+            // 1. Image download
+            val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "image/png")
+                    .setHeader("X-Content-Type-Options", "nosniff")
+                    .setBody(Buffer().write(pngBytes))
+            )
+            val imgDest = File(tempDir, "shot.png")
+            val imgDownloaded = restClient.downloadAttachment(baseUrl, "secret-tok", "sess_1", "att_img", imgDest)
+            val imgReq = server.takeRequest(5, TimeUnit.SECONDS)!!
+            assertEquals("GET", imgReq.method)
+            assertEquals("/api/v1/sessions/sess_1/attachments/att_img", imgReq.path)
+            assertEquals("Bearer secret-tok", imgReq.getHeader("Authorization"))
+            assertEquals("image/png", imgDownloaded.mimeType)
+            assertEquals(pngBytes.size.toLong(), imgDownloaded.sizeBytes)
+            assertArrayEquals(pngBytes, imgDest.readBytes())
+
+            val imgState = AttachmentPreviewClassifier.classifyFileForPreview(
+                file = imgDest,
+                filename = "shot.png",
+                kind = "image",
+                mimeType = imgDownloaded.mimeType
+            )
+            assertTrue(imgState is AttachmentPreviewState.ImageReady)
+            assertEquals(imgDest.absolutePath, (imgState as AttachmentPreviewState.ImageReady).filePath)
+
+            // 2. Text download + UTF-8 truncation boundary safety
+            val textBody = "你好世界\nline2=ok\n"
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "text/plain; charset=utf-8")
+                    .setBody(textBody)
+            )
+            val txtDest = File(tempDir, "notes.log")
+            val txtDownloaded = restClient.downloadAttachment(baseUrl, "secret-tok", "sess_1", "att_txt", txtDest)
+            assertEquals("text/plain", txtDownloaded.mimeType)
+
+            val fullText = AttachmentPreviewClassifier.classifyFileForPreview(
+                file = txtDest,
+                filename = "notes.log",
+                kind = "file",
+                mimeType = txtDownloaded.mimeType
+            ) as AttachmentPreviewState.TextReady
+            assertEquals(textBody, fullText.content)
+            assertFalse(fullText.truncated)
+
+            // Truncate right in the middle of a 3-byte UTF-8 CJK rune (5 bytes splits '好' at bytes 3..5)
+            val truncatedText = AttachmentPreviewClassifier.classifyFileForPreview(
+                file = txtDest,
+                filename = "notes.log",
+                kind = "file",
+                mimeType = "text/plain",
+                maxTextBytes = 5
+            ) as AttachmentPreviewState.TextReady
+            assertTrue(truncatedText.truncated)
+            assertEquals("你", truncatedText.content)
+
+            // 3. Explicit PDF & binary NUL bytes -> BinaryReady (never garbled text)
+            val pdfFile = File(tempDir, "report.pdf").apply { writeText("%PDF-1.7\n1 0 obj\n") }
+            val pdfState = AttachmentPreviewClassifier.classifyFileForPreview(
+                file = pdfFile,
+                filename = "report.pdf",
+                kind = "file",
+                mimeType = "application/pdf"
+            )
+            assertTrue(pdfState is AttachmentPreviewState.BinaryReady)
+
+            val binFile = File(tempDir, "blob.dat").apply { writeBytes(byteArrayOf(0x41, 0x00, 0x42, 0xFF.toByte())) }
+            val binState = AttachmentPreviewClassifier.classifyFileForPreview(
+                file = binFile,
+                filename = "blob.dat",
+                kind = "file",
+                mimeType = "application/octet-stream"
+            )
+            assertTrue(binState is AttachmentPreviewState.BinaryReady)
+
+            // 4. 404 expired attachment throws BridgeApiException and leaves no stray temp files
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(404)
+                    .setBody("""{"error":{"code":"NOT_FOUND","message":"attachment expired"}}""")
+            )
+            val missingDest = File(tempDir, "missing.png")
+            try {
+                restClient.downloadAttachment(baseUrl, "secret-tok", "sess_1", "att_gone", missingDest)
+                fail("Expected 404 BridgeApiException")
+            } catch (e: BridgeApiException) {
+                assertEquals(404, e.httpStatus)
+                assertEquals(ApiErrorCode.NOT_FOUND, e.errorCode)
+            }
+            assertFalse(missingDest.exists())
+            assertTrue(tempDir.listFiles().orEmpty().none { it.name.endsWith(".tmp") })
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `activateSession sends parent_session_id, title, and role for child subagent sessions`(): Unit = runBlocking {
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "session": {
+                    "session_id": "child_uuid_1",
+                    "project_id": "agy-mobile",
+                    "cwd": "/www/rinyi/agy-mobile",
+                    "title": "verifier",
+                    "status": "idle"
+                  },
+                  "config_options": [
+                    {
+                      "id": "model",
+                      "name": "Model",
+                      "category": "model",
+                      "currentValue": "gemini-4-neon",
+                      "options": [{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}]
+                    }
+                  ]
+                }
+                """.trimIndent()
+            )
+        )
+
+        val resp = restClient.activateSession(
+            baseUrl = baseUrl,
+            token = "tok",
+            sessionId = "child_uuid_1",
+            parentSessionId = "parent_uuid_0",
+            title = "verifier",
+            role = "worker"
+        )
+        val req = server.takeRequest(5, TimeUnit.SECONDS)!!
+        assertEquals("POST", req.method)
+        assertEquals("/api/v1/sessions/child_uuid_1/activate", req.path)
+        val reqBody = req.body.readUtf8()
+        assertTrue(reqBody.contains("\"parent_session_id\":\"parent_uuid_0\""))
+        assertTrue(reqBody.contains("\"title\":\"verifier\""))
+        assertTrue(reqBody.contains("\"role\":\"worker\""))
+        assertNotNull(resp.session)
+        assertEquals("child_uuid_1", resp.session!!.sessionId)
+        assertEquals("verifier", resp.session!!.title)
+        assertEquals("gemini-4-neon", resp.toSessionConfigOptions().modelOption?.currentValue)
     }
 }

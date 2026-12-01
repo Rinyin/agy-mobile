@@ -3,6 +3,8 @@ package com.agymobile.ui.screens
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -13,13 +15,18 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -34,7 +41,6 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowUpward
-import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -46,11 +52,8 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -74,6 +77,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
@@ -81,6 +85,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
@@ -91,11 +96,15 @@ import com.agymobile.model.PendingAttachment
 import com.agymobile.model.PendingPermission
 import com.agymobile.model.PromptMode
 import com.agymobile.model.QueuedPromptItem
+import com.agymobile.model.SessionConfigOptions
 import com.agymobile.model.SessionStatus
 import com.agymobile.model.SessionSummary
 import com.agymobile.state.AgyUiState
+import com.agymobile.state.WorkspaceTab
 import com.agymobile.ui.components.AgentActivityChip
 import com.agymobile.ui.components.ChatTimelineEntry
+import com.agymobile.ui.components.ComposerPlusMenuPage
+import com.agymobile.ui.components.ComposerPlusMenuPopup
 import com.agymobile.ui.components.ContextUsageChip
 import com.agymobile.ui.components.MarkdownRenderer
 import com.agymobile.ui.components.OperationGroupCard
@@ -106,6 +115,7 @@ import com.agymobile.ui.components.ToolCallCard
 import com.agymobile.ui.components.UnifiedDiffPreview
 import com.agymobile.ui.components.buildChatTimelineEntries
 import com.agymobile.ui.theme.AgyTheme
+import java.io.File
 import java.util.Locale
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -113,9 +123,13 @@ import kotlinx.coroutines.launch
 @Composable
 fun ChatScreen(
     uiState: AgyUiState,
-    onOpenModelConfigSheet: () -> Unit,
+    onUpdateSessionConfig: (model: String?, thinkingLevel: String?, mode: String?) -> Unit,
+    onRefreshSessionConfig: () -> Unit,
+    onSelectTab: (WorkspaceTab) -> Unit,
     onOpenContextUsageSheet: () -> Unit,
     onOpenAgentActivitySheet: () -> Unit,
+    onAttachmentClick: (AttachmentSummary) -> Unit,
+    onPendingAttachmentClick: (PendingAttachment) -> Unit,
     onConsumeRollbackText: () -> Unit,
     onStageAttachmentUri: (String) -> Unit,
     onRemoveStagedAttachment: (String) -> Unit,
@@ -138,6 +152,8 @@ fun ChatScreen(
 
     val isTurnActive = activeSession?.parsedStatus == SessionStatus.RUNNING ||
         activeSession?.parsedStatus == SessionStatus.WAITING_PERMISSION
+
+    var plusMenuPage by remember(sessionKey) { mutableStateOf<ComposerPlusMenuPage?>(null) }
 
     // Memoized timeline grouping consecutive Thought / ToolCall / Plan operations per turn
     val timelineEntries = remember(uiState.chatItems, isTurnActive) {
@@ -234,33 +250,14 @@ fun ChatScreen(
         }
     }
 
+    val topContentPadding = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 58.dp
+
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
     ) {
-        if (uiState.isLoadingHistory) {
-            LinearProgressIndicator(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(2.dp),
-                color = MaterialTheme.colorScheme.onSurface,
-                trackColor = MaterialTheme.colorScheme.outlineVariant
-            )
-        }
-
-        // Subtle one-line session parameter strip + optional Swarm/Subagent chip + Context occupancy pill
-        if (activeSession != null) {
-            QuietSessionMetaStrip(
-                session = activeSession,
-                uiState = uiState,
-                onOpenModelConfig = onOpenModelConfigSheet,
-                onOpenAgentActivity = onOpenAgentActivitySheet,
-                onOpenContextUsage = onOpenContextUsageSheet
-            )
-        }
-
-        // Clean full-bleed chat canvas (tightly scoped so typing never recomposes the list)
+        // Full-bleed immersive chat canvas: scrolled messages glide right up beneath the top floating balls
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -280,11 +277,14 @@ fun ChatScreen(
                 ChatTimelineList(
                     entries = timelineEntries,
                     listState = listState,
+                    topContentPadding = topContentPadding,
+                    cachedAttachmentFiles = uiState.cachedAttachmentFiles,
                     groupExpandOverrides = groupExpandOverrides,
                     onToggleOperationGroup = { groupId, defaultExpanded ->
                         val current = groupExpandOverrides[groupId] ?: defaultExpanded
                         groupExpandOverrides[groupId] = !current
                     },
+                    onAttachmentClick = onAttachmentClick,
                     onInspectDiffPath = onInspectDiffPath
                 )
 
@@ -310,6 +310,18 @@ fun ChatScreen(
                     }
                 }
             }
+
+            if (uiState.isLoadingHistory) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .height(2.dp),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    trackColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+                )
+            }
         }
 
         // Floating permission approval banner for active session
@@ -333,12 +345,32 @@ fun ChatScreen(
             )
         }
 
-        // Signature ChatGPT-style floating pill composer (isolated TextField state + mid-run interjection)
+        // Super-slim thumb-reachable micro-strip above composer (shrinks to 0dp when nothing applies)
+        if (activeSession != null) {
+            ComposerQuickMicroStrip(
+                session = activeSession,
+                uiState = uiState,
+                onOpenAgentActivity = onOpenAgentActivitySheet,
+                onSelectTab = onSelectTab,
+                onOpenContextUsage = onOpenContextUsageSheet
+            )
+        }
+
+        // Signature ChatGPT-style floating pill composer (isolated TextField state + floating `+` popover + mid-run interjection)
         ChatComposerBar(
             sessionKey = activeSession?.sessionId.orEmpty(),
+            activeSession = activeSession,
+            sessionConfig = uiState.activeSessionConfig,
+            plusMenuPage = plusMenuPage,
+            onPlusMenuPageChange = { plusMenuPage = it },
+            onSelectModel = { onUpdateSessionConfig(it, null, null) },
+            onSelectThinking = { onUpdateSessionConfig(null, it, null) },
+            onSelectMode = { onUpdateSessionConfig(null, null, it) },
+            onRefreshConfig = onRefreshSessionConfig,
             rollbackText = uiState.composerText,
             onConsumeRollbackText = onConsumeRollbackText,
             stagedAttachments = uiState.stagedAttachments,
+            onPendingAttachmentClick = onPendingAttachmentClick,
             isSending = uiState.isSendingPrompt,
             isRunning = isTurnActive,
             hasSession = activeSession != null,
@@ -377,14 +409,22 @@ fun ChatScreen(
 private fun ChatTimelineList(
     entries: List<ChatTimelineEntry>,
     listState: LazyListState,
+    topContentPadding: Dp,
+    cachedAttachmentFiles: Map<String, String>,
     groupExpandOverrides: Map<String, Boolean>,
     onToggleOperationGroup: (groupId: String, defaultExpanded: Boolean) -> Unit,
+    onAttachmentClick: (AttachmentSummary) -> Unit,
     onInspectDiffPath: (String) -> Unit
 ) {
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
+        contentPadding = PaddingValues(
+            start = 18.dp,
+            end = 18.dp,
+            top = topContentPadding,
+            bottom = 14.dp
+        ),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         items(
@@ -395,6 +435,8 @@ private fun ChatTimelineList(
             when (entry) {
                 is ChatTimelineEntry.Single -> ChatTimelineItem(
                     item = entry.item,
+                    cachedAttachmentFiles = cachedAttachmentFiles,
+                    onAttachmentClick = onAttachmentClick,
                     onInspectDiffPath = onInspectDiffPath
                 )
                 is ChatTimelineEntry.OperationGroup -> {
@@ -416,75 +458,61 @@ private fun ChatTimelineList(
 }
 
 /**
- * Quiet, understated single-line metadata strip showing current Thinking / Mode / CLI / Sandbox
- * on the left and optional [AgentActivityChip] + [ContextUsageChip] on the right.
+ * Super-slim thumb-reachable 1-line micro-strip placed right above the floating pill composer.
+ * Only renders items that genuinely apply; shrinks to 0dp on a fresh projectless single-agent session.
  */
 @Composable
-private fun QuietSessionMetaStrip(
+private fun ComposerQuickMicroStrip(
     session: SessionSummary,
     uiState: AgyUiState,
-    onOpenModelConfig: () -> Unit,
     onOpenAgentActivity: () -> Unit,
+    onSelectTab: (WorkspaceTab) -> Unit,
     onOpenContextUsage: () -> Unit
 ) {
-    val cfg = uiState.activeSessionConfig
-    val thinkingVal = cfg.thinkingOption?.currentValue?.ifBlank { null }
-        ?: session.thinkingLevel.ifBlank { null }
-    val thinkingLabel = cfg.thinkingOption?.options?.firstOrNull { it.value == thinkingVal }?.label
-        ?: thinkingVal
+    val hasSwarmOrSubagents = uiState.activeAgentActivity?.hasAnyActivity == true ||
+        session.hasSwarm ||
+        session.subagentCount > 0
+    val hasProject = session.projectId.isNotBlank()
+    val dirtyCount = uiState.activeProject?.dirtyCount ?: 0
+    val isSandbox = session.isSandbox
+    val usage = uiState.activeContextUsage
+    val hasContextUsage = usage != null && (usage.hasWindowData || usage.effectiveUsedTokens > 0L)
 
-    val modeId = cfg.resolvedCurrentModeId ?: session.mode.ifBlank { null }
-    val modeLabel = cfg.resolvedModes.firstOrNull { it.id == modeId }?.name ?: modeId
-
-    val parts = buildList {
-        if (!thinkingLabel.isNullOrBlank()) add("思考 $thinkingLabel")
-        if (!modeLabel.isNullOrBlank()) add(modeLabel)
-    }
+    if (!hasSwarmOrSubagents && !hasProject && !isSandbox && !hasContextUsage) return
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 6.dp),
+            .heightIn(max = 26.dp)
+            .padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         Row(
             modifier = Modifier
                 .weight(1f)
-                .clip(RoundedCornerShape(8.dp))
-                .clickable(onClick = onOpenModelConfig)
-                .padding(horizontal = 2.dp, vertical = 2.dp),
+                .horizontalScroll(rememberScrollState()),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Icon(
-                imageVector = Icons.Filled.Tune,
-                contentDescription = "调整运行参数",
-                modifier = Modifier.size(13.dp),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Text(
-                text = if (parts.isNotEmpty()) parts.joinToString(" · ") else "运行参数",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false)
-            )
-            if (session.isProjectless) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer
-                ) {
-                    Text(
-                        text = "CLI",
-                        style = AgyTheme.codeTypography.badgeMono,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
-                    )
-                }
+            if (hasSwarmOrSubagents) {
+                AgentActivityChip(
+                    activity = uiState.activeAgentActivity,
+                    session = session,
+                    onClick = onOpenAgentActivity
+                )
             }
-            if (session.isSandbox) {
+            if (hasProject) {
+                MicroNavPill(
+                    label = if (dirtyCount > 0) "变更 $dirtyCount" else "变更",
+                    onClick = { onSelectTab(WorkspaceTab.DIFF) }
+                )
+                MicroNavPill(
+                    label = "文件",
+                    onClick = { onSelectTab(WorkspaceTab.FILES) }
+                )
+            }
+            if (isSandbox) {
                 Surface(
                     shape = RoundedCornerShape(999.dp),
                     color = AgyTheme.colors.sandboxContainer
@@ -497,7 +525,7 @@ private fun QuietSessionMetaStrip(
                         Icon(
                             imageVector = Icons.Filled.Shield,
                             contentDescription = "沙箱模式",
-                            modifier = Modifier.size(11.dp),
+                            modifier = Modifier.size(10.dp),
                             tint = AgyTheme.colors.sandbox
                         )
                         Text(
@@ -510,15 +538,35 @@ private fun QuietSessionMetaStrip(
             }
         }
 
-        AgentActivityChip(
-            activity = uiState.activeAgentActivity,
-            session = session,
-            onClick = onOpenAgentActivity
-        )
+        if (hasContextUsage) {
+            ContextUsageChip(
+                usage = usage,
+                onClick = onOpenContextUsage,
+                compact = true
+            )
+        }
+    }
+}
 
-        ContextUsageChip(
-            usage = uiState.activeContextUsage,
-            onClick = onOpenContextUsage
+@Composable
+private fun MicroNavPill(
+    label: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.5.dp)
         )
     }
 }
@@ -526,10 +574,16 @@ private fun QuietSessionMetaStrip(
 @Composable
 private fun ChatTimelineItem(
     item: ChatItem,
+    cachedAttachmentFiles: Map<String, String>,
+    onAttachmentClick: (AttachmentSummary) -> Unit,
     onInspectDiffPath: (String) -> Unit
 ) {
     when (item) {
-        is ChatItem.UserMessage -> UserMessageBubble(item = item)
+        is ChatItem.UserMessage -> UserMessageBubble(
+            item = item,
+            cachedAttachmentFiles = cachedAttachmentFiles,
+            onAttachmentClick = onAttachmentClick
+        )
         is ChatItem.AgentMessage -> AgentMessageView(item = item)
         is ChatItem.ThoughtBlock -> ThoughtCard(item = item)
         is ChatItem.PlanCard -> PlanCard(item = item)
@@ -548,7 +602,11 @@ private fun ChatTimelineItem(
  * Avoids BoxWithConstraints/SubcomposeLayout inside LazyColumn for silky 60fps scrolling.
  */
 @Composable
-private fun UserMessageBubble(item: ChatItem.UserMessage) {
+private fun UserMessageBubble(
+    item: ChatItem.UserMessage,
+    cachedAttachmentFiles: Map<String, String>,
+    onAttachmentClick: (AttachmentSummary) -> Unit
+) {
     val screenWidthDp = LocalConfiguration.current.screenWidthDp
     val bubbleMaxWidth = remember(screenWidthDp) { (screenWidthDp * 0.82f).dp }
 
@@ -566,7 +624,11 @@ private fun UserMessageBubble(item: ChatItem.UserMessage) {
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 if (item.attachments.isNotEmpty()) {
-                    UserAttachmentsStrip(attachments = item.attachments)
+                    UserAttachmentsStrip(
+                        attachments = item.attachments,
+                        cachedAttachmentFiles = cachedAttachmentFiles,
+                        onAttachmentClick = onAttachmentClick
+                    )
                 }
                 if (item.text.isNotBlank()) {
                     SelectionContainer {
@@ -583,34 +645,55 @@ private fun UserMessageBubble(item: ChatItem.UserMessage) {
 }
 
 @Composable
-private fun UserAttachmentsStrip(attachments: List<AttachmentSummary>) {
+private fun UserAttachmentsStrip(
+    attachments: List<AttachmentSummary>,
+    cachedAttachmentFiles: Map<String, String>,
+    onAttachmentClick: (AttachmentSummary) -> Unit
+) {
     val context = LocalContext.current
     Row(
         modifier = Modifier.horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         attachments.forEach { att ->
-            if (att.isImage && !att.localPreviewUri.isNullOrBlank()) {
-                AsyncImage(
-                    model = ImageRequest.Builder(context)
-                        .data(att.localPreviewUri)
-                        .crossfade(true)
-                        .build(),
-                    contentDescription = att.filename.ifBlank { "图片附件" },
-                    contentScale = ContentScale.Crop,
+            val cachedPath = cachedAttachmentFiles[att.attachmentId]
+            val imageData: Any? = when {
+                !cachedPath.isNullOrBlank() -> File(cachedPath)
+                !att.localUri.isNullOrBlank() -> att.localUri
+                else -> null
+            }
+
+            if (att.isImage && imageData != null) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
                     modifier = Modifier
                         .size(84.dp)
                         .clip(RoundedCornerShape(12.dp))
-                        .background(MaterialTheme.colorScheme.surface)
-                )
+                        .clickable { onAttachmentClick(att) }
+                ) {
+                    AsyncImage(
+                        model = ImageRequest.Builder(context)
+                            .data(imageData)
+                            .crossfade(true)
+                            .build(),
+                        contentDescription = att.filename.ifBlank { "查看图片附件" },
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             } else {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onAttachmentClick(att) }
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
@@ -620,7 +703,7 @@ private fun UserAttachmentsStrip(attachments: List<AttachmentSummary>) {
                             } else {
                                 Icons.Filled.InsertDriveFile
                             },
-                            contentDescription = null,
+                            contentDescription = "查看附件",
                             modifier = Modifier.size(15.dp),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -891,9 +974,18 @@ private fun QueuedPromptsStrip(
 @Composable
 private fun ChatComposerBar(
     sessionKey: String,
+    activeSession: SessionSummary?,
+    sessionConfig: SessionConfigOptions,
+    plusMenuPage: ComposerPlusMenuPage?,
+    onPlusMenuPageChange: (ComposerPlusMenuPage?) -> Unit,
+    onSelectModel: (String) -> Unit,
+    onSelectThinking: (String) -> Unit,
+    onSelectMode: (String) -> Unit,
+    onRefreshConfig: () -> Unit,
     rollbackText: String,
     onConsumeRollbackText: () -> Unit,
     stagedAttachments: List<PendingAttachment>,
+    onPendingAttachmentClick: (PendingAttachment) -> Unit,
     isSending: Boolean,
     isRunning: Boolean,
     hasSession: Boolean,
@@ -907,7 +999,13 @@ private fun ChatComposerBar(
     val agyColors = AgyTheme.colors
     var draftText by rememberSaveable(sessionKey) { mutableStateOf("") }
     var preferInterrupt by rememberSaveable(sessionKey) { mutableStateOf(false) }
-    var showAttachMenu by remember { mutableStateOf(false) }
+
+    val isPlusMenuOpen = plusMenuPage != null
+    val plusRotation by animateFloatAsState(
+        targetValue = if (isPlusMenuOpen) 45f else 0f,
+        animationSpec = tween(durationMillis = 150),
+        label = "plus_icon_rotation"
+    )
 
     // Restore text cleanly if a send failed and ViewModel rolled back `composerText`
     LaunchedEffect(rollbackText) {
@@ -948,6 +1046,7 @@ private fun ChatComposerBar(
                 stagedAttachments.forEach { att ->
                     StagedAttachmentChip(
                         attachment = att,
+                        onPreview = { onPendingAttachmentClick(att) },
                         onRemove = { onRemoveAttachment(att.localId) }
                     )
                 }
@@ -989,53 +1088,49 @@ private fun ChatComposerBar(
                 verticalAlignment = Alignment.Bottom,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                // Leading `+` button opening Image / File attachment menu
+                // Leading `+` button anchored to floating tactile rounded card popover
                 Box {
-                    IconButton(
-                        onClick = { showAttachMenu = true },
-                        enabled = hasSession && !isSending,
-                        modifier = Modifier.size(38.dp)
+                    Surface(
+                        shape = CircleShape,
+                        color = if (isPlusMenuOpen) {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        } else {
+                            MaterialTheme.colorScheme.surface.copy(alpha = 0f)
+                        },
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .clickable(enabled = !isSending) {
+                                onPlusMenuPageChange(
+                                    if (isPlusMenuOpen) null else ComposerPlusMenuPage.ROOT
+                                )
+                            }
                     ) {
-                        Icon(
-                            imageVector = Icons.Filled.Add,
-                            contentDescription = "添加附件",
-                            modifier = Modifier.size(22.dp),
-                            tint = MaterialTheme.colorScheme.onSurface
-                        )
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Filled.Add,
+                                contentDescription = if (isPlusMenuOpen) "关闭扩展菜单" else "展开附件与模型选项",
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .graphicsLayer { rotationZ = plusRotation },
+                                tint = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
                     }
 
-                    DropdownMenu(
-                        expanded = showAttachMenu,
-                        onDismissRequest = { showAttachMenu = false },
-                        containerColor = MaterialTheme.colorScheme.surface
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("上传图片 / 截图") },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Filled.Image,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            },
-                            onClick = {
-                                showAttachMenu = false
-                                onPickImage()
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("上传文件") },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Filled.AttachFile,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            },
-                            onClick = {
-                                showAttachMenu = false
-                                onPickFile()
-                            }
+                    if (plusMenuPage != null) {
+                        ComposerPlusMenuPopup(
+                            initialPage = plusMenuPage,
+                            hasSession = hasSession,
+                            activeSession = activeSession,
+                            sessionConfig = sessionConfig,
+                            onPickImage = onPickImage,
+                            onPickFile = onPickFile,
+                            onSelectModel = onSelectModel,
+                            onSelectThinking = onSelectThinking,
+                            onSelectMode = onSelectMode,
+                            onRefreshOptions = onRefreshConfig,
+                            onDismiss = { onPlusMenuPageChange(null) }
                         )
                     }
                 }
@@ -1218,6 +1313,7 @@ private fun InterjectionModeChip(
 @Composable
 private fun StagedAttachmentChip(
     attachment: PendingAttachment,
+    onPreview: () -> Unit,
     onRemove: () -> Unit
 ) {
     val context = LocalContext.current
@@ -1231,7 +1327,10 @@ private fun StagedAttachmentChip(
     Surface(
         shape = RoundedCornerShape(12.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(1.dp, borderColor)
+        border = BorderStroke(1.dp, borderColor),
+        modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onPreview)
     ) {
         Row(
             modifier = Modifier.padding(start = 6.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),

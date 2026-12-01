@@ -473,6 +473,16 @@ data class CreateSessionResponse(
 }
 
 @Serializable
+data class ActivateSessionRequest(
+    @SerialName("parent_session_id")
+    val parentSessionId: String? = null,
+    @SerialName("title")
+    val title: String? = null,
+    @SerialName("role")
+    val role: String? = null
+)
+
+@Serializable
 data class ActivateSessionResponse(
     @SerialName("session")
     val session: SessionSummary? = null,

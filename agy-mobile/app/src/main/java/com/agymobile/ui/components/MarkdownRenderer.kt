@@ -588,6 +588,28 @@ private fun parseInlineMarkdown(
     inlineCodeFg: Color,
     onOpenUrl: (String) -> Unit
 ): AnnotatedString = buildAnnotatedString {
+    appendInlineMarkdown(
+        text = text,
+        linkColor = linkColor,
+        inlineCodeBg = inlineCodeBg,
+        inlineCodeFg = inlineCodeFg,
+        onOpenUrl = onOpenUrl,
+        depth = 0
+    )
+}
+
+private fun AnnotatedString.Builder.appendInlineMarkdown(
+    text: String,
+    linkColor: Color,
+    inlineCodeBg: Color,
+    inlineCodeFg: Color,
+    onOpenUrl: (String) -> Unit,
+    depth: Int
+) {
+    if (depth >= 4) {
+        append(text)
+        return
+    }
     var i = 0
     val len = text.length
 
@@ -599,11 +621,22 @@ private fun parseInlineMarkdown(
         }
 
         if (text[i] == '`') {
-            val end = text.indexOf('`', i + 1)
-            if (end > i) {
+            var tickCount = 1
+            while (i + tickCount < len && text[i + tickCount] == '`') {
+                tickCount++
+            }
+            val delimiter = "`".repeat(tickCount)
+            val end = text.indexOf(delimiter, i + tickCount)
+            if (end > i + tickCount) {
+                val rawCode = text.substring(i + tickCount, end)
+                val codeText = if (tickCount > 1 && rawCode.startsWith(' ') && rawCode.endsWith(' ') && rawCode.length >= 2) {
+                    rawCode.substring(1, rawCode.length - 1)
+                } else {
+                    rawCode
+                }
                 val startIdx = length
                 append(" ")
-                append(text.substring(i + 1, end))
+                append(codeText)
                 append(" ")
                 addStyle(
                     SpanStyle(
@@ -615,7 +648,7 @@ private fun parseInlineMarkdown(
                     startIdx,
                     length
                 )
-                i = end + 1
+                i = end + tickCount
                 continue
             }
         }
@@ -641,7 +674,14 @@ private fun parseInlineMarkdown(
                         }
                     )
                     pushLink(link)
-                    append(label)
+                    appendInlineMarkdown(
+                        text = label,
+                        linkColor = linkColor,
+                        inlineCodeBg = inlineCodeBg,
+                        inlineCodeFg = inlineCodeFg,
+                        onOpenUrl = onOpenUrl,
+                        depth = depth + 1
+                    )
                     pop()
                     i = closeParen + 1
                     continue
@@ -654,7 +694,14 @@ private fun parseInlineMarkdown(
             val end = text.indexOf(marker, i + 2)
             if (end > i + 2) {
                 val startIdx = length
-                append(text.substring(i + 2, end))
+                appendInlineMarkdown(
+                    text = text.substring(i + 2, end),
+                    linkColor = linkColor,
+                    inlineCodeBg = inlineCodeBg,
+                    inlineCodeFg = inlineCodeFg,
+                    onOpenUrl = onOpenUrl,
+                    depth = depth + 1
+                )
                 addStyle(SpanStyle(fontWeight = FontWeight.Bold), startIdx, length)
                 i = end + 2
                 continue
@@ -665,7 +712,14 @@ private fun parseInlineMarkdown(
             val end = text.indexOf("~~", i + 2)
             if (end > i + 2) {
                 val startIdx = length
-                append(text.substring(i + 2, end))
+                appendInlineMarkdown(
+                    text = text.substring(i + 2, end),
+                    linkColor = linkColor,
+                    inlineCodeBg = inlineCodeBg,
+                    inlineCodeFg = inlineCodeFg,
+                    onOpenUrl = onOpenUrl,
+                    depth = depth + 1
+                )
                 addStyle(SpanStyle(textDecoration = TextDecoration.LineThrough), startIdx, length)
                 i = end + 2
                 continue
@@ -676,7 +730,14 @@ private fun parseInlineMarkdown(
             val end = text.indexOf('*', i + 1)
             if (end > i + 1 && text[end - 1] != ' ') {
                 val startIdx = length
-                append(text.substring(i + 1, end))
+                appendInlineMarkdown(
+                    text = text.substring(i + 1, end),
+                    linkColor = linkColor,
+                    inlineCodeBg = inlineCodeBg,
+                    inlineCodeFg = inlineCodeFg,
+                    onOpenUrl = onOpenUrl,
+                    depth = depth + 1
+                )
                 addStyle(SpanStyle(fontStyle = FontStyle.Italic), startIdx, length)
                 i = end + 1
                 continue

@@ -1,6 +1,8 @@
 package com.agymobile.data.repository
 
+import android.net.Uri
 import com.agymobile.model.AgentActivity
+import com.agymobile.model.AttachmentPreviewState
 import com.agymobile.model.AttachmentSummary
 import com.agymobile.model.AttachmentUploadResult
 import com.agymobile.model.ChatItem
@@ -59,6 +61,13 @@ interface AgyRepositoryContract {
     ): Result<SessionSummary>
 
     suspend fun activateSession(serverId: String, sessionId: String): Result<SessionConfigOptions>
+    suspend fun openSubagentSession(
+        serverId: String,
+        parentSessionId: String,
+        childSessionId: String,
+        displayName: String,
+        role: String = ""
+    ): Result<SessionSummary>
     suspend fun syncSessionEvents(serverId: String, sessionId: String): Result<Unit>
     suspend fun refreshSessionActivity(serverId: String, sessionId: String): Result<SessionActivityResponse>
     suspend fun deleteSession(serverId: String, sessionId: String): Result<Unit>
@@ -78,6 +87,22 @@ interface AgyRepositoryContract {
         sessionId: String,
         attachment: PendingAttachment
     ): Result<AttachmentUploadResult>
+
+    suspend fun loadAttachmentPreview(
+        serverId: String,
+        sessionId: String,
+        attachment: AttachmentSummary
+    ): AttachmentPreviewState
+
+    suspend fun loadPendingAttachmentPreview(pending: PendingAttachment): AttachmentPreviewState
+
+    suspend fun ensureCachedAttachmentFile(
+        serverId: String,
+        sessionId: String,
+        attachment: AttachmentSummary
+    ): String?
+
+    fun createShareableUriForFile(filePath: String): Uri?
 
     suspend fun sendPrompt(
         serverId: String,

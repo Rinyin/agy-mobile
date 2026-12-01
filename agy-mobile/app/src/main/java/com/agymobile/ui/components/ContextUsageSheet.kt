@@ -51,14 +51,15 @@ import com.agymobile.model.ContextUsage
 import com.agymobile.ui.theme.AgyTheme
 
 /**
- * Compact minimalist context-occupancy pill placed on the right side of ChatScreen's
- * quiet 1-line session metadata strip.
+ * Compact minimalist context-occupancy pill placed in ChatScreen's
+ * thumb-reachable micro-strip above the floating pill composer.
  */
 @Composable
 fun ContextUsageChip(
     usage: ContextUsage?,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    compact: Boolean = false
 ) {
     val hasWindow = usage?.hasWindowData == true
     val percent = usage?.computedPercent ?: 0.0
@@ -69,13 +70,18 @@ fun ContextUsageChip(
     val labelText = when {
         usage != null && hasWindow -> {
             val pct = ContextUsage.formatPercent(percent)
-            val usedShort = ContextUsage.formatTokenCount(usage.effectiveUsedTokens)
-            "$pct · $usedShort"
+            if (compact) {
+                pct
+            } else {
+                val usedShort = ContextUsage.formatTokenCount(usage.effectiveUsedTokens)
+                "$pct · $usedShort"
+            }
         }
         usage != null && usage.effectiveUsedTokens > 0L -> {
-            "上下文 ${ContextUsage.formatTokenCount(usage.effectiveUsedTokens)}"
+            val usedShort = ContextUsage.formatTokenCount(usage.effectiveUsedTokens)
+            if (compact) usedShort else "上下文 $usedShort"
         }
-        else -> "上下文 --"
+        else -> if (compact) "--" else "上下文 --"
     }
 
     val borderColor = when {
@@ -93,17 +99,20 @@ fun ContextUsageChip(
             .clickable(onClick = onClick)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            modifier = Modifier.padding(
+                horizontal = if (compact) 7.dp else 8.dp,
+                vertical = if (compact) 2.5.dp else 3.dp
+            ),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
+            horizontalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 5.dp)
         ) {
             ContextProgressRing(
                 fraction = fraction,
                 hasValue = hasWindow && (usage?.effectiveUsedTokens ?: 0L) > 0L,
                 progressColor = accent,
                 trackColor = MaterialTheme.colorScheme.outlineVariant,
-                size = 14.dp,
-                strokeWidth = 1.8.dp
+                size = if (compact) 12.dp else 14.dp,
+                strokeWidth = 1.7.dp
             )
             Text(
                 text = labelText,

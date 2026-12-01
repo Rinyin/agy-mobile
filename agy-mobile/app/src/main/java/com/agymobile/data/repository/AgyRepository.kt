@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.core.content.FileProvider
 import com.agymobile.data.local.AgyDatabase
 import com.agymobile.data.local.CachedEventEntity
 import com.agymobile.data.local.ProjectEntity
@@ -19,6 +20,7 @@ import com.agymobile.data.security.TokenVault
 import com.agymobile.model.AgentActivity
 import com.agymobile.model.AgyJson
 import com.agymobile.model.ApiErrorCode
+import com.agymobile.model.AttachmentPreviewState
 import com.agymobile.model.AttachmentSummary
 import com.agymobile.model.AttachmentUploadResult
 import com.agymobile.model.BridgeApiException
@@ -73,6 +75,8 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
+import java.io.File
+import java.io.FileOutputStream
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -678,6 +682,45 @@ class AgyRepository(
         cfg
     }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
 
+    override suspend fun openSubagentSession(
+        serverId: String,
+        parentSessionId: String,
+        childSessionId: String,
+        displayName: String,
+        role: String
+    ): Result<SessionSummary> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        val resp = restClient.activateSession(
+            baseUrl = server.baseUrl,
+            token = token,
+            sessionId = childSessionId,
+            parentSessionId = parentSessionId,
+            title = displayName.ifBlank { null },
+            role = role.ifBlank { null }
+        )
+        val cfg = resp.toSessionConfigOptions()
+        configFlowFor(serverId, childSessionId).value = cfg
+
+        val parentRow = sessionDao.getById(serverId, parentSessionId)
+        val summary = resp.session ?: SessionSummary(
+            sessionId = childSessionId,
+            projectId = parentRow?.projectId.orEmpty(),
+            cwd = parentRow?.cwd.orEmpty(),
+            pool = parentRow?.pool ?: "standard",
+            title = displayName.ifBlank { role.ifBlank { "子代理 ${childSessionId.take(8)}" } },
+            status = "idle",
+            model = cfg.modelOption?.currentValue.orEmpty(),
+            thinkingLevel = cfg.thinkingOption?.currentValue.orEmpty(),
+            mode = cfg.resolvedCurrentModeId.orEmpty(),
+            createdAt = Instant.now().toString(),
+            updatedAt = Instant.now().toString()
+        )
+        val merged = mergeSessionsWithCachedMetadata(serverId, listOf(summary)).first()
+        sessionDao.upsert(merged)
+        summary.agentActivity?.let { streamFor(serverId, childSessionId).updateAgentActivity(it) }
+        merged.toDomain()
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
     override suspend fun syncSessionEvents(serverId: String, sessionId: String): Result<Unit> = runCatching {
         val (server, token) = requireServerCredentials(serverId)
         val controller = streamFor(serverId, sessionId)
@@ -850,6 +893,203 @@ class AgyRepository(
                 bytes = bytes
             )
         }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+    }
+
+    override suspend fun loadAttachmentPreview(
+        serverId: String,
+        sessionId: String,
+        attachment: AttachmentSummary
+    ): AttachmentPreviewState = withContext(Dispatchers.IO) {
+        val displayName = attachment.filename.ifBlank { attachment.attachmentId.ifBlank { "附件" } }
+        val localUriStr = attachment.localPreviewUri?.takeIf { it.isNotBlank() }
+
+        // 1. Prefer locally readable content URI (e.g., just sent from this device) if available
+        if (localUriStr != null) {
+            val stagedCopy = runCatching {
+                val safeKey = attachment.attachmentId.ifBlank { UUID.randomUUID().toString() }
+                copyContentUriToPreviewCache(
+                    uriString = localUriStr,
+                    cachePrefix = "sent_${AttachmentPreviewClassifier.sanitizeFilenameComponent(safeKey)}",
+                    filename = displayName
+                )
+            }.getOrNull()
+            if (stagedCopy != null && stagedCopy.exists() && stagedCopy.length() > 0L) {
+                return@withContext AttachmentPreviewClassifier.classifyFileForPreview(
+                    file = stagedCopy,
+                    filename = displayName,
+                    kind = attachment.kind,
+                    mimeType = attachment.mimeType,
+                    declaredSize = attachment.size,
+                    localUri = localUriStr
+                )
+            }
+        }
+
+        // 2. Otherwise reuse cached download or fetch authenticated from Bridge
+        if (attachment.attachmentId.isBlank()) {
+            return@withContext AttachmentPreviewState.Error(displayName, "附件标识缺失，无法加载预览")
+        }
+
+        runCatching {
+            val cacheFile = attachmentCacheFile(serverId, sessionId, attachment.attachmentId, displayName)
+            var resolvedMime = attachment.mimeType
+            var resolvedSize = attachment.size
+            if (!cacheFile.exists() || cacheFile.length() == 0L) {
+                val (server, token) = requireServerCredentials(serverId)
+                val downloaded = restClient.downloadAttachment(
+                    baseUrl = server.baseUrl,
+                    token = token,
+                    sessionId = sessionId,
+                    attachmentId = attachment.attachmentId,
+                    destFile = cacheFile
+                )
+                if (resolvedMime.isBlank() || resolvedMime == "application/octet-stream") {
+                    resolvedMime = downloaded.mimeType
+                }
+                if (resolvedSize <= 0L) {
+                    resolvedSize = downloaded.sizeBytes
+                }
+            }
+            AttachmentPreviewClassifier.classifyFileForPreview(
+                file = cacheFile,
+                filename = displayName,
+                kind = attachment.kind,
+                mimeType = resolvedMime,
+                declaredSize = resolvedSize
+            )
+        }.getOrElse { err ->
+            handleAuthErrorIfNeeded(serverId, err)
+            val msg = when {
+                err is BridgeApiException && err.httpStatus == 404 ->
+                    "该附件已过期或不存在（服务端超过 7 天会自动清理）"
+                err is BridgeApiException && (err.httpStatus == 401 || err.httpStatus == 403) ->
+                    "无权访问该附件：${err.message}"
+                else -> err.message ?: "加载附件预览失败"
+            }
+            AttachmentPreviewState.Error(filename = displayName, message = msg)
+        }
+    }
+
+    override suspend fun loadPendingAttachmentPreview(
+        pending: PendingAttachment
+    ): AttachmentPreviewState = withContext(Dispatchers.IO) {
+        val displayName = pending.filename.ifBlank { "待发送附件" }
+        runCatching {
+            val cached = copyContentUriToPreviewCache(
+                uriString = pending.uriString,
+                cachePrefix = "pending_${AttachmentPreviewClassifier.sanitizeFilenameComponent(pending.localId)}",
+                filename = displayName
+            )
+            AttachmentPreviewClassifier.classifyFileForPreview(
+                file = cached,
+                filename = displayName,
+                kind = pending.kind,
+                mimeType = pending.mimeType,
+                declaredSize = pending.sizeBytes,
+                localUri = pending.uriString
+            )
+        }.getOrElse { err ->
+            AttachmentPreviewState.Error(
+                filename = displayName,
+                message = err.message ?: "无法读取本地附件预览"
+            )
+        }
+    }
+
+    override suspend fun ensureCachedAttachmentFile(
+        serverId: String,
+        sessionId: String,
+        attachment: AttachmentSummary
+    ): String? = withContext(Dispatchers.IO) {
+        if (attachment.attachmentId.isBlank()) return@withContext null
+        val displayName = attachment.filename.ifBlank { attachment.attachmentId }
+        val cacheFile = attachmentCacheFile(serverId, sessionId, attachment.attachmentId, displayName)
+        if (cacheFile.exists() && cacheFile.length() > 0L) {
+            return@withContext cacheFile.absolutePath
+        }
+        val (server, token) = resolveServerCredentials(serverId) ?: return@withContext null
+        runCatching {
+            restClient.downloadAttachment(
+                baseUrl = server.baseUrl,
+                token = token,
+                sessionId = sessionId,
+                attachmentId = attachment.attachmentId,
+                destFile = cacheFile
+            )
+            cacheFile.absolutePath
+        }.getOrNull()
+    }
+
+    override fun createShareableUriForFile(filePath: String): Uri? {
+        if (filePath.isBlank()) return null
+        val file = File(filePath)
+        if (!file.exists()) return null
+        return runCatching {
+            FileProvider.getUriForFile(
+                appContext,
+                "${appContext.packageName}.fileprovider",
+                file
+            )
+        }.getOrNull()
+    }
+
+    private fun previewCacheDir(): File =
+        File(appContext.cacheDir, ATTACHMENT_PREVIEW_CACHE_DIR).apply { mkdirs() }
+
+    private fun attachmentCacheFile(
+        serverId: String,
+        sessionId: String,
+        attachmentId: String,
+        filename: String
+    ): File {
+        val safeServer = AttachmentPreviewClassifier.sanitizeFilenameComponent(serverId.take(12), "srv")
+        val safeSession = AttachmentPreviewClassifier.sanitizeFilenameComponent(sessionId.take(12), "sess")
+        val safeAtt = AttachmentPreviewClassifier.sanitizeFilenameComponent(attachmentId, "att")
+        val safeName = AttachmentPreviewClassifier.sanitizeFilenameComponent(filename, "file")
+        return File(previewCacheDir(), "${safeServer}_${safeSession}_${safeAtt}_${safeName}")
+    }
+
+    private fun copyContentUriToPreviewCache(
+        uriString: String,
+        cachePrefix: String,
+        filename: String
+    ): File {
+        val safeName = AttachmentPreviewClassifier.sanitizeFilenameComponent(filename, "file")
+        val destFile = File(previewCacheDir(), "${cachePrefix}_${safeName}")
+        if (destFile.exists() && destFile.length() > 0L) {
+            return destFile
+        }
+        val uri = Uri.parse(uriString)
+        val tempFile = File(destFile.parentFile, "${destFile.name}.${UUID.randomUUID().toString().take(8)}.tmp")
+        var written = 0L
+        try {
+            val stream = appContext.contentResolver.openInputStream(uri)
+                ?: throw IllegalStateException("无法打开所选附件")
+            stream.use { input ->
+                FileOutputStream(tempFile).use { output ->
+                    val buf = ByteArray(16 * 1024)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read < 0) break
+                        written += read
+                        if (written > MAX_ATTACHMENT_BYTES) {
+                            throw IllegalArgumentException("附件超过 20 MB 预览上限")
+                        }
+                        output.write(buf, 0, read)
+                    }
+                    output.flush()
+                }
+            }
+            if (destFile.exists()) destFile.delete()
+            if (!tempFile.renameTo(destFile)) {
+                tempFile.copyTo(destFile, overwrite = true)
+                tempFile.delete()
+            }
+        } catch (t: Throwable) {
+            tempFile.delete()
+            throw t
+        }
+        return destFile
     }
 
     override suspend fun sendPrompt(
@@ -1491,6 +1731,7 @@ class AgyRepository(
     companion object {
         private const val PREFS_NAME = "agy_mobile_settings"
         private const val KEY_HIDE_LOW_RISK_LOCKSCREEN = "hide_low_risk_lockscreen"
+        private const val ATTACHMENT_PREVIEW_CACHE_DIR = "attachment_previews"
         private const val MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
         internal const val STREAM_UI_THROTTLE_MS = 40L
         private const val PERSIST_FLUSH_DELAY_MS = 250L

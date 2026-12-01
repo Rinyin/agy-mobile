@@ -215,6 +215,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/v1/sessions/{id}/cancel", authed(s.handleCancelSession))
 	s.mux.Handle("PATCH /api/v1/sessions/{id}/config", authed(s.handlePatchSessionConfig))
 	s.mux.Handle("POST /api/v1/sessions/{id}/attachments", authed(s.handleUploadAttachment))
+	s.mux.Handle("GET /api/v1/sessions/{id}/attachments/{att_id}", authed(s.handleDownloadAttachment))
 
 	// Graded permissions
 	s.mux.Handle("GET /api/v1/permissions/pending", authed(s.handleListPendingPermissions))
@@ -703,16 +704,50 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleActivateSession(w http.ResponseWriter, r *http.Request) {
-	sessionID := r.PathValue("id")
+	sessionID := strings.TrimSpace(r.PathValue("id"))
+	if sessionID == "" {
+		writeError(w, http.StatusBadRequest, CodeBadRequest, "session id is required")
+		return
+	}
+
+	var req struct {
+		ParentSessionID string `json:"parent_session_id"`
+		Title           string `json:"title"`
+		Role            string `json:"role"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, CodeBadRequest, "invalid JSON request body")
+			return
+		}
+	}
+	req.ParentSessionID = strings.TrimSpace(req.ParentSessionID)
+	req.Title = strings.TrimSpace(req.Title)
+	req.Role = strings.TrimSpace(req.Role)
+
 	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
 	defer cancel()
 
+	var createdChild bool
 	sess, err := s.store.GetSession(ctx, sessionID)
 	if errors.Is(err, store.ErrNotFound) {
-		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("session %q not found", sessionID))
-		return
-	}
-	if err != nil {
+		if req.ParentSessionID == "" {
+			writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("session %q not found", sessionID))
+			return
+		}
+		childSess, statusCode, errCode, errMsg := s.authorizeAndBuildChildSession(ctx, sessionID, req.ParentSessionID, req.Title, req.Role)
+		if errCode != "" {
+			writeError(w, statusCode, errCode, errMsg)
+			return
+		}
+		if err := s.store.UpsertSession(ctx, *childSess); err != nil {
+			writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
+			return
+		}
+		s.acpMgr.RegisterSessionPool(sessionID, childSess.Pool)
+		sess = childSess
+		createdChild = true
+	} else if err != nil {
 		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
 		return
 	}
@@ -722,11 +757,26 @@ func (s *Server) handleActivateSession(w http.ResponseWriter, r *http.Request) {
 
 	meta, err := s.acpMgr.ActivateSession(ctx, sessionID, sess.Cwd, sess.Pool, preferResume)
 	if err != nil {
+		if createdChild {
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = s.store.DeleteSession(cleanupCtx, sessionID)
+			cleanupCancel()
+			s.activityMu.Lock()
+			delete(s.activityTrackers, sessionID)
+			s.activityMu.Unlock()
+		}
+		if isACPSessionNotFoundError(err) {
+			writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("session %q not found", sessionID))
+			return
+		}
 		s.writeACPError(w, err)
 		return
 	}
 
 	_ = s.store.UpdateSessionConfig(ctx, sessionID, meta.CurrentModel, meta.CurrentThinkingLevel, meta.CurrentModeID)
+	if sess.Title == "" && req.Title != "" {
+		_ = s.store.UpdateSessionTitle(ctx, sessionID, req.Title)
+	}
 	if refreshed, err := s.store.GetSession(ctx, sessionID); err == nil {
 		sess = refreshed
 	}
@@ -738,6 +788,129 @@ func (s *Server) handleActivateSession(w http.ResponseWriter, r *http.Request) {
 		"modes":           meta.Modes,
 		"current_mode_id": meta.CurrentModeID,
 	})
+}
+
+func (s *Server) authorizeAndBuildChildSession(
+	ctx context.Context,
+	childID, parentID, reqTitle, reqRole string,
+) (*store.Session, int, string, string) {
+	parent, err := s.store.GetSession(ctx, parentID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, http.StatusNotFound, CodeNotFound, fmt.Sprintf("parent session %q not found", parentID)
+	}
+	if err != nil {
+		return nil, http.StatusInternalServerError, CodeInternalError, err.Error()
+	}
+
+	act := s.getOrLoadActivityTracker(ctx, parent.SessionID).Activity()
+
+	var (
+		authorized   bool
+		matchedTitle string
+		matchedRole  string
+	)
+
+	// 1. Validate against parent's tracked Subagents[].ID.
+	if act != nil {
+		for _, sub := range act.Subagents {
+			if strings.TrimSpace(sub.ID) == childID {
+				authorized = true
+				matchedTitle = firstNonEmptyString(sub.Role, sub.TypeName)
+				matchedRole = strings.TrimSpace(sub.Role)
+				break
+			}
+		}
+	}
+
+	// 2. Validate against parent's tracked Swarm.Members[].ConversationID.
+	if !authorized && act != nil && act.Swarm != nil {
+		for _, m := range act.Swarm.Members {
+			if strings.TrimSpace(m.ConversationID) == childID {
+				authorized = true
+				matchedTitle = strings.TrimSpace(m.Name)
+				matchedRole = strings.TrimSpace(m.Role)
+				break
+			}
+		}
+	}
+
+	// 3. Fallback: if parent has AgentActivity and childID is present in ACP session/list
+	// within the exact same workspace/project boundary as parent, validate it.
+	if !authorized && agentviz.HasActivity(act) {
+		listCtx, listCancel := context.WithTimeout(ctx, 10*time.Second)
+		items, listErr := s.acpMgr.ListSessions(listCtx)
+		listCancel()
+		if listErr == nil {
+			for _, it := range items {
+				if strings.TrimSpace(it.SessionID) == childID && s.cwdMatchesParent(it.Cwd, parent) {
+					authorized = true
+					matchedTitle = strings.TrimSpace(it.Title)
+					break
+				}
+			}
+		}
+	}
+
+	if !authorized {
+		return nil, http.StatusNotFound, CodeNotFound, fmt.Sprintf("session %q not found", childID)
+	}
+
+	title := firstNonEmptyString(reqTitle, matchedTitle, reqRole, matchedRole, "子代理")
+	pool := parent.Pool
+	if pool == "" {
+		pool = store.PoolStandard
+	}
+	now := time.Now().UTC()
+	return &store.Session{
+		SessionID: childID,
+		ProjectID: parent.ProjectID,
+		Cwd:       parent.Cwd,
+		Pool:      pool,
+		Title:     title,
+		Status:    store.StatusIdle,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}, 0, "", ""
+}
+
+func (s *Server) cwdMatchesParent(itemCwd string, parent *store.Session) bool {
+	if parent == nil {
+		return false
+	}
+	itemCwd = strings.TrimSpace(itemCwd)
+	if itemCwd == "" {
+		return false
+	}
+	if parent.ProjectID != "" {
+		proj, ok := s.cfg.ProjectByPath(itemCwd)
+		return ok && proj.ID == parent.ProjectID
+	}
+	if s.cfg.IsDefaultWorkspacePath(parent.Cwd) {
+		return s.cfg.IsDefaultWorkspacePath(itemCwd)
+	}
+	return filepath.Clean(itemCwd) == filepath.Clean(parent.Cwd)
+}
+
+func isACPSessionNotFoundError(err error) bool {
+	var rpcErr *acp.RPCError
+	if errors.As(err, &rpcErr) {
+		if rpcErr.Code == -32002 {
+			return true
+		}
+		if strings.Contains(strings.ToLower(rpcErr.Message), "session not found") {
+			return true
+		}
+	}
+	return false
+}
+
+func firstNonEmptyString(values ...string) string {
+	for _, v := range values {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
@@ -1479,6 +1652,132 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 		"mime_type":     att.MimeType,
 		"size":          att.SizeBytes,
 	})
+}
+
+func (s *Server) handleDownloadAttachment(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.PathValue("id")
+	attID := r.PathValue("att_id")
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	att, err := s.store.GetAttachment(ctx, attID)
+	if errors.Is(err, store.ErrNotFound) || att == nil || att.SessionID != sessionID {
+		// Return 404 on missing or mismatched session_id to prevent cross-session IDOR.
+		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("attachment %q not found", attID))
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
+		return
+	}
+
+	realPath, statusCode, errCode, errMsg := s.resolveSafeAttachmentPath(att.DiskPath)
+	if errCode != "" {
+		writeError(w, statusCode, errCode, errMsg)
+		return
+	}
+
+	f, err := os.Open(realPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			writeError(w, http.StatusNotFound, CodeNotFound, "attachment file is no longer available on disk")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, CodeInternalError, "open attachment failed")
+		return
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		writeError(w, http.StatusNotFound, CodeNotFound, "attachment is not a regular file")
+		return
+	}
+
+	safeName := sanitizeFilename(att.Filename)
+	safeMIME := safeAttachmentContentType(att.MimeType)
+
+	w.Header().Set("Content-Type", safeMIME)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "sandbox")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`inline; filename="%s"`, safeName))
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+
+	http.ServeContent(w, r, safeName, info.ModTime(), f)
+}
+
+func (s *Server) resolveSafeAttachmentPath(diskPath string) (realPath string, status int, code string, msg string) {
+	if strings.TrimSpace(diskPath) == "" || !filepath.IsAbs(diskPath) {
+		return "", http.StatusForbidden, CodePathOutOfBounds, "attachment path is outside upload directory"
+	}
+
+	cleanUploadDir := filepath.Clean(s.cfg.Storage.UploadDir)
+	realUploadDir := cleanUploadDir
+	if resolved, err := filepath.EvalSymlinks(cleanUploadDir); err == nil {
+		realUploadDir = filepath.Clean(resolved)
+	}
+
+	cleanDisk := filepath.Clean(diskPath)
+	linfo, lerr := os.Lstat(cleanDisk)
+	if lerr != nil {
+		if os.IsNotExist(lerr) {
+			if !isStrictlyWithinDir(cleanUploadDir, cleanDisk) && !isStrictlyWithinDir(realUploadDir, cleanDisk) {
+				return "", http.StatusForbidden, CodePathOutOfBounds, "attachment path is outside upload directory"
+			}
+			return "", http.StatusNotFound, CodeNotFound, "attachment file has expired or been removed"
+		}
+		return "", http.StatusForbidden, CodePathOutOfBounds, "attachment path cannot be accessed"
+	}
+
+	resolvedDisk, rerr := filepath.EvalSymlinks(cleanDisk)
+	if rerr != nil {
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			return "", http.StatusForbidden, CodePathOutOfBounds, "attachment symlink target escapes upload directory"
+		}
+		if os.IsNotExist(rerr) {
+			return "", http.StatusNotFound, CodeNotFound, "attachment file has expired or been removed"
+		}
+		return "", http.StatusForbidden, CodePathOutOfBounds, "attachment path resolution failed"
+	}
+	resolvedDisk = filepath.Clean(resolvedDisk)
+
+	if !isStrictlyWithinDir(realUploadDir, resolvedDisk) {
+		return "", http.StatusForbidden, CodePathOutOfBounds, "attachment path escapes upload directory"
+	}
+	return resolvedDisk, 0, "", ""
+}
+
+func isStrictlyWithinDir(rootDir, targetPath string) bool {
+	root := filepath.Clean(rootDir)
+	target := filepath.Clean(targetPath)
+	if root == "" || target == "" || root == target {
+		return false
+	}
+	prefix := root
+	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
+	}
+	return strings.HasPrefix(target, prefix)
+}
+
+func safeAttachmentContentType(raw string) string {
+	clean := strings.TrimSpace(raw)
+	if idx := strings.IndexAny(clean, ";\r\n"); idx >= 0 {
+		clean = strings.TrimSpace(clean[:idx])
+	}
+	lower := strings.ToLower(clean)
+	if lower == "" || !strings.Contains(lower, "/") {
+		return "application/octet-stream"
+	}
+	switch lower {
+	case "text/html", "application/xhtml+xml", "text/javascript", "application/javascript":
+		return "text/plain; charset=utf-8"
+	case "image/svg+xml":
+		return "application/octet-stream"
+	default:
+		return lower
+	}
 }
 
 func (s *Server) handleListPendingPermissions(w http.ResponseWriter, r *http.Request) {

@@ -1,5 +1,6 @@
 package com.agymobile.data.remote
 
+import com.agymobile.model.ActivateSessionRequest
 import com.agymobile.model.ActivateSessionResponse
 import com.agymobile.model.AgyJson
 import com.agymobile.model.ApiErrorCode
@@ -42,8 +43,17 @@ import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
+import java.util.UUID
 import java.util.concurrent.TimeUnit
+
+data class DownloadedAttachment(
+    val file: File,
+    val mimeType: String,
+    val sizeBytes: Long
+)
 
 /**
  * OkHttp 4 + Kotlinx Serialization REST client covering every endpoint in DESIGN_SPEC Section 4.2.
@@ -128,13 +138,28 @@ class BridgeRestClient(
     suspend fun activateSession(
         baseUrl: String,
         token: String,
-        sessionId: String
+        sessionId: String,
+        parentSessionId: String? = null,
+        title: String? = null,
+        role: String? = null
     ): ActivateSessionResponse {
         val url = buildUrl(baseUrl, "api", "v1", "sessions", sessionId, "activate")
+        val payload = if (!parentSessionId.isNullOrBlank() || !title.isNullOrBlank() || !role.isNullOrBlank()) {
+            AgyJson.encodeToString(
+                ActivateSessionRequest.serializer(),
+                ActivateSessionRequest(
+                    parentSessionId = parentSessionId?.takeIf { it.isNotBlank() },
+                    title = title?.takeIf { it.isNotBlank() },
+                    role = role?.takeIf { it.isNotBlank() }
+                )
+            )
+        } else {
+            "{}"
+        }
         val body = executeJsonRequest(
             Request.Builder()
                 .url(url)
-                .post("{}".toRequestBody(JSON_MEDIA_TYPE))
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
                 .bearer(token)
                 .build()
         )
@@ -313,6 +338,89 @@ class BridgeRestClient(
             .build()
         val body = executeJsonRequest(request, httpClient = uploadClient)
         return AgyJson.decodeFromString(AttachmentUploadResult.serializer(), body)
+    }
+
+    fun buildAttachmentUrl(
+        baseUrl: String,
+        sessionId: String,
+        attachmentId: String
+    ): String = buildUrl(baseUrl, "api", "v1", "sessions", sessionId, "attachments", attachmentId).toString()
+
+    suspend fun downloadAttachment(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+        attachmentId: String,
+        destFile: File,
+        maxBytes: Long = MAX_DOWNLOAD_BYTES
+    ): DownloadedAttachment = withContext(Dispatchers.IO) {
+        val url = buildUrl(baseUrl, "api", "v1", "sessions", sessionId, "attachments", attachmentId)
+        val request = Request.Builder()
+            .url(url)
+            .get()
+            .header("Authorization", "Bearer $token")
+            .header("Accept", "*/*")
+            .build()
+
+        val response = try {
+            uploadClient.newCall(request).execute()
+        } catch (e: IOException) {
+            throw IOException("网络连接失败：${e.message}", e)
+        }
+
+        response.use { resp ->
+            if (!resp.isSuccessful) {
+                val errBody = resp.body?.string().orEmpty()
+                throw parseApiError(resp.code, errBody)
+            }
+            val respBody = resp.body ?: throw IOException("服务端返回空附件内容")
+            val contentLength = respBody.contentLength()
+            if (contentLength > maxBytes) {
+                throw IOException("附件超过下载预览大小限制 (${maxBytes / (1024 * 1024)} MB)")
+            }
+            val rawMime = resp.header("Content-Type")
+                ?.substringBefore(';')
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: "application/octet-stream"
+
+            destFile.parentFile?.mkdirs()
+            val tempFile = File(destFile.parentFile, "${destFile.name}.${UUID.randomUUID().toString().take(8)}.tmp")
+            var written = 0L
+            try {
+                respBody.byteStream().use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        val buffer = ByteArray(16 * 1024)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            written += read
+                            if (written > maxBytes) {
+                                throw IOException("附件超过下载预览大小限制 (${maxBytes / (1024 * 1024)} MB)")
+                            }
+                            output.write(buffer, 0, read)
+                        }
+                        output.flush()
+                    }
+                }
+                if (destFile.exists()) {
+                    destFile.delete()
+                }
+                if (!tempFile.renameTo(destFile)) {
+                    tempFile.copyTo(destFile, overwrite = true)
+                    tempFile.delete()
+                }
+            } catch (t: Throwable) {
+                tempFile.delete()
+                throw t
+            }
+
+            DownloadedAttachment(
+                file = destFile,
+                mimeType = rawMime,
+                sizeBytes = written
+            )
+        }
     }
 
     suspend fun getPendingPermissions(
@@ -508,6 +616,7 @@ class BridgeRestClient(
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        const val MAX_DOWNLOAD_BYTES = 25L * 1024L * 1024L
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)

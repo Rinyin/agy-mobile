@@ -128,6 +128,17 @@ func TestHelperServerMockACP(t *testing.T) {
 				SessionID string `json:"sessionId"`
 			}
 			_ = json.Unmarshal(env.Params, &p)
+			if p.SessionID == "tc-missing-in-acp" {
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      env.ID,
+					"error": map[string]any{
+						"code":    -32002,
+						"message": "Session not found: " + p.SessionID,
+					},
+				})
+				continue
+			}
 			// Replay historical user_message_chunk and agent_message_chunk during session/load.
 			send(map[string]any{
 				"jsonrpc": "2.0",
@@ -140,6 +151,34 @@ func TestHelperServerMockACP(t *testing.T) {
 					},
 				},
 			})
+			if strings.HasPrefix(p.SessionID, "child-") {
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": p.SessionID,
+						"update": map[string]any{
+							"sessionUpdate": "agent_thought_chunk",
+							"content":       map[string]any{"type": "text", "text": "replayed child thought"},
+						},
+					},
+				})
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": p.SessionID,
+						"update": map[string]any{
+							"sessionUpdate": "tool_call",
+							"toolCallId":    "tc-child-read",
+							"name":          "read_file",
+							"title":         "Read hello.go",
+							"status":        "completed",
+							"rawInput":      map[string]any{"Path": "hello.go"},
+						},
+					},
+				})
+			}
 			send(map[string]any{
 				"jsonrpc": "2.0",
 				"method":  "session/update",
@@ -151,6 +190,42 @@ func TestHelperServerMockACP(t *testing.T) {
 					},
 				},
 			})
+			cfgOpts := []map[string]any{}
+			if strings.HasPrefix(p.SessionID, "child-") {
+				cfgOpts = []map[string]any{
+					{"id": "model", "name": "Model", "category": "model", "currentValue": "gemini-4-neon", "options": []map[string]any{{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}}},
+					{"id": "thought_level", "name": "Thinking Level", "category": "thought_level", "currentValue": "high", "options": []map[string]any{{"value": "high", "name": "High"}}},
+				}
+			}
+			send(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      env.ID,
+				"result": map[string]any{
+					"sessionId": p.SessionID,
+					"modes": map[string]any{
+						"currentModeId":  "default",
+						"availableModes": []map[string]any{{"id": "default", "name": "Default"}},
+					},
+					"configOptions": cfgOpts,
+				},
+			})
+
+		case "session/resume":
+			var p struct {
+				SessionID string `json:"sessionId"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			if p.SessionID == "tc-missing-in-acp" {
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      env.ID,
+					"error": map[string]any{
+						"code":    -32002,
+						"message": "Session not found: " + p.SessionID,
+					},
+				})
+				continue
+			}
 			send(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      env.ID,
@@ -378,6 +453,101 @@ func TestHelperServerMockACP(t *testing.T) {
 								"title":         "Run invoke_subagent",
 								"status":        "running",
 								"rawInput":      map[string]any{"name": "reviewer", "prompt": "Audit diffs"},
+							},
+						},
+					})
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      reqID,
+						"result":  map[string]any{"stopReason": "end_turn"},
+					})
+				}()
+
+			case strings.Contains(text, "[agentviz-child-sessions]"):
+				go func() {
+					// Live swarm add with conversation_id in rawOutput.
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": p.SessionID,
+							"update": map[string]any{
+								"sessionUpdate": "tool_call",
+								"toolCallId":    "tc-sw-add-live",
+								"name":          "swarm",
+								"title":         "Run swarm",
+								"status":        "running",
+								"rawInput":      map[string]any{"action": "add", "name": "bridge-worker", "role": "backend", "brief": "Build child activate"},
+							},
+						},
+					})
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": p.SessionID,
+							"update": map[string]any{
+								"sessionUpdate": "tool_call_update",
+								"toolCallId":    "tc-sw-add-live",
+								"name":          "swarm",
+								"title":         "Run swarm",
+								"status":        "completed",
+								"rawOutput": map[string]any{
+									"name":            "bridge-worker",
+									"conversation_id": "child-swarm-uuid-1",
+									"state":           "working",
+									"seq":             1,
+								},
+							},
+						},
+					})
+					// Live invoke_subagent with conversation_id in rawOutput.
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": p.SessionID,
+							"update": map[string]any{
+								"sessionUpdate": "tool_call",
+								"toolCallId":    "tc-sub-live",
+								"name":          "invoke_subagent",
+								"title":         "Run invoke_subagent",
+								"status":        "running",
+								"rawInput":      map[string]any{"name": "reviewer", "prompt": "Inspect PR"},
+							},
+						},
+					})
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": p.SessionID,
+							"update": map[string]any{
+								"sessionUpdate": "tool_call_update",
+								"toolCallId":    "tc-sub-live",
+								"name":          "invoke_subagent",
+								"title":         "Run invoke_subagent",
+								"status":        "completed",
+								"rawOutput": map[string]any{
+									"conversation_id": "child-subagent-uuid-2",
+									"status":          "completed",
+								},
+							},
+						},
+					})
+					// A subagent whose ID is only a toolCallId not known to ACP (triggers -32002 rollback test).
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": p.SessionID,
+							"update": map[string]any{
+								"sessionUpdate": "tool_call",
+								"toolCallId":    "tc-missing-in-acp",
+								"name":          "invoke_subagent",
+								"title":         "Run invoke_subagent",
+								"status":        "running",
+								"rawInput":      map[string]any{"name": "ephemeral", "prompt": "Pending"},
 							},
 						},
 					})
@@ -1334,5 +1504,419 @@ func TestAgentVizSwarmSubagentTracking(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("session %s not found in GET /sessions", sid)
+	}
+}
+
+func TestDownloadAttachmentSecurityAndHeaders(t *testing.T) {
+	ts, srv, token, _ := setupTestServer(t)
+
+	// Create two sessions (A and B) to verify cross-session IDOR protection.
+	createSess := func() string {
+		r := doReq(t, "POST", ts.URL+"/api/v1/sessions", token, strings.NewReader(`{}`), "application/json")
+		if r.StatusCode != http.StatusCreated {
+			t.Fatalf("create session failed: %d", r.StatusCode)
+		}
+		var out struct {
+			SessionID string `json:"session_id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&out)
+		_ = r.Body.Close()
+		return out.SessionID
+	}
+	sidA := createSess()
+	sidB := createSess()
+
+	upload := func(sid, filename, contentType string, data []byte) string {
+		var mpBuf bytes.Buffer
+		mw := multipart.NewWriter(&mpBuf)
+		hdr := make(map[string][]string)
+		hdr["Content-Disposition"] = []string{fmt.Sprintf(`form-data; name="file"; filename="%s"`, filename)}
+		if contentType != "" {
+			hdr["Content-Type"] = []string{contentType}
+		}
+		fw, err := mw.CreatePart(hdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = fw.Write(data)
+		_ = mw.Close()
+
+		r := doReq(t, "POST", ts.URL+"/api/v1/sessions/"+sid+"/attachments", token, &mpBuf, mw.FormDataContentType())
+		if r.StatusCode != http.StatusCreated {
+			body, _ := io.ReadAll(r.Body)
+			t.Fatalf("upload %s failed (%d): %s", filename, r.StatusCode, string(body))
+		}
+		var out struct {
+			AttachmentID string `json:"attachment_id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&out)
+		_ = r.Body.Close()
+		return out.AttachmentID
+	}
+
+	// 1. Valid PNG image & UTF-8 text download -> 200 OK with security headers.
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0d}
+	imgID := upload(sidA, "photo.png", "image/png", pngBytes)
+	txtBytes := []byte("hello attachment content\nline 2\n")
+	txtID := upload(sidA, "notes.txt", "text/plain", txtBytes)
+
+	rImg := doReq(t, "GET", ts.URL+"/api/v1/sessions/"+sidA+"/attachments/"+imgID, token, nil, "")
+	gotImg, _ := io.ReadAll(rImg.Body)
+	_ = rImg.Body.Close()
+	if rImg.StatusCode != http.StatusOK || !bytes.Equal(gotImg, pngBytes) {
+		t.Fatalf("expected 200 and exact png bytes, got %d len=%d", rImg.StatusCode, len(gotImg))
+	}
+	if rImg.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing nosniff header: %q", rImg.Header.Get("X-Content-Type-Options"))
+	}
+	if rImg.Header.Get("Content-Security-Policy") != "sandbox" {
+		t.Fatalf("missing CSP sandbox header: %q", rImg.Header.Get("Content-Security-Policy"))
+	}
+	if rImg.Header.Get("Content-Type") != "image/png" {
+		t.Fatalf("expected image/png, got %q", rImg.Header.Get("Content-Type"))
+	}
+	if rImg.Header.Get("Cache-Control") != "private, max-age=3600" {
+		t.Fatalf("unexpected Cache-Control: %q", rImg.Header.Get("Cache-Control"))
+	}
+	if !strings.Contains(rImg.Header.Get("Content-Disposition"), `inline; filename="photo.png"`) {
+		t.Fatalf("unexpected Content-Disposition: %q", rImg.Header.Get("Content-Disposition"))
+	}
+
+	rTxt := doReq(t, "GET", ts.URL+"/api/v1/sessions/"+sidA+"/attachments/"+txtID, token, nil, "")
+	gotTxt, _ := io.ReadAll(rTxt.Body)
+	_ = rTxt.Body.Close()
+	if rTxt.StatusCode != http.StatusOK || !bytes.Equal(gotTxt, txtBytes) {
+		t.Fatalf("expected 200 and exact text bytes, got %d", rTxt.StatusCode)
+	}
+
+	// 2. Active HTML and SVG payloads must be coerced to safe non-active MIME types.
+	htmlID := upload(sidA, "page.html", "text/html", []byte("<html><script>alert(1)</script></html>"))
+	svgID := upload(sidA, "vec.svg", "image/svg+xml", []byte("<svg onload=alert(1)/>"))
+
+	rHTML := doReq(t, "GET", ts.URL+"/api/v1/sessions/"+sidA+"/attachments/"+htmlID, token, nil, "")
+	_ = rHTML.Body.Close()
+	if rHTML.StatusCode != http.StatusOK || !strings.HasPrefix(rHTML.Header.Get("Content-Type"), "text/plain") {
+		t.Fatalf("expected text/html coerced to text/plain, got %d %q", rHTML.StatusCode, rHTML.Header.Get("Content-Type"))
+	}
+	rSVG := doReq(t, "GET", ts.URL+"/api/v1/sessions/"+sidA+"/attachments/"+svgID, token, nil, "")
+	_ = rSVG.Body.Close()
+	if rSVG.StatusCode != http.StatusOK || rSVG.Header.Get("Content-Type") != "application/octet-stream" {
+		t.Fatalf("expected image/svg+xml coerced to application/octet-stream, got %d %q", rSVG.StatusCode, rSVG.Header.Get("Content-Type"))
+	}
+
+	// 3. Unauthorized -> 401 UNAUTHORIZED.
+	rUnauth := doReq(t, "GET", ts.URL+"/api/v1/sessions/"+sidA+"/attachments/"+imgID, "", nil, "")
+	_ = rUnauth.Body.Close()
+	if rUnauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", rUnauth.StatusCode)
+	}
+
+	// 4. Cross-session IDOR -> 404 NOT_FOUND.
+	rIDOR := doReq(t, "GET", ts.URL+"/api/v1/sessions/"+sidB+"/attachments/"+imgID, token, nil, "")
+	_ = rIDOR.Body.Close()
+	if rIDOR.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on cross-session IDOR, got %d", rIDOR.StatusCode)
+	}
+
+	// 5. Expired/deleted file on disk -> 404 NOT_FOUND.
+	attRec, err := srv.store.GetAttachment(context.Background(), txtID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(attRec.DiskPath)
+	rGone := doReq(t, "GET", ts.URL+"/api/v1/sessions/"+sidA+"/attachments/"+txtID, token, nil, "")
+	_ = rGone.Body.Close()
+	if rGone.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 when disk file expired/removed, got %d", rGone.StatusCode)
+	}
+
+	// 6. Direct path escape outside upload_dir -> 403 PATH_OUT_OF_BOUNDS.
+	outsideFile := filepath.Join(t.TempDir(), "secret.txt")
+	_ = os.WriteFile(outsideFile, []byte("top-secret"), 0600)
+	_ = srv.store.SaveAttachment(context.Background(), store.Attachment{
+		AttachmentID: "att_escape_direct",
+		SessionID:    sidA,
+		Kind:         "file",
+		Filename:     "secret.txt",
+		MimeType:     "text/plain",
+		SizeBytes:    10,
+		DiskPath:     outsideFile,
+		CreatedAt:    time.Now().UTC(),
+	})
+	rEsc1 := doReq(t, "GET", ts.URL+"/api/v1/sessions/"+sidA+"/attachments/att_escape_direct", token, nil, "")
+	var errEnv1 apiErrorEnvelope
+	_ = json.NewDecoder(rEsc1.Body).Decode(&errEnv1)
+	_ = rEsc1.Body.Close()
+	if rEsc1.StatusCode != http.StatusForbidden || errEnv1.Error.Code != CodePathOutOfBounds {
+		t.Fatalf("expected 403 PATH_OUT_OF_BOUNDS for direct escape, got %d %+v", rEsc1.StatusCode, errEnv1)
+	}
+
+	// 7. Symlink inside upload_dir pointing outside upload_dir -> 403 PATH_OUT_OF_BOUNDS.
+	symlinkPath := filepath.Join(srv.cfg.Storage.UploadDir, "evil_att_link.txt")
+	_ = os.MkdirAll(srv.cfg.Storage.UploadDir, 0700)
+	if err := os.Symlink(outsideFile, symlinkPath); err != nil {
+		t.Fatal(err)
+	}
+	_ = srv.store.SaveAttachment(context.Background(), store.Attachment{
+		AttachmentID: "att_escape_symlink",
+		SessionID:    sidA,
+		Kind:         "file",
+		Filename:     "evil.txt",
+		MimeType:     "text/plain",
+		SizeBytes:    10,
+		DiskPath:     symlinkPath,
+		CreatedAt:    time.Now().UTC(),
+	})
+	rEsc2 := doReq(t, "GET", ts.URL+"/api/v1/sessions/"+sidA+"/attachments/att_escape_symlink", token, nil, "")
+	var errEnv2 apiErrorEnvelope
+	_ = json.NewDecoder(rEsc2.Body).Decode(&errEnv2)
+	_ = rEsc2.Body.Close()
+	if rEsc2.StatusCode != http.StatusForbidden || errEnv2.Error.Code != CodePathOutOfBounds {
+		t.Fatalf("expected 403 PATH_OUT_OF_BOUNDS for symlink escape, got %d %+v", rEsc2.StatusCode, errEnv2)
+	}
+}
+
+func TestActivateChildSubagentAndSwarmSession(t *testing.T) {
+	ts, srv, token, projDir := setupTestServer(t)
+
+	// 1. Create parent session in project "demo".
+	rc := doReq(t, "POST", ts.URL+"/api/v1/sessions", token, strings.NewReader(`{"project_id":"demo","title":"Main Swarm"}`), "application/json")
+	if rc.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 create parent session, got %d", rc.StatusCode)
+	}
+	var created struct {
+		SessionID string `json:"session_id"`
+	}
+	_ = json.NewDecoder(rc.Body).Decode(&created)
+	_ = rc.Body.Close()
+	parentID := created.SessionID
+
+	// 2. Run prompt that emits live Swarm worker + subagent with conversation_ids.
+	rp := doReq(t, "POST", ts.URL+"/api/v1/sessions/"+parentID+"/prompt", token, strings.NewReader(`{"text":"[agentviz-child-sessions]"}`), "application/json")
+	if rp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 agentviz-child-sessions, got %d", rp.StatusCode)
+	}
+	_ = rp.Body.Close()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		er := doReq(t, "GET", ts.URL+"/api/v1/sessions/"+parentID+"/events?after_seq=0&limit=100", token, nil, "")
+		var evResp struct {
+			Events []store.Event `json:"events"`
+		}
+		_ = json.NewDecoder(er.Body).Decode(&evResp)
+		_ = er.Body.Close()
+		done := false
+		for _, ev := range evResp.Events {
+			if ev.Type == "turn.completed" {
+				done = true
+				break
+			}
+		}
+		if done {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Verify activity endpoint captured SwarmMember.ConversationID and SubagentInfo.ID.
+	ra := doReq(t, "GET", ts.URL+"/api/v1/sessions/"+parentID+"/activity", token, nil, "")
+	if ra.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 GET /activity, got %d", ra.StatusCode)
+	}
+	var actResp struct {
+		Activity struct {
+			Subagents []struct {
+				ID   string `json:"id"`
+				Role string `json:"role"`
+			} `json:"subagents"`
+			Swarm *struct {
+				Members []struct {
+					Name           string `json:"name"`
+					ConversationID string `json:"conversation_id"`
+				} `json:"members"`
+			} `json:"swarm"`
+		} `json:"activity"`
+	}
+	_ = json.NewDecoder(ra.Body).Decode(&actResp)
+	_ = ra.Body.Close()
+	if actResp.Activity.Swarm == nil || len(actResp.Activity.Swarm.Members) != 1 || actResp.Activity.Swarm.Members[0].ConversationID != "child-swarm-uuid-1" {
+		t.Fatalf("expected swarm member with conversation_id=child-swarm-uuid-1, got %+v", actResp.Activity.Swarm)
+	}
+
+	// 3. Forged / unrelated child_id with valid parent_session_id MUST return 404 NOT_FOUND.
+	rForged := doReq(
+		t,
+		"POST",
+		ts.URL+"/api/v1/sessions/forged-child-999/activate",
+		token,
+		strings.NewReader(fmt.Sprintf(`{"parent_session_id":%q,"title":"Evil"}`, parentID)),
+		"application/json",
+	)
+	var forgedErr apiErrorEnvelope
+	_ = json.NewDecoder(rForged.Body).Decode(&forgedErr)
+	_ = rForged.Body.Close()
+	if rForged.StatusCode != http.StatusNotFound || forgedErr.Error.Code != CodeNotFound {
+		t.Fatalf("expected 404 NOT_FOUND for forged child_id, got %d %+v", rForged.StatusCode, forgedErr)
+	}
+	if _, err := srv.store.GetSession(context.Background(), "forged-child-999"); err == nil {
+		t.Fatalf("forged child session should NOT have been persisted in SQLite")
+	}
+
+	// 4. Unknown parent_session_id MUST return 404 NOT_FOUND.
+	rBadParent := doReq(
+		t,
+		"POST",
+		ts.URL+"/api/v1/sessions/child-swarm-uuid-1/activate",
+		token,
+		strings.NewReader(`{"parent_session_id":"nonexistent-parent","title":"Worker"}`),
+		"application/json",
+	)
+	_ = rBadParent.Body.Close()
+	if rBadParent.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown parent_session_id, got %d", rBadParent.StatusCode)
+	}
+
+	// 5. Missing parent_session_id (empty body) for unknown session MUST stay 404 NOT_FOUND (backwards compatible).
+	rNoParent := doReq(t, "POST", ts.URL+"/api/v1/sessions/child-swarm-uuid-1/activate", token, nil, "")
+	_ = rNoParent.Body.Close()
+	if rNoParent.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 without parent_session_id, got %d", rNoParent.StatusCode)
+	}
+
+	// 6. Malformed JSON body MUST return 400 BAD_REQUEST.
+	rBadJSON := doReq(t, "POST", ts.URL+"/api/v1/sessions/child-swarm-uuid-1/activate", token, strings.NewReader(`{not-json`), "application/json")
+	_ = rBadJSON.Body.Close()
+	if rBadJSON.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for malformed JSON body, got %d", rBadJSON.StatusCode)
+	}
+
+	// 7. Activate genuine Swarm member child session -> upserts in SQLite, replays events via session/load, returns "session".
+	rSwarmChild := doReq(
+		t,
+		"POST",
+		ts.URL+"/api/v1/sessions/child-swarm-uuid-1/activate",
+		token,
+		strings.NewReader(fmt.Sprintf(`{"parent_session_id":%q,"title":"bridge-worker","role":"backend"}`, parentID)),
+		"application/json",
+	)
+	if rSwarmChild.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(rSwarmChild.Body)
+		t.Fatalf("expected 200 activating swarm child session, got %d: %s", rSwarmChild.StatusCode, string(body))
+	}
+	var swarmActResp struct {
+		Session       *store.Session     `json:"session"`
+		SessionID     string             `json:"session_id"`
+		ConfigOptions []acp.ConfigOption `json:"config_options"`
+		Modes         []acp.ModeOption   `json:"modes"`
+		CurrentModeID string             `json:"current_mode_id"`
+	}
+	_ = json.NewDecoder(rSwarmChild.Body).Decode(&swarmActResp)
+	_ = rSwarmChild.Body.Close()
+
+	if swarmActResp.Session == nil {
+		t.Fatalf("expected non-nil session summary in activate response")
+	}
+	if swarmActResp.Session.SessionID != "child-swarm-uuid-1" || swarmActResp.Session.ProjectID != "demo" ||
+		swarmActResp.Session.Cwd != projDir || swarmActResp.Session.Pool != store.PoolStandard ||
+		swarmActResp.Session.Title != "bridge-worker" || swarmActResp.Session.Status != store.StatusIdle {
+		t.Fatalf("unexpected child session metadata: %+v", swarmActResp.Session)
+	}
+	if swarmActResp.Session.Model != "gemini-4-neon" || swarmActResp.Session.ThinkingLevel != "high" {
+		t.Fatalf("expected child config synced from session/load, got model=%q thinking=%q", swarmActResp.Session.Model, swarmActResp.Session.ThinkingLevel)
+	}
+	if len(swarmActResp.ConfigOptions) != 2 || len(swarmActResp.Modes) != 1 || swarmActResp.CurrentModeID != "default" {
+		t.Fatalf("unexpected config_options/modes: %+v", swarmActResp)
+	}
+
+	// Verify historical events were replayed into SQLite and are readable via GET /events.
+	rEv := doReq(t, "GET", ts.URL+"/api/v1/sessions/child-swarm-uuid-1/events?after_seq=0&limit=50", token, nil, "")
+	if rEv.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 GET child events, got %d", rEv.StatusCode)
+	}
+	var childEvents struct {
+		Events []store.Event `json:"events"`
+	}
+	_ = json.NewDecoder(rEv.Body).Decode(&childEvents)
+	_ = rEv.Body.Close()
+
+	var sawUser, sawThought, sawTool, sawAgent bool
+	for _, ev := range childEvents.Events {
+		p := string(ev.Payload)
+		if strings.Contains(p, `"user_message_chunk"`) && strings.Contains(p, "replayed user question") {
+			sawUser = true
+		}
+		if strings.Contains(p, `"thought_chunk"`) && strings.Contains(p, "replayed child thought") {
+			sawThought = true
+		}
+		if strings.Contains(p, `"tool_call"`) && strings.Contains(p, "read_file") {
+			sawTool = true
+		}
+		if strings.Contains(p, `"message_chunk"`) && strings.Contains(p, "replayed agent answer") {
+			sawAgent = true
+		}
+	}
+	if !sawUser || !sawThought || !sawTool || !sawAgent {
+		t.Fatalf("expected full child event replay (user=%v thought=%v tool=%v agent=%v), got %d events",
+			sawUser, sawThought, sawTool, sawAgent, len(childEvents.Events))
+	}
+	initialEventCount := len(childEvents.Events)
+
+	// Re-activating existing child session with empty body MUST succeed without duplicating replayed events.
+	rReactivate := doReq(t, "POST", ts.URL+"/api/v1/sessions/child-swarm-uuid-1/activate", token, nil, "")
+	if rReactivate.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on empty-body re-activate, got %d", rReactivate.StatusCode)
+	}
+	_ = rReactivate.Body.Close()
+
+	rEv2 := doReq(t, "GET", ts.URL+"/api/v1/sessions/child-swarm-uuid-1/events?after_seq=0&limit=50", token, nil, "")
+	var childEvents2 struct {
+		Events []store.Event `json:"events"`
+	}
+	_ = json.NewDecoder(rEv2.Body).Decode(&childEvents2)
+	_ = rEv2.Body.Close()
+	if len(childEvents2.Events) != initialEventCount {
+		t.Fatalf("re-activating child duplicated events: before=%d after=%d", initialEventCount, len(childEvents2.Events))
+	}
+
+	// 8. Activate genuine Subagent child session without explicit title -> inherits role as title.
+	rSubChild := doReq(
+		t,
+		"POST",
+		ts.URL+"/api/v1/sessions/child-subagent-uuid-2/activate",
+		token,
+		strings.NewReader(fmt.Sprintf(`{"parent_session_id":%q}`, parentID)),
+		"application/json",
+	)
+	if rSubChild.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(rSubChild.Body)
+		t.Fatalf("expected 200 activating subagent child session, got %d: %s", rSubChild.StatusCode, string(body))
+	}
+	var subActResp struct {
+		Session *store.Session `json:"session"`
+	}
+	_ = json.NewDecoder(rSubChild.Body).Decode(&subActResp)
+	_ = rSubChild.Body.Close()
+	if subActResp.Session == nil || subActResp.Session.Title != "reviewer" {
+		t.Fatalf("expected subagent child session with inferred title 'reviewer', got %+v", subActResp.Session)
+	}
+
+	// 9. Tracked toolCallId-only subagent rejected by ACP (-32002 Session not found) -> returns 404 and rolls back SQLite row.
+	rMissingACP := doReq(
+		t,
+		"POST",
+		ts.URL+"/api/v1/sessions/tc-missing-in-acp/activate",
+		token,
+		strings.NewReader(fmt.Sprintf(`{"parent_session_id":%q,"title":"ephemeral"}`, parentID)),
+		"application/json",
+	)
+	var missingErr apiErrorEnvelope
+	_ = json.NewDecoder(rMissingACP.Body).Decode(&missingErr)
+	_ = rMissingACP.Body.Close()
+	if rMissingACP.StatusCode != http.StatusNotFound || missingErr.Error.Code != CodeNotFound {
+		t.Fatalf("expected 404 NOT_FOUND when ACP returns -32002, got %d %+v", rMissingACP.StatusCode, missingErr)
+	}
+	if _, err := srv.store.GetSession(context.Background(), "tc-missing-in-acp"); err == nil {
+		t.Fatalf("failed child activation should have rolled back SQLite row")
 	}
 }

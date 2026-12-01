@@ -2,6 +2,7 @@ package com.agymobile.state
 
 import androidx.compose.runtime.Immutable
 import com.agymobile.model.AgentActivity
+import com.agymobile.model.AttachmentPreviewState
 import com.agymobile.model.ChatItem
 import com.agymobile.model.ConnectionState
 import com.agymobile.model.ContextUsage
@@ -29,6 +30,17 @@ enum class WorkspaceTab {
  * whose `projectId` is blank. `null` means all sessions.
  */
 const val PROJECT_FILTER_NONE = "__none__"
+
+/**
+ * Breadcrumb stored when the user drills down from a parent/coordinator session into
+ * a child Subagent or Swarm worker session, allowing one-tap return.
+ */
+@Immutable
+data class ParentSessionBreadcrumb(
+    val serverId: String,
+    val sessionId: String,
+    val title: String
+)
 
 /**
  * Navigation & deep-link extras shared between MainActivity, NotificationHelper, and UI.
@@ -61,6 +73,7 @@ data class AgyUiState(
     val sessions: List<SessionSummary> = emptyList(),
     val activeSessionId: String? = null,
     val activeSessionConfig: SessionConfigOptions = SessionConfigOptions(),
+    val parentSessionBreadcrumb: ParentSessionBreadcrumb? = null,
 
     // Workspace tabs & chat stream
     val selectedTab: WorkspaceTab = WorkspaceTab.CHAT,
@@ -70,6 +83,8 @@ data class AgyUiState(
     val composerText: String = "",
     val stagedAttachments: List<PendingAttachment> = emptyList(),
     val queuedPrompts: List<QueuedPromptItem> = emptyList(),
+    val attachmentPreview: AttachmentPreviewState? = null,
+    val cachedAttachmentFiles: Map<String, String> = emptyMap(),
 
     // Subagent tracker & Swarm panel
     val activeAgentActivity: AgentActivity? = null,

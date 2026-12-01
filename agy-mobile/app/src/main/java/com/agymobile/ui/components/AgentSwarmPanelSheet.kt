@@ -186,6 +186,8 @@ fun AgentActivityChip(
 fun AgentSwarmPanelSheet(
     activity: AgentActivity?,
     isLoading: Boolean,
+    activeSessionId: String? = null,
+    onOpenSubagentSession: (childSessionId: String, displayName: String, role: String) -> Unit = { _, _, _ -> },
     onRefresh: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -312,7 +314,9 @@ fun AgentSwarmPanelSheet(
                 when (selectedTab) {
                     AgentPanelTab.OVERVIEW -> AgentOverviewTab(
                         swarm = swarm,
-                        subagents = subagents
+                        subagents = subagents,
+                        activeSessionId = activeSessionId,
+                        onOpenSubagentSession = onOpenSubagentSession
                     )
                     AgentPanelTab.BOARD -> SwarmBoardTab(
                         messages = messages
@@ -355,7 +359,9 @@ private fun PanelSegmentPill(
 @Composable
 private fun AgentOverviewTab(
     swarm: SwarmState?,
-    subagents: List<SubagentInfo>
+    subagents: List<SubagentInfo>,
+    activeSessionId: String?,
+    onOpenSubagentSession: (childSessionId: String, displayName: String, role: String) -> Unit
 ) {
     val hasSwarmDetails = swarm != null && (
         swarm.goalTitle.isNotBlank() ||
@@ -447,7 +453,19 @@ private fun AgentOverviewTab(
                 key = { m -> "member_${m.name}" },
                 contentType = { "swarm_member" }
             ) { member ->
-                SwarmMemberCard(member = member)
+                val isCurrentSession = !activeSessionId.isNullOrBlank() &&
+                    member.conversationId == activeSessionId
+                val displayName = member.name.ifBlank { member.role.ifBlank { "Swarm 成员" } }
+                val role = member.role.ifBlank { member.name }
+                SwarmMemberCard(
+                    member = member,
+                    isCurrentSession = isCurrentSession,
+                    onOpenSession = if (member.conversationId.isNotBlank() && !isCurrentSession) {
+                        { onOpenSubagentSession(member.conversationId, displayName, role) }
+                    } else {
+                        null
+                    }
+                )
             }
         }
 
@@ -465,7 +483,19 @@ private fun AgentOverviewTab(
                 key = { sub -> "sub_${sub.stableKey}" },
                 contentType = { "subagent_card" }
             ) { subagent ->
-                SubagentItemCard(subagent = subagent)
+                val isCurrentSession = !activeSessionId.isNullOrBlank() &&
+                    subagent.id == activeSessionId
+                val displayName = subagent.role.ifBlank { subagent.typeName.ifBlank { "子代理" } }
+                val role = subagent.role.ifBlank { subagent.typeName }
+                SubagentItemCard(
+                    subagent = subagent,
+                    isCurrentSession = isCurrentSession,
+                    onOpenSession = if (subagent.id.isNotBlank() && !isCurrentSession) {
+                        { onOpenSubagentSession(subagent.id, displayName, role) }
+                    } else {
+                        null
+                    }
+                )
             }
         }
 
@@ -515,7 +545,11 @@ private fun SwarmThreadCard(thread: SwarmThread) {
 }
 
 @Composable
-private fun SwarmMemberCard(member: SwarmMember) {
+private fun SwarmMemberCard(
+    member: SwarmMember,
+    isCurrentSession: Boolean,
+    onOpenSession: (() -> Unit)?
+) {
     val agyColors = AgyTheme.colors
     val normalized = member.state.trim().lowercase()
     val (dotColor, stateLabel) = when (normalized) {
@@ -530,7 +564,10 @@ private fun SwarmMemberCard(member: SwarmMember) {
         shape = RoundedCornerShape(12.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(enabled = onOpenSession != null) { onOpenSession?.invoke() }
     ) {
         Column(
             modifier = Modifier.padding(12.dp),
@@ -593,12 +630,36 @@ private fun SwarmMemberCard(member: SwarmMember) {
                     overflow = TextOverflow.Ellipsis
                 )
             }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.End
+            ) {
+                when {
+                    onOpenSession != null -> OpenSessionActionPill(onClick = onOpenSession)
+                    isCurrentSession -> Text(
+                        text = "当前会话",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    else -> Text(
+                        text = "历史记录未含会话 ID",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
+                    )
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun SubagentItemCard(subagent: SubagentInfo) {
+private fun SubagentItemCard(
+    subagent: SubagentInfo,
+    isCurrentSession: Boolean,
+    onOpenSession: (() -> Unit)?
+) {
     val agyColors = AgyTheme.colors
     var expanded by rememberSaveable(subagent.stableKey) { mutableStateOf(false) }
     val normalized = subagent.status.trim().lowercase()
@@ -620,7 +681,13 @@ private fun SubagentItemCard(subagent: SubagentInfo) {
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .clickable(enabled = hasExpandable) { expanded = !expanded }
+            .clickable(enabled = hasExpandable || onOpenSession != null) {
+                if (hasExpandable) {
+                    expanded = !expanded
+                } else {
+                    onOpenSession?.invoke()
+                }
+            }
     ) {
         Column(
             modifier = Modifier.padding(12.dp),
@@ -698,6 +765,56 @@ private fun SubagentItemCard(subagent: SubagentInfo) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.End
+            ) {
+                when {
+                    onOpenSession != null -> OpenSessionActionPill(onClick = onOpenSession)
+                    isCurrentSession -> Text(
+                        text = "当前会话",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    else -> Text(
+                        text = "历史记录未含会话 ID",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OpenSessionActionPill(onClick: () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = "打开会话",
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Icon(
+                imageVector = Icons.Filled.ChevronRight,
+                contentDescription = "打开子代理会话",
+                modifier = Modifier.size(14.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }
