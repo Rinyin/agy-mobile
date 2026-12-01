@@ -1,0 +1,694 @@
+export type ThemeMode = 'system' | 'light' | 'dark';
+export type ResolvedTheme = 'light' | 'dark';
+
+export type ConnectionState =
+  | 'disconnected'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'auth_error'
+  | 'unreachable';
+
+export type SessionStatus = 'idle' | 'running' | 'waiting_permission' | 'error';
+
+export type RiskLevel = 'low' | 'high';
+
+export type PromptMode = 'auto' | 'steer' | 'queue' | 'interrupt';
+
+export type ProxyMode = 'system' | 'manual' | 'direct';
+
+export type RightPaneTab = 'diff' | 'files' | 'swarm';
+
+export type ModalKind =
+  | null
+  | 'settings'
+  | 'ecosystem'
+  | 'quota'
+  | 'add-server'
+  | 'pairing-qr'
+  | 'new-session'
+  | 'command-palette';
+
+// --- Tauri IPC Contracts (exact match with @desktop-rust #8) ---
+
+export interface LocalBridgeInfo {
+  status: string;
+  local_url: string;
+  remote_url: string;
+  token: string;
+  server_name: string;
+  pairing_uri: string;
+  error?: string | null;
+}
+
+export interface RemoteServerProfile {
+  id: string;
+  name: string;
+  url: string;
+  token: string;
+  bypass_proxy: boolean;
+  added_at: string;
+}
+
+export interface SaveRemoteServerInput {
+  id?: string;
+  name: string;
+  url: string;
+  token: string;
+  bypass_proxy?: boolean;
+}
+
+export interface WindowsProxyStatus {
+  enabled: boolean;
+  server: string;
+  override_list: string;
+  auto_config_url: string;
+  resolved_http: string;
+  resolved_https: string;
+  resolved_no_proxy: string;
+  source: string;
+}
+
+export interface AppPreferences {
+  close_to_tray: boolean;
+  launch_at_login: boolean;
+  theme: ThemeMode;
+}
+
+export interface AppPreferencesPatch {
+  close_to_tray?: boolean;
+  launch_at_login?: boolean;
+  theme?: ThemeMode;
+}
+
+export interface BridgeHttpRequest {
+  method: string;
+  url: string;
+  token: string;
+  body?: string;
+  content_type?: string;
+  bypass_proxy?: boolean;
+}
+
+export interface BridgeHttpResponse {
+  status: number;
+  body: string;
+  content_type: string;
+}
+
+export interface BridgeUploadRequest {
+  url: string;
+  token: string;
+  file_path?: string;
+  file_name?: string;
+  mime_type?: string;
+  base64_data?: string;
+  bypass_proxy?: boolean;
+}
+
+export interface BridgeUploadResponse {
+  status: number;
+  body: string;
+}
+
+export interface NativeNotificationPayload {
+  title: string;
+  body: string;
+  tag?: string;
+  urgency?: 'normal' | 'high';
+}
+
+export interface TrayBadgePayload {
+  running_count: number;
+  pending_permissions: number;
+}
+
+export interface PtySpawnRequest {
+  cwd: string;
+  shell?: string;
+  cols: number;
+  rows: number;
+}
+
+export interface PtySpawnResponse {
+  pty_id: string;
+}
+
+export interface FileDialogFilter {
+  name: string;
+  extensions: string[];
+}
+
+// --- agy-bridge v1 REST & WS Models ---
+
+export interface ProxyStatus {
+  mode: ProxyMode;
+  enabled: boolean;
+  source: string;
+  http_proxy: string;
+  https_proxy: string;
+  all_proxy: string;
+  no_proxy: string;
+  manual_url?: string;
+  manual_no_proxy?: string;
+  auto_config_url?: string;
+  reload_pending: boolean;
+  active_turns?: number;
+  last_reloaded_at?: string;
+  last_checked_at?: string;
+  error?: string;
+}
+
+export interface UpdateProxyRequest {
+  mode: ProxyMode;
+  manual_url?: string;
+  manual_no_proxy?: string;
+  apply_now?: boolean;
+}
+
+export interface ServerInfo {
+  server_name: string;
+  bridge_version: string;
+  agy_version: string;
+  auth_status: string;
+  agy_ready: boolean;
+  latest_seq: number;
+  active_task_count: number;
+  pending_permission_count: number;
+  platform?: string;
+  local_listen?: string;
+  remote_listen?: string;
+  proxy?: ProxyStatus | null;
+}
+
+export interface ProjectSummary {
+  id: string;
+  name: string;
+  path: string;
+  git_branch: string;
+  dirty_count: number;
+  active_sessions: number;
+}
+
+export interface ContextUsage {
+  used_tokens: number;
+  context_window_size: number;
+  raw_context_window_size: number;
+  usage_percent: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_read_tokens: number;
+  cached_write_tokens: number;
+  thought_tokens: number;
+  total_tokens: number;
+  updated_at: string;
+}
+
+export interface SubagentInfo {
+  id: string;
+  tool_call_id: string;
+  role: string;
+  type_name: string;
+  model: string;
+  status: string;
+  prompt: string;
+  last_update: string;
+  started_at: string;
+  updated_at: string;
+}
+
+export interface SwarmMember {
+  name: string;
+  role: string;
+  model: string;
+  state: string;
+  task: string;
+  last_post_seq: number;
+  last_post_time: string;
+  conversation_id: string;
+}
+
+export interface SwarmThread {
+  id: string;
+  title: string;
+  goal: string;
+  tasks: string[];
+}
+
+export interface SwarmBoardMessage {
+  seq: number;
+  agent: string;
+  text: string;
+  time: string;
+  kind: string;
+}
+
+export interface SwarmState {
+  active: boolean;
+  title: string;
+  goal_title: string;
+  goal_line: string;
+  members: SwarmMember[];
+  threads: SwarmThread[];
+  messages: SwarmBoardMessage[];
+  board_head: number;
+  updated_at: string;
+}
+
+export interface AgentActivity {
+  subagents: SubagentInfo[];
+  swarm: SwarmState | null;
+  updated_at: string;
+}
+
+export interface SessionSummary {
+  session_id: string;
+  project_id: string;
+  cwd: string;
+  pool: string;
+  title: string;
+  status: SessionStatus;
+  model: string;
+  thinking_level: string;
+  mode: string;
+  context_usage?: ContextUsage | null;
+  subagent_count: number;
+  running_subagent_count: number;
+  has_swarm: boolean;
+  swarm_working_count: number;
+  swarm_member_count: number;
+  agent_activity?: AgentActivity | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ConfigOptionChoice {
+  value: string;
+  label: string;
+  description: string;
+}
+
+export interface ConfigOption {
+  id: string;
+  name: string;
+  category: string;
+  current_value: string;
+  options: ConfigOptionChoice[];
+}
+
+export interface ModeOption {
+  id: string;
+  name: string;
+  description: string;
+}
+
+export interface SessionConfigOptions {
+  config_options: ConfigOption[];
+  modes: ModeOption[];
+  current_mode_id: string | null;
+}
+
+export interface SlashCommandItem {
+  name: string;
+  description: string;
+  source?: 'session' | 'builtin';
+}
+
+export interface AttachmentSummary {
+  attachment_id: string;
+  kind: string;
+  filename: string;
+  mime_type: string;
+  size: number;
+  local_preview_url?: string;
+}
+
+export interface StagedAttachment {
+  localId: string;
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+  kind: 'image' | 'file';
+  previewUrl?: string;
+  file?: File;
+  filePath?: string;
+  uploadState: 'staged' | 'uploading' | 'uploaded' | 'failed';
+  uploaded?: AttachmentSummary;
+  error?: string;
+}
+
+export interface QueuedPromptItem {
+  queue_id: string;
+  session_id: string;
+  text: string;
+  attachments: AttachmentSummary[];
+  position: number;
+  created_at: string;
+}
+
+export interface PlanStep {
+  id: string;
+  title: string;
+  status: string;
+}
+
+export type ToolCallStatus = 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface EventEnvelope {
+  seq: number;
+  ts: string;
+  session_id: string;
+  type: string;
+  payload: Record<string, unknown>;
+}
+
+export type ChatItem =
+  | {
+      kind: 'user_message';
+      id: string;
+      seq: number;
+      timestamp: string;
+      turnId: string;
+      text: string;
+      attachments: AttachmentSummary[];
+    }
+  | {
+      kind: 'agent_message';
+      id: string;
+      seq: number;
+      timestamp: string;
+      text: string;
+      isStreaming: boolean;
+    }
+  | {
+      kind: 'thought_block';
+      id: string;
+      seq: number;
+      timestamp: string;
+      text: string;
+      isStreaming: boolean;
+    }
+  | {
+      kind: 'plan_card';
+      id: string;
+      seq: number;
+      timestamp: string;
+      steps: PlanStep[];
+    }
+  | {
+      kind: 'tool_call';
+      id: string;
+      seq: number;
+      timestamp: string;
+      toolCallId: string;
+      toolName: string;
+      title: string;
+      status: ToolCallStatus;
+      inputSummary: string;
+      output: string;
+      diffPreview: string | null;
+    }
+  | {
+      kind: 'diff_snippet';
+      id: string;
+      seq: number;
+      timestamp: string;
+      path: string;
+      unifiedDiff: string;
+    }
+  | {
+      kind: 'error_notice';
+      id: string;
+      seq: number;
+      timestamp: string;
+      errorCode: string;
+      message: string;
+    }
+  | {
+      kind: 'system_notice';
+      id: string;
+      seq: number;
+      timestamp: string;
+      message: string;
+    };
+
+export type ChatTimelineEntry =
+  | {
+      type: 'single';
+      stableKey: string;
+      item: ChatItem;
+    }
+  | {
+      type: 'operation_group';
+      stableKey: string;
+      groupId: string;
+      items: ChatItem[];
+      isActive: boolean;
+    };
+
+export interface PermissionOption {
+  option_id: string;
+  label: string;
+  kind: string;
+}
+
+export interface PendingPermission {
+  req_id: string;
+  session_id: string;
+  server_id: string;
+  tool_name: string;
+  title: string;
+  summary: string;
+  command_or_path: string;
+  diff_preview: string | null;
+  risk_level: RiskLevel;
+  options: PermissionOption[];
+  created_at: string;
+}
+
+// --- Files & Git ---
+
+export interface FileTreeEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+  modified_at: string;
+}
+
+export interface FileTreeResponse {
+  project_id: string;
+  path: string;
+  entries: FileTreeEntry[];
+}
+
+export interface FileContentResponse {
+  project_id: string;
+  path: string;
+  content: string;
+  is_binary: boolean;
+  truncated: boolean;
+  size: number;
+  language: string;
+  message: string;
+}
+
+export interface GitStatusEntry {
+  path: string;
+  status: string;
+  staged: boolean;
+  additions: number;
+  deletions: number;
+}
+
+export interface GitStatusResponse {
+  branch: string;
+  ahead: number;
+  behind: number;
+  staged: GitStatusEntry[];
+  unstaged: GitStatusEntry[];
+  untracked: GitStatusEntry[];
+  total_additions: number;
+  total_deletions: number;
+}
+
+export type DiffLineType = 'header' | 'context' | 'add' | 'delete';
+
+export interface DiffLine {
+  type: DiffLineType;
+  oldLineNumber: number | null;
+  newLineNumber: number | null;
+  content: string;
+}
+
+export interface DiffHunk {
+  header: string;
+  lines: DiffLine[];
+}
+
+export interface GitDiffFile {
+  path: string;
+  oldPath: string | null;
+  status: string;
+  additions: number;
+  deletions: number;
+  hunks: DiffHunk[];
+  rawPatch: string;
+}
+
+export interface GitDiffResponse {
+  path: string;
+  staged: boolean;
+  diff: string;
+}
+
+export interface GitLogEntry {
+  hash: string;
+  short_hash: string;
+  author: string;
+  date: string;
+  message: string;
+}
+
+// --- Quota & Ecosystem & Pairing ---
+
+export interface QuotaTier {
+  name: string;
+  id: string;
+  upgrade_uri: string;
+}
+
+export interface QuotaBucket {
+  id: string;
+  name: string;
+  description: string;
+  window: string;
+  remaining_fraction: number;
+  remaining_percent: number;
+  reset_time: string;
+}
+
+export interface QuotaGroup {
+  name: string;
+  description: string;
+  buckets: QuotaBucket[];
+}
+
+export interface QuotaCredits {
+  available: boolean;
+  remaining_credits: number;
+}
+
+export interface QuotaSnapshot {
+  available: boolean;
+  unavailable_reason: string;
+  tier: QuotaTier | null;
+  description: string;
+  groups: QuotaGroup[];
+  credits: QuotaCredits;
+  fetched_at: string;
+}
+
+export interface McpServerItem {
+  name: string;
+  transport: string;
+  command_or_url: string;
+  enabled: boolean;
+  status: string;
+  raw_line: string;
+}
+
+export interface McpListResponse {
+  available: boolean;
+  servers: McpServerItem[];
+  raw_output?: string;
+  unavailable_reason?: string;
+}
+
+export interface AddMcpServerRequest {
+  name: string;
+  transport: 'stdio' | 'http' | 'sse';
+  command?: string;
+  args?: string[];
+  url?: string;
+  env?: Record<string, string>;
+  headers?: Record<string, string>;
+}
+
+export interface PluginItem {
+  name: string;
+  version: string;
+  description: string;
+  enabled: boolean;
+  marketplace: string;
+  source: string;
+}
+
+export interface PluginListResponse {
+  available: boolean;
+  plugins: PluginItem[];
+  unavailable_reason?: string;
+}
+
+export interface AgentItem {
+  name: string;
+  description: string;
+  source: string;
+}
+
+export interface AgentListResponse {
+  available: boolean;
+  agents: AgentItem[];
+  raw_output?: string;
+  unavailable_reason?: string;
+}
+
+export interface PairingInfo {
+  server_name: string;
+  url: string;
+  listen: string;
+  local_listen: string;
+  tailscale_ip: string;
+  private_ip: string;
+}
+
+export interface PairingRotateResponse {
+  raw_token: string;
+  sha256: string;
+  pairing_uri: string;
+  url: string;
+  server_name: string;
+}
+
+// --- Managed Machine/Server Node (Local + Remote) ---
+
+export interface ManagedServer {
+  id: string; // 'local' for This PC, or remote profile id
+  isLocal: boolean;
+  name: string;
+  baseUrl: string; // HTTP base URL used for requests (127.0.0.1 for local)
+  remoteUrl: string; // Display / mobile pairing URL
+  token: string;
+  bypassProxy: boolean;
+  pairingUri: string;
+  connectionState: ConnectionState;
+  latencyMs: number | null;
+  platform: string;
+  info: ServerInfo | null;
+  proxyStatus: ProxyStatus | null;
+  lastAckedSeq: number;
+  error: string | null;
+}
+
+export interface ParentSessionBreadcrumb {
+  serverId: string;
+  sessionId: string;
+  title: string;
+}
+
+export interface ToastNotice {
+  id: string;
+  kind: 'info' | 'success' | 'warning' | 'error';
+  title: string;
+  detail?: string;
+}

@@ -1,0 +1,222 @@
+import { describe, expect, it } from 'vitest';
+import {
+  accumulateChatEvents,
+  buildChatTimelineEntries,
+  formatOperationSummary,
+  IncrementalChatAccumulator,
+} from './chatAccumulator';
+import type { EventEnvelope } from '../types/models';
+
+describe('IncrementalChatAccumulator & Operation Grouping', () => {
+  it('merges consecutive streaming chunks and settles on turn.completed', () => {
+    const acc = new IncrementalChatAccumulator();
+    acc.append({
+      seq: 1,
+      ts: '2026-12-01T10:00:00Z',
+      session_id: 's1',
+      type: 'turn.started',
+      payload: { turn_id: 't1', user_message: 'Hello world' },
+    });
+    acc.append({
+      seq: 2,
+      ts: '2026-12-01T10:00:01Z',
+      session_id: 's1',
+      type: 'session.update',
+      payload: { kind: 'thought_chunk', text: 'Plan ' },
+    });
+    acc.append({
+      seq: 3,
+      ts: '2026-12-01T10:00:02Z',
+      session_id: 's1',
+      type: 'session.update',
+      payload: { kind: 'thought_chunk', text: 'step 1' },
+    });
+    acc.append({
+      seq: 4,
+      ts: '2026-12-01T10:00:03Z',
+      session_id: 's1',
+      type: 'session.update',
+      payload: { kind: 'message_chunk', text: 'Hi ' },
+    });
+    acc.append({
+      seq: 5,
+      ts: '2026-12-01T10:00:04Z',
+      session_id: 's1',
+      type: 'session.update',
+      payload: { kind: 'message_chunk', text: 'there!' },
+    });
+
+    const live = acc.snapshot([], false);
+    expect(live.items).toHaveLength(3);
+    expect(live.items[1]).toMatchObject({
+      kind: 'thought_block',
+      text: 'Plan step 1',
+      isStreaming: false,
+    });
+    expect(live.items[2]).toMatchObject({
+      kind: 'agent_message',
+      text: 'Hi there!',
+      isStreaming: true,
+    });
+
+    acc.append({
+      seq: 6,
+      ts: '2026-12-01T10:00:05Z',
+      session_id: 's1',
+      type: 'turn.completed',
+      payload: { turn_id: 't1', stop_reason: 'end_turn' },
+    });
+
+    const settled = acc.snapshot([], false);
+    expect(settled.items[2]).toMatchObject({ kind: 'agent_message', isStreaming: false });
+  });
+
+  it('deduplicates duplicate seq and re-sorts out-of-order replay frames', () => {
+    const acc = new IncrementalChatAccumulator();
+    expect(
+      acc.append({
+        seq: 10,
+        ts: '2026-12-01T10:00:10Z',
+        session_id: 's1',
+        type: 'session.update',
+        payload: { kind: 'message_chunk', text: 'World' },
+      })
+    ).toBe(true);
+    // Duplicate ignored
+    expect(
+      acc.append({
+        seq: 10,
+        ts: '2026-12-01T10:00:10Z',
+        session_id: 's1',
+        type: 'session.update',
+        payload: { kind: 'message_chunk', text: 'World' },
+      })
+    ).toBe(false);
+    // Out-of-order earlier frame triggers deterministic rebuild
+    expect(
+      acc.append({
+        seq: 5,
+        ts: '2026-12-01T10:00:05Z',
+        session_id: 's1',
+        type: 'session.update',
+        payload: { kind: 'message_chunk', text: 'Hello ' },
+      })
+    ).toBe(true);
+
+    const snap = acc.snapshot();
+    expect(snap.items).toHaveLength(1);
+    expect(snap.items[0]).toMatchObject({ kind: 'agent_message', text: 'Hello World' });
+  });
+
+  it('folds consecutive thought + tool calls + plan into OperationGroup', () => {
+    const events: EventEnvelope[] = [
+      {
+        seq: 1,
+        ts: 't',
+        session_id: 's1',
+        type: 'turn.started',
+        payload: { turn_id: 't1', user_message: 'Inspect proxy' },
+      },
+      {
+        seq: 2,
+        ts: 't',
+        session_id: 's1',
+        type: 'session.update',
+        payload: { kind: 'thought_chunk', text: 'Checking files...' },
+      },
+      {
+        seq: 3,
+        ts: 't',
+        session_id: 's1',
+        type: 'session.update',
+        payload: { kind: 'tool_call', tool_call_id: 'tc1', tool_name: 'read_file', title: 'Read go.mod' },
+      },
+      {
+        seq: 4,
+        ts: 't',
+        session_id: 's1',
+        type: 'session.update',
+        payload: {
+          kind: 'tool_call_update',
+          tool_call_id: 'tc1',
+          output: 'module agy-bridge',
+        },
+      },
+      {
+        seq: 5,
+        ts: 't',
+        session_id: 's1',
+        type: 'session.update',
+        payload: {
+          kind: 'tool_call',
+          tool_call_id: 'tc2',
+          tool_name: 'run_command',
+          title: 'go test',
+          status: 'completed',
+        },
+      },
+      {
+        seq: 6,
+        ts: 't',
+        session_id: 's1',
+        type: 'session.update',
+        payload: { kind: 'message_chunk', text: 'Done!' },
+      },
+      {
+        seq: 7,
+        ts: 't',
+        session_id: 's1',
+        type: 'turn.completed',
+        payload: { stop_reason: 'end_turn' },
+      },
+    ];
+
+    const timeline = accumulateChatEvents(events, null, [], true);
+    const entries = buildChatTimelineEntries(timeline.items, false);
+    expect(entries).toHaveLength(3);
+    expect(entries[0].type).toBe('single');
+    expect(entries[1].type).toBe('operation_group');
+    if (entries[1].type === 'operation_group') {
+      expect(entries[1].items).toHaveLength(3);
+      expect(entries[1].isActive).toBe(false);
+      expect(formatOperationSummary(entries[1].items, false, false)).toContain('3 steps');
+      expect(formatOperationSummary(entries[1].items, false, false)).toContain('2 tool calls');
+    }
+    expect(entries[2].type).toBe('single');
+  });
+
+  it('normalizes 1M context window to 512K effective cap and parses available_commands', () => {
+    const timeline = accumulateChatEvents([
+      {
+        seq: 1,
+        ts: '2026-12-01T10:00:00Z',
+        session_id: 's1',
+        type: 'session.update',
+        payload: {
+          kind: 'usage_update',
+          used_tokens: 262_144,
+          context_window_size: 1_048_576,
+        },
+      },
+      {
+        seq: 2,
+        ts: '2026-12-01T10:00:01Z',
+        session_id: 's1',
+        type: 'session.update',
+        payload: {
+          kind: 'available_commands',
+          commands: [
+            { name: '/compact', description: 'Compact history' },
+            { name: 'review', description: 'Code review' },
+          ],
+        },
+      },
+    ]);
+
+    expect(timeline.latestContextUsage?.context_window_size).toBe(524_288);
+    expect(timeline.latestContextUsage?.raw_context_window_size).toBe(1_048_576);
+    expect(timeline.latestContextUsage?.usage_percent).toBe(50);
+    expect(timeline.latestCommands).toHaveLength(2);
+    expect(timeline.latestCommands?.[0].name).toBe('compact');
+  });
+});

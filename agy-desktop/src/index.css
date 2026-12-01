@@ -1,0 +1,322 @@
+@import "tailwindcss";
+@import "@xterm/xterm/css/xterm.css";
+
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+  --bg-canvas: #faf9f7;
+  --bg-sidebar: #f3f2ef;
+  --bg-surface: #ffffff;
+  --bg-surface-subtle: #f5f4f0;
+  --bg-surface-hover: #eceae5;
+  --bg-surface-active: #e4e2dc;
+  --bg-code: #f5f4f0;
+  --bg-overlay: rgba(28, 27, 25, 0.34);
+
+  --border-subtle: #e7e5e0;
+  --border-strong: #d5d2ca;
+  --border-focus: #9cb7ee;
+
+  --ink-primary: #1c1b19;
+  --ink-secondary: #4a4741;
+  --ink-muted: #6e6a63;
+  --ink-faint: #9b968e;
+
+  --accent: #2d6cdf;
+  --accent-hover: #245cc4;
+  --accent-soft: rgba(45, 108, 223, 0.1);
+  --accent-ink: #1e4fa8;
+
+  --ok: #1f8a5b;
+  --ok-soft: rgba(31, 138, 91, 0.11);
+  --warn: #b77408;
+  --warn-soft: rgba(183, 116, 8, 0.12);
+  --danger: #c93b3b;
+  --danger-soft: rgba(201, 59, 59, 0.1);
+
+  --diff-add-bg: rgba(31, 138, 91, 0.1);
+  --diff-add-ink: #166534;
+  --diff-del-bg: rgba(201, 59, 59, 0.1);
+  --diff-del-ink: #991b1b;
+
+  --shadow-composer: 0 2px 10px rgba(28, 27, 25, 0.05), 0 1px 2px rgba(28, 27, 25, 0.04);
+  --shadow-popover: 0 12px 32px rgba(28, 27, 25, 0.11), 0 2px 6px rgba(28, 27, 25, 0.05);
+  --shadow-card: 0 1px 2px rgba(28, 27, 25, 0.04);
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-canvas: #151517;
+  --bg-sidebar: #1b1b1e;
+  --bg-surface: #222226;
+  --bg-surface-subtle: #1d1d21;
+  --bg-surface-hover: #28282d;
+  --bg-surface-active: #313138;
+  --bg-code: #1a1a1e;
+  --bg-overlay: rgba(0, 0, 0, 0.54);
+
+  --border-subtle: #2d2d32;
+  --border-strong: #3d3d45;
+  --border-focus: #5a87db;
+
+  --ink-primary: #ececef;
+  --ink-secondary: #c8c8d1;
+  --ink-muted: #9a9aa3;
+  --ink-faint: #6c6c75;
+
+  --accent: #6da2ff;
+  --accent-hover: #83b0ff;
+  --accent-soft: rgba(109, 162, 255, 0.14);
+  --accent-ink: #9ec0ff;
+
+  --ok: #46b882;
+  --ok-soft: rgba(70, 184, 130, 0.14);
+  --warn: #e5a93b;
+  --warn-soft: rgba(229, 169, 59, 0.14);
+  --danger: #ea6b6b;
+  --danger-soft: rgba(234, 107, 107, 0.15);
+
+  --diff-add-bg: rgba(70, 184, 130, 0.14);
+  --diff-add-ink: #86efac;
+  --diff-del-bg: rgba(234, 107, 107, 0.15);
+  --diff-del-ink: #fca5a5;
+
+  --shadow-composer: 0 4px 16px rgba(0, 0, 0, 0.28), 0 1px 2px rgba(0, 0, 0, 0.22);
+  --shadow-popover: 0 16px 40px rgba(0, 0, 0, 0.44), 0 2px 8px rgba(0, 0, 0, 0.28);
+  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.22);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-family:
+    "Inter",
+    "Segoe UI Variable",
+    "Segoe UI",
+    -apple-system,
+    BlinkMacSystemFont,
+    system-ui,
+    sans-serif;
+  font-size: 13.5px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+code,
+pre,
+kbd,
+.font-mono {
+  font-family:
+    "JetBrains Mono",
+    "Cascadia Code",
+    "Fira Code",
+    Consolas,
+    ui-monospace,
+    SFMono-Regular,
+    monospace;
+}
+
+/* Subtle slim scrollbars inspired by Codex Desktop & OpenCode */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--ink-faint) 34%, transparent);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--ink-muted) 52%, transparent);
+}
+
+/* Markdown prose styling inside chat timeline */
+.agy-prose {
+  color: var(--ink-primary);
+  font-size: 14px;
+  line-height: 1.65;
+  word-break: break-word;
+}
+
+.agy-prose p {
+  margin: 0.45em 0;
+}
+
+.agy-prose p:first-child {
+  margin-top: 0;
+}
+
+.agy-prose p:last-child {
+  margin-bottom: 0;
+}
+
+.agy-prose h1,
+.agy-prose h2,
+.agy-prose h3,
+.agy-prose h4 {
+  font-weight: 600;
+  color: var(--ink-primary);
+  margin: 1em 0 0.45em;
+  line-height: 1.3;
+}
+
+.agy-prose h1 {
+  font-size: 1.28rem;
+}
+
+.agy-prose h2 {
+  font-size: 1.12rem;
+}
+
+.agy-prose h3 {
+  font-size: 1.0rem;
+}
+
+.agy-prose ul,
+.agy-prose ol {
+  margin: 0.45em 0;
+  padding-left: 1.35em;
+}
+
+.agy-prose ul {
+  list-style-type: disc;
+}
+
+.agy-prose ol {
+  list-style-type: decimal;
+}
+
+.agy-prose li {
+  margin: 0.2em 0;
+}
+
+.agy-prose blockquote {
+  margin: 0.6em 0;
+  padding: 0.25em 0.9em;
+  border-left: 2.5px solid var(--border-strong);
+  color: var(--ink-secondary);
+}
+
+.agy-prose a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.agy-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.7em 0;
+  font-size: 13px;
+}
+
+.agy-prose th,
+.agy-prose td {
+  border: 1px solid var(--border-subtle);
+  padding: 6px 10px;
+  text-align: left;
+}
+
+.agy-prose th {
+  background: var(--bg-surface-subtle);
+  font-weight: 600;
+}
+
+.agy-prose hr {
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+  margin: 1em 0;
+}
+
+.agy-prose :not(pre) > code {
+  background: var(--bg-surface-hover);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  padding: 0.1em 0.38em;
+  font-size: 0.87em;
+  color: var(--ink-primary);
+}
+
+/* Soft pulse for live indicators without harsh blinking */
+@keyframes agy-soft-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.42;
+  }
+}
+
+.agy-pulse {
+  animation: agy-soft-pulse 1.8s ease-in-out infinite;
+}
+
+/* Tauri drag region utility */
+[data-tauri-drag-region] {
+  -webkit-app-region: drag;
+  app-region: drag;
+}
+
+[data-tauri-drag-region] button,
+[data-tauri-drag-region] input,
+[data-tauri-drag-region] a,
+[data-tauri-drag-region] [data-no-drag] {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
+/* Syntax token classes (calm muted palette in both themes) */
+.tok-kw {
+  color: #8b3dff;
+}
+[data-theme="dark"] .tok-kw {
+  color: #c297ff;
+}
+.tok-str {
+  color: #1c7d4d;
+}
+[data-theme="dark"] .tok-str {
+  color: #7ee2b0;
+}
+.tok-num {
+  color: #b45309;
+}
+[data-theme="dark"] .tok-num {
+  color: #f5b971;
+}
+.tok-cmt {
+  color: #8d8880;
+  font-style: italic;
+}
+[data-theme="dark"] .tok-cmt {
+  color: #71717d;
+}
+.tok-fn {
+  color: #265ec7;
+}
+[data-theme="dark"] .tok-fn {
+  color: #82b4ff;
+}
+.tok-type {
+  color: #0e7490;
+}
+[data-theme="dark"] .tok-type {
+  color: #67d4ea;
+}
