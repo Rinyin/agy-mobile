@@ -12,6 +12,7 @@ import com.agymobile.model.ModeOption
 import com.agymobile.model.PlanStep
 import com.agymobile.model.SessionConfigOptions
 import com.agymobile.model.SessionUpdateKind
+import com.agymobile.model.SlashCommandItem
 import com.agymobile.model.ToolCallStatus
 import com.agymobile.model.parseModesElement
 import kotlinx.serialization.json.JsonArray
@@ -35,7 +36,8 @@ data class AccumulatedSessionTimeline(
     val latestConfig: SessionConfigOptions? = null,
     val latestTitle: String? = null,
     val latestContextUsage: ContextUsage? = null,
-    val latestAgentActivity: AgentActivity? = null
+    val latestAgentActivity: AgentActivity? = null,
+    val latestAvailableCommands: List<SlashCommandItem>? = null
 )
 
 /**
@@ -63,6 +65,8 @@ class IncrementalChatAccumulator(
     var latestContextUsage: ContextUsage? = null
         private set
     var latestAgentActivity: AgentActivity? = null
+        private set
+    var latestAvailableCommands: List<SlashCommandItem>? = null
         private set
 
     fun currentMaxSeq(): Long = maxSeq
@@ -174,7 +178,8 @@ class IncrementalChatAccumulator(
             latestConfig = latestConfig,
             latestTitle = latestTitle,
             latestContextUsage = latestContextUsage,
-            latestAgentActivity = latestAgentActivity
+            latestAgentActivity = latestAgentActivity,
+            latestAvailableCommands = latestAvailableCommands
         )
     }
 
@@ -201,6 +206,7 @@ class IncrementalChatAccumulator(
         latestTitle = null
         latestContextUsage = null
         latestAgentActivity = null
+        latestAvailableCommands = null
 
         val ordered = rawBySeq.values.sortedBy { it.seq }
         for (ev in ordered) {
@@ -523,6 +529,15 @@ class IncrementalChatAccumulator(
                             latestAgentActivity = parsed
                         }
                     }
+
+                    SessionUpdateKind.AVAILABLE_COMMANDS,
+                    "available_commands_update" -> {
+                        val parsed = ChatEventAccumulator.extractAvailableCommands(body)
+                            ?: ChatEventAccumulator.extractAvailableCommands(env.payload)
+                        if (parsed != null) {
+                            latestAvailableCommands = parsed
+                        }
+                    }
                 }
             }
 
@@ -705,6 +720,28 @@ object ChatEventAccumulator {
         return runCatching {
             AgyJson.decodeFromJsonElement<AgentActivity>(target)
         }.getOrNull()
+    }
+
+    /**
+     * Extracts [SlashCommandItem] list from a `session.update` (`available_commands` /
+     * `available_commands_update`) payload. Returns `null` if no command list field is present.
+     */
+    fun extractAvailableCommands(payload: JsonObject): List<SlashCommandItem>? {
+        val arr = (payload["commands"]
+            ?: payload["available_commands"]
+            ?: payload["availableCommands"]) as? JsonArray
+            ?: return null
+        return arr.mapNotNull { elem ->
+            when (elem) {
+                is JsonObject -> runCatching {
+                    AgyJson.decodeFromJsonElement<SlashCommandItem>(elem)
+                }.getOrNull()?.takeIf { it.bareName.isNotEmpty() }
+                is JsonPrimitive -> elem.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                    SlashCommandItem(name = it)
+                }
+                else -> null
+            }
+        }
     }
 
     internal fun extractUserMessage(payload: JsonObject): Pair<String, List<AttachmentSummary>> {

@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.agymobile.data.repository.AgyRepositoryContract
 import com.agymobile.data.repository.ChatEventAccumulator
+import com.agymobile.model.AddMcpServerRequest
 import com.agymobile.model.AttachmentPreviewState
 import com.agymobile.model.AttachmentSummary
 import com.agymobile.model.AttachmentUploadState
@@ -17,6 +18,7 @@ import com.agymobile.model.PendingPermission
 import com.agymobile.model.PromptMode
 import com.agymobile.model.QueuedPromptItem
 import com.agymobile.model.SessionStatus
+import com.agymobile.model.UpdateProxyRequest
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -42,12 +44,17 @@ class AgyMainViewModel(
     private var sessionsJob: Job? = null
     private var chatJob: Job? = null
     private var configJob: Job? = null
+    private var commandsJob: Job? = null
     private var activityJob: Job? = null
     private var queueJob: Job? = null
     private var previewJob: Job? = null
     private var sessionSyncJob: Job? = null
     private var subagentOpenJob: Job? = null
     private var quotaJob: Job? = null
+    private var proxyJob: Job? = null
+    private var mcpJob: Job? = null
+    private var pluginsJob: Job? = null
+    private var agentsJob: Job? = null
     private val inFlightThumbnailIds = mutableSetOf<String>()
     private val failedThumbnailIds = mutableSetOf<String>()
 
@@ -73,7 +80,9 @@ class AgyMainViewModel(
                         activeServerId = nextActive,
                         connectionState = nextActive?.let { repository.connectionStates.value[it] }
                             ?: ConnectionState.DISCONNECTED,
-                        authBannerMessage = nextActive?.let { repository.authBanners.value[it] }
+                        authBannerMessage = nextActive?.let { repository.authBanners.value[it] },
+                        activeServerPlatform = nextActive?.let { repository.serverPlatforms.value[it] }.orEmpty(),
+                        proxyStatus = nextActive?.let { repository.proxyStatuses.value[it] }
                     )
                 }
                 if (nextActive != null && nextActive != currentActive) {
@@ -130,6 +139,26 @@ class AgyMainViewModel(
                 _uiState.update { it.copy(hideLowRiskActionsOnLockscreen = hide) }
             }
         }
+
+        viewModelScope.launch {
+            repository.proxyStatuses.collectLatest { map ->
+                val srvId = _uiState.value.activeServerId ?: return@collectLatest
+                val incoming = map[srvId]
+                _uiState.update { state ->
+                    state.copy(
+                        proxyStatus = incoming,
+                        proxyUnsupported = if (incoming != null) false else state.proxyUnsupported
+                    )
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            repository.serverPlatforms.collectLatest { map ->
+                val srvId = _uiState.value.activeServerId ?: return@collectLatest
+                _uiState.update { it.copy(activeServerPlatform = map[srvId].orEmpty()) }
+            }
+        }
     }
 
     private fun bindActiveServer(serverId: String) {
@@ -137,15 +166,47 @@ class AgyMainViewModel(
         sessionsJob?.cancel()
         chatJob?.cancel()
         configJob?.cancel()
+        commandsJob?.cancel()
         activityJob?.cancel()
         queueJob?.cancel()
         quotaJob?.cancel()
         quotaJob = null
+        proxyJob?.cancel()
+        proxyJob = null
+        mcpJob?.cancel()
+        mcpJob = null
+        pluginsJob?.cancel()
+        pluginsJob = null
+        agentsJob?.cancel()
+        agentsJob = null
         _uiState.update {
             it.copy(
+                availableCommands = emptyList(),
                 quotaSnapshot = null,
                 isLoadingQuota = false,
-                quotaError = null
+                quotaError = null,
+                activeServerPlatform = repository.serverPlatforms.value[serverId].orEmpty(),
+                proxyStatus = repository.proxyStatuses.value[serverId],
+                isLoadingProxy = false,
+                isUpdatingProxy = false,
+                proxyError = null,
+                proxyUnsupported = false,
+                mcpResponse = null,
+                isLoadingMcp = false,
+                mcpError = null,
+                mcpUnsupported = false,
+                mutatingMcpNames = emptySet(),
+                isAddingMcp = false,
+                pluginsResponse = null,
+                isLoadingPlugins = false,
+                pluginsError = null,
+                pluginsUnsupported = false,
+                mutatingPluginNames = emptySet(),
+                isInstallingPlugin = false,
+                agentsResponse = null,
+                isLoadingAgents = false,
+                agentsError = null,
+                agentsUnsupported = false
             )
         }
 
@@ -194,11 +255,13 @@ class AgyMainViewModel(
                 } else if (nextSession == null) {
                     chatJob?.cancel()
                     configJob?.cancel()
+                    commandsJob?.cancel()
                     activityJob?.cancel()
                     queueJob?.cancel()
                     _uiState.update {
                         it.copy(
                             chatItems = emptyList(),
+                            availableCommands = emptyList(),
                             activeAgentActivity = null,
                             queuedPrompts = emptyList()
                         )
@@ -218,6 +281,7 @@ class AgyMainViewModel(
         sessionsJob?.cancel()
         chatJob?.cancel()
         configJob?.cancel()
+        commandsJob?.cancel()
         activityJob?.cancel()
         queueJob?.cancel()
         previewJob?.cancel()
@@ -228,6 +292,14 @@ class AgyMainViewModel(
         subagentOpenJob = null
         quotaJob?.cancel()
         quotaJob = null
+        proxyJob?.cancel()
+        proxyJob = null
+        mcpJob?.cancel()
+        mcpJob = null
+        pluginsJob?.cancel()
+        pluginsJob = null
+        agentsJob?.cancel()
+        agentsJob = null
         inFlightThumbnailIds.clear()
         failedThumbnailIds.clear()
         _uiState.update {
@@ -236,6 +308,7 @@ class AgyMainViewModel(
                 selectedProjectId = null,
                 sessions = emptyList(),
                 activeSessionId = null,
+                availableCommands = emptyList(),
                 parentSessionBreadcrumb = null,
                 chatItems = emptyList(),
                 queuedPrompts = emptyList(),
@@ -249,7 +322,29 @@ class AgyMainViewModel(
                 gitLog = emptyList(),
                 quotaSnapshot = null,
                 isLoadingQuota = false,
-                quotaError = null
+                quotaError = null,
+                activeServerPlatform = "",
+                proxyStatus = null,
+                isLoadingProxy = false,
+                isUpdatingProxy = false,
+                proxyError = null,
+                proxyUnsupported = false,
+                mcpResponse = null,
+                isLoadingMcp = false,
+                mcpError = null,
+                mcpUnsupported = false,
+                mutatingMcpNames = emptySet(),
+                isAddingMcp = false,
+                pluginsResponse = null,
+                isLoadingPlugins = false,
+                pluginsError = null,
+                pluginsUnsupported = false,
+                mutatingPluginNames = emptySet(),
+                isInstallingPlugin = false,
+                agentsResponse = null,
+                isLoadingAgents = false,
+                agentsError = null,
+                agentsUnsupported = false
             )
         }
     }
@@ -261,6 +356,7 @@ class AgyMainViewModel(
     ) {
         chatJob?.cancel()
         configJob?.cancel()
+        commandsJob?.cancel()
         activityJob?.cancel()
         queueJob?.cancel()
         previewJob?.cancel()
@@ -270,7 +366,7 @@ class AgyMainViewModel(
             subagentOpenJob?.cancel()
             subagentOpenJob = null
         }
-        _uiState.update { it.copy(attachmentPreview = null) }
+        _uiState.update { it.copy(attachmentPreview = null, availableCommands = emptyList()) }
 
         chatJob = viewModelScope.launch {
             repository.observeChatItems(serverId, sessionId).collectLatest { items ->
@@ -289,6 +385,12 @@ class AgyMainViewModel(
         configJob = viewModelScope.launch {
             repository.observeSessionConfig(serverId, sessionId).collectLatest { cfg ->
                 _uiState.update { it.copy(activeSessionConfig = cfg) }
+            }
+        }
+
+        commandsJob = viewModelScope.launch {
+            repository.observeSessionCommands(serverId, sessionId).collectLatest { cmds ->
+                _uiState.update { it.copy(availableCommands = cmds) }
             }
         }
 
@@ -314,6 +416,9 @@ class AgyMainViewModel(
                 repository.activateSession(serverId, sessionId)
             }
             if (!isActive) return@launch
+            // Fetch live slash commands (silently ignored on older bridges returning 404)
+            repository.getSessionCommands(serverId, sessionId)
+            if (!isActive) return@launch
             repository.syncSessionEvents(serverId, sessionId)
             if (!isActive) return@launch
             repository.refreshSessionActivity(serverId, sessionId)
@@ -336,12 +441,21 @@ class AgyMainViewModel(
         subagentOpenJob = null
         quotaJob?.cancel()
         quotaJob = null
+        proxyJob?.cancel()
+        proxyJob = null
+        mcpJob?.cancel()
+        mcpJob = null
+        pluginsJob?.cancel()
+        pluginsJob = null
+        agentsJob?.cancel()
+        agentsJob = null
         failedThumbnailIds.clear()
         _uiState.update {
             it.copy(
                 activeServerId = serverId,
                 selectedProjectId = null,
                 activeSessionId = null,
+                availableCommands = emptyList(),
                 parentSessionBreadcrumb = null,
                 chatItems = emptyList(),
                 attachmentPreview = null,
@@ -354,7 +468,29 @@ class AgyMainViewModel(
                 gitLog = emptyList(),
                 quotaSnapshot = null,
                 isLoadingQuota = false,
-                quotaError = null
+                quotaError = null,
+                activeServerPlatform = repository.serverPlatforms.value[serverId].orEmpty(),
+                proxyStatus = repository.proxyStatuses.value[serverId],
+                isLoadingProxy = false,
+                isUpdatingProxy = false,
+                proxyError = null,
+                proxyUnsupported = false,
+                mcpResponse = null,
+                isLoadingMcp = false,
+                mcpError = null,
+                mcpUnsupported = false,
+                mutatingMcpNames = emptySet(),
+                isAddingMcp = false,
+                pluginsResponse = null,
+                isLoadingPlugins = false,
+                pluginsError = null,
+                pluginsUnsupported = false,
+                mutatingPluginNames = emptySet(),
+                isInstallingPlugin = false,
+                agentsResponse = null,
+                isLoadingAgents = false,
+                agentsError = null,
+                agentsUnsupported = false
             )
         }
         bindActiveServer(serverId)
@@ -1354,6 +1490,423 @@ class AgyMainViewModel(
                     it.copy(
                         isLoadingQuota = false,
                         quotaError = message
+                    )
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Remote Server Proxy Management
+    // -------------------------------------------------------------------------
+
+    fun loadProxyStatus(force: Boolean = false) {
+        val serverId = _uiState.value.activeServerId ?: return
+        if (!force && proxyJob?.isActive == true) return
+        if (force) {
+            proxyJob?.cancel()
+        }
+        _uiState.update { it.copy(isLoadingProxy = true, proxyError = null) }
+        proxyJob = viewModelScope.launch {
+            val result = repository.getProxyStatus(serverId)
+            if (!isActive || _uiState.value.activeServerId != serverId) return@launch
+            result.onSuccess { status ->
+                _uiState.update {
+                    it.copy(
+                        proxyStatus = status,
+                        isLoadingProxy = false,
+                        proxyError = null,
+                        proxyUnsupported = false
+                    )
+                }
+            }.onFailure { err ->
+                val isNotFound = err is BridgeApiException && err.httpStatus == 404
+                _uiState.update {
+                    it.copy(
+                        isLoadingProxy = false,
+                        proxyUnsupported = isNotFound,
+                        proxyError = if (isNotFound) {
+                            "当前 Bridge 版本暂不支持远程代理管理，请升级 agy-bridge"
+                        } else {
+                            err.message ?: "获取服务端代理状态失败"
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    fun updateProxy(
+        mode: String,
+        manualUrl: String? = null,
+        manualNoProxy: String? = null,
+        applyNow: Boolean = true
+    ) {
+        val serverId = _uiState.value.activeServerId ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isUpdatingProxy = true, proxyError = null) }
+            val result = repository.updateProxy(
+                serverId = serverId,
+                request = UpdateProxyRequest(
+                    mode = mode,
+                    manualUrl = manualUrl?.trim()?.takeIf { it.isNotEmpty() },
+                    manualNoProxy = manualNoProxy?.trim()?.takeIf { it.isNotEmpty() },
+                    applyNow = applyNow
+                )
+            )
+            if (!isActive || _uiState.value.activeServerId != serverId) return@launch
+            result.onSuccess { status ->
+                val hint = if (status.reloadPending) {
+                    "代理模式已更新，当前有任务运行中，空闲后将自动重载"
+                } else {
+                    "服务端代理配置已更新"
+                }
+                _uiState.update {
+                    it.copy(
+                        proxyStatus = status,
+                        isUpdatingProxy = false,
+                        proxyError = null,
+                        proxyUnsupported = false,
+                        snackbarMessage = hint
+                    )
+                }
+            }.onFailure { err ->
+                val isNotFound = err is BridgeApiException && err.httpStatus == 404
+                val msg = if (isNotFound) {
+                    "当前 Bridge 版本暂不支持远程代理管理"
+                } else {
+                    err.message ?: "更新代理配置失败"
+                }
+                _uiState.update {
+                    it.copy(
+                        isUpdatingProxy = false,
+                        proxyUnsupported = isNotFound,
+                        proxyError = msg,
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun reloadProxy(force: Boolean = false) {
+        val serverId = _uiState.value.activeServerId ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isUpdatingProxy = true, proxyError = null) }
+            val result = repository.reloadProxy(serverId = serverId, force = force)
+            if (!isActive || _uiState.value.activeServerId != serverId) return@launch
+            result.onSuccess { status ->
+                val hint = if (status.reloadPending) {
+                    "代理已检测更新，等待运行中任务结束后重载"
+                } else {
+                    "已重载服务端代理并同步到 agy 进程"
+                }
+                _uiState.update {
+                    it.copy(
+                        proxyStatus = status,
+                        isUpdatingProxy = false,
+                        proxyError = null,
+                        proxyUnsupported = false,
+                        snackbarMessage = hint
+                    )
+                }
+            }.onFailure { err ->
+                val isNotFound = err is BridgeApiException && err.httpStatus == 404
+                val msg = if (isNotFound) {
+                    "当前 Bridge 版本暂不支持代理重载"
+                } else {
+                    err.message ?: "重载服务端代理失败"
+                }
+                _uiState.update {
+                    it.copy(
+                        isUpdatingProxy = false,
+                        proxyUnsupported = isNotFound,
+                        proxyError = msg,
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Official Antigravity Ecosystem (MCP / Plugins / Agents)
+    // -------------------------------------------------------------------------
+
+    fun loadEcosystemAll(force: Boolean = false) {
+        loadMcpServers(force = force)
+        loadPlugins(force = force)
+        loadAgents(force = force)
+    }
+
+    fun loadMcpServers(force: Boolean = false) {
+        val serverId = _uiState.value.activeServerId ?: return
+        if (!force && mcpJob?.isActive == true) return
+        if (force) {
+            mcpJob?.cancel()
+        }
+        _uiState.update { it.copy(isLoadingMcp = true, mcpError = null) }
+        mcpJob = viewModelScope.launch {
+            val result = repository.listMcpServers(serverId)
+            if (!isActive || _uiState.value.activeServerId != serverId) return@launch
+            result.onSuccess { resp ->
+                _uiState.update {
+                    it.copy(
+                        mcpResponse = resp,
+                        isLoadingMcp = false,
+                        mcpError = null,
+                        mcpUnsupported = false
+                    )
+                }
+            }.onFailure { err ->
+                val isNotFound = err is BridgeApiException && err.httpStatus == 404
+                _uiState.update {
+                    it.copy(
+                        isLoadingMcp = false,
+                        mcpUnsupported = isNotFound,
+                        mcpError = if (isNotFound) {
+                            "当前 Bridge 版本暂不支持 MCP 管理，请升级 agy-bridge"
+                        } else {
+                            err.message ?: "获取 MCP 服务器列表失败"
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    fun addMcpServer(request: AddMcpServerRequest, onSuccess: () -> Unit = {}) {
+        val serverId = _uiState.value.activeServerId ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isAddingMcp = true, mcpError = null) }
+            val result = repository.addMcpServer(serverId, request)
+            if (!isActive || _uiState.value.activeServerId != serverId) return@launch
+            result.onSuccess {
+                _uiState.update {
+                    it.copy(
+                        isAddingMcp = false,
+                        snackbarMessage = "已添加 MCP：${request.name}"
+                    )
+                }
+                onSuccess()
+                loadMcpServers(force = true)
+            }.onFailure { err ->
+                val msg = err.message ?: "添加 MCP 失败"
+                _uiState.update {
+                    it.copy(
+                        isAddingMcp = false,
+                        mcpError = msg,
+                        snackbarMessage = "添加 MCP 失败：$msg"
+                    )
+                }
+            }
+        }
+    }
+
+    fun setMcpServerEnabled(name: String, enabled: Boolean) {
+        val serverId = _uiState.value.activeServerId ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(mutatingMcpNames = it.mutatingMcpNames + name, mcpError = null) }
+            val result = repository.setMcpServerEnabled(serverId, name, enabled)
+            if (!isActive || _uiState.value.activeServerId != serverId) return@launch
+            result.onSuccess {
+                _uiState.update {
+                    it.copy(
+                        mutatingMcpNames = it.mutatingMcpNames - name,
+                        snackbarMessage = if (enabled) "已启用 MCP：$name" else "已停用 MCP：$name"
+                    )
+                }
+                loadMcpServers(force = true)
+            }.onFailure { err ->
+                val msg = err.message ?: "切换 MCP 状态失败"
+                _uiState.update {
+                    it.copy(
+                        mutatingMcpNames = it.mutatingMcpNames - name,
+                        mcpError = msg,
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun removeMcpServer(name: String) {
+        val serverId = _uiState.value.activeServerId ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(mutatingMcpNames = it.mutatingMcpNames + name, mcpError = null) }
+            val result = repository.removeMcpServer(serverId, name)
+            if (!isActive || _uiState.value.activeServerId != serverId) return@launch
+            result.onSuccess {
+                _uiState.update {
+                    it.copy(
+                        mutatingMcpNames = it.mutatingMcpNames - name,
+                        snackbarMessage = "已移除 MCP：$name"
+                    )
+                }
+                loadMcpServers(force = true)
+            }.onFailure { err ->
+                val msg = err.message ?: "移除 MCP 失败"
+                _uiState.update {
+                    it.copy(
+                        mutatingMcpNames = it.mutatingMcpNames - name,
+                        mcpError = msg,
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun loadPlugins(force: Boolean = false) {
+        val serverId = _uiState.value.activeServerId ?: return
+        if (!force && pluginsJob?.isActive == true) return
+        if (force) {
+            pluginsJob?.cancel()
+        }
+        _uiState.update { it.copy(isLoadingPlugins = true, pluginsError = null) }
+        pluginsJob = viewModelScope.launch {
+            val result = repository.listPlugins(serverId)
+            if (!isActive || _uiState.value.activeServerId != serverId) return@launch
+            result.onSuccess { resp ->
+                _uiState.update {
+                    it.copy(
+                        pluginsResponse = resp,
+                        isLoadingPlugins = false,
+                        pluginsError = null,
+                        pluginsUnsupported = false
+                    )
+                }
+            }.onFailure { err ->
+                val isNotFound = err is BridgeApiException && err.httpStatus == 404
+                _uiState.update {
+                    it.copy(
+                        isLoadingPlugins = false,
+                        pluginsUnsupported = isNotFound,
+                        pluginsError = if (isNotFound) {
+                            "当前 Bridge 版本暂不支持插件管理，请升级 agy-bridge"
+                        } else {
+                            err.message ?: "获取插件列表失败"
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    fun installPlugin(target: String, onSuccess: () -> Unit = {}) {
+        val serverId = _uiState.value.activeServerId ?: return
+        val cleanTarget = target.trim()
+        if (cleanTarget.isEmpty()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isInstallingPlugin = true, pluginsError = null) }
+            val result = repository.installPlugin(serverId, cleanTarget)
+            if (!isActive || _uiState.value.activeServerId != serverId) return@launch
+            result.onSuccess {
+                _uiState.update {
+                    it.copy(
+                        isInstallingPlugin = false,
+                        snackbarMessage = "已安装插件：$cleanTarget"
+                    )
+                }
+                onSuccess()
+                loadPlugins(force = true)
+            }.onFailure { err ->
+                val msg = err.message ?: "安装插件失败"
+                _uiState.update {
+                    it.copy(
+                        isInstallingPlugin = false,
+                        pluginsError = msg,
+                        snackbarMessage = "安装插件失败：$msg"
+                    )
+                }
+            }
+        }
+    }
+
+    fun setPluginEnabled(name: String, enabled: Boolean) {
+        val serverId = _uiState.value.activeServerId ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(mutatingPluginNames = it.mutatingPluginNames + name, pluginsError = null) }
+            val result = repository.setPluginEnabled(serverId, name, enabled)
+            if (!isActive || _uiState.value.activeServerId != serverId) return@launch
+            result.onSuccess {
+                _uiState.update {
+                    it.copy(
+                        mutatingPluginNames = it.mutatingPluginNames - name,
+                        snackbarMessage = if (enabled) "已启用插件：$name" else "已停用插件：$name"
+                    )
+                }
+                loadPlugins(force = true)
+            }.onFailure { err ->
+                val msg = err.message ?: "切换插件状态失败"
+                _uiState.update {
+                    it.copy(
+                        mutatingPluginNames = it.mutatingPluginNames - name,
+                        pluginsError = msg,
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun uninstallPlugin(name: String) {
+        val serverId = _uiState.value.activeServerId ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(mutatingPluginNames = it.mutatingPluginNames + name, pluginsError = null) }
+            val result = repository.uninstallPlugin(serverId, name)
+            if (!isActive || _uiState.value.activeServerId != serverId) return@launch
+            result.onSuccess {
+                _uiState.update {
+                    it.copy(
+                        mutatingPluginNames = it.mutatingPluginNames - name,
+                        snackbarMessage = "已卸载插件：$name"
+                    )
+                }
+                loadPlugins(force = true)
+            }.onFailure { err ->
+                val msg = err.message ?: "卸载插件失败"
+                _uiState.update {
+                    it.copy(
+                        mutatingPluginNames = it.mutatingPluginNames - name,
+                        pluginsError = msg,
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun loadAgents(force: Boolean = false) {
+        val serverId = _uiState.value.activeServerId ?: return
+        if (!force && agentsJob?.isActive == true) return
+        if (force) {
+            agentsJob?.cancel()
+        }
+        _uiState.update { it.copy(isLoadingAgents = true, agentsError = null) }
+        agentsJob = viewModelScope.launch {
+            val result = repository.listAgents(serverId)
+            if (!isActive || _uiState.value.activeServerId != serverId) return@launch
+            result.onSuccess { resp ->
+                _uiState.update {
+                    it.copy(
+                        agentsResponse = resp,
+                        isLoadingAgents = false,
+                        agentsError = null,
+                        agentsUnsupported = false
+                    )
+                }
+            }.onFailure { err ->
+                val isNotFound = err is BridgeApiException && err.httpStatus == 404
+                _uiState.update {
+                    it.copy(
+                        isLoadingAgents = false,
+                        agentsUnsupported = isNotFound,
+                        agentsError = if (isNotFound) {
+                            "当前 Bridge 版本暂不支持代理列表，请升级 agy-bridge"
+                        } else {
+                            err.message ?: "获取代理列表失败"
+                        }
                     )
                 }
             }

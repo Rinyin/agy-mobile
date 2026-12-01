@@ -540,7 +540,10 @@ data class CreateSessionResponse(
     val modesRaw: JsonElement? = null,
     @SerialName("current_mode_id")
     @JsonNames("currentModeId")
-    val currentModeId: String? = null
+    val currentModeId: String? = null,
+    @SerialName("available_commands")
+    @JsonNames("availableCommands", "commands")
+    val availableCommands: List<SlashCommandItem> = emptyList()
 ) {
     fun resolvedSessionId(): String = session?.sessionId ?: sessionId
 
@@ -583,7 +586,10 @@ data class ActivateSessionResponse(
     val modesRaw: JsonElement? = null,
     @SerialName("current_mode_id")
     @JsonNames("currentModeId")
-    val currentModeId: String? = null
+    val currentModeId: String? = null,
+    @SerialName("available_commands")
+    @JsonNames("availableCommands", "commands")
+    val availableCommands: List<SlashCommandItem> = emptyList()
 ) {
     fun toSessionConfigOptions(): SessionConfigOptions {
         val (modes, currentMode) = parseModesElement(

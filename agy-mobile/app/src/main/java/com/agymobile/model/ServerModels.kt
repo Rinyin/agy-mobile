@@ -79,7 +79,17 @@ data class ServerInfo(
     val activeTaskCount: Int = 0,
     @SerialName("pending_permission_count")
     @JsonNames("pendingPermissionCount")
-    val pendingPermissionCount: Int = 0
+    val pendingPermissionCount: Int = 0,
+    @SerialName("platform")
+    val platform: String = "",
+    @SerialName("local_listen")
+    @JsonNames("localListen")
+    val localListen: String = "",
+    @SerialName("remote_listen")
+    @JsonNames("remoteListen")
+    val remoteListen: String = "",
+    @SerialName("proxy")
+    val proxy: ProxyStatus? = null
 )
 
 /**

@@ -17,7 +17,9 @@ import com.agymobile.data.remote.NetworkMonitor
 import com.agymobile.data.remote.PairingUriParser
 import com.agymobile.data.security.AndroidKeystoreTokenVault
 import com.agymobile.data.security.TokenVault
+import com.agymobile.model.AddMcpServerRequest
 import com.agymobile.model.AgentActivity
+import com.agymobile.model.AgentListResponse
 import com.agymobile.model.AgyJson
 import com.agymobile.model.ApiErrorCode
 import com.agymobile.model.AttachmentPreviewState
@@ -35,16 +37,21 @@ import com.agymobile.model.FileTreeResponse
 import com.agymobile.model.GitDiffResponse
 import com.agymobile.model.GitLogResponse
 import com.agymobile.model.GitStatusResponse
+import com.agymobile.model.InstallPluginRequest
+import com.agymobile.model.McpListResponse
 import com.agymobile.model.PatchSessionConfigRequest
 import com.agymobile.model.PendingAttachment
 import com.agymobile.model.PendingPermission
 import com.agymobile.model.PendingPermissionWire
+import com.agymobile.model.PluginListResponse
 import com.agymobile.model.ProjectSummary
 import com.agymobile.model.PromptMode
 import com.agymobile.model.PromptRequest
 import com.agymobile.model.PromptResponse
+import com.agymobile.model.ProxyStatus
 import com.agymobile.model.QueuedPromptItem
 import com.agymobile.model.QuotaSnapshot
+import com.agymobile.model.ReloadProxyRequest
 import com.agymobile.model.RespondPermissionResponse
 import com.agymobile.model.ServerProfile
 import com.agymobile.model.SessionActivityResponse
@@ -52,7 +59,9 @@ import com.agymobile.model.SessionConfigOptions
 import com.agymobile.model.SessionStatus
 import com.agymobile.model.SessionSummary
 import com.agymobile.model.SessionUpdateKind
+import com.agymobile.model.SlashCommandItem
 import com.agymobile.model.ToolCallStatus
+import com.agymobile.model.UpdateProxyRequest
 import com.agymobile.service.ActiveTaskMonitorService
 import com.agymobile.service.NotificationHelper
 import kotlinx.coroutines.CoroutineScope
@@ -115,6 +124,7 @@ class AgyRepository(
     private val wsClients = ConcurrentHashMap<String, BridgeWebSocketClient>()
     private val wsJobs = ConcurrentHashMap<String, Job>()
     private val sessionConfigs = ConcurrentHashMap<String, MutableStateFlow<SessionConfigOptions>>()
+    private val sessionCommands = ConcurrentHashMap<String, MutableStateFlow<List<SlashCommandItem>>>()
     private val sessionStreams = ConcurrentHashMap<String, SessionStreamController>()
     private val notifiedPermissionIds = ConcurrentHashMap.newKeySet<String>()
 
@@ -134,6 +144,12 @@ class AgyRepository(
         appPrefs.getBoolean(KEY_HIDE_LOW_RISK_LOCKSCREEN, true)
     )
     override val hideLowRiskOnLockscreen: StateFlow<Boolean> = _hideLowRiskOnLockscreen.asStateFlow()
+
+    private val _proxyStatuses = MutableStateFlow<Map<String, ProxyStatus?>>(emptyMap())
+    override val proxyStatuses: StateFlow<Map<String, ProxyStatus?>> = _proxyStatuses.asStateFlow()
+
+    private val _serverPlatforms = MutableStateFlow<Map<String, String>>(emptyMap())
+    override val serverPlatforms: StateFlow<Map<String, String>> = _serverPlatforms.asStateFlow()
 
     private val networkMonitor = NetworkMonitor(
         context = appContext,
@@ -185,6 +201,9 @@ class AgyRepository(
     override fun observeSessionConfig(serverId: String, sessionId: String): StateFlow<SessionConfigOptions> =
         configFlowFor(serverId, sessionId).asStateFlow()
 
+    override fun observeSessionCommands(serverId: String, sessionId: String): StateFlow<List<SlashCommandItem>> =
+        commandsFlowFor(serverId, sessionId).asStateFlow()
+
     override fun observeAgentActivity(serverId: String, sessionId: String): Flow<AgentActivity?> {
         val controller = streamFor(serverId, sessionId)
         computeScope.launch { controller.ensureHydrated() }
@@ -199,6 +218,11 @@ class AgyRepository(
     private fun configFlowFor(serverId: String, sessionId: String): MutableStateFlow<SessionConfigOptions> =
         sessionConfigs.computeIfAbsent(sessionKey(serverId, sessionId)) {
             MutableStateFlow(SessionConfigOptions())
+        }
+
+    private fun commandsFlowFor(serverId: String, sessionId: String): MutableStateFlow<List<SlashCommandItem>> =
+        sessionCommands.computeIfAbsent(sessionKey(serverId, sessionId)) {
+            MutableStateFlow(emptyList())
         }
 
     private fun streamFor(serverId: String, sessionId: String): SessionStreamController =
@@ -253,6 +277,12 @@ class AgyRepository(
                     snap.latestConfig?.let { cfg ->
                         if (cfg.configOptions.isNotEmpty() || cfg.modes.isNotEmpty() || cfg.currentModeId != null) {
                             cfgFlow.value = cfg
+                        }
+                    }
+                    snap.latestAvailableCommands?.let { cmds ->
+                        val cmdFlow = commandsFlowFor(serverId, sessionId)
+                        if (cmdFlow.value.isEmpty() && cmds.isNotEmpty()) {
+                            cmdFlow.value = cmds
                         }
                     }
                     val cachedActivity = sessionRow?.let { SessionEntity.decodeAgentActivity(it.agentActivityJson) }
@@ -528,6 +558,12 @@ class AgyRepository(
                     activeTaskCount = info.activeTaskCount,
                     pendingPermissionCount = info.pendingPermissionCount
                 )
+                if (info.platform.isNotBlank()) {
+                    _serverPlatforms.update { it + (serverId to info.platform) }
+                }
+                if (info.proxy != null) {
+                    _proxyStatuses.update { it + (serverId to info.proxy) }
+                }
                 updateAuthBannerFromStatus(serverId, info.authStatus)
             }
             .onFailure { handleAuthErrorIfNeeded(serverId, it) }
@@ -606,6 +642,12 @@ class AgyRepository(
             createdAt = existing?.createdAt ?: now
         )
         serverDao.upsert(entity)
+        if (info.platform.isNotBlank()) {
+            _serverPlatforms.update { it + (serverId to info.platform) }
+        }
+        if (info.proxy != null) {
+            _proxyStatuses.update { it + (serverId to info.proxy) }
+        }
         updateAuthBannerFromStatus(serverId, info.authStatus)
 
         // Restart WS if credentials changed on an existing server
@@ -625,6 +667,9 @@ class AgyRepository(
         sessionConfigs.keys.filter { it.startsWith(prefix) }.forEach { key ->
             sessionConfigs.remove(key)
         }
+        sessionCommands.keys.filter { it.startsWith(prefix) }.forEach { key ->
+            sessionCommands.remove(key)
+        }
         tokenVault.deleteToken(serverId)
         cachedEventDao.deleteByServer(serverId)
         sessionDao.deleteByServer(serverId)
@@ -633,6 +678,8 @@ class AgyRepository(
         replaceServerPendingPermissions(serverId, emptyList(), notifyNew = false)
         _connectionStates.update { it - serverId }
         _authBanners.update { it - serverId }
+        _proxyStatuses.update { it - serverId }
+        _serverPlatforms.update { it - serverId }
     }
 
     private suspend fun disconnectServer(serverId: String) {
@@ -676,6 +723,9 @@ class AgyRepository(
         require(sid.isNotBlank()) { "服务端未返回有效 session_id" }
         val cfg = resp.toSessionConfigOptions()
         configFlowFor(serverId, sid).value = cfg
+        if (resp.availableCommands.isNotEmpty()) {
+            commandsFlowFor(serverId, sid).value = resp.availableCommands
+        }
 
         val summary = resp.session ?: SessionSummary(
             sessionId = sid,
@@ -701,6 +751,9 @@ class AgyRepository(
         val resp = restClient.activateSession(server.baseUrl, token, sessionId)
         val cfg = resp.toSessionConfigOptions()
         configFlowFor(serverId, sessionId).value = cfg
+        if (resp.availableCommands.isNotEmpty()) {
+            commandsFlowFor(serverId, sessionId).value = resp.availableCommands
+        }
         resp.session?.let { incomingSession ->
             val merged = mergeSessionsWithCachedMetadata(serverId, listOf(incomingSession)).first()
             sessionDao.upsert(merged)
@@ -727,6 +780,9 @@ class AgyRepository(
         )
         val cfg = resp.toSessionConfigOptions()
         configFlowFor(serverId, childSessionId).value = cfg
+        if (resp.availableCommands.isNotEmpty()) {
+            commandsFlowFor(serverId, childSessionId).value = resp.availableCommands
+        }
 
         val parentRow = sessionDao.getById(serverId, parentSessionId)
         val summary = resp.session ?: SessionSummary(
@@ -798,6 +854,11 @@ class AgyRepository(
             acc.latestContextUsage?.let { usage ->
                 mergeSessionContextUsage(serverId, sessionId, usage, usage.updatedAt)
             }
+            acc.latestAvailableCommands?.let { cmds ->
+                if (cmds.isNotEmpty()) {
+                    commandsFlowFor(serverId, sessionId).value = cmds
+                }
+            }
             acc.latestAgentActivity?.let { rawActivity ->
                 val activity = rawActivity.reconciledForSessionStatus(sessionStatus)
                 controller.updateAgentActivity(activity)
@@ -839,6 +900,7 @@ class AgyRepository(
         cachedEventDao.deleteBySession(serverId, sessionId)
         sessionDao.deleteById(serverId, sessionId)
         sessionConfigs.remove(sessionKey(serverId, sessionId))
+        sessionCommands.remove(sessionKey(serverId, sessionId))
         Unit
     }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
 
@@ -1299,6 +1361,115 @@ class AgyRepository(
         restClient.getQuota(server.baseUrl, token, refresh = refresh)
     }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
 
+    // -------------------------------------------------------------------------
+    // System Proxy, Session Slash Commands & Official Ecosystem
+    // -------------------------------------------------------------------------
+
+    override suspend fun getProxyStatus(serverId: String): Result<ProxyStatus> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        val status = restClient.getProxyStatus(server.baseUrl, token)
+        _proxyStatuses.update { it + (serverId to status) }
+        status
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun updateProxy(
+        serverId: String,
+        request: UpdateProxyRequest
+    ): Result<ProxyStatus> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        val status = restClient.updateProxy(server.baseUrl, token, request)
+        _proxyStatuses.update { it + (serverId to status) }
+        status
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun reloadProxy(
+        serverId: String,
+        force: Boolean
+    ): Result<ProxyStatus> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        val status = restClient.reloadProxy(server.baseUrl, token, ReloadProxyRequest(force = force))
+        _proxyStatuses.update { it + (serverId to status) }
+        status
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun getSessionCommands(
+        serverId: String,
+        sessionId: String
+    ): Result<List<SlashCommandItem>> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        val resp = restClient.getSessionCommands(server.baseUrl, token, sessionId)
+        val flow = commandsFlowFor(serverId, sessionId)
+        if (resp.commands.isNotEmpty() || flow.value.isEmpty()) {
+            flow.value = resp.commands
+        }
+        flow.value
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun listMcpServers(serverId: String): Result<McpListResponse> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        restClient.listMcpServers(server.baseUrl, token)
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun addMcpServer(
+        serverId: String,
+        request: AddMcpServerRequest
+    ): Result<Unit> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        restClient.addMcpServer(server.baseUrl, token, request)
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun setMcpServerEnabled(
+        serverId: String,
+        name: String,
+        enabled: Boolean
+    ): Result<Unit> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        restClient.setMcpServerEnabled(server.baseUrl, token, name, enabled)
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun removeMcpServer(
+        serverId: String,
+        name: String
+    ): Result<Unit> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        restClient.removeMcpServer(server.baseUrl, token, name)
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun listPlugins(serverId: String): Result<PluginListResponse> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        restClient.listPlugins(server.baseUrl, token)
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun installPlugin(
+        serverId: String,
+        target: String
+    ): Result<Unit> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        restClient.installPlugin(server.baseUrl, token, InstallPluginRequest(target = target.trim()))
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun setPluginEnabled(
+        serverId: String,
+        name: String,
+        enabled: Boolean
+    ): Result<Unit> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        restClient.setPluginEnabled(server.baseUrl, token, name, enabled)
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun uninstallPlugin(
+        serverId: String,
+        name: String
+    ): Result<Unit> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        restClient.uninstallPlugin(server.baseUrl, token, name)
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun listAgents(serverId: String): Result<AgentListResponse> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        restClient.listAgents(server.baseUrl, token)
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
     override fun setHideLowRiskOnLockscreen(hide: Boolean) {
         _hideLowRiskOnLockscreen.value = hide
         appPrefs.edit().putBoolean(KEY_HIDE_LOW_RISK_LOCKSCREEN, hide).apply()
@@ -1523,6 +1694,13 @@ class AgyRepository(
                     serverDao.upsert(srv.copy(authStatus = authStatus, agyReady = agyReady))
                 }
             }
+
+            EventType.PROXY_UPDATED -> {
+                val updatedProxy = parseProxyUpdatedPayload(envelope.payload)
+                if (updatedProxy != null) {
+                    _proxyStatuses.update { it + (serverId to updatedProxy) }
+                }
+            }
         }
 
         // Advance durable watermark ONLY after persisting/handling real events (NEVER on sync.snapshot,
@@ -1638,6 +1816,15 @@ class AgyRepository(
                     val activity = rawActivity.reconciledForSessionStatus(sessionStatus)
                     streamFor(serverId, envelope.sessionId).updateAgentActivity(activity)
                     persistSessionAgentActivity(serverId, envelope.sessionId, activity, ts)
+                }
+            }
+
+            SessionUpdateKind.AVAILABLE_COMMANDS,
+            "available_commands_update" -> {
+                val commands = ChatEventAccumulator.extractAvailableCommands(body)
+                    ?: ChatEventAccumulator.extractAvailableCommands(envelope.payload)
+                if (commands != null) {
+                    commandsFlowFor(serverId, envelope.sessionId).value = commands
                 }
             }
         }
@@ -1841,6 +2028,13 @@ class AgyRepository(
          */
         fun shouldAdvanceAckedSeq(envelope: EventEnvelope): Boolean =
             envelope.type != EventType.SYNC_SNAPSHOT && envelope.seq > 0L
+
+        /**
+         * Parses the payload of a WebSocket `proxy.updated` event (supports both flat fields
+         * and nested `"proxy"` / `"status"` objects).
+         */
+        fun parseProxyUpdatedPayload(payload: JsonObject): ProxyStatus? =
+            ProxyStatus.decodeFromJsonObject(payload)
 
         /**
          * Parses `queued_prompts` from `sync.snapshot` whether encoded as a flat array of items
