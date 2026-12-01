@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">AgyMobile</string>
+    <string name="app_name">Antigravity</string>
     <string name="channel_monitor_name">活跃任务监控</string>
     <string name="channel_monitor_desc">当远程服务器存在运行中或待审批任务时保持后台连接</string>
     <string name="channel_perm_low_name">低风险权限审批</string>

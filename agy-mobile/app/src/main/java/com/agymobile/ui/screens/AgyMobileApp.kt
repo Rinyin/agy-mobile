@@ -440,7 +440,7 @@ private fun MinimalTopBar(
     val modelLabel = cfg.modelOption?.options?.firstOrNull { it.value == modelVal }?.label
         ?: modelVal
         ?: uiState.activeServer?.name?.ifBlank { null }
-        ?: "AgyMobile"
+        ?: "Antigravity"
 
     val statusDotColor = when (uiState.connectionState) {
         ConnectionState.CONNECTED -> agyColors.online
