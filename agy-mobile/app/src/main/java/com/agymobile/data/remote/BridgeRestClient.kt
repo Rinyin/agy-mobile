@@ -1,0 +1,471 @@
+package com.agymobile.data.remote
+
+import com.agymobile.model.ActivateSessionResponse
+import com.agymobile.model.AgyJson
+import com.agymobile.model.ApiErrorCode
+import com.agymobile.model.ApiErrorEnvelope
+import com.agymobile.model.AttachmentUploadResult
+import com.agymobile.model.BridgeApiException
+import com.agymobile.model.CreateSessionRequest
+import com.agymobile.model.CreateSessionResponse
+import com.agymobile.model.EventEnvelope
+import com.agymobile.model.EventsListResponse
+import com.agymobile.model.FileContentResponse
+import com.agymobile.model.FileTreeResponse
+import com.agymobile.model.GitDiffResponse
+import com.agymobile.model.GitLogEntry
+import com.agymobile.model.GitLogResponse
+import com.agymobile.model.GitStatusResponse
+import com.agymobile.model.PatchSessionConfigRequest
+import com.agymobile.model.PendingPermission
+import com.agymobile.model.PendingPermissionWire
+import com.agymobile.model.PendingPermissionsResponse
+import com.agymobile.model.ProjectSummary
+import com.agymobile.model.ProjectsListResponse
+import com.agymobile.model.PromptRequest
+import com.agymobile.model.PromptResponse
+import com.agymobile.model.RespondPermissionRequest
+import com.agymobile.model.RespondPermissionResponse
+import com.agymobile.model.ServerInfo
+import com.agymobile.model.SessionSummary
+import com.agymobile.model.SessionsListResponse
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.builtins.ListSerializer
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.MultipartBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+/**
+ * OkHttp 4 + Kotlinx Serialization REST client covering every endpoint in DESIGN_SPEC Section 4.2.
+ * All requests carry `Authorization: Bearer <token>` and explicit timeouts.
+ */
+class BridgeRestClient(
+    baseClient: OkHttpClient = defaultHttpClient()
+) {
+    private val client: OkHttpClient = baseClient.newBuilder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .callTimeout(35, TimeUnit.SECONDS)
+        .build()
+
+    private val uploadClient: OkHttpClient = baseClient.newBuilder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
+        .writeTimeout(120, TimeUnit.SECONDS)
+        .callTimeout(130, TimeUnit.SECONDS)
+        .build()
+
+    suspend fun getInfo(baseUrl: String, token: String): ServerInfo {
+        val url = buildUrl(baseUrl, "api", "v1", "info")
+        val body = executeJsonRequest(
+            Request.Builder().url(url).get().bearer(token).build()
+        )
+        return AgyJson.decodeFromString(ServerInfo.serializer(), body)
+    }
+
+    suspend fun listProjects(baseUrl: String, token: String): List<ProjectSummary> {
+        val url = buildUrl(baseUrl, "api", "v1", "projects")
+        val body = executeJsonRequest(
+            Request.Builder().url(url).get().bearer(token).build()
+        )
+        val trimmed = body.trim()
+        return if (trimmed.startsWith("[")) {
+            AgyJson.decodeFromString(ListSerializer(ProjectSummary.serializer()), trimmed)
+        } else {
+            AgyJson.decodeFromString(ProjectsListResponse.serializer(), trimmed).projects
+        }
+    }
+
+    suspend fun listSessions(
+        baseUrl: String,
+        token: String,
+        projectId: String? = null
+    ): List<SessionSummary> {
+        val url = buildUrl(baseUrl, "api", "v1", "sessions") {
+            if (!projectId.isNullOrBlank()) {
+                addQueryParameter("project_id", projectId)
+            }
+        }
+        val body = executeJsonRequest(
+            Request.Builder().url(url).get().bearer(token).build()
+        )
+        val trimmed = body.trim()
+        return if (trimmed.startsWith("[")) {
+            AgyJson.decodeFromString(ListSerializer(SessionSummary.serializer()), trimmed)
+        } else {
+            AgyJson.decodeFromString(SessionsListResponse.serializer(), trimmed).sessions
+        }
+    }
+
+    suspend fun createSession(
+        baseUrl: String,
+        token: String,
+        request: CreateSessionRequest
+    ): CreateSessionResponse {
+        val url = buildUrl(baseUrl, "api", "v1", "sessions")
+        val payload = AgyJson.encodeToString(CreateSessionRequest.serializer(), request)
+        val body = executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build()
+        )
+        return AgyJson.decodeFromString(CreateSessionResponse.serializer(), body)
+    }
+
+    suspend fun activateSession(
+        baseUrl: String,
+        token: String,
+        sessionId: String
+    ): ActivateSessionResponse {
+        val url = buildUrl(baseUrl, "api", "v1", "sessions", sessionId, "activate")
+        val body = executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .post("{}".toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build()
+        )
+        return if (body.isBlank()) {
+            ActivateSessionResponse(sessionId = sessionId)
+        } else {
+            AgyJson.decodeFromString(ActivateSessionResponse.serializer(), body)
+        }
+    }
+
+    suspend fun deleteSession(
+        baseUrl: String,
+        token: String,
+        sessionId: String
+    ) {
+        val url = buildUrl(baseUrl, "api", "v1", "sessions", sessionId)
+        executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .delete()
+                .bearer(token)
+                .build()
+        )
+    }
+
+    suspend fun getSessionEvents(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+        afterSeq: Long = 0L,
+        limit: Int = 200
+    ): EventsListResponse {
+        val url = buildUrl(baseUrl, "api", "v1", "sessions", sessionId, "events") {
+            addQueryParameter("after_seq", afterSeq.toString())
+            addQueryParameter("limit", limit.toString())
+        }
+        val body = executeJsonRequest(
+            Request.Builder().url(url).get().bearer(token).build()
+        )
+        val trimmed = body.trim()
+        return if (trimmed.startsWith("[")) {
+            val events = AgyJson.decodeFromString(ListSerializer(EventEnvelope.serializer()), trimmed)
+            EventsListResponse(events = events, latestSeq = events.maxOfOrNull { it.seq } ?: afterSeq)
+        } else {
+            AgyJson.decodeFromString(EventsListResponse.serializer(), trimmed)
+        }
+    }
+
+    suspend fun sendPrompt(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+        request: PromptRequest
+    ): PromptResponse {
+        val url = buildUrl(baseUrl, "api", "v1", "sessions", sessionId, "prompt")
+        val payload = AgyJson.encodeToString(PromptRequest.serializer(), request)
+        val body = executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build()
+        )
+        return if (body.isBlank()) {
+            PromptResponse(accepted = true)
+        } else {
+            AgyJson.decodeFromString(PromptResponse.serializer(), body)
+        }
+    }
+
+    suspend fun cancelTurn(
+        baseUrl: String,
+        token: String,
+        sessionId: String
+    ) {
+        val url = buildUrl(baseUrl, "api", "v1", "sessions", sessionId, "cancel")
+        executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .post("{}".toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build()
+        )
+    }
+
+    suspend fun patchSessionConfig(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+        request: PatchSessionConfigRequest
+    ): ActivateSessionResponse {
+        val url = buildUrl(baseUrl, "api", "v1", "sessions", sessionId, "config")
+        val payload = AgyJson.encodeToString(PatchSessionConfigRequest.serializer(), request)
+        val body = executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .patch(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build()
+        )
+        return if (body.isBlank()) {
+            ActivateSessionResponse(sessionId = sessionId)
+        } else {
+            AgyJson.decodeFromString(ActivateSessionResponse.serializer(), body)
+        }
+    }
+
+    suspend fun uploadAttachment(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+        filename: String,
+        mimeType: String,
+        bytes: ByteArray
+    ): AttachmentUploadResult {
+        val url = buildUrl(baseUrl, "api", "v1", "sessions", sessionId, "attachments")
+        val mediaType = mimeType.toMediaTypeOrNull() ?: "application/octet-stream".toMediaType()
+        val multipart = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart(
+                name = "file",
+                filename = filename.ifBlank { "attachment.bin" },
+                body = bytes.toRequestBody(mediaType)
+            )
+            .build()
+        val request = Request.Builder()
+            .url(url)
+            .post(multipart)
+            .bearer(token)
+            .build()
+        val body = executeJsonRequest(request, httpClient = uploadClient)
+        return AgyJson.decodeFromString(AttachmentUploadResult.serializer(), body)
+    }
+
+    suspend fun getPendingPermissions(
+        baseUrl: String,
+        token: String,
+        serverId: String
+    ): List<PendingPermission> {
+        val url = buildUrl(baseUrl, "api", "v1", "permissions", "pending")
+        val body = executeJsonRequest(
+            Request.Builder().url(url).get().bearer(token).build()
+        )
+        val trimmed = body.trim()
+        val wireList = if (trimmed.startsWith("[")) {
+            AgyJson.decodeFromString(ListSerializer(PendingPermissionWire.serializer()), trimmed)
+        } else {
+            AgyJson.decodeFromString(PendingPermissionsResponse.serializer(), trimmed).permissions
+        }
+        return wireList.map { it.toDomain(serverId = serverId) }
+    }
+
+    suspend fun respondPermission(
+        baseUrl: String,
+        token: String,
+        reqId: String,
+        optionId: String,
+        source: String = "app"
+    ): RespondPermissionResponse {
+        val url = buildUrl(baseUrl, "api", "v1", "permissions", reqId, "respond")
+        val payload = AgyJson.encodeToString(
+            RespondPermissionRequest.serializer(),
+            RespondPermissionRequest(optionId = optionId, source = source)
+        )
+        val body = executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build()
+        )
+        return if (body.isBlank()) {
+            RespondPermissionResponse(reqId = reqId, status = "resolved", decisionOptionId = optionId, resolvedBy = source)
+        } else {
+            AgyJson.decodeFromString(RespondPermissionResponse.serializer(), body)
+        }
+    }
+
+    suspend fun getProjectTree(
+        baseUrl: String,
+        token: String,
+        projectId: String,
+        path: String = ""
+    ): FileTreeResponse {
+        val url = buildUrl(baseUrl, "api", "v1", "projects", projectId, "tree") {
+            addQueryParameter("path", path)
+        }
+        val body = executeJsonRequest(
+            Request.Builder().url(url).get().bearer(token).build()
+        )
+        val trimmed = body.trim()
+        return if (trimmed.startsWith("[")) {
+            val entries = AgyJson.decodeFromString(
+                ListSerializer(com.agymobile.model.FileTreeEntry.serializer()),
+                trimmed
+            )
+            FileTreeResponse(projectId = projectId, path = path, entries = entries)
+        } else {
+            AgyJson.decodeFromString(FileTreeResponse.serializer(), trimmed)
+        }
+    }
+
+    suspend fun getProjectFile(
+        baseUrl: String,
+        token: String,
+        projectId: String,
+        path: String
+    ): FileContentResponse {
+        val url = buildUrl(baseUrl, "api", "v1", "projects", projectId, "file") {
+            addQueryParameter("path", path)
+        }
+        val body = executeJsonRequest(
+            Request.Builder().url(url).get().bearer(token).build()
+        )
+        return AgyJson.decodeFromString(FileContentResponse.serializer(), body)
+    }
+
+    suspend fun getGitStatus(
+        baseUrl: String,
+        token: String,
+        projectId: String
+    ): GitStatusResponse {
+        val url = buildUrl(baseUrl, "api", "v1", "projects", projectId, "git", "status")
+        val body = executeJsonRequest(
+            Request.Builder().url(url).get().bearer(token).build()
+        )
+        return AgyJson.decodeFromString(GitStatusResponse.serializer(), body)
+    }
+
+    suspend fun getGitDiff(
+        baseUrl: String,
+        token: String,
+        projectId: String,
+        path: String? = null,
+        staged: Boolean = false
+    ): GitDiffResponse {
+        val url = buildUrl(baseUrl, "api", "v1", "projects", projectId, "git", "diff") {
+            addQueryParameter("path", path.orEmpty())
+            addQueryParameter("staged", staged.toString())
+        }
+        val body = executeJsonRequest(
+            Request.Builder().url(url).get().bearer(token).build()
+        )
+        val trimmed = body.trim()
+        return if (trimmed.startsWith("{")) {
+            AgyJson.decodeFromString(GitDiffResponse.serializer(), trimmed)
+        } else {
+            GitDiffResponse(path = path.orEmpty(), staged = staged, unifiedDiff = body)
+        }
+    }
+
+    suspend fun getGitLog(
+        baseUrl: String,
+        token: String,
+        projectId: String,
+        limit: Int = 30
+    ): GitLogResponse {
+        val url = buildUrl(baseUrl, "api", "v1", "projects", projectId, "git", "log") {
+            addQueryParameter("limit", limit.toString())
+        }
+        val body = executeJsonRequest(
+            Request.Builder().url(url).get().bearer(token).build()
+        )
+        val trimmed = body.trim()
+        return if (trimmed.startsWith("[")) {
+            val entries = AgyJson.decodeFromString(ListSerializer(GitLogEntry.serializer()), trimmed)
+            GitLogResponse(entries = entries)
+        } else {
+            AgyJson.decodeFromString(GitLogResponse.serializer(), trimmed)
+        }
+    }
+
+    private suspend fun executeJsonRequest(
+        request: Request,
+        httpClient: OkHttpClient = client
+    ): String = withContext(Dispatchers.IO) {
+        val response = try {
+            httpClient.newCall(request).execute()
+        } catch (e: IOException) {
+            throw IOException("网络连接失败：${e.message}", e)
+        }
+        response.use { resp ->
+            val rawBody = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw parseApiError(resp.code, rawBody)
+            }
+            rawBody
+        }
+    }
+
+    private fun parseApiError(httpStatus: Int, rawBody: String): BridgeApiException {
+        val parsed = runCatching {
+            AgyJson.decodeFromString(ApiErrorEnvelope.serializer(), rawBody).error
+        }.getOrNull()
+
+        val fallbackCode = when (httpStatus) {
+            401, 403 -> ApiErrorCode.UNAUTHORIZED
+            404 -> ApiErrorCode.NOT_FOUND
+            409 -> ApiErrorCode.SESSION_BUSY
+            else -> ApiErrorCode.INTERNAL_ERROR
+        }
+        val code = parsed?.code?.ifBlank { fallbackCode } ?: fallbackCode
+        val message = parsed?.message?.ifBlank { null }
+            ?: rawBody.takeIf { it.isNotBlank() && it.length < 300 }
+            ?: "HTTP $httpStatus ($code)"
+        return BridgeApiException(httpStatus = httpStatus, errorCode = code, message = message)
+    }
+
+    private fun buildUrl(
+        baseUrl: String,
+        vararg segments: String,
+        queryBuilder: HttpUrl.Builder.() -> Unit = {}
+    ): HttpUrl {
+        val builder = baseUrl.trimEnd('/').toHttpUrl().newBuilder()
+        for (segment in segments) {
+            builder.addPathSegment(segment)
+        }
+        builder.queryBuilder()
+        return builder.build()
+    }
+
+    private fun Request.Builder.bearer(token: String): Request.Builder =
+        header("Authorization", "Bearer $token")
+            .header("Accept", "application/json")
+
+    companion object {
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+}

@@ -1,0 +1,1502 @@
+package server
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"agy-bridge/internal/acp"
+	"agy-bridge/internal/config"
+	"agy-bridge/internal/fsgit"
+	"agy-bridge/internal/permission"
+	"agy-bridge/internal/store"
+)
+
+const (
+	BridgeVersion             = "1.0.0"
+	maxEmbeddedTextBytes      = 128 * 1024 // 128 KiB inline embeddedContext threshold
+	sessionListSyncMinGap     = 5 * time.Second
+)
+
+// Server wires HTTP REST endpoints, WebSocket Hub, SQLite Store, ACP PoolManager,
+// permission queue, and read-only fsgit inspection.
+type Server struct {
+	cfg       *config.Config
+	store     *store.Store
+	acpMgr    *acp.PoolManager
+	permQueue *permission.Queue
+	hub       *Hub
+	logger    *slog.Logger
+	mux       *http.ServeMux
+	handler   http.Handler
+
+	tokenMu     sync.RWMutex
+	tokenSHA256 string
+
+	turnsMu     sync.Mutex
+	activeTurns map[string]context.CancelFunc
+
+	syncMu       sync.Mutex
+	lastListSync time.Time
+	shuttingDown atomic.Bool
+}
+
+// Options configures Server construction.
+type Options struct {
+	Config         *config.Config
+	Store          *store.Store
+	Logger         *slog.Logger
+	ProcessFactory acp.ProcessFactory // Optional override for unit tests
+}
+
+// New constructs a wired Server instance (call StartACP separately to boot the standard pool).
+func New(opts Options) *Server {
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	s := &Server{
+		cfg:         opts.Config,
+		store:       opts.Store,
+		logger:      logger,
+		tokenSHA256: opts.Config.Server.TokenSHA256,
+		activeTurns: make(map[string]context.CancelFunc),
+	}
+
+	s.hub = NewHub(opts.Store, s.buildSnapshot, logger)
+
+	s.permQueue = permission.NewQueue(permission.HookFuncs{
+		Created:  s.onPermissionCreated,
+		Resolved: s.onPermissionResolved,
+	})
+
+	binPath := opts.Config.Agy.BinaryPath
+	if resolved, err := config.ResolveAgyBinary(binPath); err == nil {
+		binPath = resolved
+	}
+
+	s.acpMgr = acp.NewPoolManager(acp.ManagerOptions{
+		BinaryPath:       binPath,
+		ExtraEnv:         opts.Config.Agy.ExtraEnv,
+		DisableTelemetry: opts.Config.Agy.DisableTelemetry,
+		Logger:           logger,
+		OnUpdate:         s.onACPUpdate,
+		OnPermission:     s.onACPPermissionRequest,
+		OnServerStatus:   s.onACPServerStatus,
+		ProcessFactory:   opts.ProcessFactory,
+	})
+
+	// Restore persisted session pool routing from SQLite.
+	if st := opts.Store; st != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if sessions, err := st.ListSessions(ctx, ""); err == nil {
+			for _, sess := range sessions {
+				s.acpMgr.RegisterSessionPool(sess.SessionID, sess.Pool)
+			}
+		}
+		cancel()
+	}
+
+	s.mux = http.NewServeMux()
+	s.registerRoutes()
+	s.handler = RecoverMiddleware(logger, s.mux)
+	return s
+}
+
+// Handler returns the root http.Handler (ready for http.Server or httptest.NewServer).
+func (s *Server) Handler() http.Handler {
+	return s.handler
+}
+
+// StartACP initializes the standard `agy acp` pool and performs an initial session/list sync.
+func (s *Server) StartACP(ctx context.Context) error {
+	if _, err := s.acpMgr.Start(ctx); err != nil {
+		return err
+	}
+	go func() {
+		syncCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+		defer cancel()
+		_ = s.syncSessionsFromACP(syncCtx, true)
+	}()
+	return nil
+}
+
+// ReloadTokenHash updates the active Bearer token SHA-256 hash safely (e.g., on SIGHUP).
+func (s *Server) ReloadTokenHash(sha256Hex string) {
+	s.tokenMu.Lock()
+	s.tokenSHA256 = strings.ToLower(strings.TrimSpace(sha256Hex))
+	s.tokenMu.Unlock()
+}
+
+func (s *Server) currentTokenHash() string {
+	s.tokenMu.RLock()
+	defer s.tokenMu.RUnlock()
+	return s.tokenSHA256
+}
+
+// Shutdown gracefully stops running turns, pending permissions, WS connections, and ACP pools.
+func (s *Server) Shutdown() {
+	s.shuttingDown.Store(true)
+	s.turnsMu.Lock()
+	for sid, cancel := range s.activeTurns {
+		cancel()
+		delete(s.activeTurns, sid)
+	}
+	s.turnsMu.Unlock()
+
+	s.permQueue.CancelAll("shutdown")
+	s.hub.CloseAll()
+	_ = s.acpMgr.Close()
+}
+
+func (s *Server) registerRoutes() {
+	// Optional unauthenticated health probe (contains no sensitive data).
+	s.mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	})
+
+	authed := func(fn http.HandlerFunc) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			BearerAuthMiddleware(s.currentTokenHash(), fn).ServeHTTP(w, r)
+		})
+	}
+
+	// System & projects
+	s.mux.Handle("GET /api/v1/info", authed(s.handleInfo))
+	s.mux.Handle("GET /api/v1/projects", authed(s.handleListProjects))
+
+	// Sessions
+	s.mux.Handle("GET /api/v1/sessions", authed(s.handleListSessions))
+	s.mux.Handle("POST /api/v1/sessions", authed(s.handleCreateSession))
+	s.mux.Handle("POST /api/v1/sessions/{id}/activate", authed(s.handleActivateSession))
+	s.mux.Handle("DELETE /api/v1/sessions/{id}", authed(s.handleDeleteSession))
+
+	// Events, prompt, cancel, config, attachments
+	s.mux.Handle("GET /api/v1/sessions/{id}/events", authed(s.handleGetSessionEvents))
+	s.mux.Handle("POST /api/v1/sessions/{id}/prompt", authed(s.handlePrompt))
+	s.mux.Handle("POST /api/v1/sessions/{id}/cancel", authed(s.handleCancelSession))
+	s.mux.Handle("PATCH /api/v1/sessions/{id}/config", authed(s.handlePatchSessionConfig))
+	s.mux.Handle("POST /api/v1/sessions/{id}/attachments", authed(s.handleUploadAttachment))
+
+	// Graded permissions
+	s.mux.Handle("GET /api/v1/permissions/pending", authed(s.handleListPendingPermissions))
+	s.mux.Handle("POST /api/v1/permissions/{req_id}/respond", authed(s.handleRespondPermission))
+
+	// Read-only Files & Git
+	s.mux.Handle("GET /api/v1/projects/{pid}/tree", authed(s.handleProjectTree))
+	s.mux.Handle("GET /api/v1/projects/{pid}/file", authed(s.handleProjectFile))
+	s.mux.Handle("GET /api/v1/projects/{pid}/git/status", authed(s.handleProjectGitStatus))
+	s.mux.Handle("GET /api/v1/projects/{pid}/git/diff", authed(s.handleProjectGitDiff))
+	s.mux.Handle("GET /api/v1/projects/{pid}/git/log", authed(s.handleProjectGitLog))
+
+	// WebSocket Event Bus
+	s.mux.Handle("GET /api/v1/ws", authed(s.hub.ServeWS))
+}
+
+// --- Event persistence & broadcast helper ---
+
+func (s *Server) emitEvent(sessionID, evType string, payload any) {
+	if s.shuttingDown.Load() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ev, err := s.store.AppendEvent(ctx, sessionID, evType, payload)
+	if err != nil {
+		if !s.shuttingDown.Load() {
+			s.logger.Error("append event failed", "type", evType, "session_id", sessionID, "err", err)
+		}
+		return
+	}
+	s.hub.Broadcast(ev)
+}
+
+func (s *Server) buildSnapshot(ctx context.Context) (SyncSnapshotPayload, error) {
+	latestSeq, err := s.store.LatestSeq(ctx)
+	if err != nil {
+		return SyncSnapshotPayload{}, err
+	}
+	activeCount, err := s.store.CountActiveSessions(ctx)
+	if err != nil {
+		return SyncSnapshotPayload{}, err
+	}
+	sessions, err := s.store.ListSessions(ctx, "")
+	if err != nil {
+		return SyncSnapshotPayload{}, err
+	}
+	pending := s.permQueue.ListPending()
+	pendingAny := make([]any, 0, len(pending))
+	for _, p := range pending {
+		pendingAny = append(pendingAny, p)
+	}
+	return SyncSnapshotPayload{
+		LatestSeq:          latestSeq,
+		ActiveTaskCount:    activeCount,
+		PendingPermissions: pendingAny,
+		SessionsSummary:    sessions,
+	}, nil
+}
+
+// --- ACP & Permission callbacks ---
+
+func (s *Server) onACPUpdate(pool string, upd *acp.NormalizedUpdate) {
+	if upd == nil {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if upd.SessionTitle != "" && upd.SessionID != "" {
+		_ = s.store.UpdateSessionTitle(ctx, upd.SessionID, upd.SessionTitle)
+	}
+	if upd.HasConfigDelta && upd.SessionID != "" {
+		_ = s.store.UpdateSessionConfig(ctx, upd.SessionID, upd.ModelValue, upd.ThinkingValue, upd.CurrentModeID)
+	}
+	if upd.EmitEvent {
+		s.emitEvent(upd.SessionID, "session.update", upd.Payload)
+	}
+}
+
+func (s *Server) onACPServerStatus(agyReady bool, authStatus string) {
+	s.emitEvent("", "server.status", map[string]any{
+		"agy_ready":   agyReady,
+		"auth_status": authStatus,
+	})
+}
+
+// onACPPermissionRequest handles `session/request_permission` from `agy acp`.
+// CRITICAL: NO auto-timeout! Waits indefinitely until the user approves/rejects or the session/process is cancelled.
+func (s *Server) onACPPermissionRequest(reqCtx context.Context, pool string, rpcID json.RawMessage, params json.RawMessage) (any, *acp.RPCError) {
+	var parsed map[string]json.RawMessage
+	_ = json.Unmarshal(params, &parsed)
+	sessionID := extractJSONString(parsed, "sessionId", "session_id")
+
+	// Determine the project root for risk classification. Missing/unknown projectRoot fails closed to "high".
+	projectRoot := ""
+	if sessionID != "" {
+		dbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		sess, err := s.store.GetSession(dbCtx, sessionID)
+		cancel()
+		if err == nil && sess != nil {
+			if proj, ok := s.cfg.ProjectByID(sess.ProjectID); ok {
+				projectRoot = proj.Path
+			} else if proj, ok := s.cfg.ProjectByPath(sess.Cwd); ok {
+				projectRoot = proj.Path
+			}
+		}
+	}
+
+	req, waiter, err := s.permQueue.RegisterClassified("", sessionID, strings.TrimSpace(string(rpcID)), params, projectRoot)
+	if err != nil {
+		s.logger.Error("register permission request failed", "session_id", sessionID, "err", err)
+		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
+	}
+
+	select {
+	case dec := <-waiter:
+		if dec.Status == permission.StatusResolved && dec.OptionID != "" {
+			return map[string]any{
+				"outcome": map[string]any{
+					"outcome":  "selected",
+					"optionId": dec.OptionID,
+				},
+			}, nil
+		}
+		return map[string]any{
+			"outcome": map[string]any{
+				"outcome": "cancelled",
+			},
+		}, nil
+	case <-reqCtx.Done():
+		_, _, _ = s.permQueue.Cancel(req.ReqID, "acp_closed")
+		return map[string]any{
+			"outcome": map[string]any{
+				"outcome": "cancelled",
+			},
+		}, nil
+	}
+}
+
+func (s *Server) onPermissionCreated(req *permission.Request) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	payloadBytes, _ := json.Marshal(req)
+	if err := s.store.SavePermission(ctx, store.PermissionRecord{
+		ReqID:       req.ReqID,
+		SessionID:   req.SessionID,
+		RPCID:       req.RPCID,
+		RiskLevel:   string(req.RiskLevel),
+		Summary:     req.Summary,
+		PayloadJSON: payloadBytes,
+		Status:      store.PermStatusPending,
+		CreatedAt:   req.CreatedAt,
+	}); err != nil {
+		s.logger.Error("persist pending permission failed", "req_id", req.ReqID, "err", err)
+	}
+
+	if req.SessionID != "" {
+		_ = s.store.UpdateSessionStatus(ctx, req.SessionID, store.StatusWaitingPermission)
+	}
+
+	s.emitEvent(req.SessionID, "permission.requested", map[string]any{
+		"req_id":          req.ReqID,
+		"session_id":      req.SessionID,
+		"tool_name":       req.ToolName,
+		"title":           req.Title,
+		"summary":         req.Summary,
+		"command_or_path": req.CommandOrPath,
+		"diff_preview":    req.DiffPreview,
+		"risk_level":      string(req.RiskLevel),
+		"options":         req.Options,
+		"created_at":      req.CreatedAt.UTC().Format(time.RFC3339Nano),
+	})
+	return nil
+}
+
+func (s *Server) onPermissionResolved(req *permission.Request, dec permission.Decision) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_ = s.store.ResolvePermission(ctx, req.ReqID, string(dec.Status), dec.OptionID, dec.ResolvedAt)
+
+	if req.SessionID != "" && len(s.permQueue.ListPendingBySession(req.SessionID)) == 0 {
+		s.turnsMu.Lock()
+		_, isRunning := s.activeTurns[req.SessionID]
+		s.turnsMu.Unlock()
+		if isRunning {
+			_ = s.store.UpdateSessionStatus(ctx, req.SessionID, store.StatusRunning)
+		} else {
+			_ = s.store.UpdateSessionStatus(ctx, req.SessionID, store.StatusIdle)
+		}
+	}
+
+	s.emitEvent(req.SessionID, "permission.resolved", map[string]any{
+		"req_id":             req.ReqID,
+		"decision_option_id": dec.OptionID,
+		"resolved_by":        dec.ResolvedBy,
+		"status":             string(dec.Status),
+	})
+	return nil
+}
+
+// --- REST Handlers ---
+
+func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+
+	latestSeq, _ := s.store.LatestSeq(ctx)
+	activeTasks, _ := s.store.CountActiveSessions(ctx)
+	agyReady, authStatus, agyVersion := s.acpMgr.Status()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"server_name":              s.cfg.Server.Name,
+		"bridge_version":           BridgeVersion,
+		"agy_version":              agyVersion,
+		"auth_status":              authStatus,
+		"agy_ready":                agyReady,
+		"latest_seq":               latestSeq,
+		"active_task_count":        activeTasks,
+		"pending_permission_count": s.permQueue.PendingCount(),
+	})
+}
+
+func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	activeByProj, _ := s.store.CountActiveSessionsByProject(ctx)
+
+	type projectSummary struct {
+		ID             string `json:"id"`
+		Name           string `json:"name"`
+		Path           string `json:"path"`
+		GitBranch      string `json:"git_branch"`
+		DirtyCount     int    `json:"dirty_count"`
+		ActiveSessions int    `json:"active_sessions"`
+	}
+
+	items := make([]projectSummary, 0, len(s.cfg.Projects))
+	for _, p := range s.cfg.Projects {
+		item := projectSummary{
+			ID:             p.ID,
+			Name:           p.Name,
+			Path:           p.Path,
+			ActiveSessions: activeByProj[p.ID],
+		}
+		gitCtx, gitCancel := context.WithTimeout(ctx, 3*time.Second)
+		if st, err := fsgit.GitStatus(gitCtx, p.Path); err == nil && st != nil {
+			item.GitBranch = st.Branch
+			item.DirtyCount = st.DirtyCount
+		}
+		gitCancel()
+		items = append(items, item)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"projects": items})
+}
+
+func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+	defer cancel()
+
+	forceSync := r.URL.Query().Get("sync") == "true"
+	_ = s.syncSessionsFromACP(ctx, forceSync)
+
+	projectID := strings.TrimSpace(r.URL.Query().Get("project_id"))
+	sessions, err := s.store.ListSessions(ctx, projectID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
+}
+
+func (s *Server) syncSessionsFromACP(ctx context.Context, force bool) error {
+	s.syncMu.Lock()
+	if !force && time.Since(s.lastListSync) < sessionListSyncMinGap {
+		s.syncMu.Unlock()
+		return nil
+	}
+	s.lastListSync = time.Now()
+	s.syncMu.Unlock()
+
+	items, err := s.acpMgr.ListSessions(ctx)
+	if err != nil {
+		return err
+	}
+
+	for _, it := range items {
+		if it.SessionID == "" {
+			continue
+		}
+		// Security: only import sessions whose cwd belongs to a configured whitelisted project.
+		proj, ok := s.cfg.ProjectByPath(it.Cwd)
+		if !ok {
+			continue
+		}
+		existing, err := s.store.GetSession(ctx, it.SessionID)
+		if err == nil && existing != nil {
+			if it.Title != "" && existing.Title == "" {
+				_ = s.store.UpdateSessionTitle(ctx, it.SessionID, it.Title)
+			}
+			continue
+		}
+		updated := it.UpdatedAt
+		if updated.IsZero() {
+			updated = time.Now().UTC()
+		}
+		_ = s.store.UpsertSession(ctx, store.Session{
+			SessionID: it.SessionID,
+			ProjectID: proj.ID,
+			Cwd:       proj.Path,
+			Pool:      store.PoolStandard,
+			Title:     it.Title,
+			Status:    store.StatusIdle,
+			CreatedAt: updated,
+			UpdatedAt: updated,
+		})
+		s.acpMgr.RegisterSessionPool(it.SessionID, store.PoolStandard)
+	}
+	return nil
+}
+
+func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ProjectID string `json:"project_id"`
+		Sandbox   bool   `json:"sandbox"`
+		Title     string `json:"title"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, CodeBadRequest, "invalid JSON request body")
+		return
+	}
+
+	proj, ok := s.cfg.ProjectByID(strings.TrimSpace(req.ProjectID))
+	if !ok {
+		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("project %q is not in configured whitelist", req.ProjectID))
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+	defer cancel()
+
+	meta, err := s.acpMgr.NewSession(ctx, proj.Path, req.Sandbox)
+	if err != nil {
+		s.writeACPError(w, err)
+		return
+	}
+
+	pool := store.PoolStandard
+	if req.Sandbox {
+		pool = store.PoolSandbox
+	}
+	now := time.Now().UTC()
+	sess := store.Session{
+		SessionID:     meta.SessionID,
+		ProjectID:     proj.ID,
+		Cwd:           proj.Path,
+		Pool:          pool,
+		Title:         strings.TrimSpace(req.Title),
+		Status:        store.StatusIdle,
+		Model:         meta.CurrentModel,
+		ThinkingLevel: meta.CurrentThinkingLevel,
+		Mode:          meta.CurrentModeID,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if err := s.store.UpsertSession(ctx, sess); err != nil {
+		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"session":         sess,
+		"session_id":      sess.SessionID,
+		"config_options":  meta.ConfigOptions,
+		"modes":           meta.Modes,
+		"current_mode_id": meta.CurrentModeID,
+	})
+}
+
+func (s *Server) handleActivateSession(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.PathValue("id")
+	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+	defer cancel()
+
+	sess, err := s.store.GetSession(ctx, sessionID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("session %q not found", sessionID))
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
+		return
+	}
+
+	existingEvents, _ := s.store.ListSessionEvents(ctx, sessionID, 0, 1)
+	preferResume := len(existingEvents) > 0
+
+	meta, err := s.acpMgr.ActivateSession(ctx, sessionID, sess.Cwd, sess.Pool, preferResume)
+	if err != nil {
+		s.writeACPError(w, err)
+		return
+	}
+
+	_ = s.store.UpdateSessionConfig(ctx, sessionID, meta.CurrentModel, meta.CurrentThinkingLevel, meta.CurrentModeID)
+	if refreshed, err := s.store.GetSession(ctx, sessionID); err == nil {
+		sess = refreshed
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session":         sess,
+		"session_id":      sessionID,
+		"config_options":  meta.ConfigOptions,
+		"modes":           meta.Modes,
+		"current_mode_id": meta.CurrentModeID,
+	})
+}
+
+func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.PathValue("id")
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+
+	if _, err := s.store.GetSession(ctx, sessionID); errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("session %q not found", sessionID))
+		return
+	}
+
+	s.cancelActiveTurn(sessionID)
+	s.permQueue.CancelSession(sessionID)
+	_ = s.acpMgr.CloseSession(ctx, sessionID)
+
+	if err := s.store.DeleteSession(ctx, sessionID); err != nil && !errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
+		return
+	}
+	_ = os.RemoveAll(filepath.Join(s.cfg.Storage.UploadDir, sanitizePathSegment(sessionID)))
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted":    true,
+		"session_id": sessionID,
+	})
+}
+
+func (s *Server) handleGetSessionEvents(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.PathValue("id")
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	if _, err := s.store.GetSession(ctx, sessionID); errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("session %q not found", sessionID))
+		return
+	}
+
+	var afterSeq int64
+	if raw := r.URL.Query().Get("after_seq"); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			writeError(w, http.StatusBadRequest, CodeBadRequest, "invalid after_seq")
+			return
+		}
+		afterSeq = v
+	}
+	limit := 200
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			writeError(w, http.StatusBadRequest, CodeBadRequest, "invalid limit")
+			return
+		}
+		if v > 2000 {
+			v = 2000
+		}
+		limit = v
+	}
+
+	events, err := s.store.ListSessionEvents(ctx, sessionID, afterSeq, limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
+		return
+	}
+	latestSeq, _ := s.store.LatestSeq(ctx)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"events":     events,
+		"latest_seq": latestSeq,
+	})
+}
+
+func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.PathValue("id")
+	var req struct {
+		Text          string   `json:"text"`
+		AttachmentIDs []string `json:"attachment_ids"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, CodeBadRequest, "invalid JSON request body")
+		return
+	}
+	req.Text = strings.TrimSpace(req.Text)
+	if req.Text == "" && len(req.AttachmentIDs) == 0 {
+		writeError(w, http.StatusBadRequest, CodeBadRequest, "prompt text or attachment_ids is required")
+		return
+	}
+
+	dbCtx, dbCancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer dbCancel()
+
+	sess, err := s.store.GetSession(dbCtx, sessionID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("session %q not found", sessionID))
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
+		return
+	}
+
+	// Build ACP prompt content blocks from text + attachments.
+	blocks, attSummaries, err := s.buildPromptBlocks(dbCtx, sessionID, req.Text, req.AttachmentIDs)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, CodeBadRequest, err.Error())
+		return
+	}
+
+	// Atomically claim the active turn slot for this session.
+	turnCtx, turnCancel := context.WithCancel(context.Background())
+	s.turnsMu.Lock()
+	if _, busy := s.activeTurns[sessionID]; busy {
+		s.turnsMu.Unlock()
+		turnCancel()
+		writeError(w, http.StatusConflict, CodeSessionBusy, fmt.Sprintf("session %q already has a running turn", sessionID))
+		return
+	}
+	s.activeTurns[sessionID] = turnCancel
+	s.turnsMu.Unlock()
+
+	turnID := "turn_" + randomHex(8)
+	_ = s.store.UpdateSessionStatus(dbCtx, sessionID, store.StatusRunning)
+	s.emitEvent(sessionID, "turn.started", map[string]any{
+		"turn_id":      turnID,
+		"user_message": req.Text,
+		"attachments":  attSummaries,
+	})
+
+	go s.runTurn(turnCtx, turnCancel, *sess, turnID, blocks)
+
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"turn_id":  turnID,
+		"accepted": true,
+	})
+}
+
+func (s *Server) buildPromptBlocks(ctx context.Context, sessionID, text string, attIDs []string) ([]acp.PromptBlock, []map[string]any, error) {
+	blocks := make([]acp.PromptBlock, 0, 1+len(attIDs))
+	summaries := make([]map[string]any, 0, len(attIDs))
+	var pathHints []string
+	var extraBlocks []acp.PromptBlock
+
+	for _, aid := range attIDs {
+		att, err := s.store.GetAttachment(ctx, aid)
+		if err != nil {
+			return nil, nil, fmt.Errorf("attachment %q not found", aid)
+		}
+		if att.SessionID != sessionID {
+			return nil, nil, fmt.Errorf("attachment %q does not belong to session %q", aid, sessionID)
+		}
+		summaries = append(summaries, map[string]any{
+			"attachment_id": att.AttachmentID,
+			"kind":          att.Kind,
+			"filename":      att.Filename,
+			"mime_type":     att.MimeType,
+			"size":          att.SizeBytes,
+		})
+
+		if att.Kind == "image" {
+			data, err := os.ReadFile(att.DiskPath)
+			if err != nil {
+				return nil, nil, fmt.Errorf("read image attachment %q: %w", aid, err)
+			}
+			extraBlocks = append(extraBlocks, acp.PromptBlock{
+				Type:     "image",
+				Data:     base64.StdEncoding.EncodeToString(data),
+				MimeType: att.MimeType,
+			})
+			continue
+		}
+
+		// Non-image file: stays isolated in upload_dir (outside project git dir).
+		pathHints = append(pathHints, fmt.Sprintf("[Attached file %q (%s, %d bytes) located at: %s]", att.Filename, att.MimeType, att.SizeBytes, att.DiskPath))
+
+		// Small UTF-8 text files are also sent via ACP `embeddedContext` (`resource`).
+		if att.SizeBytes <= maxEmbeddedTextBytes {
+			if data, err := os.ReadFile(att.DiskPath); err == nil && utf8.Valid(data) && !containsNullByte(data) {
+				extraBlocks = append(extraBlocks, acp.PromptBlock{
+					Type: "resource",
+					Resource: &acp.EmbeddedResource{
+						URI:      "file://" + att.DiskPath,
+						MimeType: att.MimeType,
+						Text:     string(data),
+					},
+				})
+			}
+		}
+	}
+
+	fullText := text
+	if len(pathHints) > 0 {
+		hintBlock := strings.Join(pathHints, "\n")
+		if fullText != "" {
+			fullText = fullText + "\n\n" + hintBlock
+		} else {
+			fullText = hintBlock
+		}
+	}
+	if fullText != "" {
+		blocks = append(blocks, acp.PromptBlock{Type: "text", Text: fullText})
+	}
+	blocks = append(blocks, extraBlocks...)
+	return blocks, summaries, nil
+}
+
+func (s *Server) runTurn(turnCtx context.Context, turnCancel context.CancelFunc, sess store.Session, turnID string, blocks []acp.PromptBlock) {
+	defer func() {
+		turnCancel()
+		s.turnsMu.Lock()
+		delete(s.activeTurns, sess.SessionID)
+		s.turnsMu.Unlock()
+	}()
+
+	// Ensure session is active inside its ACP pool (e.g., after daemon restart).
+	if s.acpMgr.CachedSessionMeta(sess.SessionID) == nil {
+		actCtx, actCancel := context.WithTimeout(turnCtx, 30*time.Second)
+		_, err := s.acpMgr.ActivateSession(actCtx, sess.SessionID, sess.Cwd, sess.Pool, true)
+		actCancel()
+		if err != nil {
+			s.finishTurnFailed(sess.SessionID, turnID, err)
+			return
+		}
+	}
+
+	res, err := s.acpMgr.Prompt(turnCtx, sess.SessionID, blocks)
+	if err != nil {
+		s.finishTurnFailed(sess.SessionID, turnID, err)
+		return
+	}
+
+	s.permQueue.CancelSession(sess.SessionID)
+
+	changedCount := 0
+	gitCtx, gitCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if st, gErr := fsgit.GitStatus(gitCtx, sess.Cwd); gErr == nil && st != nil {
+		changedCount = st.DirtyCount
+	}
+	gitCancel()
+
+	dbCtx, dbCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = s.store.UpdateSessionStatus(dbCtx, sess.SessionID, store.StatusIdle)
+	dbCancel()
+
+	stopReason := "end_turn"
+	if res != nil && res.StopReason != "" {
+		stopReason = res.StopReason
+	}
+	s.emitEvent(sess.SessionID, "turn.completed", map[string]any{
+		"turn_id":             turnID,
+		"stop_reason":         stopReason,
+		"changed_files_count": changedCount,
+	})
+}
+
+func (s *Server) finishTurnFailed(sessionID, turnID string, err error) {
+	s.permQueue.CancelSession(sessionID)
+
+	errCode := CodeInternalError
+	status := store.StatusError
+	switch {
+	case errors.Is(err, context.Canceled):
+		errCode = "CANCELLED"
+		status = store.StatusIdle
+	case acp.IsAuthRequiredError(err):
+		errCode = CodeAgyAuthRequired
+		status = store.StatusIdle
+	}
+
+	dbCtx, dbCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = s.store.UpdateSessionStatus(dbCtx, sessionID, status)
+	dbCancel()
+
+	s.emitEvent(sessionID, "turn.failed", map[string]any{
+		"turn_id":    turnID,
+		"error_code": errCode,
+		"message":    err.Error(),
+	})
+}
+
+func (s *Server) handleCancelSession(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.PathValue("id")
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	if _, err := s.store.GetSession(ctx, sessionID); errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("session %q not found", sessionID))
+		return
+	}
+
+	s.permQueue.CancelSession(sessionID)
+	_ = s.acpMgr.Cancel(ctx, sessionID)
+	s.cancelActiveTurn(sessionID)
+	_ = s.store.UpdateSessionStatus(ctx, sessionID, store.StatusIdle)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"cancelled":  true,
+		"session_id": sessionID,
+	})
+}
+
+func (s *Server) cancelActiveTurn(sessionID string) {
+	s.turnsMu.Lock()
+	cancel, ok := s.activeTurns[sessionID]
+	if ok {
+		delete(s.activeTurns, sessionID)
+	}
+	s.turnsMu.Unlock()
+	if ok && cancel != nil {
+		cancel()
+	}
+}
+
+func (s *Server) handlePatchSessionConfig(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.PathValue("id")
+	var req struct {
+		Model         string `json:"model"`
+		ThinkingLevel string `json:"thinking_level"`
+		Mode          string `json:"mode"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, CodeBadRequest, "invalid JSON request body")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+
+	sess, err := s.store.GetSession(ctx, sessionID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("session %q not found", sessionID))
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
+		return
+	}
+
+	meta, err := s.acpMgr.SetConfig(ctx, sessionID, strings.TrimSpace(req.Model), strings.TrimSpace(req.ThinkingLevel), strings.TrimSpace(req.Mode))
+	if err != nil {
+		s.writeACPError(w, err)
+		return
+	}
+
+	_ = s.store.UpdateSessionConfig(ctx, sessionID, meta.CurrentModel, meta.CurrentThinkingLevel, meta.CurrentModeID)
+	if refreshed, err := s.store.GetSession(ctx, sessionID); err == nil {
+		sess = refreshed
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session":         sess,
+		"session_id":      sessionID,
+		"config_options":  meta.ConfigOptions,
+		"modes":           meta.Modes,
+		"current_mode_id": meta.CurrentModeID,
+	})
+}
+
+func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.PathValue("id")
+	dbCtx, dbCancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer dbCancel()
+
+	if _, err := s.store.GetSession(dbCtx, sessionID); errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("session %q not found", sessionID))
+		return
+	}
+
+	maxBytes := s.cfg.MaxUploadBytes()
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+2*1024*1024)
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, CodeFileTooLarge, fmt.Sprintf("attachment exceeds %dMB limit", s.cfg.Storage.MaxUploadMB))
+			return
+		}
+		writeError(w, http.StatusBadRequest, CodeBadRequest, "invalid multipart/form-data upload: "+err.Error())
+		return
+	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
+
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		// Fallback to the first uploaded file part under any field name.
+		var found bool
+		for _, fhs := range r.MultipartForm.File {
+			if len(fhs) > 0 {
+				header = fhs[0]
+				file, err = header.Open()
+				found = true
+				break
+			}
+		}
+		if !found || err != nil {
+			writeError(w, http.StatusBadRequest, CodeBadRequest, "missing multipart file field")
+			return
+		}
+	}
+	defer file.Close()
+
+	attID := "att_" + randomHex(8)
+	safeName := sanitizeFilename(header.Filename)
+	sessUploadDir := filepath.Join(s.cfg.Storage.UploadDir, sanitizePathSegment(sessionID))
+	if err := os.MkdirAll(sessUploadDir, 0700); err != nil {
+		writeError(w, http.StatusInternalServerError, CodeInternalError, "prepare upload directory failed")
+		return
+	}
+	diskPath := filepath.Join(sessUploadDir, attID+"-"+safeName)
+
+	dst, err := os.OpenFile(diskPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, CodeInternalError, "create upload file failed")
+		return
+	}
+
+	// Copy with strict maxBytes+1 check and sniff first 512 bytes for MIME type.
+	limited := io.LimitReader(file, maxBytes+1)
+	headBuf := make([]byte, 512)
+	nHead, headErr := io.ReadFull(limited, headBuf)
+	if headErr != nil && !errors.Is(headErr, io.EOF) && !errors.Is(headErr, io.ErrUnexpectedEOF) {
+		_ = dst.Close()
+		_ = os.Remove(diskPath)
+		writeError(w, http.StatusBadRequest, CodeBadRequest, "failed to read uploaded file")
+		return
+	}
+	headBuf = headBuf[:nHead]
+
+	var total int64
+	if nHead > 0 {
+		nw, werr := dst.Write(headBuf)
+		total += int64(nw)
+		if werr != nil {
+			_ = dst.Close()
+			_ = os.Remove(diskPath)
+			writeError(w, http.StatusInternalServerError, CodeInternalError, "write upload file failed")
+			return
+		}
+	}
+	ncopy, cerr := io.Copy(dst, limited)
+	total += ncopy
+	closeErr := dst.Close()
+	if cerr != nil || closeErr != nil {
+		_ = os.Remove(diskPath)
+		writeError(w, http.StatusInternalServerError, CodeInternalError, "save upload file failed")
+		return
+	}
+	if total > maxBytes {
+		_ = os.Remove(diskPath)
+		writeError(w, http.StatusRequestEntityTooLarge, CodeFileTooLarge, fmt.Sprintf("attachment exceeds %dMB limit", s.cfg.Storage.MaxUploadMB))
+		return
+	}
+
+	mimeType := strings.TrimSpace(header.Header.Get("Content-Type"))
+	if mimeType == "" || mimeType == "application/octet-stream" {
+		if len(headBuf) > 0 {
+			mimeType = http.DetectContentType(headBuf)
+		} else {
+			mimeType = "application/octet-stream"
+		}
+	}
+	if semi := strings.Index(mimeType, ";"); semi > 0 {
+		mimeType = strings.TrimSpace(mimeType[:semi])
+	}
+
+	kind := "file"
+	switch strings.ToLower(mimeType) {
+	case "image/png", "image/jpeg", "image/webp", "image/gif":
+		kind = "image"
+	}
+
+	att := store.Attachment{
+		AttachmentID: attID,
+		SessionID:    sessionID,
+		Kind:         kind,
+		Filename:     safeName,
+		MimeType:     mimeType,
+		SizeBytes:    total,
+		DiskPath:     diskPath,
+		CreatedAt:    time.Now().UTC(),
+	}
+	if err := s.store.SaveAttachment(dbCtx, att); err != nil {
+		_ = os.Remove(diskPath)
+		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"attachment_id": att.AttachmentID,
+		"kind":          att.Kind,
+		"filename":      att.Filename,
+		"mime_type":     att.MimeType,
+		"size":          att.SizeBytes,
+	})
+}
+
+func (s *Server) handleListPendingPermissions(w http.ResponseWriter, r *http.Request) {
+	pending := s.permQueue.ListPending()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"permissions": pending,
+	})
+}
+
+func (s *Server) handleRespondPermission(w http.ResponseWriter, r *http.Request) {
+	reqID := r.PathValue("req_id")
+	var req struct {
+		OptionID string `json:"option_id"`
+		Source   string `json:"source"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, CodeBadRequest, "invalid JSON request body")
+		return
+	}
+
+	dec, _, err := s.permQueue.Respond(reqID, req.OptionID, req.Source)
+	if err != nil {
+		if errors.Is(err, permission.ErrInvalidOption) {
+			writeError(w, http.StatusBadRequest, CodeBadRequest, err.Error())
+			return
+		}
+		if errors.Is(err, permission.ErrPermissionNotFound) {
+			// Check SQLite history for idempotent replay across daemon restarts.
+			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			rec, dbErr := s.store.GetPermission(ctx, reqID)
+			cancel()
+			if dbErr == nil && rec != nil && rec.Status != store.PermStatusPending {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"req_id":             rec.ReqID,
+					"status":             rec.Status,
+					"decision_option_id": rec.Decision,
+					"resolved_by":        "history",
+				})
+				return
+			}
+			writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("permission request %q not found", reqID))
+			return
+		}
+		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"req_id":             dec.ReqID,
+		"status":             string(dec.Status),
+		"decision_option_id": dec.OptionID,
+		"resolved_by":        dec.ResolvedBy,
+	})
+}
+
+func (s *Server) handleProjectTree(w http.ResponseWriter, r *http.Request) {
+	pid := r.PathValue("pid")
+	proj, ok := s.cfg.ProjectByID(pid)
+	if !ok {
+		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("project %q not found", pid))
+		return
+	}
+
+	relPath := r.URL.Query().Get("path")
+	entries, err := fsgit.ListTree(proj.Path, relPath)
+	if err != nil {
+		s.writeFSGitError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"project_id": pid,
+		"path":       relPath,
+		"entries":    entries,
+	})
+}
+
+func (s *Server) handleProjectFile(w http.ResponseWriter, r *http.Request) {
+	pid := r.PathValue("pid")
+	proj, ok := s.cfg.ProjectByID(pid)
+	if !ok {
+		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("project %q not found", pid))
+		return
+	}
+
+	relPath := r.URL.Query().Get("path")
+	if strings.TrimSpace(relPath) == "" {
+		writeError(w, http.StatusBadRequest, CodeBadRequest, "path query parameter is required")
+		return
+	}
+
+	fc, err := fsgit.ReadFile(proj.Path, relPath, fsgit.DefaultMaxFileBytes)
+	if err != nil {
+		if errors.Is(err, fsgit.ErrBinaryFile) {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"project_id": pid,
+				"path":       relPath,
+				"content":    "",
+				"is_binary":  true,
+				"truncated":  false,
+				"size":       0,
+				"language":   "",
+				"message":    "Binary file cannot be previewed as text",
+			})
+			return
+		}
+		s.writeFSGitError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"project_id": pid,
+		"path":       fc.Path,
+		"content":    fc.Content,
+		"is_binary":  false,
+		"truncated":  false,
+		"size":       fc.Size,
+		"language":   inferLanguage(fc.Path),
+		"message":    "",
+	})
+}
+
+func (s *Server) handleProjectGitStatus(w http.ResponseWriter, r *http.Request) {
+	pid := r.PathValue("pid")
+	proj, ok := s.cfg.ProjectByID(pid)
+	if !ok {
+		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("project %q not found", pid))
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	st, err := fsgit.GitStatus(ctx, proj.Path)
+	if err != nil {
+		s.writeFSGitError(w, err)
+		return
+	}
+
+	type gitEntryDTO struct {
+		Path      string `json:"path"`
+		OldPath   string `json:"old_path,omitempty"`
+		Status    string `json:"status"`
+		Staged    bool   `json:"staged"`
+		Additions int    `json:"additions"`
+		Deletions int    `json:"deletions"`
+		Binary    bool   `json:"binary,omitempty"`
+	}
+
+	totalAdd := 0
+	totalDel := 0
+	convert := func(in []fsgit.GitFileChange) []gitEntryDTO {
+		out := make([]gitEntryDTO, 0, len(in))
+		for _, c := range in {
+			totalAdd += c.Added
+			totalDel += c.Deleted
+			out = append(out, gitEntryDTO{
+				Path:      c.Path,
+				OldPath:   c.OldPath,
+				Status:    c.Status,
+				Staged:    c.Staged,
+				Additions: c.Added,
+				Deletions: c.Deleted,
+				Binary:    c.Binary,
+			})
+		}
+		return out
+	}
+
+	staged := convert(st.Staged)
+	unstaged := convert(st.Unstaged)
+	untracked := convert(st.Untracked)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"branch":          st.Branch,
+		"upstream":        st.Upstream,
+		"ahead":           st.Ahead,
+		"behind":          st.Behind,
+		"clean":           st.Clean,
+		"dirty_count":     st.DirtyCount,
+		"staged":          staged,
+		"unstaged":        unstaged,
+		"untracked":       untracked,
+		"total_additions": totalAdd,
+		"total_deletions": totalDel,
+	})
+}
+
+func (s *Server) handleProjectGitDiff(w http.ResponseWriter, r *http.Request) {
+	pid := r.PathValue("pid")
+	proj, ok := s.cfg.ProjectByID(pid)
+	if !ok {
+		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("project %q not found", pid))
+		return
+	}
+
+	relPath := r.URL.Query().Get("path")
+	staged := strings.EqualFold(r.URL.Query().Get("staged"), "true")
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	res, err := fsgit.GitDiff(ctx, proj.Path, relPath, staged)
+	if err != nil {
+		s.writeFSGitError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleProjectGitLog(w http.ResponseWriter, r *http.Request) {
+	pid := r.PathValue("pid")
+	proj, ok := s.cfg.ProjectByID(pid)
+	if !ok {
+		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("project %q not found", pid))
+		return
+	}
+
+	limit := fsgit.DefaultGitLogLimit
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			writeError(w, http.StatusBadRequest, CodeBadRequest, "invalid limit")
+			return
+		}
+		limit = v
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	commits, err := fsgit.GitLog(ctx, proj.Path, limit)
+	if err != nil {
+		s.writeFSGitError(w, err)
+		return
+	}
+
+	type commitDTO struct {
+		Hash      string `json:"hash"`
+		ShortHash string `json:"short_hash"`
+		Author    string `json:"author"`
+		Email     string `json:"email,omitempty"`
+		Date      string `json:"date"`
+		Message   string `json:"message"`
+		Subject   string `json:"subject"`
+	}
+	entries := make([]commitDTO, 0, len(commits))
+	for _, c := range commits {
+		entries = append(entries, commitDTO{
+			Hash:      c.Hash,
+			ShortHash: c.ShortHash,
+			Author:    c.Author,
+			Email:     c.Email,
+			Date:      c.Date,
+			Message:   c.Subject,
+			Subject:   c.Subject,
+		})
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
+}
+
+func (s *Server) writeACPError(w http.ResponseWriter, err error) {
+	if acp.IsAuthRequiredError(err) {
+		writeError(w, http.StatusUnauthorized, CodeAgyAuthRequired, "Antigravity CLI is not authenticated. SSH to the Ubuntu server and run `agy acp --login`.")
+		return
+	}
+	writeError(w, http.StatusBadGateway, CodeInternalError, err.Error())
+}
+
+func (s *Server) writeFSGitError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, fsgit.ErrPathOutOfBounds):
+		writeError(w, http.StatusForbidden, CodePathOutOfBounds, err.Error())
+	case errors.Is(err, fsgit.ErrFileTooLarge):
+		writeError(w, http.StatusRequestEntityTooLarge, CodeFileTooLarge, err.Error())
+	case errors.Is(err, fsgit.ErrBinaryFile):
+		writeError(w, http.StatusUnprocessableEntity, CodeBinaryFile, err.Error())
+	case errors.Is(err, fsgit.ErrNotDirectory), errors.Is(err, fsgit.ErrIsDirectory), errors.Is(err, fsgit.ErrNotGitRepo):
+		writeError(w, http.StatusBadRequest, CodeBadRequest, err.Error())
+	case os.IsNotExist(err):
+		writeError(w, http.StatusNotFound, CodeNotFound, err.Error())
+	default:
+		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
+	}
+}
+
+func randomHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func sanitizeFilename(name string) string {
+	base := filepath.Base(strings.ReplaceAll(name, `\`, "/"))
+	var b strings.Builder
+	for _, r := range base {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	out := strings.Trim(b.String(), "._")
+	if out == "" {
+		return "upload.bin"
+	}
+	if len(out) > 120 {
+		out = out[:120]
+	}
+	return out
+}
+
+func sanitizePathSegment(seg string) string {
+	var b strings.Builder
+	for _, r := range seg {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := b.String()
+	if out == "" {
+		return "session"
+	}
+	return out
+}
+
+func containsNullByte(data []byte) bool {
+	for _, b := range data {
+		if b == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func extractJSONString(m map[string]json.RawMessage, keys ...string) string {
+	for _, k := range keys {
+		if raw, ok := m[k]; ok {
+			var s string
+			if json.Unmarshal(raw, &s) == nil && s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func inferLanguage(path string) string {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".go":
+		return "go"
+	case ".kt", ".kts":
+		return "kotlin"
+	case ".java":
+		return "java"
+	case ".py":
+		return "python"
+	case ".ts", ".tsx":
+		return "typescript"
+	case ".js", ".jsx":
+		return "javascript"
+	case ".rs":
+		return "rust"
+	case ".sh", ".bash":
+		return "bash"
+	case ".yaml", ".yml":
+		return "yaml"
+	case ".json":
+		return "json"
+	case ".md":
+		return "markdown"
+	case ".sql":
+		return "sql"
+	case ".xml":
+		return "xml"
+	case ".toml":
+		return "toml"
+	case ".c", ".h":
+		return "c"
+	case ".cpp", ".cc", ".hpp":
+		return "cpp"
+	default:
+		return "text"
+	}
+}

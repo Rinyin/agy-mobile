@@ -1,0 +1,128 @@
+package com.agymobile.data.security
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import java.nio.charset.StandardCharsets
+import java.security.KeyStore
+import java.util.Base64
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+/**
+ * Contract for secure per-server Bearer token storage.
+ * Bearer tokens are NEVER written to Room or plain SharedPreferences.
+ */
+interface TokenVault {
+    fun saveToken(serverId: String, token: String)
+    fun getToken(serverId: String): String?
+    fun deleteToken(serverId: String)
+    fun listServerIds(): Set<String>
+}
+
+/**
+ * Pure AES-256-GCM crypto helper usable both with AndroidKeyStore SecretKey and JVM unit tests.
+ */
+object AesGcmCodec {
+    private const val TRANSFORMATION = "AES/GCM/NoPadding"
+    private const val GCM_TAG_BITS = 128
+    private const val IV_LENGTH_BYTES = 12
+
+    fun encrypt(secretKey: SecretKey, plaintext: String): String {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, secretKey)
+        val iv = cipher.iv
+        require(iv.size == IV_LENGTH_BYTES) { "Unexpected GCM IV length: ${iv.size}" }
+        val ciphertext = cipher.doFinal(plaintext.toByteArray(StandardCharsets.UTF_8))
+        val combined = ByteArray(iv.size + ciphertext.size)
+        System.arraycopy(iv, 0, combined, 0, iv.size)
+        System.arraycopy(ciphertext, 0, combined, iv.size, ciphertext.size)
+        return Base64.getEncoder().encodeToString(combined)
+    }
+
+    fun decrypt(secretKey: SecretKey, encoded: String): String {
+        val combined = Base64.getDecoder().decode(encoded)
+        require(combined.size > IV_LENGTH_BYTES) { "Encrypted payload is truncated" }
+        val iv = combined.copyOfRange(0, IV_LENGTH_BYTES)
+        val ciphertext = combined.copyOfRange(IV_LENGTH_BYTES, combined.size)
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_BITS, iv))
+        val plaintext = cipher.doFinal(ciphertext)
+        return String(plaintext, StandardCharsets.UTF_8)
+    }
+}
+
+/**
+ * Android Keystore backed AES-256-GCM implementation of [TokenVault].
+ */
+class AndroidKeystoreTokenVault(
+    context: Context,
+    private val keyAlias: String = DEFAULT_KEY_ALIAS,
+    prefsName: String = DEFAULT_PREFS_NAME
+) : TokenVault {
+
+    private val prefs: SharedPreferences =
+        context.applicationContext.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+
+    @Synchronized
+    override fun saveToken(serverId: String, token: String) {
+        require(serverId.isNotBlank()) { "serverId must not be blank" }
+        require(token.isNotBlank()) { "token must not be blank" }
+        val encrypted = AesGcmCodec.encrypt(getOrCreateSecretKey(), token)
+        prefs.edit().putString(prefKey(serverId), encrypted).apply()
+    }
+
+    @Synchronized
+    override fun getToken(serverId: String): String? {
+        if (serverId.isBlank()) return null
+        val encoded = prefs.getString(prefKey(serverId), null) ?: return null
+        return runCatching {
+            AesGcmCodec.decrypt(getOrCreateSecretKey(), encoded)
+        }.getOrNull()
+    }
+
+    @Synchronized
+    override fun deleteToken(serverId: String) {
+        if (serverId.isBlank()) return
+        prefs.edit().remove(prefKey(serverId)).apply()
+    }
+
+    @Synchronized
+    override fun listServerIds(): Set<String> =
+        prefs.all.keys
+            .filter { it.startsWith(KEY_PREFIX) }
+            .map { it.removePrefix(KEY_PREFIX) }
+            .toSet()
+
+    private fun prefKey(serverId: String): String = "$KEY_PREFIX$serverId"
+
+    private fun getOrCreateSecretKey(): SecretKey {
+        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        val existing = keyStore.getEntry(keyAlias, null) as? KeyStore.SecretKeyEntry
+        if (existing != null) {
+            return existing.secretKey
+        }
+        val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+        val spec = KeyGenParameterSpec.Builder(
+            keyAlias,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .setRandomizedEncryptionRequired(true)
+            .build()
+        keyGenerator.init(spec)
+        return keyGenerator.generateKey()
+    }
+
+    companion object {
+        private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        private const val DEFAULT_KEY_ALIAS = "agy_mobile_bridge_token_aes256_gcm"
+        private const val DEFAULT_PREFS_NAME = "agy_mobile_token_vault_encrypted"
+        private const val KEY_PREFIX = "tok_"
+    }
+}

@@ -1,0 +1,198 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestStoreSessionsAndEventReplay(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "bridge.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open error: %v", err)
+	}
+	defer st.Close()
+
+	err = st.UpsertSession(ctx, Session{
+		SessionID: "sess_1",
+		ProjectID: "proj_1",
+		Cwd:       "/tmp/proj1",
+		Pool:      PoolStandard,
+		Title:     "First",
+		Status:    StatusRunning,
+		Model:     "gemini-2.5-pro",
+	})
+	if err != nil {
+		t.Fatalf("UpsertSession error: %v", err)
+	}
+
+	got, err := st.GetSession(ctx, "sess_1")
+	if err != nil || got.Title != "First" || got.Status != StatusRunning {
+		t.Fatalf("GetSession mismatch: %+v, err=%v", got, err)
+	}
+
+	// Append monotonic events across two sessions.
+	ev1, err := st.AppendEvent(ctx, "sess_1", "turn.started", map[string]any{"turn_id": "t1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev2, err := st.AppendEvent(ctx, "sess_2", "turn.started", map[string]any{"turn_id": "t2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev3, err := st.AppendEvent(ctx, "sess_1", "session.update", map[string]any{"kind": "message_chunk", "text": "hello"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !(ev1.Seq < ev2.Seq && ev2.Seq < ev3.Seq) {
+		t.Fatalf("expected strictly increasing seqs, got %d, %d, %d", ev1.Seq, ev2.Seq, ev3.Seq)
+	}
+
+	// Global replay after ev1.Seq -> ev2, ev3
+	replayed, err := st.ListEventsAfter(ctx, ev1.Seq, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(replayed) != 2 || replayed[0].Seq != ev2.Seq || replayed[1].Seq != ev3.Seq {
+		t.Fatalf("unexpected global replay: %+v", replayed)
+	}
+
+	// Session replay after ev1.Seq -> ev3 only
+	sessEvents, err := st.ListSessionEvents(ctx, "sess_1", ev1.Seq, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sessEvents) != 1 || sessEvents[0].Seq != ev3.Seq {
+		t.Fatalf("unexpected session replay: %+v", sessEvents)
+	}
+
+	latest, err := st.LatestSeq(ctx)
+	if err != nil || latest != ev3.Seq {
+		t.Fatalf("LatestSeq expected %d, got %d (err=%v)", ev3.Seq, latest, err)
+	}
+}
+
+func TestCompactSessionChunksAndPrune(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "bridge.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	_, _ = st.AppendEvent(ctx, "s1", "session.update", map[string]any{"kind": "thought_chunk", "text": "Think "})
+	_, _ = st.AppendEvent(ctx, "s1", "session.update", map[string]any{"kind": "thought_chunk", "text": "more"})
+	_, _ = st.AppendEvent(ctx, "s1", "session.update", map[string]any{"kind": "tool_call", "tool_name": "read_file"})
+	_, _ = st.AppendEvent(ctx, "s1", "session.update", map[string]any{"kind": "message_chunk", "text": "Hello "})
+	_, _ = st.AppendEvent(ctx, "s1", "session.update", map[string]any{"kind": "message_chunk", "text": "world"})
+	lastEv, _ := st.AppendEvent(ctx, "s1", "session.update", map[string]any{"kind": "message_chunk", "text": "!"})
+
+	removed, err := st.CompactSessionChunks(ctx, "s1")
+	if err != nil {
+		t.Fatalf("CompactSessionChunks error: %v", err)
+	}
+	if removed != 3 {
+		t.Fatalf("expected 3 fragments removed, got %d", removed)
+	}
+
+	evs, err := st.ListSessionEvents(ctx, "s1", 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 3 {
+		t.Fatalf("expected 3 compacted events, got %d", len(evs))
+	}
+	if evs[2].Seq != lastEv.Seq {
+		t.Fatalf("expected last seq %d preserved, got %d", lastEv.Seq, evs[2].Seq)
+	}
+
+	var p0, p2 map[string]any
+	_ = json.Unmarshal(evs[0].Payload, &p0)
+	_ = json.Unmarshal(evs[2].Payload, &p2)
+	if p0["text"] != "Think more" {
+		t.Fatalf("expected merged thought 'Think more', got %v", p0["text"])
+	}
+	if p2["text"] != "Hello world!" {
+		t.Fatalf("expected merged message 'Hello world!', got %v", p2["text"])
+	}
+
+	// Prune down to 2 events.
+	pruned, err := st.PruneSessionEvents(ctx, "s1", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pruned != 1 {
+		t.Fatalf("expected 1 pruned event, got %d", pruned)
+	}
+	afterPrune, _ := st.ListSessionEvents(ctx, "s1", 0, 100)
+	if len(afterPrune) != 2 || afterPrune[1].Seq != lastEv.Seq {
+		t.Fatalf("unexpected events after prune: %+v", afterPrune)
+	}
+}
+
+func TestCleanupExpiredAttachments(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := Open(filepath.Join(tmp, "bridge.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	uploadDir := filepath.Join(tmp, "uploads")
+	sessDir := filepath.Join(uploadDir, "s1")
+	if err := os.MkdirAll(sessDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	oldPath := filepath.Join(sessDir, "old.txt")
+	newPath := filepath.Join(sessDir, "new.txt")
+	_ = os.WriteFile(oldPath, []byte("old"), 0600)
+	_ = os.WriteFile(newPath, []byte("new"), 0600)
+
+	_ = st.SaveAttachment(ctx, Attachment{
+		AttachmentID: "att_old",
+		SessionID:    "s1",
+		Kind:         "file",
+		Filename:     "old.txt",
+		MimeType:     "text/plain",
+		SizeBytes:    3,
+		DiskPath:     oldPath,
+		CreatedAt:    time.Now().UTC().Add(-8 * 24 * time.Hour),
+	})
+	_ = st.SaveAttachment(ctx, Attachment{
+		AttachmentID: "att_new",
+		SessionID:    "s1",
+		Kind:         "file",
+		Filename:     "new.txt",
+		MimeType:     "text/plain",
+		SizeBytes:    3,
+		DiskPath:     newPath,
+		CreatedAt:    time.Now().UTC().Add(-1 * time.Hour),
+	})
+
+	removed, err := st.CleanupExpiredAttachments(ctx, 7*24*time.Hour, uploadDir)
+	if err != nil {
+		t.Fatalf("CleanupExpiredAttachments error: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("expected 1 expired attachment removed, got %d", removed)
+	}
+	if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
+		t.Fatalf("expected oldPath removed from disk")
+	}
+	if _, err := os.Stat(newPath); err != nil {
+		t.Fatalf("expected newPath preserved on disk: %v", err)
+	}
+	if _, err := st.GetAttachment(ctx, "att_old"); err != ErrNotFound {
+		t.Fatalf("expected att_old deleted from DB, got %v", err)
+	}
+	if _, err := st.GetAttachment(ctx, "att_new"); err != nil {
+		t.Fatalf("expected att_new still in DB, got %v", err)
+	}
+}

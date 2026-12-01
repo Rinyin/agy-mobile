@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  AgyMobile communicates exclusively over user-controlled private mesh networks
+  (Tailscale 100.64.0.0/10, WireGuard, or RFC1918 LAN) where HTTP/WS transport
+  is encrypted at the WireGuard tunnel layer. Android's network_security_config
+  cannot express CIDR IP ranges in <domain-config>, so cleartextTrafficPermitted
+  is enabled at base-config while PairingUriParser validates target hosts.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

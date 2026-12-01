@@ -1,0 +1,812 @@
+package com.agymobile.state
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.agymobile.data.repository.AgyRepositoryContract
+import com.agymobile.model.AttachmentUploadState
+import com.agymobile.model.ConnectionState
+import com.agymobile.model.PendingAttachment
+import com.agymobile.model.PendingPermission
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.util.UUID
+
+/**
+ * Primary ViewModel driving the entire Compose UI.
+ * Exposes a single immutable [uiState] stream and stable action methods for `android-ui`.
+ */
+class AgyMainViewModel(
+    private val repository: AgyRepositoryContract
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(AgyUiState())
+    val uiState: StateFlow<AgyUiState> = _uiState.asStateFlow()
+
+    private var projectsJob: Job? = null
+    private var sessionsJob: Job? = null
+    private var chatJob: Job? = null
+    private var configJob: Job? = null
+
+    init {
+        observeGlobalState()
+        viewModelScope.launch {
+            repository.startMonitoringAllServers()
+        }
+    }
+
+    private fun observeGlobalState() {
+        viewModelScope.launch {
+            repository.servers.collectLatest { servers ->
+                val currentActive = _uiState.value.activeServerId
+                val nextActive = when {
+                    currentActive != null && servers.any { it.id == currentActive } -> currentActive
+                    servers.isNotEmpty() -> servers.first().id
+                    else -> null
+                }
+                _uiState.update { state ->
+                    state.copy(
+                        servers = servers,
+                        activeServerId = nextActive,
+                        connectionState = nextActive?.let { repository.connectionStates.value[it] }
+                            ?: ConnectionState.DISCONNECTED,
+                        authBannerMessage = nextActive?.let { repository.authBanners.value[it] }
+                    )
+                }
+                if (nextActive != null && nextActive != currentActive) {
+                    bindActiveServer(nextActive)
+                } else if (nextActive == null) {
+                    clearServerBindings()
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            repository.connectionStates.collectLatest { map ->
+                val srvId = _uiState.value.activeServerId
+                _uiState.update {
+                    it.copy(
+                        connectionState = srvId?.let { id -> map[id] } ?: ConnectionState.DISCONNECTED
+                    )
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            repository.authBanners.collectLatest { map ->
+                val srvId = _uiState.value.activeServerId
+                _uiState.update {
+                    it.copy(authBannerMessage = srvId?.let { id -> map[id] })
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            repository.allPendingPermissions.collectLatest { perms ->
+                _uiState.update { state ->
+                    val sheet = state.activePermissionSheet?.let { current ->
+                        perms.firstOrNull { it.reqId == current.reqId }
+                    }
+                    state.copy(
+                        allPendingPermissions = perms,
+                        globalPendingPermissionCount = perms.size,
+                        activePermissionSheet = sheet
+                    )
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            repository.globalRunningCount.collectLatest { count ->
+                _uiState.update { it.copy(globalRunningCount = count) }
+            }
+        }
+
+        viewModelScope.launch {
+            repository.hideLowRiskOnLockscreen.collectLatest { hide ->
+                _uiState.update { it.copy(hideLowRiskActionsOnLockscreen = hide) }
+            }
+        }
+    }
+
+    private fun bindActiveServer(serverId: String) {
+        projectsJob?.cancel()
+        sessionsJob?.cancel()
+        chatJob?.cancel()
+        configJob?.cancel()
+
+        projectsJob = viewModelScope.launch {
+            repository.observeProjects(serverId).collectLatest { projects ->
+                _uiState.update { state ->
+                    val keepSelected = state.selectedProjectId?.takeIf { pid ->
+                        projects.any { it.id == pid }
+                    }
+                    state.copy(
+                        projects = projects,
+                        selectedProjectId = keepSelected
+                    )
+                }
+            }
+        }
+
+        sessionsJob = viewModelScope.launch {
+            repository.observeSessions(serverId).collectLatest { sessions ->
+                val currentSession = _uiState.value.activeSessionId
+                val nextSession = when {
+                    currentSession != null && sessions.any { it.sessionId == currentSession } -> currentSession
+                    sessions.isNotEmpty() -> sessions.first().sessionId
+                    else -> null
+                }
+                _uiState.update { state ->
+                    state.copy(
+                        sessions = sessions,
+                        activeSessionId = nextSession
+                    )
+                }
+                if (nextSession != null && nextSession != currentSession) {
+                    bindActiveSession(serverId, nextSession)
+                } else if (nextSession == null) {
+                    chatJob?.cancel()
+                    configJob?.cancel()
+                    _uiState.update { it.copy(chatItems = emptyList()) }
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            repository.connectServer(serverId)
+            repository.refreshServer(serverId)
+        }
+    }
+
+    private fun clearServerBindings() {
+        projectsJob?.cancel()
+        sessionsJob?.cancel()
+        chatJob?.cancel()
+        configJob?.cancel()
+        _uiState.update {
+            it.copy(
+                projects = emptyList(),
+                selectedProjectId = null,
+                sessions = emptyList(),
+                activeSessionId = null,
+                chatItems = emptyList(),
+                diffFiles = emptyList(),
+                rawUnifiedDiff = "",
+                treeEntries = emptyList(),
+                openedFile = null,
+                gitStatus = null,
+                gitLog = emptyList()
+            )
+        }
+    }
+
+    private fun bindActiveSession(serverId: String, sessionId: String) {
+        chatJob?.cancel()
+        configJob?.cancel()
+
+        chatJob = viewModelScope.launch {
+            repository.observeChatItems(serverId, sessionId).collectLatest { items ->
+                _uiState.update { it.copy(chatItems = items) }
+            }
+        }
+
+        configJob = viewModelScope.launch {
+            repository.observeSessionConfig(serverId, sessionId).collectLatest { cfg ->
+                _uiState.update { it.copy(activeSessionConfig = cfg) }
+            }
+        }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingHistory = true) }
+            repository.activateSession(serverId, sessionId)
+            repository.syncSessionEvents(serverId, sessionId)
+            _uiState.update { it.copy(isLoadingHistory = false) }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Server & Pairing
+    // -------------------------------------------------------------------------
+
+    fun selectServer(serverId: String) {
+        if (_uiState.value.activeServerId == serverId) return
+        _uiState.update {
+            it.copy(
+                activeServerId = serverId,
+                selectedProjectId = null,
+                activeSessionId = null,
+                chatItems = emptyList(),
+                diffFiles = emptyList(),
+                rawUnifiedDiff = "",
+                openedFile = null,
+                treeEntries = emptyList(),
+                currentTreePath = "",
+                gitStatus = null,
+                gitLog = emptyList()
+            )
+        }
+        bindActiveServer(serverId)
+    }
+
+    fun pairFromUri(rawUri: String) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(isPairingInProgress = true, pairingError = null, pairingSuccessServerName = null)
+            }
+            repository.pairServerFromUri(rawUri)
+                .onSuccess { profile ->
+                    _uiState.update {
+                        it.copy(
+                            isPairingInProgress = false,
+                            pairingSuccessServerName = profile.name,
+                            activeServerId = profile.id,
+                            snackbarMessage = "已配对服务器：${profile.name}"
+                        )
+                    }
+                    bindActiveServer(profile.id)
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isPairingInProgress = false,
+                            pairingError = err.message ?: "配对失败"
+                        )
+                    }
+                }
+        }
+    }
+
+    fun pairManual(name: String, baseUrl: String, token: String) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(isPairingInProgress = true, pairingError = null, pairingSuccessServerName = null)
+            }
+            repository.pairServerManual(name = name, baseUrl = baseUrl, token = token)
+                .onSuccess { profile ->
+                    _uiState.update {
+                        it.copy(
+                            isPairingInProgress = false,
+                            pairingSuccessServerName = profile.name,
+                            activeServerId = profile.id,
+                            snackbarMessage = "已添加服务器：${profile.name}"
+                        )
+                    }
+                    bindActiveServer(profile.id)
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isPairingInProgress = false,
+                            pairingError = err.message ?: "连接服务器失败"
+                        )
+                    }
+                }
+        }
+    }
+
+    fun clearPairingStatus() {
+        _uiState.update {
+            it.copy(pairingError = null, pairingSuccessServerName = null)
+        }
+    }
+
+    fun removeServer(serverId: String) {
+        viewModelScope.launch {
+            repository.removeServer(serverId)
+            _uiState.update { it.copy(snackbarMessage = "已移除服务器") }
+        }
+    }
+
+    fun reconnectActiveServer() {
+        val serverId = _uiState.value.activeServerId ?: return
+        viewModelScope.launch {
+            repository.reconnectServerNow(serverId)
+            repository.refreshServer(serverId)
+        }
+    }
+
+    fun refreshServerData() {
+        val serverId = _uiState.value.activeServerId ?: return
+        viewModelScope.launch {
+            repository.refreshServer(serverId)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Projects & Sessions
+    // -------------------------------------------------------------------------
+
+    fun selectProjectFilter(projectId: String?) {
+        _uiState.update {
+            it.copy(
+                selectedProjectId = projectId,
+                currentTreePath = "",
+                openedFile = null
+            )
+        }
+        when (_uiState.value.selectedTab) {
+            WorkspaceTab.DIFF -> loadDiff(staged = _uiState.value.diffStaged)
+            WorkspaceTab.FILES -> {
+                loadTree("")
+                loadGitOverview()
+            }
+            WorkspaceTab.CHAT -> Unit
+        }
+    }
+
+    fun selectSession(sessionId: String) {
+        val serverId = _uiState.value.activeServerId ?: return
+        if (_uiState.value.activeSessionId == sessionId) return
+        _uiState.update {
+            it.copy(
+                activeSessionId = sessionId,
+                selectedTab = WorkspaceTab.CHAT,
+                openedFile = null
+            )
+        }
+        bindActiveSession(serverId, sessionId)
+    }
+
+    /**
+     * Routes a notification click (e.g., task completed/failed) directly to the target server & session.
+     */
+    fun openSession(serverId: String?, sessionId: String) {
+        if (sessionId.isBlank()) return
+        val targetServerId = serverId?.ifBlank { null } ?: _uiState.value.activeServerId ?: return
+        val serverChanged = _uiState.value.activeServerId != targetServerId
+        _uiState.update {
+            it.copy(
+                activeServerId = targetServerId,
+                selectedProjectId = if (serverChanged) null else it.selectedProjectId,
+                activeSessionId = sessionId,
+                selectedTab = WorkspaceTab.CHAT,
+                openedFile = null
+            )
+        }
+        if (serverChanged) {
+            bindActiveServer(targetServerId)
+        }
+        bindActiveSession(targetServerId, sessionId)
+    }
+
+    fun createSession(projectId: String, sandbox: Boolean, title: String = "") {
+        val serverId = _uiState.value.activeServerId ?: return
+        viewModelScope.launch {
+            repository.createSession(
+                serverId = serverId,
+                projectId = projectId,
+                sandbox = sandbox,
+                title = title.ifBlank { null }
+            ).onSuccess { session ->
+                _uiState.update {
+                    it.copy(
+                        activeSessionId = session.sessionId,
+                        selectedTab = WorkspaceTab.CHAT,
+                        snackbarMessage = if (sandbox) "已创建沙箱会话" else "已创建新会话"
+                    )
+                }
+                bindActiveSession(serverId, session.sessionId)
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(snackbarMessage = "新建会话失败：${err.message}")
+                }
+            }
+        }
+    }
+
+    fun deleteSession(sessionId: String) {
+        val serverId = _uiState.value.activeServerId ?: return
+        viewModelScope.launch {
+            repository.deleteSession(serverId, sessionId)
+                .onSuccess {
+                    _uiState.update { it.copy(snackbarMessage = "会话已关闭") }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(snackbarMessage = "关闭会话失败：${err.message}") }
+                }
+        }
+    }
+
+    fun updateSessionConfig(
+        model: String? = null,
+        thinkingLevel: String? = null,
+        mode: String? = null
+    ) {
+        val serverId = _uiState.value.activeServerId ?: return
+        val sessionId = _uiState.value.activeSessionId ?: return
+        viewModelScope.launch {
+            repository.updateSessionConfig(
+                serverId = serverId,
+                sessionId = sessionId,
+                model = model,
+                thinkingLevel = thinkingLevel,
+                mode = mode
+            ).onFailure { err ->
+                _uiState.update { it.copy(snackbarMessage = "切换参数失败：${err.message}") }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Workspace Tabs, Chat Composer & Attachments
+    // -------------------------------------------------------------------------
+
+    fun selectTab(tab: WorkspaceTab) {
+        _uiState.update { it.copy(selectedTab = tab) }
+        when (tab) {
+            WorkspaceTab.DIFF -> loadDiff(staged = _uiState.value.diffStaged)
+            WorkspaceTab.FILES -> {
+                loadTree(_uiState.value.currentTreePath)
+                loadGitOverview()
+            }
+            WorkspaceTab.CHAT -> Unit
+        }
+    }
+
+    fun updateComposerText(text: String) {
+        _uiState.update { it.copy(composerText = text) }
+    }
+
+    fun addStagedAttachment(
+        uriString: String,
+        filename: String,
+        mimeType: String,
+        sizeBytes: Long
+    ) {
+        val item = PendingAttachment(
+            localId = UUID.randomUUID().toString(),
+            uriString = uriString,
+            filename = filename,
+            mimeType = mimeType,
+            sizeBytes = sizeBytes
+        )
+        _uiState.update { it.copy(stagedAttachments = it.stagedAttachments + item) }
+    }
+
+    fun stageAttachmentUri(uriString: String) {
+        viewModelScope.launch {
+            repository.resolveAttachmentMetadata(uriString)
+                .onSuccess { resolved ->
+                    _uiState.update { it.copy(stagedAttachments = it.stagedAttachments + resolved) }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(snackbarMessage = "读取附件失败：${err.message}") }
+                }
+        }
+    }
+
+    fun removeStagedAttachment(localId: String) {
+        _uiState.update { state ->
+            state.copy(stagedAttachments = state.stagedAttachments.filterNot { it.localId == localId })
+        }
+    }
+
+    fun sendPrompt() {
+        val state = _uiState.value
+        val serverId = state.activeServerId ?: return
+        val sessionId = state.activeSessionId ?: run {
+            _uiState.update { it.copy(snackbarMessage = "请先选择或新建一个会话") }
+            return
+        }
+        val text = state.composerText.trim()
+        val attachments = state.stagedAttachments
+        if (text.isBlank() && attachments.isEmpty()) return
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSendingPrompt = true) }
+            val uploadedIds = mutableListOf<String>()
+
+            for (att in attachments) {
+                if (att.uploadedResult != null) {
+                    uploadedIds.add(att.uploadedResult.attachmentId)
+                    continue
+                }
+                updateAttachmentState(att.localId, AttachmentUploadState.UPLOADING)
+                val uploadRes = repository.uploadAttachment(serverId, sessionId, att)
+                if (uploadRes.isFailure) {
+                    val msg = uploadRes.exceptionOrNull()?.message ?: "上传失败"
+                    updateAttachmentState(att.localId, AttachmentUploadState.FAILED, error = msg)
+                    _uiState.update {
+                        it.copy(
+                            isSendingPrompt = false,
+                            snackbarMessage = "附件 ${att.filename} 上传失败：$msg"
+                        )
+                    }
+                    return@launch
+                }
+                val result = uploadRes.getOrThrow()
+                uploadedIds.add(result.attachmentId)
+                _uiState.update { s ->
+                    s.copy(
+                        stagedAttachments = s.stagedAttachments.map {
+                            if (it.localId == att.localId) {
+                                it.copy(
+                                    uploadState = AttachmentUploadState.UPLOADED,
+                                    uploadedResult = result,
+                                    errorMessage = null
+                                )
+                            } else {
+                                it
+                            }
+                        }
+                    )
+                }
+            }
+
+            repository.sendPrompt(
+                serverId = serverId,
+                sessionId = sessionId,
+                text = text,
+                attachmentIds = uploadedIds
+            ).onSuccess {
+                _uiState.update {
+                    it.copy(
+                        isSendingPrompt = false,
+                        composerText = "",
+                        stagedAttachments = emptyList()
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isSendingPrompt = false,
+                        snackbarMessage = "发送失败：${err.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun updateAttachmentState(
+        localId: String,
+        newState: AttachmentUploadState,
+        error: String? = null
+    ) {
+        _uiState.update { s ->
+            s.copy(
+                stagedAttachments = s.stagedAttachments.map {
+                    if (it.localId == localId) {
+                        it.copy(uploadState = newState, errorMessage = error)
+                    } else {
+                        it
+                    }
+                }
+            )
+        }
+    }
+
+    fun cancelActiveTurn() {
+        val serverId = _uiState.value.activeServerId ?: return
+        val sessionId = _uiState.value.activeSessionId ?: return
+        viewModelScope.launch {
+            repository.cancelTurn(serverId, sessionId)
+                .onFailure { err ->
+                    _uiState.update { it.copy(snackbarMessage = "中断生成失败：${err.message}") }
+                }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Graded Permission Approval
+    // -------------------------------------------------------------------------
+
+    fun openPermissionSheet(permission: PendingPermission) {
+        if (_uiState.value.activeServerId != permission.serverId) {
+            selectServer(permission.serverId)
+        }
+        if (permission.sessionId.isNotBlank() && _uiState.value.activeSessionId != permission.sessionId) {
+            _uiState.update { it.copy(activeSessionId = permission.sessionId, selectedTab = WorkspaceTab.CHAT) }
+            bindActiveSession(permission.serverId, permission.sessionId)
+        }
+        _uiState.update { it.copy(activePermissionSheet = permission) }
+    }
+
+    fun openPermissionById(reqId: String, serverId: String? = null, sessionId: String? = null) {
+        val existing = _uiState.value.allPendingPermissions.firstOrNull { it.reqId == reqId }
+        if (existing != null) {
+            openPermissionSheet(existing)
+            return
+        }
+        viewModelScope.launch {
+            if (!serverId.isNullOrBlank()) {
+                selectServer(serverId)
+                repository.refreshServer(serverId)
+            } else {
+                _uiState.value.activeServerId?.let { repository.refreshServer(it) }
+            }
+            val refreshed = repository.allPendingPermissions.value.firstOrNull { it.reqId == reqId }
+            if (refreshed != null) {
+                openPermissionSheet(refreshed)
+            } else if (!sessionId.isNullOrBlank()) {
+                val targetServer = serverId ?: _uiState.value.activeServerId
+                if (targetServer != null) {
+                    _uiState.update { it.copy(activeSessionId = sessionId, selectedTab = WorkspaceTab.CHAT) }
+                    bindActiveSession(targetServer, sessionId)
+                }
+                _uiState.update { it.copy(snackbarMessage = "该审批请求已处理或已取消") }
+            }
+        }
+    }
+
+    fun jumpToFirstPendingPermission() {
+        val first = _uiState.value.allPendingPermissions.firstOrNull() ?: return
+        openPermissionSheet(first)
+    }
+
+    fun dismissPermissionSheet() {
+        _uiState.update { it.copy(activePermissionSheet = null) }
+    }
+
+    fun respondPermission(reqId: String, optionId: String) {
+        val perm = _uiState.value.allPendingPermissions.firstOrNull { it.reqId == reqId }
+            ?: _uiState.value.activePermissionSheet?.takeIf { it.reqId == reqId }
+            ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(respondingPermissionIds = it.respondingPermissionIds + reqId) }
+            repository.respondPermission(
+                serverId = perm.serverId,
+                reqId = reqId,
+                optionId = optionId,
+                source = "app"
+            ).onSuccess {
+                _uiState.update { state ->
+                    state.copy(
+                        respondingPermissionIds = state.respondingPermissionIds - reqId,
+                        activePermissionSheet = state.activePermissionSheet?.takeUnless { it.reqId == reqId },
+                        snackbarMessage = "审批决定已提交"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { state ->
+                    state.copy(
+                        respondingPermissionIds = state.respondingPermissionIds - reqId,
+                        snackbarMessage = "提交审批失败：${err.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Diff Tab
+    // -------------------------------------------------------------------------
+
+    fun loadDiff(path: String? = null, staged: Boolean = _uiState.value.diffStaged) {
+        val serverId = _uiState.value.activeServerId ?: return
+        val projectId = _uiState.value.activeProject?.id ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingDiff = true, diffError = null, diffStaged = staged) }
+            repository.fetchGitDiff(serverId, projectId, path, staged)
+                .onSuccess { resp ->
+                    val parsed = resp.parsedFiles()
+                    _uiState.update { state ->
+                        val nextSelected = path
+                            ?: state.selectedDiffFilePath?.takeIf { p -> parsed.any { it.path == p } }
+                            ?: parsed.firstOrNull()?.path
+                        state.copy(
+                            isLoadingDiff = false,
+                            rawUnifiedDiff = resp.unifiedDiff,
+                            diffFiles = parsed,
+                            selectedDiffFilePath = nextSelected
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isLoadingDiff = false,
+                            diffError = err.message ?: "加载 Diff 失败"
+                        )
+                    }
+                }
+        }
+    }
+
+    fun selectDiffFile(path: String?) {
+        _uiState.update { it.copy(selectedDiffFilePath = path) }
+    }
+
+    fun toggleDiffStaged(staged: Boolean) {
+        loadDiff(path = null, staged = staged)
+    }
+
+    // -------------------------------------------------------------------------
+    // Files & Git Tab
+    // -------------------------------------------------------------------------
+
+    fun loadTree(path: String = "") {
+        val serverId = _uiState.value.activeServerId ?: return
+        val projectId = _uiState.value.activeProject?.id ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingTree = true, filesError = null) }
+            repository.fetchProjectTree(serverId, projectId, path)
+                .onSuccess { resp ->
+                    _uiState.update {
+                        it.copy(
+                            isLoadingTree = false,
+                            currentTreePath = resp.path,
+                            treeEntries = resp.entries.sortedWith(
+                                compareByDescending<com.agymobile.model.FileTreeEntry> { e -> e.isDir }
+                                    .thenBy { e -> e.name.lowercase() }
+                            )
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(isLoadingTree = false, filesError = err.message ?: "加载目录失败")
+                    }
+                }
+        }
+    }
+
+    fun openFile(path: String) {
+        val serverId = _uiState.value.activeServerId ?: return
+        val projectId = _uiState.value.activeProject?.id ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingFile = true, filesError = null) }
+            repository.fetchProjectFile(serverId, projectId, path)
+                .onSuccess { fileResp ->
+                    _uiState.update { it.copy(isLoadingFile = false, openedFile = fileResp) }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(isLoadingFile = false, filesError = err.message ?: "读取文件失败")
+                    }
+                }
+        }
+    }
+
+    fun closeOpenedFile() {
+        _uiState.update { it.copy(openedFile = null) }
+    }
+
+    fun loadGitOverview() {
+        val serverId = _uiState.value.activeServerId ?: return
+        val projectId = _uiState.value.activeProject?.id ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingGit = true, filesError = null) }
+            val statusRes = repository.fetchGitStatus(serverId, projectId)
+            val logRes = repository.fetchGitLog(serverId, projectId, limit = 30)
+            _uiState.update { state ->
+                state.copy(
+                    isLoadingGit = false,
+                    gitStatus = statusRes.getOrNull() ?: state.gitStatus,
+                    gitLog = logRes.getOrNull()?.entries ?: state.gitLog,
+                    filesError = statusRes.exceptionOrNull()?.message ?: logRes.exceptionOrNull()?.message
+                )
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Settings & Notifications
+    // -------------------------------------------------------------------------
+
+    fun setHideLowRiskActionsOnLockscreen(hide: Boolean) {
+        repository.setHideLowRiskOnLockscreen(hide)
+    }
+
+    fun consumeSnackbar() {
+        _uiState.update { it.copy(snackbarMessage = null) }
+    }
+
+    companion object {
+        fun provideFactory(repository: AgyRepositoryContract): ViewModelProvider.Factory =
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    require(modelClass.isAssignableFrom(AgyMainViewModel::class.java)) {
+                        "Unknown ViewModel class: ${modelClass.name}"
+                    }
+                    return AgyMainViewModel(repository) as T
+                }
+            }
+    }
+}

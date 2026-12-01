@@ -1,0 +1,20 @@
+[Unit]
+Description=AgyMobile Bridge Daemon (Official agy acp Remote Controller)
+Documentation=https://antigravity.google/docs/ide/extensions/acp
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/agy-bridge serve --config %h/.config/agy-bridge/config.yaml
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+UMask=0077
+NoNewPrivileges=true
+Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

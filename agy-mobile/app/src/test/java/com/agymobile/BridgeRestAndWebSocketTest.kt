@@ -1,0 +1,342 @@
+package com.agymobile
+
+import com.agymobile.data.remote.BridgeRestClient
+import com.agymobile.data.remote.BridgeWebSocketClient
+import com.agymobile.data.repository.AgyRepository
+import com.agymobile.model.ApiErrorCode
+import com.agymobile.model.BridgeApiException
+import com.agymobile.model.CreateSessionRequest
+import com.agymobile.model.DiffLineType
+import com.agymobile.model.EventEnvelope
+import com.agymobile.model.EventType
+import com.agymobile.model.PatchSessionConfigRequest
+import org.junit.Assert.assertFalse
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Before
+import org.junit.Test
+import java.util.concurrent.atomic.AtomicLong
+
+class BridgeRestAndWebSocketTest {
+
+    private lateinit var server: MockWebServer
+    private lateinit var restClient: BridgeRestClient
+    private lateinit var baseUrl: String
+
+    @Before
+    fun setUp() {
+        server = MockWebServer()
+        server.start()
+        baseUrl = server.url("/").toString().trimEnd('/')
+        restClient = BridgeRestClient()
+    }
+
+    @After
+    fun tearDown() {
+        server.shutdown()
+    }
+
+    @Test
+    fun `getInfo sends Bearer header and parses server info`() = runBlocking {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(
+                    """
+                    {
+                      "server_name": "ubuntu-dev-01",
+                      "bridge_version": "1.0.0",
+                      "agy_version": "1.5.14",
+                      "auth_status": "authenticated",
+                      "agy_ready": true,
+                      "latest_seq": 42,
+                      "active_task_count": 1,
+                      "pending_permission_count": 2
+                    }
+                    """.trimIndent()
+                )
+        )
+
+        val info = restClient.getInfo(baseUrl, "test-bearer-token")
+        val recorded = server.takeRequest()
+
+        assertEquals("GET", recorded.method)
+        assertEquals("/api/v1/info", recorded.path)
+        assertEquals("Bearer test-bearer-token", recorded.getHeader("Authorization"))
+        assertEquals("ubuntu-dev-01", info.name)
+        assertEquals("1.5.14", info.agyVersion)
+        assertEquals(42L, info.latestSeq)
+        assertEquals(2, info.pendingPermissionCount)
+    }
+
+    @Test
+    fun `createSession parses ACP object modes and thought_level configOptions`() = runBlocking {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(201)
+                .setBody(
+                    """
+                    {
+                      "session_id": "sess_1",
+                      "modes": {
+                        "currentModeId": "plan",
+                        "availableModes": [
+                          {"id": "default", "name": "Default"},
+                          {"id": "accept-edits", "name": "Accept edits"},
+                          {"id": "auto", "name": "Auto"},
+                          {"id": "plan", "name": "Plan"}
+                        ]
+                      },
+                      "configOptions": [
+                        {
+                          "id": "model",
+                          "name": "Model",
+                          "category": "model",
+                          "currentValue": "gemini-4-neon",
+                          "options": [{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}]
+                        },
+                        {
+                          "id": "thought_level",
+                          "name": "Thinking Level",
+                          "category": "thought_level",
+                          "currentValue": "high",
+                          "options": [
+                            {"value": "low", "name": "Low"},
+                            {"value": "high", "name": "High"},
+                            {"value": "xhigh", "name": "Extra"}
+                          ]
+                        }
+                      ]
+                    }
+                    """.trimIndent()
+                )
+        )
+
+        val resp = restClient.createSession(
+            baseUrl = baseUrl,
+            token = "tok",
+            request = CreateSessionRequest(projectId = "backend", sandbox = true, title = "Fix bug")
+        )
+        val cfg = resp.toSessionConfigOptions()
+
+        assertEquals("sess_1", resp.resolvedSessionId())
+        assertEquals("plan", cfg.resolvedCurrentModeId)
+        assertEquals(4, cfg.resolvedModes.size)
+        assertEquals("gemini-4-neon", cfg.modelOption?.currentValue)
+        assertEquals("high", cfg.thinkingOption?.currentValue)
+        assertEquals(3, cfg.thinkingOption?.options?.size)
+    }
+
+    @Test
+    fun `patchSessionConfig sends thinking_level and parses refreshed options`() = runBlocking {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"session_id":"sess_1","config_options":[]}""")
+        )
+
+        restClient.patchSessionConfig(
+            baseUrl = baseUrl,
+            token = "tok",
+            sessionId = "sess_1",
+            request = PatchSessionConfigRequest(model = "gemini-4-neon", thinkingLevel = "xhigh", mode = "auto")
+        )
+        val recorded = server.takeRequest()
+        assertEquals("PATCH", recorded.method)
+        assertEquals("/api/v1/sessions/sess_1/config", recorded.path)
+        val body = recorded.body.readUtf8()
+        assertTrue(body.contains("\"thinking_level\":\"xhigh\""))
+        assertTrue(body.contains("\"mode\":\"auto\""))
+    }
+
+    @Test
+    fun `parses unified API errors such as PATH_OUT_OF_BOUNDS and AGY_AUTH_REQUIRED`() = runBlocking {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(403)
+                .setBody("""{"error":{"code":"PATH_OUT_OF_BOUNDS","message":"symlink escapes project root"}}""")
+        )
+        try {
+            restClient.getProjectFile(baseUrl, "tok", "backend", "../../etc/passwd")
+            fail("Expected BridgeApiException")
+        } catch (e: BridgeApiException) {
+            assertEquals(403, e.httpStatus)
+            assertEquals(ApiErrorCode.PATH_OUT_OF_BOUNDS, e.errorCode)
+            assertTrue(e.message.contains("symlink"))
+        }
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(401)
+                .setBody("""{"error":{"code":"AGY_AUTH_REQUIRED","message":"run agy acp --login"}}""")
+        )
+        try {
+            restClient.listSessions(baseUrl, "tok")
+            fail("Expected BridgeApiException")
+        } catch (e: BridgeApiException) {
+            assertEquals(401, e.httpStatus)
+            assertEquals(ApiErrorCode.AGY_AUTH_REQUIRED, e.errorCode)
+        }
+    }
+
+    @Test
+    fun `parses bridge-sec GitStatus, GitDiff, and GitLog payloads`() = runBlocking {
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "branch": "main",
+                  "ahead": 1,
+                  "behind": 0,
+                  "staged": [{"path": "cmd/main.go", "status": "M", "staged": true, "added": 12, "deleted": 3}],
+                  "unstaged": [],
+                  "untracked": [{"path": "notes.txt", "status": "?", "staged": false, "added": 0, "deleted": 0}]
+                }
+                """.trimIndent()
+            )
+        )
+        val status = restClient.getGitStatus(baseUrl, "tok", "backend")
+        assertEquals("main", status.branch)
+        assertEquals(12, status.staged.first().additions)
+        assertEquals(3, status.staged.first().deletions)
+        assertEquals(2, status.dirtyCount)
+
+        val diffText = """
+            diff --git a/app.go b/app.go
+            --- a/app.go
+            +++ b/app.go
+            @@ -10,3 +10,4 @@ func main() {
+             fmt.Println("hi")
+            -oldLine()
+            +newLine()
+            +extraLine()
+        """.trimIndent()
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"path":"app.go","staged":false,"diff":${kotlinx.serialization.json.JsonPrimitive(diffText)}}"""
+            )
+        )
+        val diffResp = restClient.getGitDiff(baseUrl, "tok", "backend", "app.go", staged = false)
+        val files = diffResp.parsedFiles()
+        assertEquals(1, files.size)
+        assertEquals("app.go", files[0].path)
+        assertEquals(2, files[0].additions)
+        assertEquals(1, files[0].deletions)
+        val hunkLines = files[0].hunks.first().lines
+        assertTrue(hunkLines.any { it.type == DiffLineType.DELETE && it.oldLineNumber == 11 })
+        assertTrue(hunkLines.any { it.type == DiffLineType.ADD && it.newLineNumber == 11 })
+    }
+
+    @Test
+    fun `uploadAttachment posts multipart file part with Bearer header`() = runBlocking {
+        server.enqueue(
+            MockResponse().setResponseCode(201).setBody(
+                """{"attachment_id":"att_1","kind":"image","filename":"shot.png","mime_type":"image/png","size":4}"""
+            )
+        )
+        val uploaded = restClient.uploadAttachment(
+            baseUrl = baseUrl,
+            token = "tok",
+            sessionId = "sess_1",
+            filename = "shot.png",
+            mimeType = "image/png",
+            bytes = byteArrayOf(1, 2, 3, 4)
+        )
+        val recorded = server.takeRequest()
+        assertEquals("/api/v1/sessions/sess_1/attachments", recorded.path)
+        assertTrue(recorded.getHeader("Content-Type").orEmpty().startsWith("multipart/form-data"))
+        assertEquals("att_1", uploaded.attachmentId)
+        assertEquals("image", uploaded.kind)
+    }
+
+    @Test
+    fun `WebSocket connects with after_seq and replays on reconnectNow`() = runBlocking {
+        val lastSeq = AtomicLong(15L)
+
+        // First WS connection: sends seq=16
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    webSocket.send(
+                        """{"seq":16,"ts":"2026-12-01T15:30:00Z","session_id":"s1","type":"session.update","payload":{"kind":"message_chunk","text":"hello"}}"""
+                    )
+                }
+            })
+        )
+        // Second WS connection after reconnectNow(): sends seq=17
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    webSocket.send(
+                        """{"seq":17,"ts":"2026-12-01T15:30:01Z","session_id":"s1","type":"session.update","payload":{"kind":"message_chunk","text":" world"}}"""
+                    )
+                }
+            })
+        )
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val wsClient = BridgeWebSocketClient(
+                serverId = "srv1",
+                baseUrl = baseUrl,
+                tokenProvider = { "ws-token" },
+                lastAckedSeqProvider = { lastSeq.get() },
+                scope = scope
+            )
+            val firstEvent = CompletableDeferred<Long>()
+            val secondEvent = CompletableDeferred<Long>()
+
+            val collectJob = scope.launch {
+                wsClient.events.collect { env ->
+                    lastSeq.set(env.seq)
+                    if (env.seq == 16L) firstEvent.complete(env.seq)
+                    if (env.seq == 17L) secondEvent.complete(env.seq)
+                }
+            }
+
+            wsClient.start()
+            assertEquals(16L, withTimeout(5_000L) { firstEvent.await() })
+            val firstReq = server.takeRequest()
+            assertEquals("/api/v1/ws?after_seq=15", firstReq.path)
+            assertEquals("Bearer ws-token", firstReq.getHeader("Authorization"))
+
+            wsClient.reconnectNow()
+            assertEquals(17L, withTimeout(5_000L) { secondEvent.await() })
+            val secondReq = server.takeRequest()
+            assertEquals("/api/v1/ws?after_seq=16", secondReq.path)
+
+            wsClient.stop()
+            collectJob.cancel()
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `sync snapshot never advances durable last_acked_seq watermark even if seq is non-zero`() {
+        val snapshotWithSeq = EventEnvelope(seq = 120L, type = EventType.SYNC_SNAPSHOT)
+        val snapshotZeroSeq = EventEnvelope(seq = 0L, type = EventType.SYNC_SNAPSHOT)
+        val realEvent = EventEnvelope(seq = 116L, type = EventType.PERMISSION_REQUESTED)
+        val zeroSeqEvent = EventEnvelope(seq = 0L, type = EventType.SERVER_STATUS)
+
+        assertFalse(AgyRepository.shouldAdvanceAckedSeq(snapshotWithSeq))
+        assertFalse(AgyRepository.shouldAdvanceAckedSeq(snapshotZeroSeq))
+        assertFalse(AgyRepository.shouldAdvanceAckedSeq(zeroSeqEvent))
+        assertTrue(AgyRepository.shouldAdvanceAckedSeq(realEvent))
+    }
+}

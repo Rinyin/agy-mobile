@@ -1,0 +1,733 @@
+package acp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"sync"
+	"time"
+)
+
+const (
+	PoolStandard = "standard"
+	PoolSandbox  = "sandbox"
+
+	AuthStatusUnknown         = "unknown"
+	AuthStatusAuthenticated   = "authenticated"
+	AuthStatusUnauthenticated = "unauthenticated"
+
+	timeoutInitialize = 25 * time.Second
+	timeoutList       = 30 * time.Second
+	timeoutSessionOp  = 30 * time.Second
+	timeoutConfigOp   = 15 * time.Second
+	timeoutCancel     = 10 * time.Second
+)
+
+// PermissionCallback handles an inbound `session/request_permission` JSON-RPC request from `agy acp`.
+// CRITICAL: Implementations MUST NOT impose an auto-timeout; wait indefinitely until resolved or ctx cancelled.
+type PermissionCallback func(ctx context.Context, poolName string, rpcID json.RawMessage, params json.RawMessage) (any, *RPCError)
+
+// UpdateCallback receives normalized `session/update` notifications from `agy acp`.
+type UpdateCallback func(poolName string, update *NormalizedUpdate)
+
+// StatusCallback is invoked when `agy` readiness or authentication state changes.
+type StatusCallback func(agyReady bool, authStatus string)
+
+// ProcessFactory constructs an RPCClient for a given pool ("standard" or "sandbox").
+// Defaults to spawning the unmodified official `agy acp --process-per-session [--sandbox]`.
+type ProcessFactory func(poolName string, opts RPCOptions) (*RPCClient, error)
+
+// ManagerOptions configures PoolManager.
+type ManagerOptions struct {
+	BinaryPath       string
+	ExtraEnv         []string
+	DisableTelemetry bool
+	Logger           *slog.Logger
+
+	OnUpdate       UpdateCallback
+	OnPermission   PermissionCallback
+	OnServerStatus StatusCallback
+
+	// Optional override for unit tests with mock stdio processes.
+	ProcessFactory ProcessFactory
+}
+
+type poolState struct {
+	name   string
+	mu     sync.Mutex
+	client *RPCClient
+	init   *InitializeResult
+}
+
+// PoolManager orchestrates the dual `agy acp` process pools:
+// - standard pool (`agy acp --process-per-session`)
+// - lazy sandbox pool (`agy acp --process-per-session --sandbox`)
+// and transparently routes every sessionId to its owning pool.
+type PoolManager struct {
+	opts   ManagerOptions
+	logger *slog.Logger
+
+	standard *poolState
+	sandbox  *poolState
+
+	metaMu       sync.RWMutex
+	sessionPools map[string]string       // sessionId -> "standard" | "sandbox"
+	sessionMetas map[string]*SessionMeta // sessionId -> latest configOptions/modes
+	activePool   map[string]bool         // sessionId -> currently loaded/active in pool
+
+	statusMu   sync.RWMutex
+	agyReady   bool
+	authStatus string
+	agyVersion string
+	agentName  string
+}
+
+// NewPoolManager creates a new dual-pool ACP manager.
+func NewPoolManager(opts ManagerOptions) *PoolManager {
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &PoolManager{
+		opts:         opts,
+		logger:       logger,
+		standard:     &poolState{name: PoolStandard},
+		sandbox:      &poolState{name: PoolSandbox},
+		sessionPools: make(map[string]string),
+		sessionMetas: make(map[string]*SessionMeta),
+		activePool:   make(map[string]bool),
+		authStatus:   AuthStatusUnknown,
+	}
+}
+
+// Start initializes the resident standard pool. The sandbox pool stays lazy until needed.
+func (m *PoolManager) Start(ctx context.Context) (*InitializeResult, error) {
+	_, initRes, err := m.ensurePool(ctx, PoolStandard)
+	if err != nil {
+		m.updateStatus(false, m.AuthStatus())
+		return nil, err
+	}
+	return initRes, nil
+}
+
+// Close shuts down both standard and sandbox pools cleanly.
+func (m *PoolManager) Close() error {
+	var firstErr error
+	for _, ps := range []*poolState{m.standard, m.sandbox} {
+		ps.mu.Lock()
+		cl := ps.client
+		ps.client = nil
+		ps.mu.Unlock()
+		if cl != nil {
+			if err := cl.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
+// RegisterSessionPool records which pool owns a session (e.g., restored from SQLite on boot).
+func (m *PoolManager) RegisterSessionPool(sessionID, pool string) {
+	if pool != PoolSandbox {
+		pool = PoolStandard
+	}
+	m.metaMu.Lock()
+	m.sessionPools[sessionID] = pool
+	m.metaMu.Unlock()
+}
+
+// SessionPool returns the recorded pool for a session (defaulting to standard).
+func (m *PoolManager) SessionPool(sessionID string) string {
+	m.metaMu.RLock()
+	defer m.metaMu.RUnlock()
+	if p, ok := m.sessionPools[sessionID]; ok {
+		return p
+	}
+	return PoolStandard
+}
+
+// CachedSessionMeta returns a deep copy of the most recently observed SessionMeta
+// (configOptions & modes) for a session.
+func (m *PoolManager) CachedSessionMeta(sessionID string) *SessionMeta {
+	m.metaMu.RLock()
+	defer m.metaMu.RUnlock()
+	return cloneSessionMeta(m.sessionMetas[sessionID])
+}
+
+func cloneSessionMeta(sm *SessionMeta) *SessionMeta {
+	if sm == nil {
+		return nil
+	}
+	cp := *sm
+	cp.ConfigOptions = cloneConfigOptions(sm.ConfigOptions)
+	if sm.Modes != nil {
+		cp.Modes = make([]ModeOption, len(sm.Modes))
+		copy(cp.Modes, sm.Modes)
+	}
+	return &cp
+}
+
+func cloneConfigOptions(opts []ConfigOption) []ConfigOption {
+	if opts == nil {
+		return nil
+	}
+	out := make([]ConfigOption, len(opts))
+	for i, opt := range opts {
+		cp := opt
+		if opt.Options != nil {
+			cp.Options = make([]ConfigOptionChoice, len(opt.Options))
+			copy(cp.Options, opt.Options)
+		}
+		out[i] = cp
+	}
+	return out
+}
+
+// Status returns current agy readiness, auth status, and detected agent version.
+func (m *PoolManager) Status() (agyReady bool, authStatus string, agyVersion string) {
+	m.statusMu.RLock()
+	defer m.statusMu.RUnlock()
+	return m.agyReady, m.authStatus, m.agyVersion
+}
+
+// AuthStatus returns the last known auth status.
+func (m *PoolManager) AuthStatus() string {
+	m.statusMu.RLock()
+	defer m.statusMu.RUnlock()
+	return m.authStatus
+}
+
+// ListSessions calls `session/list` on the standard pool and updates auth status.
+func (m *PoolManager) ListSessions(ctx context.Context) ([]SessionListItem, error) {
+	cl, _, err := m.ensurePool(ctx, PoolStandard)
+	if err != nil {
+		return nil, err
+	}
+
+	callCtx, cancel := withDefaultTimeout(ctx, timeoutList)
+	defer cancel()
+
+	var raw struct {
+		Sessions []SessionListItem `json:"sessions"`
+	}
+	if err := cl.Call(callCtx, "session/list", map[string]any{}, &raw); err != nil {
+		return nil, m.classifyRPCError(err)
+	}
+	m.markAuthenticated()
+	return raw.Sessions, nil
+}
+
+// NewSession calls `session/new` on either the standard or sandbox pool.
+func (m *PoolManager) NewSession(ctx context.Context, cwd string, sandbox bool) (*SessionMeta, error) {
+	pool := PoolStandard
+	if sandbox {
+		pool = PoolSandbox
+	}
+	cl, _, err := m.ensurePool(ctx, pool)
+	if err != nil {
+		return nil, err
+	}
+
+	callCtx, cancel := withDefaultTimeout(ctx, timeoutSessionOp)
+	defer cancel()
+
+	var raw map[string]json.RawMessage
+	params := map[string]any{
+		"cwd":        cwd,
+		"mcpServers": []any{},
+	}
+	if err := cl.Call(callCtx, "session/new", params, &raw); err != nil {
+		return nil, m.classifyRPCError(err)
+	}
+	m.markAuthenticated()
+
+	meta := parseSessionMetaRaw(raw)
+	if meta.SessionID == "" {
+		return nil, errors.New("acp session/new returned empty sessionId")
+	}
+
+	m.metaMu.Lock()
+	m.sessionPools[meta.SessionID] = pool
+	m.sessionMetas[meta.SessionID] = cloneSessionMeta(&meta)
+	m.activePool[meta.SessionID] = true
+	m.metaMu.Unlock()
+
+	return cloneSessionMeta(&meta), nil
+}
+
+// ActivateSession ensures a historical session is loaded/resumed inside its ACP pool.
+// If preferResume is true (e.g. Bridge already has cached events in SQLite), tries `session/resume`
+// first to avoid replaying duplicate history, falling back to `session/load`.
+func (m *PoolManager) ActivateSession(ctx context.Context, sessionID, cwd, pool string, preferResume bool) (*SessionMeta, error) {
+	if pool == "" {
+		pool = m.SessionPool(sessionID)
+	}
+	m.RegisterSessionPool(sessionID, pool)
+
+	cl, _, err := m.ensurePool(ctx, pool)
+	if err != nil {
+		return nil, err
+	}
+
+	// If already active in this running pool and we have cached metadata, return a deep clone immediately.
+	m.metaMu.RLock()
+	alreadyActive := m.activePool[sessionID]
+	var cachedClone *SessionMeta
+	if alreadyActive && m.sessionMetas[sessionID] != nil {
+		cachedClone = cloneSessionMeta(m.sessionMetas[sessionID])
+	}
+	m.metaMu.RUnlock()
+	if cachedClone != nil {
+		return cachedClone, nil
+	}
+
+	callCtx, cancel := withDefaultTimeout(ctx, timeoutSessionOp)
+	defer cancel()
+
+	params := map[string]any{
+		"sessionId":  sessionID,
+		"cwd":        cwd,
+		"mcpServers": []any{},
+	}
+
+	methods := []string{"session/load", "session/resume"}
+	if preferResume {
+		methods = []string{"session/resume", "session/load"}
+	}
+
+	var raw map[string]json.RawMessage
+	var lastErr error
+	for _, method := range methods {
+		raw = nil
+		err := cl.Call(callCtx, method, params, &raw)
+		if err == nil {
+			lastErr = nil
+			break
+		}
+		lastErr = m.classifyRPCError(err)
+		if IsAuthRequiredError(lastErr) {
+			return nil, lastErr
+		}
+		m.logger.Debug("acp activate fallback", "method", method, "session_id", sessionID, "err", err)
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	m.markAuthenticated()
+
+	meta := parseSessionMetaRaw(raw)
+	if meta.SessionID == "" {
+		meta.SessionID = sessionID
+	}
+
+	m.metaMu.Lock()
+	m.sessionPools[sessionID] = pool
+	m.sessionMetas[sessionID] = cloneSessionMeta(&meta)
+	m.activePool[sessionID] = true
+	m.metaMu.Unlock()
+
+	return cloneSessionMeta(&meta), nil
+}
+
+// CloseSession closes an ACP session and cleans up its pool routing state.
+func (m *PoolManager) CloseSession(ctx context.Context, sessionID string) error {
+	pool := m.SessionPool(sessionID)
+	ps := m.getPoolState(pool)
+
+	ps.mu.Lock()
+	cl := ps.client
+	ps.mu.Unlock()
+
+	m.metaMu.Lock()
+	delete(m.activePool, sessionID)
+	delete(m.sessionMetas, sessionID)
+	delete(m.sessionPools, sessionID)
+	m.metaMu.Unlock()
+
+	if cl == nil || !cl.Alive() {
+		return nil
+	}
+
+	callCtx, cancel := withDefaultTimeout(ctx, timeoutSessionOp)
+	defer cancel()
+	err := cl.Call(callCtx, "session/close", map[string]any{"sessionId": sessionID}, nil)
+	if err != nil {
+		return m.classifyRPCError(err)
+	}
+	return nil
+}
+
+// Prompt sends a `session/prompt` turn and blocks until `agy acp` finishes the turn or ctx is cancelled.
+// Streaming tokens arrive asynchronously via OnUpdate; permission prompts arrive via OnPermission.
+func (m *PoolManager) Prompt(ctx context.Context, sessionID string, blocks []PromptBlock) (*PromptResult, error) {
+	pool := m.SessionPool(sessionID)
+	cl, _, err := m.ensurePool(ctx, pool)
+	if err != nil {
+		return nil, err
+	}
+
+	var res PromptResult
+	params := map[string]any{
+		"sessionId": sessionID,
+		"prompt":    blocks,
+	}
+	if err := cl.Call(ctx, "session/prompt", params, &res); err != nil {
+		return nil, m.classifyRPCError(err)
+	}
+	m.markAuthenticated()
+	return &res, nil
+}
+
+// Cancel sends `session/cancel` to interrupt an active turn.
+func (m *PoolManager) Cancel(ctx context.Context, sessionID string) error {
+	pool := m.SessionPool(sessionID)
+	ps := m.getPoolState(pool)
+	ps.mu.Lock()
+	cl := ps.client
+	ps.mu.Unlock()
+	if cl == nil || !cl.Alive() {
+		return nil
+	}
+
+	callCtx, cancel := withDefaultTimeout(ctx, timeoutCancel)
+	defer cancel()
+
+	// ACP supports session/cancel as notification or request; try request and fall back if needed.
+	if err := cl.Notify("session/cancel", map[string]any{"sessionId": sessionID}); err != nil {
+		return err
+	}
+	_ = callCtx
+	return nil
+}
+
+// SetConfig updates model, thinking_level (mapped to ACP `thought_level`), and/or mode on a session.
+// Returns the refreshed SessionMeta with updated dynamic configOptions.
+func (m *PoolManager) SetConfig(ctx context.Context, sessionID, model, thinkingLevel, mode string) (*SessionMeta, error) {
+	pool := m.SessionPool(sessionID)
+	cl, _, err := m.ensurePool(ctx, pool)
+	if err != nil {
+		return nil, err
+	}
+
+	meta := m.CachedSessionMeta(sessionID)
+	if meta == nil {
+		meta = &SessionMeta{SessionID: sessionID}
+	}
+
+	applyConfigOption := func(configID, value string) error {
+		callCtx, cancel := withDefaultTimeout(ctx, timeoutConfigOp)
+		defer cancel()
+		var raw map[string]json.RawMessage
+		err := cl.Call(callCtx, "session/set_config_option", map[string]any{
+			"sessionId": sessionID,
+			"configId":  configID,
+			"value":     value,
+		}, &raw)
+		if err != nil {
+			return m.classifyRPCError(err)
+		}
+		if len(raw) > 0 {
+			updated := parseSessionMetaRaw(raw)
+			if len(updated.ConfigOptions) > 0 {
+				meta.ConfigOptions = updated.ConfigOptions
+			}
+			if len(updated.Modes) > 0 {
+				meta.Modes = updated.Modes
+			}
+			if updated.CurrentModel != "" {
+				meta.CurrentModel = updated.CurrentModel
+			}
+			if updated.CurrentThinkingLevel != "" {
+				meta.CurrentThinkingLevel = updated.CurrentThinkingLevel
+			}
+			if updated.CurrentModeID != "" {
+				meta.CurrentModeID = updated.CurrentModeID
+			}
+		}
+		return nil
+	}
+
+	// Order matters per probe finding: changing model updates valid thought_level options.
+	if model != "" {
+		if err := applyConfigOption(meta.ModelConfigID(), model); err != nil {
+			return nil, err
+		}
+		if meta.CurrentModel == "" {
+			meta.CurrentModel = model
+		}
+	}
+
+	if thinkingLevel != "" {
+		if err := applyConfigOption(meta.ThinkingConfigID(), thinkingLevel); err != nil {
+			return nil, err
+		}
+		if meta.CurrentThinkingLevel == "" {
+			meta.CurrentThinkingLevel = thinkingLevel
+		}
+	}
+
+	if mode != "" {
+		callCtx, cancel := withDefaultTimeout(ctx, timeoutConfigOp)
+		err := cl.Call(callCtx, "session/set_mode", map[string]any{
+			"sessionId": sessionID,
+			"modeId":    mode,
+		}, nil)
+		cancel()
+		if err != nil {
+			// Fallback to config option "mode" if set_mode isn't accepted by a specific server.
+			if err2 := applyConfigOption("mode", mode); err2 != nil {
+				return nil, m.classifyRPCError(err)
+			}
+		} else {
+			meta.CurrentModeID = mode
+			for i := range meta.ConfigOptions {
+				if meta.ConfigOptions[i].ID == "mode" || meta.ConfigOptions[i].Category == "mode" {
+					meta.ConfigOptions[i].CurrentValue = mode
+				}
+			}
+		}
+	}
+
+	m.metaMu.Lock()
+	m.sessionMetas[sessionID] = cloneSessionMeta(meta)
+	m.metaMu.Unlock()
+
+	return cloneSessionMeta(meta), nil
+}
+
+// Probe runs a one-shot `initialize` (+ optional `session/list` auth check) against `agy acp`
+// and cleanly terminates the process. Ideal for `agy-bridge doctor --probe`.
+func Probe(ctx context.Context, binaryPath string, extraEnv []string, disableTelemetry bool, sandbox bool, logger *slog.Logger) (*InitializeResult, string, error) {
+	mgr := NewPoolManager(ManagerOptions{
+		BinaryPath:       binaryPath,
+		ExtraEnv:         extraEnv,
+		DisableTelemetry: disableTelemetry,
+		Logger:           logger,
+	})
+	defer mgr.Close()
+
+	pool := PoolStandard
+	if sandbox {
+		pool = PoolSandbox
+	}
+	_, initRes, err := mgr.ensurePool(ctx, pool)
+	if err != nil {
+		return nil, AuthStatusUnknown, err
+	}
+
+	// Check auth state via session/list (standard pool).
+	if !sandbox {
+		_, listErr := mgr.ListSessions(ctx)
+		if listErr != nil {
+			if IsAuthRequiredError(listErr) {
+				return initRes, AuthStatusUnauthenticated, nil
+			}
+			return initRes, AuthStatusUnknown, listErr
+		}
+		return initRes, AuthStatusAuthenticated, nil
+	}
+	return initRes, AuthStatusUnknown, nil
+}
+
+func (m *PoolManager) getPoolState(pool string) *poolState {
+	if pool == PoolSandbox {
+		return m.sandbox
+	}
+	return m.standard
+}
+
+func (m *PoolManager) ensurePool(ctx context.Context, pool string) (*RPCClient, *InitializeResult, error) {
+	ps := m.getPoolState(pool)
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	if ps.client != nil && ps.client.Alive() {
+		return ps.client, ps.init, nil
+	}
+
+	rpcOpts := RPCOptions{
+		Label:  pool,
+		Logger: m.logger,
+		OnNotify: func(method string, params json.RawMessage) {
+			m.handleNotification(pool, method, params)
+		},
+		OnRequest: func(reqCtx context.Context, id json.RawMessage, method string, params json.RawMessage) (any, *RPCError) {
+			return m.handleInboundRequest(reqCtx, pool, id, method, params)
+		},
+		OnExit: func(exitErr error) {
+			m.logger.Warn("acp pool exited", "pool", pool, "err", exitErr)
+			m.metaMu.Lock()
+			for sid, p := range m.sessionPools {
+				if p == pool {
+					delete(m.activePool, sid)
+				}
+			}
+			m.metaMu.Unlock()
+			if pool == PoolStandard {
+				m.updateStatus(false, m.AuthStatus())
+			}
+		},
+	}
+
+	var (
+		cl  *RPCClient
+		err error
+	)
+	if m.opts.ProcessFactory != nil {
+		cl, err = m.opts.ProcessFactory(pool, rpcOpts)
+	} else {
+		cl, err = m.spawnOfficialAgy(pool, rpcOpts)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+
+	initCtx, cancel := withDefaultTimeout(ctx, timeoutInitialize)
+	defer cancel()
+
+	var initRes InitializeResult
+	initParams := InitializeParams{
+		ProtocolVersion: ProtocolVer,
+		ClientInfo: ClientInfo{
+			Name:    ClientName,
+			Version: ClientVersion,
+		},
+		ClientCapabilities: map[string]any{},
+	}
+	if err := cl.Call(initCtx, "initialize", initParams, &initRes); err != nil {
+		_ = cl.Close()
+		return nil, nil, fmt.Errorf("acp %s initialize failed: %w", pool, m.classifyRPCError(err))
+	}
+
+	ps.client = cl
+	ps.init = &initRes
+
+	m.statusMu.Lock()
+	m.agyReady = true
+	if initRes.AgentInfo.Version != "" {
+		m.agyVersion = initRes.AgentInfo.Version
+	}
+	if initRes.AgentInfo.Name != "" {
+		m.agentName = initRes.AgentInfo.Name
+	}
+	authSt := m.authStatus
+	m.statusMu.Unlock()
+
+	if m.opts.OnServerStatus != nil {
+		m.opts.OnServerStatus(true, authSt)
+	}
+
+	m.logger.Info("acp pool initialized",
+		"pool", pool,
+		"agent", initRes.AgentInfo.Name,
+		"version", initRes.AgentInfo.Version,
+		"protocol", initRes.ProtocolVersion,
+	)
+
+	return cl, &initRes, nil
+}
+
+// spawnOfficialAgy launches ONLY the unmodified official `agy acp` binary.
+func (m *PoolManager) spawnOfficialAgy(pool string, opts RPCOptions) (*RPCClient, error) {
+	bin := m.opts.BinaryPath
+	if bin == "" {
+		bin = "agy"
+	}
+	args := []string{"acp", "--process-per-session"}
+	if pool == PoolSandbox {
+		args = append(args, "--sandbox")
+	}
+	if m.opts.DisableTelemetry {
+		args = append(args, "--disable-telemetry")
+	}
+
+	cmd := exec.Command(bin, args...)
+	if len(m.opts.ExtraEnv) > 0 {
+		cmd.Env = append(os.Environ(), m.opts.ExtraEnv...)
+	}
+	return StartProcessRPC(cmd, opts)
+}
+
+func (m *PoolManager) handleNotification(pool, method string, params json.RawMessage) {
+	if method != "session/update" {
+		m.logger.Debug("acp notification ignored", "pool", pool, "method", method)
+		return
+	}
+	norm, ok := NormalizeSessionUpdate(params)
+	if !ok {
+		m.logger.Debug("acp session/update unrecognized kind", "pool", pool)
+		return
+	}
+
+	if norm.HasConfigDelta && norm.SessionID != "" {
+		m.metaMu.Lock()
+		sm := m.sessionMetas[norm.SessionID]
+		if sm == nil {
+			sm = &SessionMeta{SessionID: norm.SessionID}
+			m.sessionMetas[norm.SessionID] = sm
+		}
+		if len(norm.ConfigOptions) > 0 {
+			sm.ConfigOptions = cloneConfigOptions(norm.ConfigOptions)
+		}
+		if norm.ModelValue != "" {
+			sm.CurrentModel = norm.ModelValue
+		}
+		if norm.ThinkingValue != "" {
+			sm.CurrentThinkingLevel = norm.ThinkingValue
+		}
+		if norm.CurrentModeID != "" {
+			sm.CurrentModeID = norm.CurrentModeID
+		}
+		m.metaMu.Unlock()
+	}
+
+	if m.opts.OnUpdate != nil {
+		m.opts.OnUpdate(pool, norm)
+	}
+}
+
+func (m *PoolManager) handleInboundRequest(ctx context.Context, pool string, id json.RawMessage, method string, params json.RawMessage) (any, *RPCError) {
+	if method == "session/request_permission" {
+		if m.opts.OnPermission != nil {
+			return m.opts.OnPermission(ctx, pool, id, params)
+		}
+		return nil, &RPCError{Code: -32603, Message: "permission handler not configured"}
+	}
+	return nil, &RPCError{Code: -32601, Message: fmt.Sprintf("unsupported client method %q", method)}
+}
+
+func (m *PoolManager) classifyRPCError(err error) error {
+	if IsAuthRequiredError(err) {
+		m.updateStatus(true, AuthStatusUnauthenticated)
+		return fmt.Errorf("%w: %v", ErrAuthRequired, err)
+	}
+	return err
+}
+
+func (m *PoolManager) markAuthenticated() {
+	m.updateStatus(true, AuthStatusAuthenticated)
+}
+
+func (m *PoolManager) updateStatus(ready bool, auth string) {
+	m.statusMu.Lock()
+	changed := (m.agyReady != ready) || (m.authStatus != auth)
+	m.agyReady = ready
+	m.authStatus = auth
+	m.statusMu.Unlock()
+
+	if changed && m.opts.OnServerStatus != nil {
+		m.opts.OnServerStatus(ready, auth)
+	}
+}
+
+func withDefaultTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, d)
+}

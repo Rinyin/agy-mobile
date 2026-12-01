@@ -1,0 +1,774 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+var (
+	ErrNotFound = errors.New("record not found")
+)
+
+const (
+	PoolStandard = "standard"
+	PoolSandbox  = "sandbox"
+
+	StatusIdle              = "idle"
+	StatusRunning           = "running"
+	StatusWaitingPermission = "waiting_permission"
+	StatusError             = "error"
+
+	PermStatusPending   = "pending"
+	PermStatusResolved  = "resolved"
+	PermStatusCancelled = "cancelled"
+)
+
+// Session represents a stored ACP session row.
+type Session struct {
+	SessionID     string    `json:"session_id"`
+	ProjectID     string    `json:"project_id"`
+	Cwd           string    `json:"cwd"`
+	Pool          string    `json:"pool"` // standard | sandbox
+	Title         string    `json:"title"`
+	Status        string    `json:"status"` // idle | running | waiting_permission | error
+	Model         string    `json:"model"`
+	ThinkingLevel string    `json:"thinking_level"`
+	Mode          string    `json:"mode"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+// Event matches the Section 4.3 WebSocket / REST event envelope.
+type Event struct {
+	Seq       int64           `json:"seq"`
+	Ts        string          `json:"ts"`
+	SessionID string          `json:"session_id"`
+	Type      string          `json:"type"`
+	Payload   json.RawMessage `json:"payload"`
+}
+
+// PermissionRecord mirrors a permission approval request in SQLite.
+type PermissionRecord struct {
+	ReqID       string          `json:"req_id"`
+	SessionID   string          `json:"session_id"`
+	RPCID       string          `json:"rpc_id"`
+	RiskLevel   string          `json:"risk_level"` // low | high
+	Summary     string          `json:"summary"`
+	PayloadJSON json.RawMessage `json:"payload"`
+	Status      string          `json:"status"` // pending | resolved | cancelled
+	Decision    string          `json:"decision"`
+	CreatedAt   time.Time       `json:"created_at"`
+	ResolvedAt  *time.Time      `json:"resolved_at,omitempty"`
+}
+
+// Attachment represents an uploaded file or image stored outside project git dirs.
+type Attachment struct {
+	AttachmentID string    `json:"attachment_id"`
+	SessionID    string    `json:"session_id"`
+	Kind         string    `json:"kind"` // image | file
+	Filename     string    `json:"filename"`
+	MimeType     string    `json:"mime_type"`
+	SizeBytes    int64     `json:"size_bytes"`
+	DiskPath     string    `json:"-"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+// Store wraps SQLite WAL persistence for sessions, monotonic events, permissions, and attachments.
+type Store struct {
+	db *sql.DB
+}
+
+// Open opens (or creates) the SQLite WAL database at dbPath and applies migrations.
+func Open(dbPath string) (*Store, error) {
+	if dbPath != ":memory:" {
+		if err := os.MkdirAll(filepath.Dir(dbPath), 0700); err != nil {
+			return nil, fmt.Errorf("create db directory: %w", err)
+		}
+	}
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	// Single writer connection eliminates SQLITE_BUSY contention under concurrent goroutines.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxLifetime(0)
+
+	s := &Store{db: db}
+	if err := s.init(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// Close closes the underlying database connection.
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+func (s *Store) init() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	pragmas := []string{
+		"PRAGMA journal_mode=WAL;",
+		"PRAGMA synchronous=NORMAL;",
+		"PRAGMA busy_timeout=5000;",
+		"PRAGMA foreign_keys=ON;",
+	}
+	for _, p := range pragmas {
+		if _, err := s.db.ExecContext(ctx, p); err != nil {
+			return fmt.Errorf("apply pragma %q: %w", p, err)
+		}
+	}
+
+	schema := `
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id      TEXT PRIMARY KEY,
+    project_id      TEXT NOT NULL,
+    cwd             TEXT NOT NULL,
+    pool            TEXT NOT NULL DEFAULT 'standard',
+    title           TEXT NOT NULL DEFAULT '',
+    status          TEXT NOT NULL DEFAULT 'idle',
+    model           TEXT DEFAULT '',
+    thinking_level  TEXT DEFAULT '',
+    mode            TEXT DEFAULT '',
+    created_at      DATETIME NOT NULL,
+    updated_at      DATETIME NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id      TEXT NOT NULL,
+    type            TEXT NOT NULL,
+    payload_json    TEXT NOT NULL,
+    created_at      DATETIME NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq);
+
+CREATE TABLE IF NOT EXISTS permissions (
+    req_id          TEXT PRIMARY KEY,
+    session_id      TEXT NOT NULL,
+    rpc_id          TEXT NOT NULL,
+    risk_level      TEXT NOT NULL,
+    summary         TEXT NOT NULL,
+    payload_json    TEXT NOT NULL,
+    status          TEXT NOT NULL,
+    decision        TEXT DEFAULT '',
+    created_at      DATETIME NOT NULL,
+    resolved_at     DATETIME
+);
+CREATE INDEX IF NOT EXISTS idx_permissions_status ON permissions(status);
+CREATE INDEX IF NOT EXISTS idx_permissions_session ON permissions(session_id, status);
+
+CREATE TABLE IF NOT EXISTS attachments (
+    attachment_id   TEXT PRIMARY KEY,
+    session_id      TEXT NOT NULL,
+    kind            TEXT NOT NULL,
+    filename        TEXT NOT NULL,
+    mime_type       TEXT NOT NULL,
+    size_bytes      INTEGER NOT NULL,
+    disk_path       TEXT NOT NULL,
+    created_at      DATETIME NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_attachments_session ON attachments(session_id);
+CREATE INDEX IF NOT EXISTS idx_attachments_created_at ON attachments(created_at);
+`
+	if _, err := s.db.ExecContext(ctx, schema); err != nil {
+		return fmt.Errorf("init schema: %w", err)
+	}
+	return nil
+}
+
+// UpsertSession inserts or updates a session record.
+func (s *Store) UpsertSession(ctx context.Context, sess Session) error {
+	now := time.Now().UTC()
+	if sess.Pool == "" {
+		sess.Pool = PoolStandard
+	}
+	if sess.Status == "" {
+		sess.Status = StatusIdle
+	}
+	if sess.CreatedAt.IsZero() {
+		sess.CreatedAt = now
+	}
+	if sess.UpdatedAt.IsZero() {
+		sess.UpdatedAt = now
+	}
+
+	const q = `
+INSERT INTO sessions (
+    session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(session_id) DO UPDATE SET
+    project_id     = excluded.project_id,
+    cwd            = excluded.cwd,
+    pool           = excluded.pool,
+    title          = CASE WHEN excluded.title != '' THEN excluded.title ELSE sessions.title END,
+    status         = excluded.status,
+    model          = CASE WHEN excluded.model != '' THEN excluded.model ELSE sessions.model END,
+    thinking_level = CASE WHEN excluded.thinking_level != '' THEN excluded.thinking_level ELSE sessions.thinking_level END,
+    mode           = CASE WHEN excluded.mode != '' THEN excluded.mode ELSE sessions.mode END,
+    updated_at     = excluded.updated_at;
+`
+	_, err := s.db.ExecContext(ctx, q,
+		sess.SessionID,
+		sess.ProjectID,
+		sess.Cwd,
+		sess.Pool,
+		sess.Title,
+		sess.Status,
+		sess.Model,
+		sess.ThinkingLevel,
+		sess.Mode,
+		sess.CreatedAt.UTC().Format(time.RFC3339Nano),
+		sess.UpdatedAt.UTC().Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		return fmt.Errorf("upsert session %s: %w", sess.SessionID, err)
+	}
+	return nil
+}
+
+// GetSession fetches a single session by ID.
+func (s *Store) GetSession(ctx context.Context, sessionID string) (*Session, error) {
+	const q = `
+SELECT session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, created_at, updated_at
+FROM sessions WHERE session_id = ?;`
+	row := s.db.QueryRowContext(ctx, q, sessionID)
+	sess, err := scanSession(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get session %s: %w", sessionID, err)
+	}
+	return &sess, nil
+}
+
+// ListSessions lists sessions, optionally filtered by projectID.
+// Active sessions (waiting_permission, running) are ordered first, then by updated_at descending.
+func (s *Store) ListSessions(ctx context.Context, projectID string) ([]Session, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if projectID != "" {
+		const q = `
+SELECT session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, created_at, updated_at
+FROM sessions
+WHERE project_id = ?
+ORDER BY
+    CASE status
+        WHEN 'waiting_permission' THEN 0
+        WHEN 'running' THEN 1
+        ELSE 2
+    END ASC,
+    updated_at DESC;`
+		rows, err = s.db.QueryContext(ctx, q, projectID)
+	} else {
+		const q = `
+SELECT session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, created_at, updated_at
+FROM sessions
+ORDER BY
+    CASE status
+        WHEN 'waiting_permission' THEN 0
+        WHEN 'running' THEN 1
+        ELSE 2
+    END ASC,
+    updated_at DESC;`
+		rows, err = s.db.QueryContext(ctx, q)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list sessions: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]Session, 0)
+	for rows.Next() {
+		sess, err := scanSession(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan session: %w", err)
+		}
+		out = append(out, sess)
+	}
+	return out, rows.Err()
+}
+
+// UpdateSessionStatus updates a session's status and updated_at timestamp.
+func (s *Store) UpdateSessionStatus(ctx context.Context, sessionID, status string) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := s.db.ExecContext(ctx, `UPDATE sessions SET status = ?, updated_at = ? WHERE session_id = ?;`, status, now, sessionID)
+	if err != nil {
+		return fmt.Errorf("update session status: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateSessionConfig updates non-empty model/thinking_level/mode values on a session.
+func (s *Store) UpdateSessionConfig(ctx context.Context, sessionID, model, thinkingLevel, mode string) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	const q = `
+UPDATE sessions SET
+    model          = CASE WHEN ? != '' THEN ? ELSE model END,
+    thinking_level = CASE WHEN ? != '' THEN ? ELSE thinking_level END,
+    mode           = CASE WHEN ? != '' THEN ? ELSE mode END,
+    updated_at     = ?
+WHERE session_id = ?;`
+	res, err := s.db.ExecContext(ctx, q, model, model, thinkingLevel, thinkingLevel, mode, mode, now, sessionID)
+	if err != nil {
+		return fmt.Errorf("update session config: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateSessionTitle updates a session's display title.
+func (s *Store) UpdateSessionTitle(ctx context.Context, sessionID, title string) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := s.db.ExecContext(ctx, `UPDATE sessions SET title = ?, updated_at = ? WHERE session_id = ?;`, title, now, sessionID)
+	if err != nil {
+		return fmt.Errorf("update session title: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// DeleteSession removes a session and cleans up its stored events, permissions, and attachment files.
+func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
+	atts, err := s.ListSessionAttachments(ctx, sessionID)
+	if err == nil {
+		for _, a := range atts {
+			if a.DiskPath != "" {
+				_ = os.Remove(a.DiskPath)
+			}
+		}
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin delete session tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE session_id = ?;`, sessionID)
+	if err != nil {
+		return fmt.Errorf("delete session: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM events WHERE session_id = ?;`, sessionID); err != nil {
+		return fmt.Errorf("delete session events: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM permissions WHERE session_id = ?;`, sessionID); err != nil {
+		return fmt.Errorf("delete session permissions: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM attachments WHERE session_id = ?;`, sessionID); err != nil {
+		return fmt.Errorf("delete session attachments: %w", err)
+	}
+	return tx.Commit()
+}
+
+// CountActiveSessions returns the count of sessions currently running or waiting for permission.
+func (s *Store) CountActiveSessions(ctx context.Context) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sessions WHERE status IN ('running', 'waiting_permission');`,
+	).Scan(&count)
+	return count, err
+}
+
+// CountActiveSessionsByProject returns active session counts grouped by project_id.
+func (s *Store) CountActiveSessionsByProject(ctx context.Context) (map[string]int, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT project_id, COUNT(*) FROM sessions WHERE status IN ('running', 'waiting_permission') GROUP BY project_id;`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	counts := make(map[string]int)
+	for rows.Next() {
+		var pid string
+		var cnt int
+		if err := rows.Scan(&pid, &cnt); err != nil {
+			return nil, err
+		}
+		counts[pid] = cnt
+	}
+	return counts, rows.Err()
+}
+
+// ResetStaleRunningSessions marks any sessions left in running/waiting_permission from a previous crash as idle.
+func (s *Store) ResetStaleRunningSessions(ctx context.Context) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET status = 'idle', updated_at = ? WHERE status IN ('running', 'waiting_permission');`,
+		now,
+	)
+	return err
+}
+
+// AppendEvent inserts a new event into the global monotonic stream and returns the saved Event.
+func (s *Store) AppendEvent(ctx context.Context, sessionID, eventType string, payload any) (Event, error) {
+	var raw json.RawMessage
+	switch v := payload.(type) {
+	case nil:
+		raw = json.RawMessage(`{}`)
+	case json.RawMessage:
+		if len(v) == 0 {
+			raw = json.RawMessage(`{}`)
+		} else {
+			raw = v
+		}
+	case []byte:
+		if len(v) == 0 {
+			raw = json.RawMessage(`{}`)
+		} else {
+			raw = json.RawMessage(v)
+		}
+	default:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return Event{}, fmt.Errorf("marshal event payload: %w", err)
+		}
+		raw = b
+	}
+
+	ts := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO events (session_id, type, payload_json, created_at) VALUES (?, ?, ?, ?);`,
+		sessionID, eventType, string(raw), ts,
+	)
+	if err != nil {
+		return Event{}, fmt.Errorf("insert event: %w", err)
+	}
+	seq, err := res.LastInsertId()
+	if err != nil {
+		return Event{}, fmt.Errorf("read event seq: %w", err)
+	}
+
+	return Event{
+		Seq:       seq,
+		Ts:        ts,
+		SessionID: sessionID,
+		Type:      eventType,
+		Payload:   raw,
+	}, nil
+}
+
+// ListEventsAfter returns global events with seq > afterSeq ordered ascending.
+func (s *Store) ListEventsAfter(ctx context.Context, afterSeq int64, limit int) ([]Event, error) {
+	if limit <= 0 {
+		limit = 500
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT seq, session_id, type, payload_json, created_at FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?;`,
+		afterSeq, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list events after %d: %w", afterSeq, err)
+	}
+	defer rows.Close()
+	return scanEvents(rows)
+}
+
+// ListSessionEvents returns events for a specific session with seq > afterSeq ordered ascending.
+func (s *Store) ListSessionEvents(ctx context.Context, sessionID string, afterSeq int64, limit int) ([]Event, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT seq, session_id, type, payload_json, created_at FROM events WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?;`,
+		sessionID, afterSeq, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list session events: %w", err)
+	}
+	defer rows.Close()
+	return scanEvents(rows)
+}
+
+// LatestSeq returns the highest event sequence number issued so far.
+func (s *Store) LatestSeq(ctx context.Context) (int64, error) {
+	var maxEvents int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM events;`).Scan(&maxEvents); err != nil {
+		return 0, err
+	}
+	var seqTable int64
+	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(seq, 0) FROM sqlite_sequence WHERE name = 'events';`).Scan(&seqTable)
+	if seqTable > maxEvents {
+		return seqTable, nil
+	}
+	return maxEvents, nil
+}
+
+// SavePermission inserts or replaces a permission request record.
+func (s *Store) SavePermission(ctx context.Context, rec PermissionRecord) error {
+	if rec.CreatedAt.IsZero() {
+		rec.CreatedAt = time.Now().UTC()
+	}
+	if rec.Status == "" {
+		rec.Status = PermStatusPending
+	}
+	payload := string(rec.PayloadJSON)
+	if payload == "" {
+		payload = "{}"
+	}
+	var resolvedAt any
+	if rec.ResolvedAt != nil && !rec.ResolvedAt.IsZero() {
+		resolvedAt = rec.ResolvedAt.UTC().Format(time.RFC3339Nano)
+	}
+
+	const q = `
+INSERT INTO permissions (req_id, session_id, rpc_id, risk_level, summary, payload_json, status, decision, created_at, resolved_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(req_id) DO UPDATE SET
+    status      = excluded.status,
+    decision    = excluded.decision,
+    resolved_at = excluded.resolved_at;`
+	_, err := s.db.ExecContext(ctx, q,
+		rec.ReqID, rec.SessionID, rec.RPCID, rec.RiskLevel, rec.Summary, payload,
+		rec.Status, rec.Decision, rec.CreatedAt.UTC().Format(time.RFC3339Nano), resolvedAt,
+	)
+	if err != nil {
+		return fmt.Errorf("save permission %s: %w", rec.ReqID, err)
+	}
+	return nil
+}
+
+// ResolvePermission marks a permission record resolved or cancelled.
+func (s *Store) ResolvePermission(ctx context.Context, reqID, status, decision string, resolvedAt time.Time) error {
+	if resolvedAt.IsZero() {
+		resolvedAt = time.Now().UTC()
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE permissions SET status = ?, decision = ?, resolved_at = ? WHERE req_id = ?;`,
+		status, decision, resolvedAt.UTC().Format(time.RFC3339Nano), reqID,
+	)
+	if err != nil {
+		return fmt.Errorf("resolve permission %s: %w", reqID, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// GetPermission retrieves a permission record by reqID.
+func (s *Store) GetPermission(ctx context.Context, reqID string) (*PermissionRecord, error) {
+	const q = `
+SELECT req_id, session_id, rpc_id, risk_level, summary, payload_json, status, decision, created_at, resolved_at
+FROM permissions WHERE req_id = ?;`
+	row := s.db.QueryRowContext(ctx, q, reqID)
+	rec, err := scanPermission(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get permission %s: %w", reqID, err)
+	}
+	return &rec, nil
+}
+
+// ListPendingPermissions lists all permissions with status = 'pending'.
+func (s *Store) ListPendingPermissions(ctx context.Context) ([]PermissionRecord, error) {
+	const q = `
+SELECT req_id, session_id, rpc_id, risk_level, summary, payload_json, status, decision, created_at, resolved_at
+FROM permissions WHERE status = 'pending' ORDER BY created_at ASC;`
+	rows, err := s.db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("list pending permissions: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]PermissionRecord, 0)
+	for rows.Next() {
+		rec, err := scanPermission(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// CancelSessionPermissions marks all pending permissions for a session as cancelled.
+func (s *Store) CancelSessionPermissions(ctx context.Context, sessionID string) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE permissions SET status = 'cancelled', resolved_at = ? WHERE session_id = ? AND status = 'pending';`,
+		now, sessionID,
+	)
+	return err
+}
+
+// CancelAllPendingPermissions cancels leftover pending permissions after daemon restart.
+func (s *Store) CancelAllPendingPermissions(ctx context.Context) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE permissions SET status = 'cancelled', resolved_at = ? WHERE status = 'pending';`,
+		now,
+	)
+	return err
+}
+
+// SaveAttachment inserts an attachment metadata record.
+func (s *Store) SaveAttachment(ctx context.Context, att Attachment) error {
+	if att.CreatedAt.IsZero() {
+		att.CreatedAt = time.Now().UTC()
+	}
+	const q = `
+INSERT INTO attachments (attachment_id, session_id, kind, filename, mime_type, size_bytes, disk_path, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?);`
+	_, err := s.db.ExecContext(ctx, q,
+		att.AttachmentID, att.SessionID, att.Kind, att.Filename, att.MimeType, att.SizeBytes, att.DiskPath,
+		att.CreatedAt.UTC().Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		return fmt.Errorf("save attachment %s: %w", att.AttachmentID, err)
+	}
+	return nil
+}
+
+// GetAttachment fetches an attachment by ID.
+func (s *Store) GetAttachment(ctx context.Context, attachmentID string) (*Attachment, error) {
+	const q = `
+SELECT attachment_id, session_id, kind, filename, mime_type, size_bytes, disk_path, created_at
+FROM attachments WHERE attachment_id = ?;`
+	row := s.db.QueryRowContext(ctx, q, attachmentID)
+	att, err := scanAttachment(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get attachment %s: %w", attachmentID, err)
+	}
+	return &att, nil
+}
+
+// ListSessionAttachments returns attachments uploaded for a session.
+func (s *Store) ListSessionAttachments(ctx context.Context, sessionID string) ([]Attachment, error) {
+	const q = `
+SELECT attachment_id, session_id, kind, filename, mime_type, size_bytes, disk_path, created_at
+FROM attachments WHERE session_id = ? ORDER BY created_at ASC;`
+	rows, err := s.db.QueryContext(ctx, q, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]Attachment, 0)
+	for rows.Next() {
+		att, err := scanAttachment(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, att)
+	}
+	return out, rows.Err()
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanSession(r rowScanner) (Session, error) {
+	var (
+		sess                 Session
+		createdStr, updatedStr string
+	)
+	if err := r.Scan(
+		&sess.SessionID, &sess.ProjectID, &sess.Cwd, &sess.Pool, &sess.Title,
+		&sess.Status, &sess.Model, &sess.ThinkingLevel, &sess.Mode, &createdStr, &updatedStr,
+	); err != nil {
+		return Session{}, err
+	}
+	sess.CreatedAt = parseTime(createdStr)
+	sess.UpdatedAt = parseTime(updatedStr)
+	return sess, nil
+}
+
+func scanEvents(rows *sql.Rows) ([]Event, error) {
+	out := make([]Event, 0)
+	for rows.Next() {
+		var (
+			ev         Event
+			payloadStr string
+		)
+		if err := rows.Scan(&ev.Seq, &ev.SessionID, &ev.Type, &payloadStr, &ev.Ts); err != nil {
+			return nil, err
+		}
+		ev.Payload = json.RawMessage(payloadStr)
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+func scanPermission(r rowScanner) (PermissionRecord, error) {
+	var (
+		rec         PermissionRecord
+		payloadStr  string
+		createdStr  string
+		resolvedStr sql.NullString
+	)
+	if err := r.Scan(
+		&rec.ReqID, &rec.SessionID, &rec.RPCID, &rec.RiskLevel, &rec.Summary,
+		&payloadStr, &rec.Status, &rec.Decision, &createdStr, &resolvedStr,
+	); err != nil {
+		return PermissionRecord{}, err
+	}
+	rec.PayloadJSON = json.RawMessage(payloadStr)
+	rec.CreatedAt = parseTime(createdStr)
+	if resolvedStr.Valid && resolvedStr.String != "" {
+		t := parseTime(resolvedStr.String)
+		rec.ResolvedAt = &t
+	}
+	return rec, nil
+}
+
+func scanAttachment(r rowScanner) (Attachment, error) {
+	var (
+		att        Attachment
+		createdStr string
+	)
+	if err := r.Scan(
+		&att.AttachmentID, &att.SessionID, &att.Kind, &att.Filename,
+		&att.MimeType, &att.SizeBytes, &att.DiskPath, &createdStr,
+	); err != nil {
+		return Attachment{}, err
+	}
+	att.CreatedAt = parseTime(createdStr)
+	return att, nil
+}
+
+func parseTime(s string) time.Time {
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC()
+		}
+	}
+	return time.Time{}
+}

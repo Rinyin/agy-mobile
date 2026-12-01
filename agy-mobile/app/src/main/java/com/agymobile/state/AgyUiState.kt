@@ -1,0 +1,133 @@
+package com.agymobile.state
+
+import com.agymobile.model.ChatItem
+import com.agymobile.model.ConnectionState
+import com.agymobile.model.FileContentResponse
+import com.agymobile.model.FileTreeEntry
+import com.agymobile.model.GitDiffFile
+import com.agymobile.model.GitLogEntry
+import com.agymobile.model.GitStatusResponse
+import com.agymobile.model.PendingAttachment
+import com.agymobile.model.PendingPermission
+import com.agymobile.model.ProjectSummary
+import com.agymobile.model.ServerProfile
+import com.agymobile.model.SessionConfigOptions
+import com.agymobile.model.SessionSummary
+
+enum class WorkspaceTab {
+    CHAT,
+    DIFF,
+    FILES
+}
+
+/**
+ * Navigation & deep-link extras shared between MainActivity, NotificationHelper, and UI.
+ */
+object AgyIntentExtras {
+    const val EXTRA_PERMISSION_REQ_ID = "com.agymobile.extra.PERMISSION_REQ_ID"
+    const val EXTRA_SERVER_ID = "com.agymobile.extra.SERVER_ID"
+    const val EXTRA_SESSION_ID = "com.agymobile.extra.SESSION_ID"
+}
+
+/**
+ * Immutable top-level UI state observed by Jetpack Compose screens via StateFlow.
+ */
+data class AgyUiState(
+    // Multi-server & connection status
+    val servers: List<ServerProfile> = emptyList(),
+    val activeServerId: String? = null,
+    val connectionState: ConnectionState = ConnectionState.DISCONNECTED,
+    val authBannerMessage: String? = null,
+
+    // Global active task bar (across all connected servers)
+    val globalRunningCount: Int = 0,
+    val globalPendingPermissionCount: Int = 0,
+    val allPendingPermissions: List<PendingPermission> = emptyList(),
+
+    // Projects & sessions on active server
+    val projects: List<ProjectSummary> = emptyList(),
+    val selectedProjectId: String? = null,
+    val sessions: List<SessionSummary> = emptyList(),
+    val activeSessionId: String? = null,
+    val activeSessionConfig: SessionConfigOptions = SessionConfigOptions(),
+
+    // Workspace tabs & chat stream
+    val selectedTab: WorkspaceTab = WorkspaceTab.CHAT,
+    val chatItems: List<ChatItem> = emptyList(),
+    val isLoadingHistory: Boolean = false,
+    val isSendingPrompt: Boolean = false,
+    val composerText: String = "",
+    val stagedAttachments: List<PendingAttachment> = emptyList(),
+
+    // Permission approval sheet
+    val activePermissionSheet: PendingPermission? = null,
+    val respondingPermissionIds: Set<String> = emptySet(),
+
+    // Diff tab
+    val diffFiles: List<GitDiffFile> = emptyList(),
+    val rawUnifiedDiff: String = "",
+    val selectedDiffFilePath: String? = null,
+    val diffStaged: Boolean = false,
+    val isLoadingDiff: Boolean = false,
+    val diffError: String? = null,
+
+    // Files & Git tab
+    val currentTreePath: String = "",
+    val treeEntries: List<FileTreeEntry> = emptyList(),
+    val isLoadingTree: Boolean = false,
+    val openedFile: FileContentResponse? = null,
+    val isLoadingFile: Boolean = false,
+    val gitStatus: GitStatusResponse? = null,
+    val gitLog: List<GitLogEntry> = emptyList(),
+    val isLoadingGit: Boolean = false,
+    val filesError: String? = null,
+
+    // Pairing & settings
+    val isPairingInProgress: Boolean = false,
+    val pairingError: String? = null,
+    val pairingSuccessServerName: String? = null,
+    val hideLowRiskActionsOnLockscreen: Boolean = true,
+    val snackbarMessage: String? = null
+) {
+    val activeServer: ServerProfile?
+        get() = servers.firstOrNull { it.id == activeServerId }
+
+    val activeSession: SessionSummary?
+        get() = sessions.firstOrNull { it.sessionId == activeSessionId }
+
+    val activeProject: ProjectSummary?
+        get() {
+            val sessionProjectId = activeSession?.projectId?.ifBlank { null }
+            val targetId = sessionProjectId ?: selectedProjectId
+            return projects.firstOrNull { it.id == targetId } ?: projects.firstOrNull()
+        }
+
+    val filteredSessions: List<SessionSummary>
+        get() {
+            val base = if (selectedProjectId == null) {
+                sessions
+            } else {
+                sessions.filter { it.projectId == selectedProjectId }
+            }
+            return base.sortedWith(
+                compareBy<SessionSummary> {
+                    when (it.parsedStatus) {
+                        com.agymobile.model.SessionStatus.WAITING_PERMISSION -> 0
+                        com.agymobile.model.SessionStatus.RUNNING -> 1
+                        com.agymobile.model.SessionStatus.ERROR -> 2
+                        com.agymobile.model.SessionStatus.IDLE -> 3
+                    }
+                }.thenByDescending { it.safeUpdatedAt }
+            )
+        }
+
+    val activeSessionPendingPermissions: List<PendingPermission>
+        get() {
+            val sid = activeSessionId ?: return emptyList()
+            val srvId = activeServerId ?: return emptyList()
+            return allPendingPermissions.filter { it.serverId == srvId && it.sessionId == sid }
+        }
+
+    val hasGlobalActiveTasks: Boolean
+        get() = globalRunningCount > 0 || globalPendingPermissionCount > 0
+}

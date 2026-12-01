@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  bridge-test-and-build:
+    name: Bridge Test & Cross-Build (Go)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go 1.23
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache-dependency-path: agy-bridge/go.sum
+
+      - name: Vet & run Go unit tests with race detector
+        working-directory: agy-bridge
+        run: |
+          set -euo pipefail
+          timeout -k 15 180 go vet ./...
+          timeout -k 15 240 go test -race -timeout 180s -v ./...
+
+      - name: Cross-compile agy-bridge (linux/amd64 & linux/arm64)
+        run: |
+          set -euo pipefail
+          chmod +x scripts/build-bridge.sh
+          ./scripts/build-bridge.sh
+
+      - name: Verify built binaries & checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c SHA256SUMS
+          file agy-bridge-linux-amd64 agy-bridge-linux-arm64
+          test -s agy-bridge-linux-amd64
+          test -s agy-bridge-linux-arm64
+
+      - name: Upload bridge artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: agy-bridge-binaries
+          path: |
+            dist/agy-bridge-linux-amd64
+            dist/agy-bridge-linux-arm64
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  android-test-and-build:
+    name: Android Test & Debug APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Run JVM unit tests & assemble Debug APK
+        run: |
+          set -euo pipefail
+          cd agy-mobile
+          if [[ -f ./gradlew && -f ./gradle/wrapper/gradle-wrapper.jar ]]; then
+            chmod +x ./gradlew
+            GRADLE_CMD="./gradlew"
+          else
+            GRADLE_CMD="gradle"
+          fi
+          timeout -k 15 900 "${GRADLE_CMD}" --no-daemon --stacktrace testDebugUnitTest assembleDebug
+          mkdir -p ../dist
+          cp app/build/outputs/apk/debug/app-debug.apk ../dist/agy-mobile-debug.apk
+          (
+            cd ../dist
+            sha256sum agy-mobile-debug.apk > agy-mobile-debug.apk.sha256
+            sha256sum -c agy-mobile-debug.apk.sha256
+          )
+
+      - name: Upload Android debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: agy-mobile-debug-apk
+          path: |
+            dist/agy-mobile-debug.apk
+            dist/agy-mobile-debug.apk.sha256
+          if-no-files-found: error

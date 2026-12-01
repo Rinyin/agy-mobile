@@ -1,0 +1,58 @@
+# Build outputs & distribution artifacts
+/dist/
+*.apk
+*.aab
+*.sha256
+SHA256SUMS
+
+# Go binaries, tests & coverage
+agy-bridge/agy-bridge
+agy-bridge/agy-bridge-*
+*.test
+*.out
+coverage.txt
+coverage.html
+*.prof
+
+# SQLite databases & WAL sidecars
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+
+# Local configuration & secrets (NEVER commit tokens or keystores)
+config.yaml
+*.local.yaml
+agy-bridge/config.yaml
+.env
+.env.*
+*.pem
+*.key
+*.keystore
+*.jks
+*.p12
+
+# Android / Gradle build artifacts
+.gradle/
+**/.gradle/
+**/build/
+local.properties
+**/local.properties
+captures/
+.cxx/
+.externalNativeBuild/
+
+# IDE & OS metadata
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~

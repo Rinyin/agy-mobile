@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AgyMobile</string>
+    <string name="channel_monitor_name">活跃任务监控</string>
+    <string name="channel_monitor_desc">当远程服务器存在运行中或待审批任务时保持后台连接</string>
+    <string name="channel_perm_low_name">低风险权限审批</string>
+    <string name="channel_perm_low_desc">项目内普通编辑等低风险操作，支持通知栏快捷放行</string>
+    <string name="channel_perm_high_name">高危权限审批</string>
+    <string name="channel_perm_high_desc">Shell 命令、删除文件等高风险操作，需打开 App 审阅确认</string>
+    <string name="channel_task_done_name">任务完成提醒</string>
+    <string name="channel_task_done_desc">Agent 本轮执行完成或异常结束时提醒</string>
+</resources>

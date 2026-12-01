@@ -1,0 +1,34 @@
+# AgyMobile Bridge Configuration (~/.config/agy-bridge/config.yaml)
+# IMPORTANT: File permissions MUST be 0600 (`chmod 600 ~/.config/agy-bridge/config.yaml`).
+
+server:
+  name: "ubuntu-dev-01"
+  # Strongly recommended: bind to your Tailscale IPv4 address (e.g. from `tailscale ip -4`).
+  # Binding 0.0.0.0 or :: is refused unless `--allow-all-interfaces` is explicitly passed.
+  listen: "100.64.0.10:8787"
+  # SHA-256 hex digest of your bearer token. Generate with: `agy-bridge token`
+  token_sha256: "<replace-with-64-hex-sha256-from-agy-bridge-token>"
+
+agy:
+  # Explicit absolute path to the official unmodified `agy` binary (avoids systemd PATH issues).
+  binary_path: "/usr/local/bin/agy"
+  # Optional extra environment variables passed to `agy acp` (e.g., HTTP_PROXY).
+  # NEVER store Google OAuth credentials here; authenticate directly via `agy acp --login`.
+  extra_env: []
+  disable_telemetry: false
+
+storage:
+  data_dir: "/home/youruser/.local/share/agy-bridge"
+  # Uploaded attachments are stored here (outside project git directories).
+  upload_dir: "/tmp/agy-bridge-uploads"
+  max_upload_mb: 20
+  attachment_ttl_hours: 168
+
+# Whitelisted project directories accessible to sessions, file browser, and git viewer.
+projects:
+  - id: "backend"
+    name: "Core Backend"
+    path: "/home/youruser/projects/backend"
+  - id: "infra"
+    name: "Infrastructure"
+    path: "/home/youruser/projects/infra"

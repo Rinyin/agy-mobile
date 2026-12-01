@@ -1,0 +1,265 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"agy-bridge/internal/store"
+)
+
+const (
+	wsWriteTimeout = 10 * time.Second
+	wsPingInterval = 25 * time.Second
+	wsPingTimeout  = 10 * time.Second
+	wsClientBuf    = 1024
+)
+
+// SnapshotProvider supplies initial sync.snapshot data for newly connected WebSocket clients.
+type SnapshotProvider func(ctx context.Context) (SyncSnapshotPayload, error)
+
+// SyncSnapshotPayload matches Section 4.3 `sync.snapshot` payload.
+type SyncSnapshotPayload struct {
+	LatestSeq          int64            `json:"latest_seq"`
+	ActiveTaskCount    int              `json:"active_task_count"`
+	PendingPermissions []any            `json:"pending_permissions"`
+	SessionsSummary    []store.Session  `json:"sessions_summary"`
+}
+
+// Hub manages active WebSocket subscribers and broadcasts monotonic events.
+type Hub struct {
+	store            *store.Store
+	snapshotProvider SnapshotProvider
+	logger           *slog.Logger
+
+	mu      sync.RWMutex
+	clients map[*wsClient]struct{}
+}
+
+type wsClient struct {
+	conn *websocket.Conn
+	send chan []byte
+	done chan struct{}
+}
+
+// NewHub creates a WebSocket event broadcast hub backed by SQLite store for after_seq replay.
+func NewHub(st *store.Store, snapshotProvider SnapshotProvider, logger *slog.Logger) *Hub {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Hub{
+		store:            st,
+		snapshotProvider: snapshotProvider,
+		logger:           logger,
+		clients:          make(map[*wsClient]struct{}),
+	}
+}
+
+// Broadcast serializes an event envelope and delivers it to all connected WebSocket clients.
+func (h *Hub) Broadcast(ev store.Event) {
+	data, err := json.Marshal(ev)
+	if err != nil {
+		h.logger.Error("ws hub marshal event failed", "seq", ev.Seq, "type", ev.Type, "err", err)
+		return
+	}
+
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for cl := range h.clients {
+		select {
+		case cl.send <- data:
+		default:
+			// Slow consumer: drop connection so it reconnects cleanly with after_seq.
+			go func(c *wsClient) {
+				_ = c.conn.Close(websocket.StatusTryAgainLater, "slow consumer")
+			}(cl)
+		}
+	}
+}
+
+// CloseAll closes all active WebSocket client connections (used during graceful server shutdown).
+func (h *Hub) CloseAll() {
+	h.mu.Lock()
+	clients := make([]*wsClient, 0, len(h.clients))
+	for cl := range h.clients {
+		clients = append(clients, cl)
+		delete(h.clients, cl)
+	}
+	h.mu.Unlock()
+
+	for _, cl := range clients {
+		_ = cl.conn.Close(websocket.StatusGoingAway, "server shutting down")
+	}
+}
+
+// ServeWS upgrades an authenticated HTTP request to WebSocket, sends sync.snapshot,
+// replays missed events with seq > after_seq, and streams live broadcasts.
+func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
+	var afterSeq int64
+	if raw := r.URL.Query().Get("after_seq"); raw != "" {
+		parsed, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || parsed < 0 {
+			writeError(w, http.StatusBadRequest, CodeBadRequest, "invalid after_seq query parameter")
+			return
+		}
+		afterSeq = parsed
+	}
+
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true, // Authenticated via Bearer token over private mesh
+	})
+	if err != nil {
+		h.logger.Warn("ws accept failed", "err", err)
+		return
+	}
+	defer conn.CloseNow()
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	// Register client BEFORE reading snapshot/replay so no live events are lost in the gap.
+	cl := &wsClient{
+		conn: conn,
+		send: make(chan []byte, wsClientBuf),
+		done: make(chan struct{}),
+	}
+	h.addClient(cl)
+	defer h.removeClient(cl)
+
+	// 1. Send sync.snapshot as the very first frame.
+	var snap SyncSnapshotPayload
+	if h.snapshotProvider != nil {
+		snapCtx, snapCancel := context.WithTimeout(ctx, 10*time.Second)
+		s, err := h.snapshotProvider(snapCtx)
+		snapCancel()
+		if err != nil {
+			h.logger.Warn("ws snapshot provider failed", "err", err)
+			_ = conn.Close(websocket.StatusInternalError, "snapshot failed")
+			return
+		}
+		snap = s
+	}
+	snapPayload, _ := json.Marshal(snap)
+	snapEnv := store.Event{
+		// Keep envelope Seq=0 so clients never advance last_acked_seq before after_seq replay finishes
+		// (the server's latest watermark is conveyed inside payload.latest_seq).
+		Seq:       0,
+		Ts:        time.Now().UTC().Format(time.RFC3339Nano),
+		SessionID: "",
+		Type:      "sync.snapshot",
+		Payload:   snapPayload,
+	}
+	snapBytes, _ := json.Marshal(snapEnv)
+	if err := writeWSMessage(ctx, conn, snapBytes); err != nil {
+		return
+	}
+
+	// 2. Replay missed events with seq > afterSeq from SQLite.
+	var lastSentSeq int64 = afterSeq
+	if r.URL.Query().Has("after_seq") && h.store != nil {
+		for {
+			repCtx, repCancel := context.WithTimeout(ctx, 10*time.Second)
+			events, err := h.store.ListEventsAfter(repCtx, lastSentSeq, 500)
+			repCancel()
+			if err != nil {
+				h.logger.Warn("ws after_seq replay failed", "after_seq", lastSentSeq, "err", err)
+				_ = conn.Close(websocket.StatusInternalError, "replay failed")
+				return
+			}
+			if len(events) == 0 {
+				break
+			}
+			for _, ev := range events {
+				raw, err := json.Marshal(ev)
+				if err != nil {
+					continue
+				}
+				if err := writeWSMessage(ctx, conn, raw); err != nil {
+					return
+				}
+				if ev.Seq > lastSentSeq {
+					lastSentSeq = ev.Seq
+				}
+			}
+			if len(events) < 500 {
+				break
+			}
+		}
+	} else if snap.LatestSeq > lastSentSeq {
+		// If client did not specify after_seq, start live streaming after current snapshot seq.
+		lastSentSeq = snap.LatestSeq
+	}
+
+	// 3. Background reader drains client control/text frames and handles client disconnect.
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		for {
+			_, _, err := conn.Read(ctx)
+			if err != nil {
+				cancel()
+				return
+			}
+		}
+	}()
+
+	// 4. Writer loop handles deduplicated live broadcasts + periodic Ping/Pong heartbeat.
+	pingTicker := time.NewTicker(wsPingInterval)
+	defer pingTicker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-readDone:
+			return
+		case msg := <-cl.send:
+			// Deduplicate events already sent during after_seq replay.
+			var hdr struct {
+				Seq int64 `json:"seq"`
+			}
+			if json.Unmarshal(msg, &hdr) == nil && hdr.Seq > 0 && hdr.Seq <= lastSentSeq {
+				continue
+			}
+			if err := writeWSMessage(ctx, conn, msg); err != nil {
+				return
+			}
+			if hdr.Seq > lastSentSeq {
+				lastSentSeq = hdr.Seq
+			}
+		case <-pingTicker.C:
+			pingCtx, pingCancel := context.WithTimeout(ctx, wsPingTimeout)
+			err := conn.Ping(pingCtx)
+			pingCancel()
+			if err != nil {
+				h.logger.Debug("ws ping failed, closing connection", "err", err)
+				return
+			}
+		}
+	}
+}
+
+func (h *Hub) addClient(cl *wsClient) {
+	h.mu.Lock()
+	h.clients[cl] = struct{}{}
+	h.mu.Unlock()
+}
+
+func (h *Hub) removeClient(cl *wsClient) {
+	h.mu.Lock()
+	delete(h.clients, cl)
+	h.mu.Unlock()
+	close(cl.done)
+}
+
+func writeWSMessage(parent context.Context, conn *websocket.Conn, payload []byte) error {
+	ctx, cancel := context.WithTimeout(parent, wsWriteTimeout)
+	defer cancel()
+	return conn.Write(ctx, websocket.MessageText, payload)
+}

@@ -1,0 +1,447 @@
+package acp
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// TestHelperMockACP runs as a mock stdio NDJSON ACP subprocess when GO_WANT_MOCK_ACP=1.
+func TestHelperMockACP(t *testing.T) {
+	if os.Getenv("GO_WANT_MOCK_ACP") != "1" {
+		return
+	}
+	pool := os.Getenv("MOCK_ACP_POOL")
+	mode := os.Getenv("MOCK_ACP_MODE") // "", "unauth"
+
+	// Emit stderr noise to verify async stderr draining prevents deadlock.
+	fmt.Fprintf(os.Stderr, "mock acp booted pool=%s\n", pool)
+	// Emit non-JSON stdout noise to verify stdout pure-NDJSON resilience.
+	fmt.Fprintln(os.Stdout, "WARNING: non-json startup banner that must not crash parser")
+
+	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+
+	var outMu sync.Mutex
+	send := func(v any) {
+		b, _ := json.Marshal(v)
+		outMu.Lock()
+		fmt.Fprintln(os.Stdout, string(b))
+		outMu.Unlock()
+	}
+
+	permCh := make(chan string, 1)
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var env rpcEnvelope
+		if err := json.Unmarshal([]byte(line), &env); err != nil {
+			continue
+		}
+
+		// Handle response to our server->client session/request_permission!
+		if env.Method == "" && len(env.ID) > 0 {
+			permCh <- string(env.Result)
+			continue
+		}
+
+		switch env.Method {
+		case "initialize":
+			var p InitializeParams
+			_ = json.Unmarshal(env.Params, &p)
+			if p.ClientInfo.Name != ClientName {
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      env.ID,
+					"error":   map[string]any{"code": -32602, "message": "unexpected clientInfo"},
+				})
+				continue
+			}
+			send(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      env.ID,
+				"result": map[string]any{
+					"protocolVersion": 1,
+					"agentInfo":       map[string]any{"name": "Mock ACP", "version": "1.5.14-mock"},
+					"agentCapabilities": map[string]any{
+						"loadSession":        true,
+						"promptCapabilities": map[string]any{"image": true, "audio": false, "embeddedContext": true},
+					},
+				},
+			})
+
+		case "session/list":
+			if mode == "unauth" {
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      env.ID,
+					"error":   map[string]any{"code": -32000, "message": "Authentication required"},
+				})
+				continue
+			}
+			send(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      env.ID,
+				"result": map[string]any{
+					"sessions": []map[string]any{
+						{"sessionId": "hist-1", "cwd": "/tmp/p1", "title": "Old", "updatedAt": "0001-01-01T00:00:00Z"},
+					},
+				},
+			})
+
+		case "session/new":
+			sid := "sess-" + pool + "-1"
+			send(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      env.ID,
+				"result": map[string]any{
+					"sessionId": sid,
+					"modes": map[string]any{
+						"currentModeId": "default",
+						"availableModes": []map[string]any{
+							{"id": "default", "name": "Default"},
+							{"id": "accept-edits", "name": "Accept edits"},
+							{"id": "auto", "name": "Auto"},
+							{"id": "plan", "name": "Plan"},
+						},
+					},
+					"configOptions": []map[string]any{
+						{
+							"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "gemini-4-neon",
+							"options": []map[string]any{{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}, {"value": "claude-opus-5-5", "name": "Claude Opus 5.5"}},
+						},
+						{
+							"id": "thought_level", "name": "Thinking Level", "category": "thought_level", "type": "select", "currentValue": "high",
+							"options": []map[string]any{{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}},
+						},
+					},
+				},
+			})
+
+		case "session/set_config_option":
+			var p struct {
+				SessionID string `json:"sessionId"`
+				ConfigID  string `json:"configId"`
+				Value     string `json:"value"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			modelVal := "gemini-4-neon"
+			thoughtVal := "high"
+			if p.ConfigID == "model" {
+				modelVal = p.Value
+			}
+			if p.ConfigID == "thought_level" {
+				thoughtVal = p.Value
+			}
+			send(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      env.ID,
+				"result": map[string]any{
+					"configOptions": []map[string]any{
+						{"id": "model", "name": "Model", "category": "model", "currentValue": modelVal, "options": []map[string]any{}},
+						{"id": "thought_level", "name": "Thinking Level", "category": "thought_level", "currentValue": thoughtVal, "options": []map[string]any{}},
+					},
+				},
+			})
+
+		case "session/set_mode":
+			send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": map[string]any{}})
+
+		case "session/prompt":
+			var p struct {
+				SessionID string        `json:"sessionId"`
+				Prompt    []PromptBlock `json:"prompt"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			reqID := env.ID
+			go func() {
+				// Emit title update, thought chunk, permission request, and message chunk.
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": p.SessionID,
+						"update":    map[string]any{"sessionUpdate": "session_info_update", "title": "Auto Title"},
+					},
+				})
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": p.SessionID,
+						"update":    map[string]any{"sessionUpdate": "agent_thought_chunk", "content": map[string]any{"type": "text", "text": "thinking..."}},
+					},
+				})
+				// Trigger permission request and wait for Bridge response.
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      99,
+					"method":  "session/request_permission",
+					"params": map[string]any{
+						"sessionId": p.SessionID,
+						"toolCall":  map[string]any{"title": "Edit main.go"},
+					},
+				})
+				decision := <-permCh
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": p.SessionID,
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "done:" + decision},
+						},
+					},
+				})
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      reqID,
+					"result":  map[string]any{"stopReason": "end_turn"},
+				})
+			}()
+
+		case "session/close":
+			send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": map[string]any{}})
+		}
+	}
+	os.Exit(0)
+}
+
+func mockFactory(t *testing.T, mode string) ProcessFactory {
+	t.Helper()
+	return func(poolName string, opts RPCOptions) (*RPCClient, error) {
+		cmd := exec.Command(os.Args[0], "-test.run=TestHelperMockACP")
+		cmd.Env = append(os.Environ(),
+			"GO_WANT_MOCK_ACP=1",
+			"MOCK_ACP_POOL="+poolName,
+			"MOCK_ACP_MODE="+mode,
+		)
+		return StartProcessRPC(cmd, opts)
+	}
+}
+
+func TestPoolManagerDualPoolPromptAndPermission(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var (
+		mu       sync.Mutex
+		updates  []*NormalizedUpdate
+		permSeen chan struct{} = make(chan struct{}, 1)
+	)
+
+	mgr := NewPoolManager(ManagerOptions{
+		ProcessFactory: mockFactory(t, ""),
+		OnUpdate: func(pool string, upd *NormalizedUpdate) {
+			mu.Lock()
+			updates = append(updates, upd)
+			mu.Unlock()
+		},
+		OnPermission: func(reqCtx context.Context, pool string, rpcID json.RawMessage, params json.RawMessage) (any, *RPCError) {
+			select {
+			case permSeen <- struct{}{}:
+			default:
+			}
+			// Simulate async human decision without auto-timeout.
+			time.Sleep(50 * time.Millisecond)
+			return map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": "allow_once"}}, nil
+		},
+	})
+	defer mgr.Close()
+
+	initRes, err := mgr.Start(ctx)
+	if err != nil {
+		t.Fatalf("Start error: %v", err)
+	}
+	if initRes.AgentInfo.Version != "1.5.14-mock" {
+		t.Fatalf("unexpected version: %+v", initRes.AgentInfo)
+	}
+
+	// Verify zero-timestamp handling in session/list.
+	list, err := mgr.ListSessions(ctx)
+	if err != nil {
+		t.Fatalf("ListSessions error: %v", err)
+	}
+	if len(list) != 1 || !list[0].UpdatedAt.IsZero() {
+		t.Fatalf("expected zero timestamp normalized, got %+v", list)
+	}
+
+	// Create standard session and lazy sandbox session.
+	stdMeta, err := mgr.NewSession(ctx, "/tmp/proj", false)
+	if err != nil {
+		t.Fatalf("NewSession standard error: %v", err)
+	}
+	if stdMeta.SessionID != "sess-standard-1" || stdMeta.CurrentThinkingLevel != "high" {
+		t.Fatalf("unexpected standard meta: %+v", stdMeta)
+	}
+
+	sbxMeta, err := mgr.NewSession(ctx, "/tmp/proj", true)
+	if err != nil {
+		t.Fatalf("NewSession sandbox error: %v", err)
+	}
+	if sbxMeta.SessionID != "sess-sandbox-1" || mgr.SessionPool(sbxMeta.SessionID) != PoolSandbox {
+		t.Fatalf("unexpected sandbox routing: %+v, pool=%s", sbxMeta, mgr.SessionPool(sbxMeta.SessionID))
+	}
+
+	// Verify thinking_level -> thought_level config mapping.
+	updatedMeta, err := mgr.SetConfig(ctx, stdMeta.SessionID, "", "low", "plan")
+	if err != nil {
+		t.Fatalf("SetConfig error: %v", err)
+	}
+	if updatedMeta.CurrentThinkingLevel != "low" || updatedMeta.CurrentModeID != "plan" {
+		t.Fatalf("expected thought_level=low & mode=plan, got %+v", updatedMeta)
+	}
+
+	// Run prompt that triggers title update, thought chunk, permission request, and message chunk.
+	res, err := mgr.Prompt(ctx, stdMeta.SessionID, []PromptBlock{{Type: "text", Text: "hello"}})
+	if err != nil {
+		t.Fatalf("Prompt error: %v", err)
+	}
+	if res.StopReason != "end_turn" {
+		t.Fatalf("unexpected stop reason: %+v", res)
+	}
+
+	select {
+	case <-permSeen:
+	default:
+		t.Fatalf("expected permission callback to be invoked")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	var gotTitle, gotThought, gotMsg bool
+	for _, u := range updates {
+		if u.SessionTitle == "Auto Title" {
+			gotTitle = true
+		}
+		if u.EmitEvent && u.Payload["kind"] == "thought_chunk" {
+			gotThought = true
+		}
+		if u.EmitEvent && u.Payload["kind"] == "message_chunk" && strings.Contains(u.Payload["text"].(string), "allow_once") {
+			gotMsg = true
+		}
+	}
+	if !gotTitle || !gotThought || !gotMsg {
+		t.Fatalf("missing normalized updates: title=%v thought=%v msg=%v", gotTitle, gotThought, gotMsg)
+	}
+}
+
+func TestPoolManagerAuthRequiredDetection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	mgr := NewPoolManager(ManagerOptions{
+		ProcessFactory: mockFactory(t, "unauth"),
+	})
+	defer mgr.Close()
+
+	if _, err := mgr.Start(ctx); err != nil {
+		t.Fatalf("Start error: %v", err)
+	}
+
+	_, err := mgr.ListSessions(ctx)
+	if !errors.Is(err, ErrAuthRequired) {
+		t.Fatalf("expected ErrAuthRequired on -32000, got %v", err)
+	}
+	if mgr.AuthStatus() != AuthStatusUnauthenticated {
+		t.Fatalf("expected auth status unauthenticated, got %s", mgr.AuthStatus())
+	}
+}
+
+func TestNormalizeSessionUpdatePlanManySteps(t *testing.T) {
+	entries := make([]map[string]any, 12)
+	for i := 0; i < 12; i++ {
+		entries[i] = map[string]any{
+			"content": fmt.Sprintf("Step %d", i+1),
+			"status":  "pending",
+		}
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"sessionId": "s-plan",
+		"update": map[string]any{
+			"sessionUpdate": "plan",
+			"entries":       entries,
+		},
+	})
+	norm, ok := NormalizeSessionUpdate(raw)
+	if !ok || !norm.EmitEvent {
+		t.Fatalf("expected normalized plan update")
+	}
+	steps, ok := norm.Payload["steps"].([]map[string]string)
+	if !ok || len(steps) != 12 {
+		t.Fatalf("expected 12 plan steps, got %#v", norm.Payload["steps"])
+	}
+	for i, st := range steps {
+		want := fmt.Sprintf("%d", i+1)
+		if st["id"] != want {
+			t.Fatalf("step %d: expected id %q, got %q", i, want, st["id"])
+		}
+	}
+}
+
+func TestPoolManagerConcurrentSetConfigAndCachedMetaNoRace(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	mgr := NewPoolManager(ManagerOptions{
+		ProcessFactory: mockFactory(t, ""),
+	})
+	defer mgr.Close()
+
+	if _, err := mgr.Start(ctx); err != nil {
+		t.Fatalf("Start error: %v", err)
+	}
+	meta, err := mgr.NewSession(ctx, "/tmp/proj", false)
+	if err != nil {
+		t.Fatalf("NewSession error: %v", err)
+	}
+	// Seed a mode option in configOptions so SetConfig mutates ConfigOptions[i].CurrentValue.
+	mgr.metaMu.Lock()
+	mgr.sessionMetas[meta.SessionID].ConfigOptions = append(mgr.sessionMetas[meta.SessionID].ConfigOptions, ConfigOption{
+		ID:           "mode",
+		Name:         "Mode",
+		Category:     "mode",
+		CurrentValue: "default",
+		Options:      []ConfigOptionChoice{{Value: "default", Label: "Default"}, {Value: "plan", Label: "Plan"}},
+	})
+	mgr.metaMu.Unlock()
+
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			modes := []string{"plan", "default"}
+			for i := 0; i < 15; i++ {
+				if id%2 == 0 {
+					_, _ = mgr.SetConfig(ctx, meta.SessionID, "", "", modes[i%2])
+				} else {
+					cm := mgr.CachedSessionMeta(meta.SessionID)
+					if cm != nil && len(cm.ConfigOptions) > 0 {
+						// Reading & mutating returned copy must never race with PoolManager.
+						_ = cm.ConfigOptions[0].CurrentValue
+						cm.ConfigOptions[0].CurrentValue = "caller-mutated"
+					}
+					act, _ := mgr.ActivateSession(ctx, meta.SessionID, "/tmp/proj", PoolStandard, true)
+					if act != nil && len(act.ConfigOptions) > 0 {
+						_ = act.ConfigOptions[0].CurrentValue
+						act.ConfigOptions[0].CurrentValue = "caller-mutated"
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}

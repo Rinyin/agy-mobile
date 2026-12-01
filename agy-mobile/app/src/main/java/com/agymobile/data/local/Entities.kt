@@ -1,0 +1,218 @@
+package com.agymobile.data.local
+
+import androidx.room.ColumnInfo
+import androidx.room.Entity
+import androidx.room.Index
+import androidx.room.PrimaryKey
+import com.agymobile.model.AgyJson
+import com.agymobile.model.EventEnvelope
+import com.agymobile.model.ProjectSummary
+import com.agymobile.model.ServerProfile
+import com.agymobile.model.SessionSummary
+import kotlinx.serialization.json.JsonObject
+
+/**
+ * Non-secret server metadata table. Bearer tokens are NEVER stored in Room.
+ */
+@Entity(tableName = "servers")
+data class ServerEntity(
+    @PrimaryKey
+    val id: String,
+    val name: String,
+    @ColumnInfo(name = "base_url")
+    val baseUrl: String,
+    @ColumnInfo(name = "is_online")
+    val isOnline: Boolean = false,
+    @ColumnInfo(name = "last_seen_at")
+    val lastSeenAt: Long = 0L,
+    @ColumnInfo(name = "last_acked_seq")
+    val lastAckedSeq: Long = 0L,
+    @ColumnInfo(name = "agy_version")
+    val agyVersion: String = "",
+    @ColumnInfo(name = "bridge_version")
+    val bridgeVersion: String = "",
+    @ColumnInfo(name = "auth_status")
+    val authStatus: String = "unknown",
+    @ColumnInfo(name = "agy_ready")
+    val agyReady: Boolean = false,
+    @ColumnInfo(name = "active_task_count")
+    val activeTaskCount: Int = 0,
+    @ColumnInfo(name = "pending_permission_count")
+    val pendingPermissionCount: Int = 0,
+    @ColumnInfo(name = "created_at")
+    val createdAt: Long = 0L
+) {
+    fun toDomain(): ServerProfile = ServerProfile(
+        id = id,
+        name = name,
+        baseUrl = baseUrl,
+        isOnline = isOnline,
+        lastSeenAt = lastSeenAt,
+        lastAckedSeq = lastAckedSeq,
+        agyVersion = agyVersion,
+        bridgeVersion = bridgeVersion,
+        authStatus = authStatus,
+        agyReady = agyReady,
+        activeTaskCount = activeTaskCount,
+        pendingPermissionCount = pendingPermissionCount,
+        createdAt = createdAt
+    )
+
+    companion object {
+        fun fromDomain(profile: ServerProfile): ServerEntity = ServerEntity(
+            id = profile.id,
+            name = profile.name,
+            baseUrl = profile.baseUrl,
+            isOnline = profile.isOnline,
+            lastSeenAt = profile.lastSeenAt,
+            lastAckedSeq = profile.lastAckedSeq,
+            agyVersion = profile.agyVersion,
+            bridgeVersion = profile.bridgeVersion,
+            authStatus = profile.authStatus,
+            agyReady = profile.agyReady,
+            activeTaskCount = profile.activeTaskCount,
+            pendingPermissionCount = profile.pendingPermissionCount,
+            createdAt = profile.createdAt
+        )
+    }
+}
+
+@Entity(
+    tableName = "projects",
+    primaryKeys = ["server_id", "id"]
+)
+data class ProjectEntity(
+    @ColumnInfo(name = "server_id")
+    val serverId: String,
+    val id: String,
+    val name: String,
+    val path: String = "",
+    @ColumnInfo(name = "git_branch")
+    val gitBranch: String = "",
+    @ColumnInfo(name = "dirty_count")
+    val dirtyCount: Int = 0,
+    @ColumnInfo(name = "active_sessions")
+    val activeSessions: Int = 0
+) {
+    fun toDomain(): ProjectSummary = ProjectSummary(
+        id = id,
+        name = name,
+        path = path,
+        gitBranch = gitBranch,
+        dirtyCount = dirtyCount,
+        activeSessions = activeSessions
+    )
+
+    companion object {
+        fun fromDomain(serverId: String, project: ProjectSummary): ProjectEntity = ProjectEntity(
+            serverId = serverId,
+            id = project.id,
+            name = project.name,
+            path = project.path,
+            gitBranch = project.gitBranch,
+            dirtyCount = project.dirtyCount,
+            activeSessions = project.activeSessions
+        )
+    }
+}
+
+@Entity(
+    tableName = "sessions",
+    primaryKeys = ["server_id", "session_id"],
+    indices = [Index(value = ["server_id", "project_id"])]
+)
+data class SessionEntity(
+    @ColumnInfo(name = "server_id")
+    val serverId: String,
+    @ColumnInfo(name = "session_id")
+    val sessionId: String,
+    @ColumnInfo(name = "project_id")
+    val projectId: String = "",
+    val cwd: String = "",
+    val pool: String = "standard",
+    val title: String = "",
+    val status: String = "idle",
+    val model: String = "",
+    @ColumnInfo(name = "thinking_level")
+    val thinkingLevel: String = "",
+    val mode: String = "",
+    @ColumnInfo(name = "created_at")
+    val createdAt: String = "",
+    @ColumnInfo(name = "updated_at")
+    val updatedAt: String = ""
+) {
+    fun toDomain(): SessionSummary = SessionSummary(
+        sessionId = sessionId,
+        projectId = projectId,
+        cwd = cwd,
+        pool = pool,
+        title = title,
+        status = status,
+        model = model,
+        thinkingLevel = thinkingLevel,
+        mode = mode,
+        createdAt = createdAt,
+        updatedAt = updatedAt
+    )
+
+    companion object {
+        fun fromDomain(serverId: String, session: SessionSummary): SessionEntity = SessionEntity(
+            serverId = serverId,
+            sessionId = session.sessionId,
+            projectId = session.projectId,
+            cwd = session.cwd,
+            pool = session.pool,
+            title = session.title,
+            status = session.status,
+            model = session.model,
+            thinkingLevel = session.thinkingLevel,
+            mode = session.mode,
+            createdAt = session.createdAt,
+            updatedAt = session.updatedAt
+        )
+    }
+}
+
+/**
+ * Offline event cache ordered and deduplicated by (server_id, seq).
+ */
+@Entity(
+    tableName = "cached_events",
+    primaryKeys = ["server_id", "seq"],
+    indices = [Index(value = ["server_id", "session_id", "seq"])]
+)
+data class CachedEventEntity(
+    @ColumnInfo(name = "server_id")
+    val serverId: String,
+    val seq: Long,
+    @ColumnInfo(name = "session_id")
+    val sessionId: String,
+    val type: String,
+    val ts: String,
+    @ColumnInfo(name = "payload_json")
+    val payloadJson: String
+) {
+    fun toEnvelope(): EventEnvelope {
+        val obj = runCatching {
+            AgyJson.decodeFromString(JsonObject.serializer(), payloadJson)
+        }.getOrElse { JsonObject(emptyMap()) }
+        return EventEnvelope(
+            seq = seq,
+            ts = ts,
+            sessionId = sessionId,
+            type = type,
+            payload = obj
+        )
+    }
+
+    companion object {
+        fun fromEnvelope(serverId: String, envelope: EventEnvelope): CachedEventEntity = CachedEventEntity(
+            serverId = serverId,
+            seq = envelope.seq,
+            sessionId = envelope.sessionId,
+            type = envelope.type,
+            ts = envelope.ts,
+            payloadJson = AgyJson.encodeToString(JsonObject.serializer(), envelope.payload)
+        )
+    }
+}

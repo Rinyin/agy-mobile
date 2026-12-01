@@ -1,0 +1,344 @@
+@file:OptIn(ExperimentalSerializationApi::class)
+
+package com.agymobile.model
+
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonNames
+
+@Serializable
+data class FileTreeEntry(
+    @SerialName("name")
+    val name: String,
+    @SerialName("path")
+    val path: String,
+    @SerialName("is_dir")
+    @JsonNames("isDir")
+    val isDir: Boolean = false,
+    @SerialName("size")
+    @JsonNames("size_bytes", "sizeBytes")
+    val size: Long = 0L,
+    @SerialName("modified_at")
+    @JsonNames("modifiedAt", "mod_time")
+    val modifiedAt: String = ""
+)
+
+@Serializable
+data class FileTreeResponse(
+    @SerialName("project_id")
+    @JsonNames("projectId")
+    val projectId: String = "",
+    @SerialName("path")
+    val path: String = "",
+    @SerialName("entries")
+    val entries: List<FileTreeEntry> = emptyList()
+)
+
+@Serializable
+data class FileContentResponse(
+    @SerialName("project_id")
+    @JsonNames("projectId")
+    val projectId: String = "",
+    @SerialName("path")
+    val path: String = "",
+    @SerialName("content")
+    val content: String = "",
+    @SerialName("is_binary")
+    @JsonNames("isBinary")
+    val isBinary: Boolean = false,
+    @SerialName("truncated")
+    val truncated: Boolean = false,
+    @SerialName("size")
+    @JsonNames("size_bytes", "sizeBytes")
+    val size: Long = 0L,
+    @SerialName("language")
+    val language: String = "",
+    @SerialName("message")
+    val message: String = ""
+)
+
+@Serializable
+data class GitStatusEntry(
+    @SerialName("path")
+    val path: String,
+    @SerialName("status")
+    val status: String = "M",
+    @SerialName("staged")
+    val staged: Boolean = false,
+    @SerialName("additions")
+    @JsonNames("added")
+    val additions: Int = 0,
+    @SerialName("deletions")
+    @JsonNames("deleted")
+    val deletions: Int = 0
+)
+
+@Serializable
+data class GitStatusResponse(
+    @SerialName("branch")
+    val branch: String = "",
+    @SerialName("ahead")
+    val ahead: Int = 0,
+    @SerialName("behind")
+    val behind: Int = 0,
+    @SerialName("staged")
+    val staged: List<GitStatusEntry> = emptyList(),
+    @SerialName("unstaged")
+    val unstaged: List<GitStatusEntry> = emptyList(),
+    @SerialName("untracked")
+    val untracked: List<GitStatusEntry> = emptyList(),
+    @SerialName("total_additions")
+    @JsonNames("totalAdditions")
+    val totalAdditions: Int = 0,
+    @SerialName("total_deletions")
+    @JsonNames("totalDeletions")
+    val totalDeletions: Int = 0
+) {
+    val dirtyCount: Int
+        get() = staged.size + unstaged.size + untracked.size
+}
+
+enum class DiffLineType {
+    HEADER,
+    CONTEXT,
+    ADD,
+    DELETE
+}
+
+data class DiffLine(
+    val type: DiffLineType,
+    val oldLineNumber: Int?,
+    val newLineNumber: Int?,
+    val content: String
+)
+
+data class DiffHunk(
+    val header: String,
+    val lines: List<DiffLine>
+)
+
+data class GitDiffFile(
+    val path: String,
+    val oldPath: String? = null,
+    val status: String = "M",
+    val additions: Int = 0,
+    val deletions: Int = 0,
+    val hunks: List<DiffHunk> = emptyList(),
+    val rawPatch: String = ""
+)
+
+@Serializable
+data class GitDiffResponse(
+    @SerialName("path")
+    val path: String = "",
+    @SerialName("staged")
+    val staged: Boolean = false,
+    @SerialName("diff")
+    @JsonNames("unified_diff", "unifiedDiff", "patch")
+    val unifiedDiff: String = ""
+) {
+    fun parsedFiles(): List<GitDiffFile> = UnifiedDiffParser.parse(unifiedDiff)
+}
+
+@Serializable
+data class GitLogEntry(
+    @SerialName("hash")
+    val hash: String,
+    @SerialName("short_hash")
+    @JsonNames("shortHash")
+    val shortHash: String = hash.take(7),
+    @SerialName("author")
+    val author: String = "",
+    @SerialName("date")
+    @JsonNames("timestamp", "committed_at")
+    val date: String = "",
+    @SerialName("message")
+    @JsonNames("subject")
+    val message: String = ""
+)
+
+@Serializable
+data class GitLogResponse(
+    @SerialName("entries")
+    @JsonNames("commits", "log")
+    val entries: List<GitLogEntry> = emptyList()
+)
+
+/**
+ * Lightweight Unified Diff parser producing file-grouped hunks and old/new line numbers
+ * for the Diff tab and permission diff preview.
+ */
+object UnifiedDiffParser {
+    private val hunkHeaderRegex = Regex("""^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$""")
+
+    fun parse(unifiedDiff: String): List<GitDiffFile> {
+        if (unifiedDiff.isBlank()) return emptyList()
+        val rawLines = unifiedDiff.replace("\r\n", "\n").lines()
+        val files = mutableListOf<GitDiffFile>()
+
+        var currentOldPath: String? = null
+        var currentNewPath: String? = null
+        var currentStatus = "M"
+        var currentHunks = mutableListOf<DiffHunk>()
+        var currentPatchLines = mutableListOf<String>()
+        var currentHunkHeader: String? = null
+        var currentHunkLines = mutableListOf<DiffLine>()
+        var oldLine = 0
+        var newLine = 0
+        var additions = 0
+        var deletions = 0
+
+        fun flushHunk() {
+            val header = currentHunkHeader ?: return
+            currentHunks.add(DiffHunk(header = header, lines = currentHunkLines.toList()))
+            currentHunkHeader = null
+            currentHunkLines = mutableListOf()
+        }
+
+        fun flushFile() {
+            flushHunk()
+            val resolvedPath = currentNewPath?.takeIf { it != "/dev/null" }
+                ?: currentOldPath?.takeIf { it != "/dev/null" }
+                ?: return
+            files.add(
+                GitDiffFile(
+                    path = resolvedPath,
+                    oldPath = currentOldPath?.takeIf { it != "/dev/null" && it != resolvedPath },
+                    status = currentStatus,
+                    additions = additions,
+                    deletions = deletions,
+                    hunks = currentHunks.toList(),
+                    rawPatch = currentPatchLines.joinToString("\n")
+                )
+            )
+            currentOldPath = null
+            currentNewPath = null
+            currentStatus = "M"
+            currentHunks = mutableListOf()
+            currentPatchLines = mutableListOf()
+            additions = 0
+            deletions = 0
+        }
+
+        for (line in rawLines) {
+            when {
+                line.startsWith("diff --git ") -> {
+                    flushFile()
+                    val parts = line.removePrefix("diff --git ").split(" ")
+                    if (parts.size >= 2) {
+                        currentOldPath = parts[0].removePrefix("a/")
+                        currentNewPath = parts[1].removePrefix("b/")
+                    }
+                    currentPatchLines.add(line)
+                }
+                line.startsWith("new file mode") -> {
+                    currentStatus = "A"
+                    currentPatchLines.add(line)
+                }
+                line.startsWith("deleted file mode") -> {
+                    currentStatus = "D"
+                    currentPatchLines.add(line)
+                }
+                line.startsWith("rename from ") -> {
+                    currentStatus = "R"
+                    currentOldPath = line.removePrefix("rename from ").trim()
+                    currentPatchLines.add(line)
+                }
+                line.startsWith("rename to ") -> {
+                    currentStatus = "R"
+                    currentNewPath = line.removePrefix("rename to ").trim()
+                    currentPatchLines.add(line)
+                }
+                line.startsWith("--- ") -> {
+                    val path = line.removePrefix("--- ").trim().removePrefix("a/")
+                    if (currentOldPath == null) currentOldPath = path
+                    if (path == "/dev/null") currentStatus = "A"
+                    currentPatchLines.add(line)
+                }
+                line.startsWith("+++ ") -> {
+                    val path = line.removePrefix("+++ ").trim().removePrefix("b/")
+                    if (path == "/dev/null") {
+                        currentStatus = "D"
+                    } else {
+                        currentNewPath = path
+                    }
+                    currentPatchLines.add(line)
+                }
+                line.startsWith("@@ ") -> {
+                    flushHunk()
+                    currentHunkHeader = line
+                    currentPatchLines.add(line)
+                    val match = hunkHeaderRegex.find(line)
+                    if (match != null) {
+                        oldLine = match.groupValues[1].toIntOrNull() ?: 1
+                        newLine = match.groupValues[2].toIntOrNull() ?: 1
+                    }
+                    currentHunkLines.add(
+                        DiffLine(
+                            type = DiffLineType.HEADER,
+                            oldLineNumber = null,
+                            newLineNumber = null,
+                            content = line
+                        )
+                    )
+                }
+                currentHunkHeader != null -> {
+                    currentPatchLines.add(line)
+                    when {
+                        line.startsWith("+") -> {
+                            additions++
+                            currentHunkLines.add(
+                                DiffLine(
+                                    type = DiffLineType.ADD,
+                                    oldLineNumber = null,
+                                    newLineNumber = newLine++,
+                                    content = line.drop(1)
+                                )
+                            )
+                        }
+                        line.startsWith("-") -> {
+                            deletions++
+                            currentHunkLines.add(
+                                DiffLine(
+                                    type = DiffLineType.DELETE,
+                                    oldLineNumber = oldLine++,
+                                    newLineNumber = null,
+                                    content = line.drop(1)
+                                )
+                            )
+                        }
+                        line.startsWith("\\ No newline") -> {
+                            currentHunkLines.add(
+                                DiffLine(
+                                    type = DiffLineType.HEADER,
+                                    oldLineNumber = null,
+                                    newLineNumber = null,
+                                    content = line
+                                )
+                            )
+                        }
+                        else -> {
+                            val text = if (line.startsWith(" ")) line.drop(1) else line
+                            currentHunkLines.add(
+                                DiffLine(
+                                    type = DiffLineType.CONTEXT,
+                                    oldLineNumber = oldLine++,
+                                    newLineNumber = newLine++,
+                                    content = text
+                                )
+                            )
+                        }
+                    }
+                }
+                else -> {
+                    if (currentNewPath != null || currentOldPath != null) {
+                        currentPatchLines.add(line)
+                    }
+                }
+            }
+        }
+        flushFile()
+        return files
+    }
+}

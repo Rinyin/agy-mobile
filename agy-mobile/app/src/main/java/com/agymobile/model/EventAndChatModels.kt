@@ -1,0 +1,189 @@
+@file:OptIn(ExperimentalSerializationApi::class)
+
+package com.agymobile.model
+
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonNames
+import kotlinx.serialization.json.JsonObject
+
+/**
+ * Unified WebSocket & REST event envelope (DESIGN_SPEC Section 4.3).
+ */
+@Serializable
+data class EventEnvelope(
+    @SerialName("seq")
+    val seq: Long = 0L,
+    @SerialName("ts")
+    @JsonNames("created_at", "timestamp")
+    val ts: String = "",
+    @SerialName("session_id")
+    @JsonNames("sessionId")
+    val sessionId: String = "",
+    @SerialName("type")
+    val type: String,
+    @SerialName("payload")
+    val payload: JsonObject = JsonObject(emptyMap())
+)
+
+@Serializable
+data class EventsListResponse(
+    @SerialName("events")
+    val events: List<EventEnvelope> = emptyList(),
+    @SerialName("latest_seq")
+    @JsonNames("latestSeq")
+    val latestSeq: Long = 0L
+)
+
+object EventType {
+    const val SYNC_SNAPSHOT = "sync.snapshot"
+    const val TURN_STARTED = "turn.started"
+    const val SESSION_UPDATE = "session.update"
+    const val PERMISSION_REQUESTED = "permission.requested"
+    const val PERMISSION_RESOLVED = "permission.resolved"
+    const val TURN_COMPLETED = "turn.completed"
+    const val TURN_FAILED = "turn.failed"
+    const val SERVER_STATUS = "server.status"
+}
+
+object SessionUpdateKind {
+    const val MESSAGE_CHUNK = "message_chunk"
+    const val THOUGHT_CHUNK = "thought_chunk"
+    const val TOOL_CALL = "tool_call"
+    const val TOOL_CALL_UPDATE = "tool_call_update"
+    const val PLAN = "plan"
+    const val DIFF = "diff"
+    const val CONFIG_UPDATE = "config_update"
+}
+
+@Serializable
+data class AttachmentSummary(
+    @SerialName("attachment_id")
+    @JsonNames("attachmentId", "id")
+    val attachmentId: String = "",
+    @SerialName("kind")
+    val kind: String = "file",
+    @SerialName("filename")
+    val filename: String = "",
+    @SerialName("mime_type")
+    @JsonNames("mimeType")
+    val mimeType: String = "",
+    @SerialName("size")
+    @JsonNames("size_bytes", "sizeBytes")
+    val size: Long = 0L,
+    val localPreviewUri: String? = null
+) {
+    val isImage: Boolean
+        get() = kind.equals("image", ignoreCase = true) || mimeType.startsWith("image/", ignoreCase = true)
+}
+
+enum class AttachmentUploadState {
+    STAGED,
+    UPLOADING,
+    UPLOADED,
+    FAILED
+}
+
+data class PendingAttachment(
+    val localId: String,
+    val uriString: String,
+    val filename: String,
+    val mimeType: String,
+    val sizeBytes: Long,
+    val kind: String = if (mimeType.startsWith("image/", ignoreCase = true)) "image" else "file",
+    val uploadState: AttachmentUploadState = AttachmentUploadState.STAGED,
+    val uploadedResult: AttachmentUploadResult? = null,
+    val errorMessage: String? = null
+) {
+    val isImage: Boolean
+        get() = kind.equals("image", ignoreCase = true) || mimeType.startsWith("image/", ignoreCase = true)
+}
+
+@Serializable
+data class PlanStep(
+    @SerialName("id")
+    val id: String = "",
+    @SerialName("title")
+    @JsonNames("content", "description", "step")
+    val title: String = "",
+    @SerialName("status")
+    val status: String = "pending"
+)
+
+/**
+ * UI-ready chat timeline items produced by merging streaming EventEnvelopes.
+ */
+sealed interface ChatItem {
+    val id: String
+    val seq: Long
+    val timestamp: String
+
+    data class UserMessage(
+        override val id: String,
+        override val seq: Long,
+        override val timestamp: String,
+        val turnId: String = "",
+        val text: String,
+        val attachments: List<AttachmentSummary> = emptyList()
+    ) : ChatItem
+
+    data class AgentMessage(
+        override val id: String,
+        override val seq: Long,
+        override val timestamp: String,
+        val text: String,
+        val isStreaming: Boolean = false
+    ) : ChatItem
+
+    data class ThoughtBlock(
+        override val id: String,
+        override val seq: Long,
+        override val timestamp: String,
+        val text: String,
+        val isStreaming: Boolean = false
+    ) : ChatItem
+
+    data class PlanCard(
+        override val id: String,
+        override val seq: Long,
+        override val timestamp: String,
+        val steps: List<PlanStep>
+    ) : ChatItem
+
+    data class ToolCallCard(
+        override val id: String,
+        override val seq: Long,
+        override val timestamp: String,
+        val toolCallId: String,
+        val toolName: String,
+        val title: String = "",
+        val status: String = "running",
+        val inputSummary: String = "",
+        val output: String = "",
+        val diffPreview: String? = null
+    ) : ChatItem
+
+    data class DiffSnippet(
+        override val id: String,
+        override val seq: Long,
+        override val timestamp: String,
+        val path: String,
+        val unifiedDiff: String
+    ) : ChatItem
+
+    data class ErrorNotice(
+        override val id: String,
+        override val seq: Long,
+        override val timestamp: String,
+        val errorCode: String = "",
+        val message: String
+    ) : ChatItem
+
+    data class SystemNotice(
+        override val id: String,
+        override val seq: Long,
+        override val timestamp: String,
+        val message: String
+    ) : ChatItem
+}
