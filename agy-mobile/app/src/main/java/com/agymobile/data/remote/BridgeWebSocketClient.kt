@@ -20,6 +20,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import java.net.Proxy
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -70,7 +71,8 @@ class BridgeWebSocketClient(
     private val backoff: ExponentialBackoffPolicy = ExponentialBackoffPolicy(),
     pingIntervalSeconds: Long = 20L
 ) {
-    private val wsClient: OkHttpClient = baseHttpClient.newBuilder()
+    internal val wsClient: OkHttpClient = baseHttpClient.newBuilder()
+        .proxy(Proxy.NO_PROXY)
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS) // Required for long-lived WebSocket streams
         .writeTimeout(15, TimeUnit.SECONDS)

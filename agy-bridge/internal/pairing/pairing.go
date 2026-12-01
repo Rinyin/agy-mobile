@@ -191,6 +191,75 @@ func isVirtualBridgeInterface(name string) bool {
 	return false
 }
 
+// ReachableIP describes an active non-virtual private IPv4 address suitable for LAN/Tailscale pairing.
+type ReachableIP struct {
+	IP     string `json:"ip"`
+	Source string `json:"source"` // "tailscale" | "lan"
+}
+
+// DetectReachablePrivateIPs returns all active non-virtual private IPv4 candidates
+// ordered with Tailscale CGNAT (100.64.0.0/10) first, followed by physical RFC1918 LAN IPs.
+// Virtual/TUN/VM/FakeIP adapters are excluded.
+func DetectReachablePrivateIPs(ctx context.Context) []ReachableIP {
+	seen := make(map[string]struct{})
+	var tailscaleList []ReachableIP
+	var lanList []ReachableIP
+
+	add := func(ipStr, source string) {
+		if ipStr == "" {
+			return
+		}
+		if _, dup := seen[ipStr]; dup {
+			return
+		}
+		seen[ipStr] = struct{}{}
+		item := ReachableIP{IP: ipStr, Source: source}
+		if source == "tailscale" {
+			tailscaleList = append(tailscaleList, item)
+		} else {
+			lanList = append(lanList, item)
+		}
+	}
+
+	if tsIP, err := DetectTailscaleIP(ctx); err == nil && tsIP != "" {
+		add(tsIP, "tailscale")
+	}
+
+	ifaces, err := net.Interfaces()
+	if err == nil {
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+				continue
+			}
+			addrs, err := iface.Addrs()
+			if err != nil {
+				continue
+			}
+			virtual := isVirtualBridgeInterface(iface.Name)
+			for _, addr := range addrs {
+				var ip net.IP
+				switch v := addr.(type) {
+				case *net.IPNet:
+					ip = v.IP
+				case *net.IPAddr:
+					ip = v.IP
+				}
+				v4 := ip.To4()
+				if v4 == nil || v4.IsLoopback() || v4.IsLinkLocalUnicast() || isFakeIPRange(v4) {
+					continue
+				}
+				if isTailscaleCGNAT(v4) {
+					add(v4.String(), "tailscale")
+				} else if !virtual && isRFC1918(v4) {
+					add(v4.String(), "lan")
+				}
+			}
+		}
+	}
+
+	return append(tailscaleList, lanList...)
+}
+
 // DetectBestIP tries DetectTailscaleIP first and falls back to DetectLocalPrivateIP.
 // The returned source is "tailscale" or "private".
 func DetectBestIP(ctx context.Context) (ip string, source string, err error) {
@@ -234,6 +303,14 @@ func isRFC1918(ip net.IP) bool {
 	return v4[0] == 10 ||
 		(v4[0] == 172 && v4[1] >= 16 && v4[1] <= 31) ||
 		(v4[0] == 192 && v4[1] == 168)
+}
+
+func isFakeIPRange(ip net.IP) bool {
+	v4 := ip.To4()
+	if v4 == nil {
+		return false
+	}
+	return v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)
 }
 
 // BuildURI constructs a validated pairing URI:

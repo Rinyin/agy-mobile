@@ -207,6 +207,7 @@ func (s *Server) handleGetPairing(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"server_name":  info.serverName,
 		"url":          info.url,
+		"urls":         info.urls,
 		"listen":       info.listen,
 		"local_listen": info.localListen,
 		"tailscale_ip": info.tailscaleIP,
@@ -250,6 +251,7 @@ func (s *Server) handleRotatePairing(w http.ResponseWriter, r *http.Request) {
 		"sha256":      sha256Hex,
 		"pairing_uri": pairingURI,
 		"url":         info.url,
+		"urls":        info.urls,
 		"server_name": info.serverName,
 	})
 }
@@ -259,6 +261,7 @@ type computedPairingInfo struct {
 	listen      string
 	localListen string
 	url         string
+	urls        []string
 	tailscaleIP string
 	privateIP   string
 }
@@ -267,11 +270,23 @@ func (s *Server) computePairingInfo(ctx context.Context) computedPairingInfo {
 	serverName := s.serverName()
 	listen := s.getRemoteListenAddr()
 	localListen := s.getLocalListenAddr()
+	extraAddrs := s.getExtraListenAddrs()
 
 	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	tsIP, _ := pairing.DetectTailscaleIP(probeCtx)
+	reachable := pairing.DetectReachablePrivateIPs(probeCtx)
 	cancel()
-	privIP, _ := pairing.DetectLocalPrivateIP()
+
+	var tsIP, privIP string
+	for _, cand := range reachable {
+		if cand.Source == "tailscale" && tsIP == "" {
+			tsIP = cand.IP
+		} else if cand.Source != "tailscale" && privIP == "" {
+			privIP = cand.IP
+		}
+	}
+	if privIP == "" {
+		privIP, _ = pairing.DetectLocalPrivateIP()
+	}
 
 	host, port, err := net.SplitHostPort(listen)
 	if err != nil {
@@ -279,7 +294,8 @@ func (s *Server) computePairingInfo(ctx context.Context) computedPairingInfo {
 		port = fmt.Sprintf("%d", config.DefaultListenPort)
 	}
 	ip := net.ParseIP(host)
-	if host == "" || (ip != nil && (ip.IsUnspecified() || ip.IsLoopback())) {
+	isWildcardOrLoopback := host == "" || (ip != nil && (ip.IsUnspecified() || ip.IsLoopback()))
+	if isWildcardOrLoopback {
 		if tsIP != "" {
 			host = tsIP
 		} else if privIP != "" {
@@ -290,11 +306,41 @@ func (s *Server) computePairingInfo(ctx context.Context) computedPairingInfo {
 	}
 	serverURL := fmt.Sprintf("http://%s", net.JoinHostPort(host, port))
 
+	urls := make([]string, 0, 1+len(extraAddrs)+len(reachable))
+	seen := make(map[string]struct{})
+	addURL := func(u string) {
+		u = strings.TrimRight(strings.TrimSpace(u), "/")
+		if u == "" {
+			return
+		}
+		if _, dup := seen[u]; dup {
+			return
+		}
+		seen[u] = struct{}{}
+		urls = append(urls, u)
+	}
+
+	addURL(serverURL)
+	for _, extra := range extraAddrs {
+		eh, ep, eerr := net.SplitHostPort(strings.TrimSpace(extra))
+		if eerr == nil && eh != "" && ep != "" {
+			addURL(fmt.Sprintf("http://%s", net.JoinHostPort(eh, ep)))
+		}
+	}
+	// When bound to wildcard/loopback or exposing all detected candidates on the same port,
+	// include every active non-virtual Tailscale & LAN IPv4 candidate for instant QR switching.
+	if isWildcardOrLoopback {
+		for _, cand := range reachable {
+			addURL(fmt.Sprintf("http://%s", net.JoinHostPort(cand.IP, port)))
+		}
+	}
+
 	return computedPairingInfo{
 		serverName:  serverName,
 		listen:      listen,
 		localListen: localListen,
 		url:         serverURL,
+		urls:        urls,
 		tailscaleIP: tsIP,
 		privateIP:   privIP,
 	}

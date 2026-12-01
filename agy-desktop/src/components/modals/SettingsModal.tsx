@@ -245,10 +245,17 @@ export function SettingsModal() {
               </div>
               <div>
                 <div className="text-[10.5px] uppercase tracking-wider text-[var(--ink-faint)]">
-                  Private LAN / Tailscale URL
+                  Private LAN / Tailscale Direct URLs
                 </div>
-                <div className="mt-0.5 font-mono text-[11.5px] text-[var(--ink-primary)]">
-                  {localServer.remoteUrl}
+                <div className="mt-0.5 space-y-0.5 font-mono text-[11.5px] text-[var(--ink-primary)]">
+                  {(localServer.remoteUrls && localServer.remoteUrls.length > 0
+                    ? localServer.remoteUrls
+                    : [localServer.remoteUrl]
+                  ).map((u) => (
+                    <div key={u} className="truncate">
+                      {u}
+                    </div>
+                  ))}
                 </div>
               </div>
             </div>
@@ -265,7 +272,12 @@ export function SettingsModal() {
                   className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2 text-[12px]"
                 >
                   <div className="min-w-0">
-                    <div className="font-medium text-[var(--ink-primary)]">{srv.name}</div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-medium text-[var(--ink-primary)]">{srv.name}</span>
+                      <span className="rounded-full bg-[var(--ok)]/10 px-1.5 py-0.5 text-[10px] font-medium text-[var(--ok)]">
+                        Direct · No Proxy
+                      </span>
+                    </div>
                     <div className="truncate font-mono text-[11px] text-[var(--ink-muted)]">
                       {srv.baseUrl}
                     </div>

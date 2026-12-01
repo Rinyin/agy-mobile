@@ -173,10 +173,19 @@ pub fn parse_proxy_override(raw: &str) -> String {
         push_unique(token);
     }
 
-    // Always ensure loopback never routes through a proxy
-    push_unique("localhost");
-    push_unique("127.0.0.1");
-    push_unique("::1");
+    // Always ensure loopback, RFC1918 LAN, Tailscale CGNAT, and *.local never route through a proxy
+    for entry in [
+        "localhost",
+        "127.0.0.1",
+        "::1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "100.64.0.0/10",
+        "*.local",
+    ] {
+        push_unique(entry);
+    }
 
     entries.join(",")
 }
@@ -678,8 +687,11 @@ mod tests {
         assert!(parts.contains(&"10.*"));
         assert!(parts.contains(&".local"));
 
-        // Even empty override must still include loopback entries
-        assert_eq!(parse_proxy_override(""), "localhost,127.0.0.1,::1");
+        // Even empty override must still include loopback, RFC1918 LAN, Tailscale CGNAT, and *.local
+        assert_eq!(
+            parse_proxy_override(""),
+            "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,*.local"
+        );
     }
 
     #[test]

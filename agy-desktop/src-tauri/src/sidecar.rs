@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::security::{app_data_dir, detect_best_private_ip, validate_listen_addr};
+use crate::security::{app_data_dir, detect_all_private_ips, validate_listen_addr};
 use crate::vault::{atomic_write, load_vault, save_vault};
 
 const DEFAULT_REMOTE_PORT: u16 = 8787;
@@ -22,6 +22,8 @@ pub struct LocalBridgeInfo {
     pub status: String,
     pub local_url: String,
     pub remote_url: String,
+    #[serde(default)]
+    pub remote_urls: Vec<String>,
     pub token: String,
     pub server_name: String,
     pub pairing_uri: String,
@@ -34,6 +36,7 @@ impl Default for LocalBridgeInfo {
             status: "stopped".to_string(),
             local_url: String::new(),
             remote_url: String::new(),
+            remote_urls: Vec::new(),
             token: String::new(),
             server_name: default_hostname(),
             pairing_uri: String::new(),
@@ -59,6 +62,8 @@ struct BridgeConfigYaml {
 struct BridgeServerYaml {
     name: String,
     listen: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extra_listen: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     local_listen: String,
     token_sha256: String,
@@ -138,6 +143,8 @@ struct RotateTokenResponse {
     pairing_uri: String,
     #[serde(default)]
     url: String,
+    #[serde(default)]
+    urls: Vec<String>,
     #[serde(default)]
     server_name: String,
 }
@@ -350,6 +357,7 @@ impl SidecarManager {
                     err,
                     setup.local_url,
                     setup.remote_url,
+                    setup.remote_urls,
                     setup.raw_token,
                     setup.server_name,
                     setup.pairing_uri,
@@ -379,6 +387,7 @@ impl SidecarManager {
                     format!("Failed to launch agy-bridge at {}: {err}", bin_path.display()),
                     setup.local_url,
                     setup.remote_url,
+                    setup.remote_urls,
                     setup.raw_token,
                     setup.server_name,
                     setup.pairing_uri,
@@ -432,6 +441,7 @@ impl SidecarManager {
                 status: "starting".to_string(),
                 local_url: setup.local_url.clone(),
                 remote_url: setup.remote_url.clone(),
+                remote_urls: setup.remote_urls.clone(),
                 token: setup.raw_token.clone(),
                 server_name: setup.server_name.clone(),
                 pairing_uri: setup.pairing_uri.clone(),
@@ -499,6 +509,7 @@ impl SidecarManager {
             },
             setup.local_url,
             setup.remote_url,
+            setup.remote_urls,
             setup.raw_token,
             setup.server_name,
             setup.pairing_uri,
@@ -578,6 +589,9 @@ impl SidecarManager {
         guard.info.token = parsed.raw_token;
         guard.info.server_name = server_name;
         guard.info.remote_url = remote_url;
+        if !parsed.urls.is_empty() {
+            guard.info.remote_urls = parsed.urls;
+        }
         guard.info.pairing_uri = pairing_uri;
         Ok(guard.info.clone())
     }
@@ -621,6 +635,7 @@ impl SidecarManager {
         err: String,
         local_url: String,
         remote_url: String,
+        remote_urls: Vec<String>,
         token: String,
         server_name: String,
         pairing_uri: String,
@@ -630,6 +645,7 @@ impl SidecarManager {
             status: "error".to_string(),
             local_url,
             remote_url,
+            remote_urls,
             token,
             server_name,
             pairing_uri,
@@ -649,6 +665,7 @@ struct PreparedSidecarSetup {
     config_path: PathBuf,
     local_url: String,
     remote_url: String,
+    remote_urls: Vec<String>,
     raw_token: String,
     server_name: String,
     pairing_uri: String,
@@ -691,14 +708,31 @@ fn prepare_config_and_token() -> Result<PreparedSidecarSetup, String> {
         }
     };
 
-    // Detect Tailscale IP or physical LAN private IP; cleanly fall back to 127.0.0.1 (NEVER 0.0.0.0)
-    let remote_host = detect_best_private_ip()
+    // Detect all active non-virtual Tailscale + physical LAN private IPv4s; fall back to 127.0.0.1 (NEVER 0.0.0.0)
+    let detected_ips: Vec<String> = detect_all_private_ips()
+        .into_iter()
         .map(|(ip, _)| ip)
-        .unwrap_or_else(|| "127.0.0.1".to_string());
+        .collect();
+    let remote_hosts: Vec<String> = if detected_ips.is_empty() {
+        vec!["127.0.0.1".to_string()]
+    } else {
+        detected_ips
+    };
 
-    let remote_port = pick_available_port(&remote_host, DEFAULT_REMOTE_PORT)?;
+    let remote_host = remote_hosts[0].clone();
+    let remote_port = pick_available_port_for_hosts(&remote_hosts, DEFAULT_REMOTE_PORT)?;
     let remote_listen = format!("{remote_host}:{remote_port}");
     validate_listen_addr(&remote_listen)?;
+
+    let mut extra_listen: Vec<String> = Vec::new();
+    let mut remote_urls: Vec<String> = vec![format!("http://{remote_listen}")];
+    for extra_host in remote_hosts.iter().skip(1) {
+        let cand = format!("{extra_host}:{remote_port}");
+        if validate_listen_addr(&cand).is_ok() {
+            extra_listen.push(cand.clone());
+            remote_urls.push(format!("http://{cand}"));
+        }
+    }
 
     // Dedicated loopback channel so local Tauri UI never breaks if Wi-Fi/Tailscale changes
     let local_port = pick_free_loopback_port(remote_port)?;
@@ -709,6 +743,7 @@ fn prepare_config_and_token() -> Result<PreparedSidecarSetup, String> {
         server: BridgeServerYaml {
             name: default_hostname(),
             listen: remote_listen.clone(),
+            extra_listen: extra_listen.clone(),
             local_listen: local_listen.clone(),
             token_sha256: token_sha256.clone(),
         },
@@ -732,6 +767,7 @@ fn prepare_config_and_token() -> Result<PreparedSidecarSetup, String> {
         cfg.server.name = default_hostname();
     }
     cfg.server.listen = remote_listen.clone();
+    cfg.server.extra_listen = extra_listen;
     cfg.server.local_listen = local_listen.clone();
     cfg.server.token_sha256 = token_sha256;
 
@@ -760,10 +796,38 @@ fn prepare_config_and_token() -> Result<PreparedSidecarSetup, String> {
         config_path,
         local_url,
         remote_url,
+        remote_urls,
         raw_token,
         server_name: cfg.server.name,
         pairing_uri,
     })
+}
+
+fn pick_available_port_for_hosts(hosts: &[String], preferred: u16) -> Result<u16, String> {
+    let primary = hosts.first().map(String::as_str).unwrap_or("127.0.0.1");
+    let all_preferred_free = hosts
+        .iter()
+        .all(|h| TcpListener::bind((h.as_str(), preferred)).is_ok());
+    if all_preferred_free {
+        return Ok(preferred);
+    }
+    for _ in 0..8 {
+        let listener = TcpListener::bind((primary, 0))
+            .map_err(|e| format!("Failed to find available port on {primary}: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("Failed to read local port on {primary}: {e}"))?
+            .port();
+        drop(listener);
+        if hosts
+            .iter()
+            .skip(1)
+            .all(|h| TcpListener::bind((h.as_str(), port)).is_ok())
+        {
+            return Ok(port);
+        }
+    }
+    pick_available_port(primary, preferred)
 }
 
 fn pick_available_port(host: &str, preferred: u16) -> Result<u16, String> {
@@ -948,5 +1012,18 @@ mod tests {
             uri,
             "agybridge://v1/pair?name=My%20Desktop%20PC&url=http%3A%2F%2F100.64.0.10%3A8787&token=agyb_test123"
         );
+    }
+
+    #[test]
+    fn picks_free_port_when_preferred_port_is_occupied() {
+        let occupied = TcpListener::bind(("127.0.0.1", 0)).expect("bind occupied port");
+        let busy_port = occupied.local_addr().expect("busy addr").port();
+
+        let hosts = vec!["127.0.0.1".to_string()];
+        let chosen = pick_available_port_for_hosts(&hosts, busy_port)
+            .expect("should pick an alternate free port");
+        assert_ne!(chosen, busy_port);
+        assert!(chosen > 0);
+        drop(occupied);
     }
 }

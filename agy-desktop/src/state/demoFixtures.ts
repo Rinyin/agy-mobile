@@ -26,7 +26,7 @@ export const DEMO_PROXY_LOCAL: ProxyStatus = {
   http_proxy: 'http://127.0.0.1:7897',
   https_proxy: 'http://127.0.0.1:7897',
   all_proxy: '',
-  no_proxy: 'localhost,127.0.0.1,::1,10.*,172.16.*,192.168.*',
+  no_proxy: 'localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,*.local',
   reload_pending: false,
   active_turns: 1,
   last_reloaded_at: new Date(Date.now() - 8 * 60_000).toISOString(),
@@ -52,6 +52,7 @@ export const DEMO_SERVERS: ManagedServer[] = [
     name: 'This PC (Workstation-Win11)',
     baseUrl: 'http://127.0.0.1:18787',
     remoteUrl: 'http://100.64.18.42:8787',
+    remoteUrls: ['http://100.64.18.42:8787', 'http://192.168.1.50:8787'],
     token: 'agyb_demo_local_token_9f2a4c',
     bypassProxy: true,
     pairingUri:

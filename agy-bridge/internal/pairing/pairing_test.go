@@ -245,4 +245,12 @@ func TestDetectListenAddressNeverWildcard(t *testing.T) {
 	if addr != "100.64.10.20:8787" || src != "tailscale" {
 		t.Fatalf("got (%q, %q), want (100.64.10.20:8787, tailscale)", addr, src)
 	}
+
+	reachable := DetectReachablePrivateIPs(context.Background())
+	if len(reachable) == 0 || reachable[0].IP != "100.64.10.20" || reachable[0].Source != "tailscale" {
+		t.Fatalf("expected tailscale IP first in DetectReachablePrivateIPs, got %+v", reachable)
+	}
+	if !isFakeIPRange(net.ParseIP("198.18.0.1")) || isFakeIPRange(net.ParseIP("192.168.1.50")) {
+		t.Fatalf("isFakeIPRange mismatch")
+	}
 }

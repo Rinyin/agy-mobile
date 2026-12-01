@@ -41,10 +41,11 @@ type Config struct {
 }
 
 type ServerConfig struct {
-	Name        string `yaml:"name"`
-	Listen      string `yaml:"listen"`
-	LocalListen string `yaml:"local_listen,omitempty"`
-	TokenSHA256 string `yaml:"token_sha256"`
+	Name        string   `yaml:"name"`
+	Listen      string   `yaml:"listen"`
+	ExtraListen []string `yaml:"extra_listen,omitempty"`
+	LocalListen string   `yaml:"local_listen,omitempty"`
+	TokenSHA256 string   `yaml:"token_sha256"`
 }
 
 // ProxyConfig configures outbound proxy behavior injected into official `agy` subprocesses.
@@ -229,6 +230,26 @@ func (c *Config) ApplyDefaults() error {
 	}
 	c.Server.Listen = strings.TrimSpace(c.Server.Listen)
 	c.Server.LocalListen = strings.TrimSpace(c.Server.LocalListen)
+	if len(c.Server.ExtraListen) > 0 {
+		seen := map[string]struct{}{
+			strings.ToLower(c.Server.Listen):      {},
+			strings.ToLower(c.Server.LocalListen): {},
+		}
+		clean := make([]string, 0, len(c.Server.ExtraListen))
+		for _, addr := range c.Server.ExtraListen {
+			trimmed := strings.TrimSpace(addr)
+			if trimmed == "" {
+				continue
+			}
+			key := strings.ToLower(trimmed)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			clean = append(clean, trimmed)
+		}
+		c.Server.ExtraListen = clean
+	}
 	c.Server.TokenSHA256 = strings.ToLower(strings.TrimSpace(c.Server.TokenSHA256))
 
 	c.Proxy.Mode = strings.ToLower(strings.TrimSpace(c.Proxy.Mode))
@@ -294,6 +315,11 @@ func (c *Config) Validate(allowAllInterfaces bool) error {
 	if strings.TrimSpace(c.Server.LocalListen) != "" {
 		if err := ValidateListenAddress(c.Server.LocalListen, allowAllInterfaces); err != nil {
 			return fmt.Errorf("server.local_listen: %w", err)
+		}
+	}
+	for _, extra := range c.Server.ExtraListen {
+		if err := ValidateListenAddress(extra, allowAllInterfaces); err != nil {
+			return fmt.Errorf("server.extra_listen (%s): %w", extra, err)
 		}
 	}
 

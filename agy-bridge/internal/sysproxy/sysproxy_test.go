@@ -88,7 +88,18 @@ func TestParseWinHTTPProxyString(t *testing.T) {
 func TestParseWinINETProxyOverride(t *testing.T) {
 	got := ParseWinINETProxyOverride("192.168.*;10.*;<local>;localhost;127.0.0.1")
 	parts := strings.Split(got, ",")
-	mustHave := []string{"192.168.*", "10.*", "localhost", "127.0.0.1", "::1"}
+	mustHave := []string{
+		"192.168.*",
+		"10.*",
+		"localhost",
+		"127.0.0.1",
+		"::1",
+		"10.0.0.0/8",
+		"172.16.0.0/12",
+		"192.168.0.0/16",
+		"100.64.0.0/10",
+		"*.local",
+	}
 	for _, want := range mustHave {
 		found := false
 		for _, p := range parts {
@@ -115,10 +126,11 @@ func TestParseWinINETProxyOverride(t *testing.T) {
 		t.Errorf("expected localhost exactly once, got %d in %q", countLocalhost, got)
 	}
 
-	// Empty override must still protect loopback.
+	// Empty override must still protect loopback, RFC1918 LAN, Tailscale CGNAT, and *.local.
 	empty := ParseWinINETProxyOverride("")
-	if empty != "localhost,127.0.0.1,::1" {
-		t.Errorf("empty override = %q, want localhost,127.0.0.1,::1", empty)
+	wantEmpty := "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,*.local"
+	if empty != wantEmpty {
+		t.Errorf("empty override = %q, want %q", empty, wantEmpty)
 	}
 }
 
@@ -153,15 +165,16 @@ func TestBuildChildEnv_DirectManualSystem(t *testing.T) {
 		Source:     "wininet_registry",
 	}
 	sysEnv := BuildChildEnv(base, []string{"CUSTOM=2"}, eff, ModeSystem)
+	wantNoProxy := "localhost,127.0.0.1,::1,192.168.*,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,*.local"
 	wantKVs := []string{
 		"http_proxy=http://127.0.0.1:7897",
 		"https_proxy=http://127.0.0.1:7897",
 		"all_proxy=http://127.0.0.1:7897",
-		"no_proxy=localhost,127.0.0.1,::1,192.168.*",
+		"no_proxy=" + wantNoProxy,
 		"HTTP_PROXY=http://127.0.0.1:7897",
 		"HTTPS_PROXY=http://127.0.0.1:7897",
 		"ALL_PROXY=http://127.0.0.1:7897",
-		"NO_PROXY=localhost,127.0.0.1,::1,192.168.*",
+		"NO_PROXY=" + wantNoProxy,
 		"CUSTOM=2",
 	}
 	for _, want := range wantKVs {

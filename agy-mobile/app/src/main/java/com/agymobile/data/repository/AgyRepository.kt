@@ -87,6 +87,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
+import okhttp3.OkHttpClient
 import java.io.File
 import java.io.FileOutputStream
 import java.time.Instant
@@ -512,7 +513,8 @@ class AgyRepository(
             baseUrl = server.baseUrl,
             tokenProvider = { tokenVault.getToken(serverId) },
             lastAckedSeqProvider = { serverDao.getLastAckedSeq(serverId) ?: 0L },
-            scope = repoScope
+            scope = repoScope,
+            baseHttpClient = restClient.directBaseClient
         )
         wsClients[serverId] = wsClient
 
@@ -2068,10 +2070,13 @@ class AgyRepository(
             else -> emptyMap()
         }
 
-        fun create(application: Application): AgyRepository {
+        fun create(
+            application: Application,
+            baseHttpClient: OkHttpClient = BridgeRestClient.defaultHttpClient()
+        ): AgyRepository {
             val db = AgyDatabase.getInstance(application)
             val vault = AndroidKeystoreTokenVault(application)
-            val restClient = BridgeRestClient()
+            val restClient = BridgeRestClient(baseClient = baseHttpClient)
             return AgyRepository(
                 appContext = application.applicationContext,
                 db = db,

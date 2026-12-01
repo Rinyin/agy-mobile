@@ -8,6 +8,8 @@ import {
   filterSlashCommands,
 } from './mentionFilter';
 import {
+  buildPairingUri,
+  classifyEndpointKind,
   isForbiddenGeminiPath,
   isPrivateOrMeshHost,
   normalizeBaseUrl,
@@ -33,12 +35,25 @@ describe('Pairing URI & Security Guards', () => {
     expect(normalizeBaseUrl('http://user:pass@100.64.0.10:8787').ok).toBe(false);
   });
 
-  it('classifies Tailscale/LAN/loopback hosts accurately', () => {
+  it('classifies Tailscale/LAN/loopback hosts and builds canonical pairing URIs', () => {
     expect(isPrivateOrMeshHost('100.64.18.42')).toBe(true);
     expect(isPrivateOrMeshHost('192.168.1.25')).toBe(true);
     expect(isPrivateOrMeshHost('127.0.0.1')).toBe(true);
     expect(isPrivateOrMeshHost('devbox.tailnet.ts.net')).toBe(true);
     expect(isPrivateOrMeshHost('8.8.8.8')).toBe(false);
+
+    expect(classifyEndpointKind('http://100.64.18.42:8787')).toBe('Tailscale');
+    expect(classifyEndpointKind('http://192.168.1.50:8787')).toBe('LAN');
+    expect(classifyEndpointKind('http://127.0.0.1:18787')).toBe('Local');
+
+    const built = buildPairingUri('Workstation-Win11', 'http://192.168.1.50:8787/', 'agyb_lan_tok');
+    const parsed = parsePairingUri(built);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.value.name).toBe('Workstation-Win11');
+      expect(parsed.value.baseUrl).toBe('http://192.168.1.50:8787');
+      expect(parsed.value.token).toBe('agyb_lan_tok');
+    }
   });
 
   it('blocks ~/.gemini and Windows .GEMINI paths case-insensitively', () => {

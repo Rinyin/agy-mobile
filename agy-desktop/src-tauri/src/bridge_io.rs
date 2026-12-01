@@ -80,31 +80,25 @@ pub struct BridgeWsStatePayload {
 
 pub struct HttpClients {
     direct: reqwest::Client,
-    proxied: reqwest::Client,
 }
 
 impl HttpClients {
     pub fn new() -> Self {
+        // Remote control traffic (both local loopback and LAN/Tailscale bridges) MUST ALWAYS
+        // connect directly without going through Windows system HTTP proxy or WebView2 proxy.
         let direct = reqwest::Client::builder()
             .no_proxy()
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(120))
             .build()
             .expect("failed to build direct reqwest client");
-        let proxied = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(120))
-            .build()
-            .expect("failed to build proxied reqwest client");
-        Self { direct, proxied }
+        Self { direct }
     }
 
-    pub fn client(&self, bypass_proxy: bool) -> &reqwest::Client {
-        if bypass_proxy {
-            &self.direct
-        } else {
-            &self.proxied
-        }
+    pub fn client(&self, _bypass_proxy: bool) -> &reqwest::Client {
+        &self.direct
     }
 }
 
@@ -349,8 +343,9 @@ impl WsManager {
                 }
             }
 
-            // Direct TCP/TLS WebSocket connect — naturally bypasses Windows HTTP system proxy
-            let connect_fut = tokio_tungstenite::connect_async(client_req);
+            // Direct TCP/TLS WebSocket connect with TCP_NODELAY enabled (disable_nagle=true) —
+            // bypasses Windows HTTP system proxy for ultra-low-latency LAN & Tailscale streaming.
+            let connect_fut = tokio_tungstenite::connect_async_with_config(client_req, None, true);
             let ws_stream = tokio::select! {
                 _ = &mut cancel_rx => {
                     return;
@@ -550,5 +545,76 @@ mod tests {
         )
         .await;
         assert!(bad_scheme.is_err());
+    }
+
+    #[tokio::test]
+    async fn bridge_http_always_connects_directly_ignoring_broken_proxy_env() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind local test server");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let prev_http = std::env::var("HTTP_PROXY").ok();
+        let prev_https = std::env::var("HTTPS_PROXY").ok();
+        std::env::set_var("HTTP_PROXY", "http://127.0.0.1:1");
+        std::env::set_var("HTTPS_PROXY", "http://127.0.0.1:1");
+
+        let clients = HttpClients::new();
+        let url = format!("http://{addr}/api/v1/health");
+
+        let r_default = execute_http_request(
+            &clients,
+            BridgeHttpRequest {
+                method: "GET".to_string(),
+                url: url.clone(),
+                token: String::new(),
+                body: None,
+                content_type: None,
+                bypass_proxy: None,
+            },
+        )
+        .await;
+
+        let r_false = execute_http_request(
+            &clients,
+            BridgeHttpRequest {
+                method: "GET".to_string(),
+                url,
+                token: String::new(),
+                body: None,
+                content_type: None,
+                bypass_proxy: Some(false),
+            },
+        )
+        .await;
+
+        match prev_http {
+            Some(v) => std::env::set_var("HTTP_PROXY", v),
+            None => std::env::remove_var("HTTP_PROXY"),
+        }
+        match prev_https {
+            Some(v) => std::env::set_var("HTTPS_PROXY", v),
+            None => std::env::remove_var("HTTPS_PROXY"),
+        }
+        let _ = server_task.await;
+
+        let ok1 = r_default.expect("direct request with bypass_proxy=None should succeed");
+        assert_eq!(ok1.status, 200);
+        assert_eq!(ok1.body, r#"{"status":"ok"}"#);
+
+        let ok2 = r_false.expect("direct request must stay direct even if bypass_proxy=Some(false)");
+        assert_eq!(ok2.status, 200);
     }
 }

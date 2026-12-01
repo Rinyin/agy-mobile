@@ -760,3 +760,29 @@ func TestEcosystemEndpointsAndFlagInjectionRejection(t *testing.T) {
 		t.Fatalf("unexpected GET /ecosystem/agents: %d %s", rAg.StatusCode, string(rawAg))
 	}
 }
+
+func TestPairingEndpointReturnsMultiReachableURLs(t *testing.T) {
+	ts, srv, token, _, _, _ := setupUpgradeTestServer(t, "", "")
+	srv.SetBoundAddresses("100.64.18.42:8787", "127.0.0.1:18787")
+	srv.SetExtraBoundAddresses([]string{"192.168.1.50:8787", "100.64.18.42:8787"})
+
+	resp := doReq(t, "GET", ts.URL+"/api/v1/pairing", token, nil, "")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/pairing status = %d, want 200", resp.StatusCode)
+	}
+
+	var body struct {
+		URL  string   `json:"url"`
+		URLs []string `json:"urls"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode pairing JSON: %v", err)
+	}
+	if body.URL != "http://100.64.18.42:8787" {
+		t.Fatalf("url = %q, want http://100.64.18.42:8787", body.URL)
+	}
+	if len(body.URLs) != 2 || body.URLs[0] != "http://100.64.18.42:8787" || body.URLs[1] != "http://192.168.1.50:8787" {
+		t.Fatalf("urls = %#v, want deduplicated Tailscale + LAN URLs", body.URLs)
+	}
+}

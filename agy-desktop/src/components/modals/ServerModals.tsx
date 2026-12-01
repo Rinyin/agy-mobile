@@ -14,7 +14,13 @@ import {
 } from 'lucide-react';
 import * as tauri from '../../api/tauri';
 import { useAppStore } from '../../state/useAppStore';
-import { isForbiddenGeminiPath, normalizeBaseUrl, parsePairingUri } from '../../utils/pairing';
+import {
+  buildPairingUri,
+  classifyEndpointKind,
+  isForbiddenGeminiPath,
+  normalizeBaseUrl,
+  parsePairingUri,
+} from '../../utils/pairing';
 import type { ProjectSummary } from '../../types/models';
 import { ModalShell, ToggleSwitch } from './EcosystemModal';
 
@@ -28,7 +34,6 @@ export function AddRemoteServerModal() {
   const [name, setName] = useState('');
   const [url, setUrl] = useState('');
   const [token, setToken] = useState('');
-  const [bypassProxy, setBypassProxy] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -90,7 +95,7 @@ export function AddRemoteServerModal() {
         name: name.trim() || new URL(norm.value).hostname,
         url: norm.value,
         token: token.trim(),
-        bypass_proxy: bypassProxy,
+        bypass_proxy: true,
       });
     } catch (err) {
       setError((err as Error).message);
@@ -174,13 +179,15 @@ export function AddRemoteServerModal() {
           <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2">
             <div>
               <div className="text-[12px] font-medium text-[var(--ink-primary)]">
-                Bypass Windows System Proxy
+                Direct · No Proxy (Enforced)
               </div>
               <div className="text-[11px] text-[var(--ink-muted)]">
-                Recommended for Tailscale / LAN bridges so traffic stays direct
+                Remote control HTTP &amp; WebSocket always connects directly over LAN / Tailscale without Windows System Proxy interception
               </div>
             </div>
-            <ToggleSwitch checked={bypassProxy} label="Bypass proxy" onChange={setBypassProxy} />
+            <span className="shrink-0 rounded-full border border-[var(--ok)]/30 bg-[var(--ok)]/10 px-2 py-0.5 text-[10.5px] font-medium text-[var(--ok)]">
+              Direct
+            </span>
           </div>
         </div>
 
@@ -218,7 +225,35 @@ export function PairingQrModal() {
   const rotateLocalToken = useAppStore((s) => s.rotateLocalToken);
 
   const localServer = servers.find((s) => s.isLocal);
-  const uri = localServer?.pairingUri ?? '';
+  const candidateUrls = Array.from(
+    new Set(
+      [...(localServer?.remoteUrls ?? []), localServer?.remoteUrl].filter((u): u is string =>
+        Boolean(u && u.trim())
+      )
+    )
+  );
+  const [selectedUrl, setSelectedUrl] = useState<string>(candidateUrls[0] ?? '');
+
+  useEffect(() => {
+    if (candidateUrls.length === 0) {
+      setSelectedUrl('');
+      return;
+    }
+    if (!selectedUrl || !candidateUrls.includes(selectedUrl)) {
+      setSelectedUrl(candidateUrls[0]);
+    }
+  }, [candidateUrls.join('|')]);
+
+  const activeEndpoint = selectedUrl || localServer?.remoteUrl || '';
+  const serverDisplayName =
+    localServer?.info?.server_name ||
+    localServer?.name.replace(/^This PC \((.+)\)$/, '$1') ||
+    'Antigravity-PC';
+  const uri =
+    activeEndpoint && localServer?.token
+      ? buildPairingUri(serverDisplayName, activeEndpoint, localServer.token)
+      : localServer?.pairingUri ?? '';
+
   const [svgMarkup, setSvgMarkup] = useState('');
   const [copied, setCopied] = useState(false);
   const [rotating, setRotating] = useState(false);
@@ -260,11 +295,46 @@ export function PairingQrModal() {
   return (
     <ModalShell
       title="Mobile Pairing QR"
-      subtitle="Scan with Antigravity Mobile (Android) on the same Tailscale or LAN network"
+      subtitle="Scan with Antigravity Mobile (Android) on the same Wi-Fi LAN or Tailscale network (direct connect, no proxy)"
       onClose={() => setActiveModal(null)}
       maxWidth="max-w-md"
     >
       <div className="flex flex-col items-center space-y-4 text-center">
+        {candidateUrls.length > 1 && (
+          <div className="w-full space-y-1.5 text-left">
+            <div className="flex items-center justify-between text-[10.5px] uppercase tracking-wider text-[var(--ink-faint)]">
+              <span>Select Direct Network Endpoint</span>
+              <span className="rounded-full bg-[var(--ok)]/10 px-1.5 py-0.5 text-[10px] font-medium normal-case text-[var(--ok)]">
+                Direct · No Proxy
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {candidateUrls.map((cand) => {
+                const kind = classifyEndpointKind(cand);
+                const hostLabel = cand.replace(/^https?:\/\//i, '');
+                const isSelected = cand === activeEndpoint;
+                return (
+                  <button
+                    key={cand}
+                    type="button"
+                    onClick={() => setSelectedUrl(cand)}
+                    className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11.5px] transition ${
+                      isSelected
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)]'
+                    }`}
+                  >
+                    <span className="rounded bg-[var(--bg-surface)] px-1 py-0.5 text-[10px] font-semibold">
+                      {kind}
+                    </span>
+                    <span className="font-mono text-[11px]">{hostLabel}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         <div className="flex h-56 w-56 items-center justify-center rounded-2xl border border-[var(--border-subtle)] bg-white p-3 shadow-[var(--shadow-card)]">
           {svgMarkup ? (
             <div
@@ -277,11 +347,14 @@ export function PairingQrModal() {
         </div>
 
         <div className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3 text-left text-[11.5px]">
-          <div className="text-[10.5px] uppercase tracking-wider text-[var(--ink-faint)]">
-            Endpoint
+          <div className="flex items-center justify-between">
+            <span className="text-[10.5px] uppercase tracking-wider text-[var(--ink-faint)]">
+              Endpoint ({classifyEndpointKind(activeEndpoint)})
+            </span>
+            <span className="text-[10px] font-medium text-[var(--ok)]">Direct · No Proxy</span>
           </div>
           <div className="mt-0.5 font-mono text-[12px] text-[var(--ink-primary)]">
-            {localServer?.remoteUrl || 'Not available'}
+            {activeEndpoint || 'Not available'}
           </div>
           <div className="mt-2 text-[10.5px] uppercase tracking-wider text-[var(--ink-faint)]">
             Pairing URI

@@ -262,7 +262,9 @@ pub fn upsert_remote_server(
         return Err("Bearer token must not be empty.".to_string());
     }
 
-    let bypass_proxy = input.bypass_proxy.unwrap_or(true);
+    // Remote control always uses direct connect (no Windows system proxy interception).
+    let _ = input.bypass_proxy;
+    let bypass_proxy = true;
     let requested_id = input
         .id
         .map(|s| s.trim().to_string())

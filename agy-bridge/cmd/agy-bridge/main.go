@@ -126,9 +126,16 @@ func runServe(args []string) error {
 		}
 		detCtx, detCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		detectedAddr, src := pairing.DetectListenAddress(detCtx, port)
+		reachable := pairing.DetectReachablePrivateIPs(detCtx)
 		detCancel()
 		cfg.Server.Listen = detectedAddr
-		logger.Info("auto-detected listen address", "listen", detectedAddr, "source", src)
+		for _, cand := range reachable {
+			candAddr := net.JoinHostPort(cand.IP, fmt.Sprintf("%d", port))
+			if candAddr != detectedAddr && candAddr != cfg.Server.LocalListen {
+				cfg.Server.ExtraListen = append(cfg.Server.ExtraListen, candAddr)
+			}
+		}
+		logger.Info("auto-detected listen address", "listen", detectedAddr, "extra", cfg.Server.ExtraListen, "source", src)
 	}
 
 	if err := os.MkdirAll(cfg.Storage.DataDir, 0700); err != nil {
@@ -187,11 +194,12 @@ func runServe(args []string) error {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	ln, err := net.Listen("tcp", cfg.Server.Listen)
+	rawLn, err := net.Listen("tcp", cfg.Server.Listen)
 	if err != nil {
 		srv.Shutdown()
 		return fmt.Errorf("listen %s: %w", cfg.Server.Listen, err)
 	}
+	ln := tcpNoDelayListener{Listener: rawLn}
 
 	var (
 		localHTTPSrv *http.Server
@@ -199,12 +207,13 @@ func runServe(args []string) error {
 		localBound   string
 	)
 	if cfg.Server.LocalListen != "" && cfg.Server.LocalListen != cfg.Server.Listen {
-		localLn, err = net.Listen("tcp", cfg.Server.LocalListen)
-		if err != nil {
+		rawLocalLn, lerr := net.Listen("tcp", cfg.Server.LocalListen)
+		if lerr != nil {
 			_ = ln.Close()
 			srv.Shutdown()
-			return fmt.Errorf("listen local_listen %s: %w", cfg.Server.LocalListen, err)
+			return fmt.Errorf("listen local_listen %s: %w", cfg.Server.LocalListen, lerr)
 		}
+		localLn = tcpNoDelayListener{Listener: rawLocalLn}
 		localBound = localLn.Addr().String()
 		localHTTPSrv = &http.Server{
 			Addr:              cfg.Server.LocalListen,
@@ -214,7 +223,39 @@ func runServe(args []string) error {
 		}
 	}
 
+	type extraListenerEntry struct {
+		addr string
+		ln   net.Listener
+		srv  *http.Server
+	}
+	var extraListeners []extraListenerEntry
+	var extraBound []string
+	for _, extraAddr := range cfg.Server.ExtraListen {
+		if extraAddr == "" || extraAddr == cfg.Server.Listen || extraAddr == cfg.Server.LocalListen {
+			continue
+		}
+		rawExtra, eerr := net.Listen("tcp", extraAddr)
+		if eerr != nil {
+			logger.Warn("optional extra_listen bind failed (continuing with primary listener)", "addr", extraAddr, "err", eerr)
+			continue
+		}
+		wrapped := tcpNoDelayListener{Listener: rawExtra}
+		bound := wrapped.Addr().String()
+		extraBound = append(extraBound, bound)
+		extraListeners = append(extraListeners, extraListenerEntry{
+			addr: bound,
+			ln:   wrapped,
+			srv: &http.Server{
+				Addr:              bound,
+				Handler:           srv.Handler(),
+				ReadHeaderTimeout: 10 * time.Second,
+				IdleTimeout:       120 * time.Second,
+			},
+		})
+	}
+
 	srv.SetBoundAddresses(ln.Addr().String(), localBound)
+	srv.SetExtraBoundAddresses(extraBound)
 
 	// Start cross-platform live config watcher (reloads token/projects/proxy on external config edits).
 	go watchConfigFile(rootCtx, effectiveCfgPath, *allowAll, srv, logger)
@@ -223,6 +264,7 @@ func runServe(args []string) error {
 		"name", cfg.Server.Name,
 		"platform", runtime.GOOS,
 		"addr", ln.Addr().String(),
+		"extra_addrs", extraBound,
 		"local_addr", localBound,
 		"projects", len(cfg.Projects),
 		"db", dbPath,
@@ -231,7 +273,7 @@ func runServe(args []string) error {
 	sigCh := make(chan os.Signal, 2)
 	notifyBridgeSignals(sigCh)
 
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 2+len(extraListeners))
 	go func() {
 		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("remote listener: %w", err)
@@ -244,6 +286,14 @@ func runServe(args []string) error {
 			}
 		}()
 	}
+	for _, extra := range extraListeners {
+		entry := extra
+		go func() {
+			if err := entry.srv.Serve(entry.ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Warn("extra private listener exited", "addr", entry.addr, "err", err)
+			}
+		}()
+	}
 
 	shutdownHTTP := func() {
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -251,6 +301,9 @@ func runServe(args []string) error {
 		_ = httpSrv.Shutdown(shutCtx)
 		if localHTTPSrv != nil {
 			_ = localHTTPSrv.Shutdown(shutCtx)
+		}
+		for _, extra := range extraListeners {
+			_ = extra.srv.Shutdown(shutCtx)
 		}
 	}
 
@@ -280,6 +333,25 @@ func runServe(args []string) error {
 			return nil
 		}
 	}
+}
+
+// tcpNoDelayListener wraps a net.Listener to disable Nagle's algorithm (TCP_NODELAY)
+// and enable TCP keepalives on every accepted LAN/Tailscale HTTP & WebSocket connection.
+type tcpNoDelayListener struct {
+	net.Listener
+}
+
+func (l tcpNoDelayListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(30 * time.Second)
+	}
+	return conn, nil
 }
 
 func watchConfigFile(ctx context.Context, cfgPath string, allowAll bool, srv *server.Server, logger *slog.Logger) {

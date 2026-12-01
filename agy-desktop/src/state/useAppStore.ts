@@ -22,6 +22,7 @@ import type {
   GitDiffFile,
   GitLogEntry,
   GitStatusResponse,
+  LocalBridgeInfo,
   ManagedServer,
   McpServerItem,
   ModalKind,
@@ -781,10 +782,11 @@ export const useAppStore = create<AppState>((set, get) => {
       ]);
 
       const [localBridge, remotes, winProxy] = await Promise.all([
-        tauri.getLocalBridgeInfo().catch((err) => ({
+        tauri.getLocalBridgeInfo().catch((err): LocalBridgeInfo => ({
           status: 'error',
           local_url: '',
           remote_url: '',
+          remote_urls: [],
           token: '',
           server_name: 'This PC',
           pairing_uri: '',
@@ -794,12 +796,22 @@ export const useAppStore = create<AppState>((set, get) => {
         tauri.getWindowsProxyStatus().catch(() => null),
       ]);
 
+      const localRemoteUrls = Array.from(
+        new Set(
+          [
+            ...(localBridge.remote_urls ?? []),
+            localBridge.remote_url,
+          ].filter((u): u is string => Boolean(u && u.trim()))
+        )
+      );
+
       const localServer: ManagedServer = {
         id: 'local',
         isLocal: true,
         name: localBridge.server_name ? `This PC (${localBridge.server_name})` : 'This PC (Local)',
         baseUrl: localBridge.local_url,
         remoteUrl: localBridge.remote_url || localBridge.local_url,
+        remoteUrls: localRemoteUrls,
         token: localBridge.token,
         bypassProxy: true,
         pairingUri: localBridge.pairing_uri,
@@ -819,7 +831,7 @@ export const useAppStore = create<AppState>((set, get) => {
         baseUrl: r.url,
         remoteUrl: r.url,
         token: r.token,
-        bypassProxy: r.bypass_proxy,
+        bypassProxy: true,
         pairingUri: '',
         connectionState: 'connecting',
         latencyMs: null,
@@ -903,6 +915,34 @@ export const useAppStore = create<AppState>((set, get) => {
       if (modal === 'quota') void get().refreshQuota(false);
       if (modal === 'ecosystem') void get().refreshEcosystem();
       if (modal === 'settings') void get().refreshProxyStatus();
+      if (modal === 'pairing-qr' && !get().demoMode) {
+        const localTarget = getTarget(get().servers, 'local');
+        if (localTarget) {
+          void bridgeClient
+            .getPairingInfo(localTarget)
+            .then((pairing) => {
+              const merged = Array.from(
+                new Set(
+                  [...(pairing.urls ?? []), pairing.url].filter((u): u is string => Boolean(u && u.trim()))
+                )
+              );
+              if (merged.length > 0) {
+                set((s) => ({
+                  servers: s.servers.map((srv) =>
+                    srv.id === 'local'
+                      ? {
+                          ...srv,
+                          remoteUrl: pairing.url || srv.remoteUrl,
+                          remoteUrls: merged,
+                        }
+                      : srv
+                  ),
+                }));
+              }
+            })
+            .catch(() => {});
+        }
+      }
     },
     setMissionControlOpen: (open) => set({ missionControlOpen: open }),
     setPreviewAttachment: (att) => set({ previewAttachment: att }),
@@ -983,13 +1023,13 @@ export const useAppStore = create<AppState>((set, get) => {
 
         syncTrayFromState(get());
 
-        // Connect WebSocket for live events
+        // Connect WebSocket for live events (always direct, bypassing system proxy)
         const srv = get().servers.find((s) => s.id === serverId);
         await tauri.bridgeWsConnect({
           server_id: serverId,
           ws_url: buildWsUrl(target.baseUrl, srv?.lastAckedSeq),
           token: target.token,
-          bypass_proxy: target.bypassProxy,
+          bypass_proxy: true,
         });
       } catch (err) {
         const message = (err as Error).message;
@@ -1056,7 +1096,7 @@ export const useAppStore = create<AppState>((set, get) => {
         return;
       }
 
-      const saved = await tauri.saveRemoteServer(input);
+      const saved = await tauri.saveRemoteServer({ ...input, bypass_proxy: true });
       const managed: ManagedServer = {
         id: saved.id,
         isLocal: false,
@@ -1064,7 +1104,7 @@ export const useAppStore = create<AppState>((set, get) => {
         baseUrl: saved.url,
         remoteUrl: saved.url,
         token: saved.token,
-        bypassProxy: saved.bypass_proxy,
+        bypassProxy: true,
         pairingUri: '',
         connectionState: 'connecting',
         latencyMs: null,
@@ -1103,6 +1143,11 @@ export const useAppStore = create<AppState>((set, get) => {
         return;
       }
       const info = await tauri.restartLocalBridge();
+      const mergedRemoteUrls = Array.from(
+        new Set(
+          [...(info.remote_urls ?? []), info.remote_url].filter((u): u is string => Boolean(u && u.trim()))
+        )
+      );
       set((s) => ({
         servers: s.servers.map((srv) =>
           srv.id === 'local'
@@ -1110,6 +1155,7 @@ export const useAppStore = create<AppState>((set, get) => {
                 ...srv,
                 baseUrl: info.local_url,
                 remoteUrl: info.remote_url || info.local_url,
+                remoteUrls: mergedRemoteUrls.length > 0 ? mergedRemoteUrls : srv.remoteUrls,
                 token: info.token,
                 pairingUri: info.pairing_uri,
                 error: info.error ?? null,
@@ -1123,6 +1169,11 @@ export const useAppStore = create<AppState>((set, get) => {
 
     rotateLocalToken: async () => {
       const info = await tauri.rotateLocalBridgeToken();
+      const mergedRemoteUrls = Array.from(
+        new Set(
+          [...(info.remote_urls ?? []), info.remote_url].filter((u): u is string => Boolean(u && u.trim()))
+        )
+      );
       set((s) => ({
         servers: s.servers.map((srv) =>
           srv.id === 'local'
@@ -1131,6 +1182,7 @@ export const useAppStore = create<AppState>((set, get) => {
                 token: info.token,
                 pairingUri: info.pairing_uri,
                 remoteUrl: info.remote_url || srv.remoteUrl,
+                remoteUrls: mergedRemoteUrls.length > 0 ? mergedRemoteUrls : srv.remoteUrls,
               }
             : srv
         ),

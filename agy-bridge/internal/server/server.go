@@ -55,6 +55,7 @@ type Server struct {
 	lastSavedModTime time.Time
 	localListenAddr  string
 	remoteListenAddr string
+	extraListenAddrs []string
 
 	store       *store.Store
 	acpMgr      *acp.PoolManager
@@ -100,6 +101,7 @@ type Options struct {
 	Ecosystem        *ecosystem.Service   // Optional override for unit tests
 	LocalListenAddr  string               // Optional bound local listener address
 	RemoteListenAddr string               // Optional bound remote listener address
+	ExtraListenAddrs []string             // Optional additional bound LAN/Tailscale remote listener addresses
 }
 
 // New constructs a wired Server instance (call StartACP separately to boot the standard pool).
@@ -117,6 +119,12 @@ func New(opts Options) *Server {
 	if localAddr == "" && opts.Config != nil {
 		localAddr = strings.TrimSpace(opts.Config.Server.LocalListen)
 	}
+	var extraAddrs []string
+	if len(opts.ExtraListenAddrs) > 0 {
+		extraAddrs = append([]string(nil), opts.ExtraListenAddrs...)
+	} else if opts.Config != nil && len(opts.Config.Server.ExtraListen) > 0 {
+		extraAddrs = append([]string(nil), opts.Config.Server.ExtraListen...)
+	}
 
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	s := &Server{
@@ -124,6 +132,7 @@ func New(opts Options) *Server {
 		configPath:       strings.TrimSpace(opts.ConfigPath),
 		localListenAddr:  localAddr,
 		remoteListenAddr: remoteAddr,
+		extraListenAddrs: extraAddrs,
 		store:            opts.Store,
 		promptQueue:      newPromptQueue(),
 		logger:           logger,
@@ -209,6 +218,24 @@ func (s *Server) SetBoundAddresses(remoteAddr, localAddr string) {
 	}
 	s.localListenAddr = strings.TrimSpace(localAddr)
 	s.cfgMu.Unlock()
+}
+
+// SetExtraBoundAddresses records any additional bound private LAN/Tailscale TCP listener addresses.
+func (s *Server) SetExtraBoundAddresses(addrs []string) {
+	s.cfgMu.Lock()
+	s.extraListenAddrs = append([]string(nil), addrs...)
+	s.cfgMu.Unlock()
+}
+
+func (s *Server) getExtraListenAddrs() []string {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	if len(s.extraListenAddrs) == 0 {
+		return nil
+	}
+	out := make([]string, len(s.extraListenAddrs))
+	copy(out, s.extraListenAddrs)
+	return out
 }
 
 func (s *Server) getRemoteListenAddr() string {

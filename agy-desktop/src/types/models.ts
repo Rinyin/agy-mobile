@@ -35,6 +35,7 @@ export interface LocalBridgeInfo {
   status: string;
   local_url: string;
   remote_url: string;
+  remote_urls?: string[];
   token: string;
   server_name: string;
   pairing_uri: string;
@@ -646,6 +647,7 @@ export interface AgentListResponse {
 export interface PairingInfo {
   server_name: string;
   url: string;
+  urls?: string[];
   listen: string;
   local_listen: string;
   tailscale_ip: string;
@@ -657,6 +659,7 @@ export interface PairingRotateResponse {
   sha256: string;
   pairing_uri: string;
   url: string;
+  urls?: string[];
   server_name: string;
 }
 
@@ -668,6 +671,7 @@ export interface ManagedServer {
   name: string;
   baseUrl: string; // HTTP base URL used for requests (127.0.0.1 for local)
   remoteUrl: string; // Display / mobile pairing URL
+  remoteUrls?: string[]; // All reachable Tailscale + physical LAN URLs for quick QR switching
   token: string;
   bypassProxy: boolean;
   pairingUri: string;

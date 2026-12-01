@@ -316,13 +316,14 @@ pub fn is_virtual_adapter_name(name: &str) -> bool {
     VIRTUAL_TOKENS.iter().any(|tok| lower.contains(tok))
 }
 
-/// Pure, deterministic private IP selector:
-/// 1. Tailscale CGNAT (`100.64.0.0/10`)
-/// 2. Non-virtual physical LAN RFC1918 (`10/8`, `172.16/12`, `192.168/16`), excluding `198.18/15` & virtual NICs
-/// 3. `None` (caller falls back cleanly to `127.0.0.1`)
-pub fn select_best_private_ipv4(candidates: &[(String, Ipv4Addr)]) -> Option<(Ipv4Addr, &'static str)> {
-    let mut tailscale_ip: Option<Ipv4Addr> = None;
-    let mut lan_ip: Option<Ipv4Addr> = None;
+/// Pure, deterministic selector returning ALL reachable non-virtual private IPv4 addresses:
+/// 1. Tailscale CGNAT (`100.64.0.0/10`) first
+/// 2. All non-virtual physical LAN RFC1918 (`10/8`, `172.16/12`, `192.168/16`), excluding `198.18/15` & virtual NICs
+/// Deduplicated preserving priority order.
+pub fn select_all_private_ipv4s(candidates: &[(String, Ipv4Addr)]) -> Vec<(Ipv4Addr, &'static str)> {
+    let mut tailscale_ips: Vec<(Ipv4Addr, &'static str)> = Vec::new();
+    let mut lan_ips: Vec<(Ipv4Addr, &'static str)> = Vec::new();
+    let mut seen: std::collections::HashSet<Ipv4Addr> = std::collections::HashSet::new();
 
     for (name, ip) in candidates {
         if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_multicast() {
@@ -332,46 +333,67 @@ pub fn select_best_private_ipv4(candidates: &[(String, Ipv4Addr)]) -> Option<(Ip
             continue;
         }
         if is_tailscale_cgnat(*ip) {
-            if tailscale_ip.is_none() {
-                tailscale_ip = Some(*ip);
+            if seen.insert(*ip) {
+                tailscale_ips.push((*ip, "tailscale"));
             }
             continue;
         }
         if is_virtual_adapter_name(name) {
             continue;
         }
-        if is_rfc1918(*ip) && lan_ip.is_none() {
-            lan_ip = Some(*ip);
+        if is_rfc1918(*ip) && seen.insert(*ip) {
+            lan_ips.push((*ip, "lan"));
         }
     }
 
-    if let Some(ip) = tailscale_ip {
-        return Some((ip, "tailscale"));
+    tailscale_ips.extend(lan_ips);
+    tailscale_ips
+}
+
+/// Pure, deterministic private IP selector:
+/// 1. Tailscale CGNAT (`100.64.0.0/10`)
+/// 2. Non-virtual physical LAN RFC1918 (`10/8`, `172.16/12`, `192.168/16`), excluding `198.18/15` & virtual NICs
+/// 3. `None` (caller falls back cleanly to `127.0.0.1`)
+pub fn select_best_private_ipv4(candidates: &[(String, Ipv4Addr)]) -> Option<(Ipv4Addr, &'static str)> {
+    select_all_private_ipv4s(candidates).into_iter().next()
+}
+
+/// Detects ALL reachable private IPv4 addresses on this machine (Tailscale first, then physical LANs).
+pub fn detect_all_private_ips() -> Vec<(String, &'static str)> {
+    let mut out: Vec<(String, &'static str)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    if let Some(ts_ip) = detect_tailscale_cli_ipv4() {
+        let s = ts_ip.to_string();
+        if seen.insert(s.clone()) {
+            out.push((s, "tailscale"));
+        }
     }
-    if let Some(ip) = lan_ip {
-        return Some((ip, "lan"));
+
+    if let Ok(addrs) = if_addrs::get_if_addrs() {
+        let candidates: Vec<(String, Ipv4Addr)> = addrs
+            .into_iter()
+            .filter_map(|iface| match iface.addr {
+                if_addrs::IfAddr::V4(v4) => Some((iface.name, v4.ip)),
+                if_addrs::IfAddr::V6(_) => None,
+            })
+            .collect();
+        for (ip, src) in select_all_private_ipv4s(&candidates) {
+            let s = ip.to_string();
+            if seen.insert(s.clone()) {
+                out.push((s, src));
+            }
+        }
     }
-    None
+
+    out
 }
 
 /// Detects the best private IPv4 address on this machine:
 /// 1. `tailscale ip -4` CLI if installed and connected
 /// 2. Active network interfaces via `if_addrs` (Tailscale CGNAT -> physical LAN RFC1918)
 pub fn detect_best_private_ip() -> Option<(String, &'static str)> {
-    if let Some(ts_ip) = detect_tailscale_cli_ipv4() {
-        return Some((ts_ip.to_string(), "tailscale"));
-    }
-
-    let addrs = if_addrs::get_if_addrs().ok()?;
-    let candidates: Vec<(String, Ipv4Addr)> = addrs
-        .into_iter()
-        .filter_map(|iface| match iface.addr {
-            if_addrs::IfAddr::V4(v4) => Some((iface.name, v4.ip)),
-            if_addrs::IfAddr::V6(_) => None,
-        })
-        .collect();
-
-    select_best_private_ipv4(&candidates).map(|(ip, src)| (ip.to_string(), src))
+    detect_all_private_ips().into_iter().next()
 }
 
 fn detect_tailscale_cli_ipv4() -> Option<Ipv4Addr> {
@@ -444,6 +466,13 @@ mod tests {
         assert_eq!(
             select_best_private_ipv4(&mixed),
             Some((Ipv4Addr::new(100, 101, 102, 103), "tailscale"))
+        );
+        assert_eq!(
+            select_all_private_ipv4s(&mixed),
+            vec![
+                (Ipv4Addr::new(100, 101, 102, 103), "tailscale"),
+                (Ipv4Addr::new(192, 168, 1, 42), "lan"),
+            ]
         );
 
         let lan_only = vec![

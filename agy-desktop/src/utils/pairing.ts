@@ -148,6 +148,42 @@ export function isPrivateOrMeshHost(host: string): boolean {
 }
 
 /**
+ * Builds the canonical `agybridge://v1/pair?name=...&url=...&token=...` URI
+ * matching `agy-bridge/internal/pairing/pairing.go` and `src-tauri/src/sidecar.rs`.
+ */
+export function buildPairingUri(name: string, targetUrl: string, token: string): string {
+  const cleanName = name.trim() || 'Antigravity-PC';
+  const cleanUrl = targetUrl.trim().replace(/\/+$/, '');
+  const cleanToken = token.trim();
+  if (!cleanUrl || !cleanToken) return '';
+  return `agybridge://v1/pair?name=${encodeURIComponent(cleanName)}&url=${encodeURIComponent(cleanUrl)}&token=${encodeURIComponent(cleanToken)}`;
+}
+
+/**
+ * Classifies a bridge URL into a concise network label for quick LAN vs Tailscale QR switching.
+ */
+export function classifyEndpointKind(rawUrl: string): 'Tailscale' | 'LAN' | 'Local' | 'Direct' {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (host === '127.0.0.1' || host === 'localhost' || host === '::1') {
+      return 'Local';
+    }
+    if (host.endsWith('.ts.net')) {
+      return 'Tailscale';
+    }
+    const parts = host.split('.').map((p) => Number(p));
+    if (parts.length === 4 && parts.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
+      const [a, b] = parts;
+      if (a === 100 && b >= 64 && b <= 127) return 'Tailscale';
+      if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) return 'LAN';
+    }
+  } catch {
+    // ignore
+  }
+  return 'Direct';
+}
+
+/**
  * Strict agy ToS path guard (case-insensitive for Windows & POSIX):
  * Rejects any path referencing `.gemini` directory segments.
  */

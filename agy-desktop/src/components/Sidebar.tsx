@@ -552,9 +552,14 @@ function ServerRow({
         ) : (
           <Server className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" strokeWidth={1.75} />
         )}
-        <span className="truncate text-[12.5px] font-medium">
-          {server.isLocal ? 'This PC (Local)' : server.name}
-        </span>
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-[12.5px] font-medium">
+            {server.isLocal ? 'This PC (Local)' : server.name}
+          </div>
+          {!server.isLocal && (
+            <div className="truncate text-[10px] text-[var(--ink-faint)]">Direct · No Proxy</div>
+          )}
+        </div>
       </div>
       <div className="flex shrink-0 items-center gap-1 text-[10.5px] text-[var(--ink-faint)]">
         {server.latencyMs !== null && server.connectionState === 'connected' ? (

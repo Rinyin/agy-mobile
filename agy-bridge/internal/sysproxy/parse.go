@@ -7,7 +7,16 @@ import (
 	"strings"
 )
 
-var loopbackNoProxyEntries = []string{"localhost", "127.0.0.1", "::1"}
+var defaultNoProxyEntries = []string{
+	"localhost",
+	"127.0.0.1",
+	"::1",
+	"10.0.0.0/8",
+	"172.16.0.0/12",
+	"192.168.0.0/16",
+	"100.64.0.0/10",
+	"*.local",
+}
 
 // ParseWinINETProxyServer parses Windows Internet Settings `ProxyServer` values.
 // Supports both unified values (e.g. "127.0.0.1:7897", "http://127.0.0.1:7897", "socks5://127.0.0.1:1080")
@@ -115,10 +124,11 @@ func ParseWinHTTPProxyString(raw string) (httpProxy, httpsProxy, allProxy string
 
 // ParseWinINETProxyOverride converts a Windows ProxyOverride (or comma-separated NO_PROXY)
 // list into a deduplicated comma-separated NO_PROXY string, converting `<local>` and
-// ALWAYS guaranteeing `localhost,127.0.0.1,::1` are included so local loopback never loops through a proxy.
+// ALWAYS guaranteeing loopback, RFC1918 LAN, Tailscale CGNAT, and `*.local` are bypassed
+// so local and private-network remote-control traffic never routes through an upstream proxy.
 func ParseWinINETProxyOverride(raw string) string {
 	seen := make(map[string]struct{})
-	result := make([]string, 0, 8)
+	result := make([]string, 0, 12)
 	add := func(item string) {
 		item = strings.TrimSpace(item)
 		if item == "" {
@@ -139,7 +149,7 @@ func ParseWinINETProxyOverride(raw string) string {
 			continue
 		}
 		if strings.EqualFold(t, "<local>") {
-			for _, lb := range loopbackNoProxyEntries {
+			for _, lb := range defaultNoProxyEntries {
 				add(lb)
 			}
 			continue
@@ -147,7 +157,7 @@ func ParseWinINETProxyOverride(raw string) string {
 		add(t)
 	}
 
-	for _, lb := range loopbackNoProxyEntries {
+	for _, lb := range defaultNoProxyEntries {
 		add(lb)
 	}
 	return strings.Join(result, ",")

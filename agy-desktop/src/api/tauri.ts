@@ -123,6 +123,7 @@ export async function getLocalBridgeInfo(): Promise<LocalBridgeInfo> {
     status: isDemoMode() ? 'running' : 'stopped',
     local_url: 'http://127.0.0.1:18787',
     remote_url: 'http://100.64.18.42:8787',
+    remote_urls: ['http://100.64.18.42:8787', 'http://192.168.1.50:8787'],
     token: 'agyb_demo_local_token_9f2a4c',
     server_name: 'Workstation-Win11',
     pairing_uri:
@@ -147,6 +148,7 @@ export async function rotateLocalBridgeToken(): Promise<LocalBridgeInfo> {
     status: 'running',
     local_url: 'http://127.0.0.1:18787',
     remote_url: 'http://100.64.18.42:8787',
+    remote_urls: ['http://100.64.18.42:8787', 'http://192.168.1.50:8787'],
     token: newToken,
     server_name: 'Workstation-Win11',
     pairing_uri: `agybridge://v1/pair?name=Workstation-Win11&url=http%3A%2F%2F100.64.18.42%3A8787&token=${encodeURIComponent(newToken)}`,

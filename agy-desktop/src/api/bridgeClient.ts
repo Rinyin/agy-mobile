@@ -156,7 +156,7 @@ async function requestJson<T>(
     token: target.token,
     body: opts?.body !== undefined ? JSON.stringify(opts.body) : undefined,
     content_type: opts?.body !== undefined ? 'application/json; charset=utf-8' : undefined,
-    bypass_proxy: target.bypassProxy ?? true,
+    bypass_proxy: true,
   });
   if (resp.status < 200 || resp.status >= 300) {
     throw parseError(resp.status, resp.body);
@@ -536,7 +536,7 @@ export const bridgeClient = {
       file_name: input.filename,
       mime_type: input.mimeType,
       base64_data: base64Data,
-      bypass_proxy: target.bypassProxy ?? true,
+      bypass_proxy: true,
     });
     if (resp.status < 200 || resp.status >= 300) {
       throw parseError(resp.status, resp.body);

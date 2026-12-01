@@ -1,12 +1,15 @@
 package com.agymobile
 
 import android.app.Application
+import com.agymobile.data.remote.BridgeRestClient
+import com.agymobile.data.repository.AgyRepository
 import com.agymobile.data.repository.AgyRepositoryContract
 import com.agymobile.service.NotificationHelper
+import okhttp3.OkHttpClient
+import java.net.Proxy
 
 /**
  * Application entry point holding the lightweight manual DI graph.
- * Full Room/Keystore/REST/WS repository wiring is completed in Stage B.
  */
 class AgyMobileApplication : Application() {
 
@@ -21,8 +24,17 @@ class AgyMobileApplication : Application() {
 }
 
 /**
- * Placeholder AppContainer contract wired to the real AgyRepository in Stage B.
+ * Manual DI container wired to a direct-connect (Proxy.NO_PROXY) OkHttpClient so
+ * Android Wi-Fi / system HTTP proxies never intercept LAN or Tailscale remote control.
  */
 class AppContainer(application: Application) {
-    val repository: AgyRepositoryContract = com.agymobile.data.repository.AgyRepository.create(application)
+    val directHttpClient: OkHttpClient = BridgeRestClient.defaultHttpClient()
+        .newBuilder()
+        .proxy(Proxy.NO_PROXY)
+        .build()
+
+    val repository: AgyRepositoryContract = AgyRepository.create(
+        application = application,
+        baseHttpClient = directHttpClient
+    )
 }

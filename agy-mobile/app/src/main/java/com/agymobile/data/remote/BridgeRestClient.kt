@@ -57,6 +57,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.net.Proxy
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -73,21 +74,32 @@ data class DownloadedAttachment(
 class BridgeRestClient(
     baseClient: OkHttpClient = defaultHttpClient()
 ) {
-    private val client: OkHttpClient = baseClient.newBuilder()
+    /**
+     * Direct-connect base client guaranteed to bypass Android Wi-Fi / system HTTP proxies
+     * so LAN and Tailscale remote-control traffic always connects directly.
+     */
+    internal val directBaseClient: OkHttpClient = baseClient.newBuilder()
+        .proxy(Proxy.NO_PROXY)
+        .build()
+
+    internal val client: OkHttpClient = directBaseClient.newBuilder()
+        .proxy(Proxy.NO_PROXY)
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .callTimeout(35, TimeUnit.SECONDS)
         .build()
 
-    private val uploadClient: OkHttpClient = baseClient.newBuilder()
+    internal val uploadClient: OkHttpClient = directBaseClient.newBuilder()
+        .proxy(Proxy.NO_PROXY)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .writeTimeout(120, TimeUnit.SECONDS)
         .callTimeout(130, TimeUnit.SECONDS)
         .build()
 
-    private val ecosystemClient: OkHttpClient = baseClient.newBuilder()
+    internal val ecosystemClient: OkHttpClient = directBaseClient.newBuilder()
+        .proxy(Proxy.NO_PROXY)
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
@@ -876,6 +888,7 @@ class BridgeRestClient(
         const val MAX_DOWNLOAD_BYTES = 25L * 1024L * 1024L
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
