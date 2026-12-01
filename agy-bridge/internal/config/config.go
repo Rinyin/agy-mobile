@@ -46,6 +46,7 @@ type ServerConfig struct {
 
 type AgyConfig struct {
 	BinaryPath       string   `yaml:"binary_path"`
+	DefaultCwd       string   `yaml:"default_cwd,omitempty"`
 	ExtraEnv         []string `yaml:"extra_env"`
 	DisableTelemetry bool     `yaml:"disable_telemetry"`
 }
@@ -210,6 +211,12 @@ func (c *Config) ApplyDefaults() error {
 		c.Storage.UploadDir = expandPath(c.Storage.UploadDir)
 	}
 
+	if strings.TrimSpace(c.Agy.DefaultCwd) == "" {
+		c.Agy.DefaultCwd = filepath.Join(c.Storage.DataDir, "workspace")
+	} else {
+		c.Agy.DefaultCwd = filepath.Clean(expandPath(c.Agy.DefaultCwd))
+	}
+
 	if c.Storage.MaxUploadMB <= 0 {
 		c.Storage.MaxUploadMB = DefaultMaxUploadMB
 	}
@@ -239,8 +246,11 @@ func (c *Config) Validate(allowAllInterfaces bool) error {
 		return fmt.Errorf("%w: server.token_sha256 must be a 64-character hex SHA-256 digest (generate one with: agy-bridge token)", ErrInvalidConfig)
 	}
 
-	if isGeminiPath(c.Storage.DataDir) || isGeminiPath(c.Storage.UploadDir) {
-		return fmt.Errorf("%w: storage path must never reside under ~/.gemini", ErrForbiddenPath)
+	if isGeminiPath(c.Storage.DataDir) || isGeminiPath(c.Storage.UploadDir) || isGeminiPath(c.Agy.DefaultCwd) {
+		return fmt.Errorf("%w: storage or default_cwd path must never reside under ~/.gemini", ErrForbiddenPath)
+	}
+	if c.Agy.DefaultCwd != "" && !filepath.IsAbs(c.Agy.DefaultCwd) {
+		return fmt.Errorf("%w: agy.default_cwd must be an absolute path", ErrInvalidConfig)
 	}
 
 	seenIDs := make(map[string]struct{}, len(c.Projects))
@@ -375,6 +385,25 @@ func (c *Config) MaxUploadBytes() int64 {
 		mb = DefaultMaxUploadMB
 	}
 	return int64(mb) * 1024 * 1024
+}
+
+// DefaultWorkspaceDir returns the directory used as `cwd` for projectless / CLI sessions.
+func (c *Config) DefaultWorkspaceDir() string {
+	if strings.TrimSpace(c.Agy.DefaultCwd) != "" {
+		return filepath.Clean(expandPath(c.Agy.DefaultCwd))
+	}
+	if strings.TrimSpace(c.Storage.DataDir) != "" {
+		return filepath.Join(filepath.Clean(expandPath(c.Storage.DataDir)), "workspace")
+	}
+	return filepath.Join(os.TempDir(), "agy-bridge-workspace")
+}
+
+// IsDefaultWorkspacePath reports whether dirPath resolves to the configured default CLI workspace.
+func (c *Config) IsDefaultWorkspacePath(dirPath string) bool {
+	if strings.TrimSpace(dirPath) == "" {
+		return false
+	}
+	return resolveBestEffort(dirPath) == resolveBestEffort(c.DefaultWorkspaceDir())
 }
 
 // ResolveAgyBinary locates the unmodified official `agy` executable, checking

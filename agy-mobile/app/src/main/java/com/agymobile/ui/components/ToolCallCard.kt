@@ -1,6 +1,7 @@
 package com.agymobile.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
@@ -170,8 +171,8 @@ fun ToolCallCard(
 
         AnimatedVisibility(
             visible = expanded && hasExpandableDetails,
-            enter = expandVertically(),
-            exit = shrinkVertically()
+            enter = expandVertically(animationSpec = tween(durationMillis = 150)),
+            exit = shrinkVertically(animationSpec = tween(durationMillis = 120))
         ) {
             Surface(
                 modifier = Modifier
@@ -234,8 +235,8 @@ private fun ToolMonoSection(
     val clipboard = LocalClipboardManager.current
     var copied by remember(content) { mutableStateOf(false) }
 
-    LaunchedEffect(copied) {
-        if (copied) {
+    if (copied) {
+        LaunchedEffect(Unit) {
             delay(1600)
             copied = false
         }

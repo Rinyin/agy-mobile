@@ -2,6 +2,7 @@
 
 package com.agymobile.model
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -18,6 +19,7 @@ import kotlin.math.round
 /**
  * Whitelisted server project summary returned by GET /api/v1/projects.
  */
+@Immutable
 @Serializable
 data class ProjectSummary(
     @SerialName("id")
@@ -66,6 +68,7 @@ enum class SessionStatus(val wireValue: String) {
  * Session context window occupancy & token breakdown (synced from ACP `usage_update`
  * and `session/prompt` result `usage`).
  */
+@Immutable
 @Serializable
 data class ContextUsage(
     @SerialName("used_tokens")
@@ -219,6 +222,7 @@ data class ContextUsage(
 /**
  * Session summary returned by GET /api/v1/sessions and sync.snapshot.
  */
+@Immutable
 @Serializable
 data class SessionSummary(
     @SerialName("session_id")
@@ -245,6 +249,24 @@ data class SessionSummary(
     @SerialName("context_usage")
     @JsonNames("contextUsage")
     val contextUsage: ContextUsage? = null,
+    @SerialName("subagent_count")
+    @JsonNames("subagentCount")
+    val subagentCount: Int = 0,
+    @SerialName("running_subagent_count")
+    @JsonNames("runningSubagentCount")
+    val runningSubagentCount: Int = 0,
+    @SerialName("has_swarm")
+    @JsonNames("hasSwarm")
+    val hasSwarm: Boolean = false,
+    @SerialName("swarm_working_count")
+    @JsonNames("swarmWorkingCount")
+    val swarmWorkingCount: Int = 0,
+    @SerialName("swarm_member_count")
+    @JsonNames("swarmMemberCount")
+    val swarmMemberCount: Int = 0,
+    @SerialName("agent_activity")
+    @JsonNames("agentActivity")
+    val agentActivity: AgentActivity? = null,
     @SerialName("created_at")
     @JsonNames("createdAt")
     val createdAt: String = "",
@@ -257,6 +279,9 @@ data class SessionSummary(
 
     val isSandbox: Boolean
         get() = pool.equals("sandbox", ignoreCase = true)
+
+    val isProjectless: Boolean
+        get() = projectId.isBlank()
 
     val displayTitle: String
         get() = title.ifBlank { "会话 ${sessionId.take(8)}" }
@@ -272,6 +297,7 @@ data class SessionsListResponse(
     val sessions: List<SessionSummary> = emptyList()
 )
 
+@Immutable
 @Serializable
 data class ConfigOptionChoice(
     @SerialName("value")
@@ -288,6 +314,7 @@ data class ConfigOptionChoice(
  * Dynamic ACP session configuration option (model, thinking_level, etc.).
  * Values are driven dynamically from session/new or session/activate rather than hardcoded enums.
  */
+@Immutable
 @Serializable
 data class ConfigOption(
     @SerialName("id")
@@ -306,6 +333,7 @@ data class ConfigOption(
     val options: List<ConfigOptionChoice> = emptyList()
 )
 
+@Immutable
 @Serializable
 data class ModeOption(
     @SerialName("id")
@@ -318,6 +346,7 @@ data class ModeOption(
     val description: String = ""
 )
 
+@Immutable
 @Serializable
 data class SessionConfigOptions(
     @SerialName("config_options")
@@ -403,7 +432,7 @@ internal fun parseModesElement(
 @Serializable
 data class CreateSessionRequest(
     @SerialName("project_id")
-    val projectId: String,
+    val projectId: String = "",
     @SerialName("sandbox")
     val sandbox: Boolean = false,
     @SerialName("title")
@@ -479,17 +508,29 @@ data class PromptRequest(
     @SerialName("text")
     val text: String,
     @SerialName("attachment_ids")
-    val attachmentIds: List<String> = emptyList()
+    val attachmentIds: List<String> = emptyList(),
+    @SerialName("mode")
+    val mode: String = PromptMode.AUTO
 )
 
+@Immutable
 @Serializable
 data class PromptResponse(
     @SerialName("turn_id")
     @JsonNames("turnId")
     val turnId: String = "",
+    @SerialName("queue_id")
+    @JsonNames("queueId")
+    val queueId: String = "",
     @SerialName("accepted")
-    val accepted: Boolean = true
+    val accepted: Boolean = true,
+    @SerialName("queued")
+    val queued: Boolean = false,
+    @SerialName("position")
+    val position: Int = 0
 )
+
+typealias PromptAcceptedResponse = PromptResponse
 
 @Serializable
 data class PatchSessionConfigRequest(

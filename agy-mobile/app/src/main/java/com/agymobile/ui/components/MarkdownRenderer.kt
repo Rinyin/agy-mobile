@@ -25,6 +25,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -55,10 +56,10 @@ import com.agymobile.ui.theme.AgyTheme
 import kotlinx.coroutines.delay
 
 /**
- * Streaming-safe ChatGPT-style editorial Markdown renderer:
- * - Clean full-width typography directly on the neutral canvas
- * - Dark-header syntax-highlighted fenced code blocks with language label & one-tap Copy
- * - Headings, blockquotes, lists, horizontal rules, GFM tables, and inline spans
+ * Streaming-safe, 60fps-optimized ChatGPT-style editorial Markdown renderer:
+ * - Memoizes block parsing and inline AnnotatedString construction via `remember`
+ * - Skips SelectionContainer registration churn while actively streaming
+ * - Renders dark-header syntax-highlighted fenced code blocks with cached highlights & one-tap Copy
  */
 @Composable
 fun MarkdownRenderer(
@@ -68,13 +69,20 @@ fun MarkdownRenderer(
 ) {
     val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
     val uriHandler = LocalUriHandler.current
+    val onOpenUrl = remember(uriHandler) {
+        { url: String ->
+            runCatching { uriHandler.openUri(url) }
+            Unit
+        }
+    }
     val agyColors = AgyTheme.colors
     val linkColor = agyColors.link
     val inlineCodeBg = MaterialTheme.colorScheme.surfaceContainer
     val inlineCodeFg = MaterialTheme.colorScheme.onSurface
     val textColor = MaterialTheme.colorScheme.onSurface
+    val quoteBorderColor = MaterialTheme.colorScheme.outline
 
-    SelectionContainer(modifier = modifier.fillMaxWidth()) {
+    val content: @Composable () -> Unit = {
         Column(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -89,29 +97,35 @@ fun MarkdownRenderer(
                             3 -> MaterialTheme.typography.titleSmall
                             else -> MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold)
                         }
-                        Text(
-                            text = parseInlineMarkdown(
+                        val annotated = remember(block.text, linkColor, inlineCodeBg, inlineCodeFg) {
+                            parseInlineMarkdown(
                                 text = block.text,
                                 linkColor = linkColor,
                                 inlineCodeBg = inlineCodeBg,
                                 inlineCodeFg = inlineCodeFg,
-                                onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } }
-                            ),
+                                onOpenUrl = onOpenUrl
+                            )
+                        }
+                        Text(
+                            text = annotated,
                             style = style,
                             color = textColor,
                             modifier = Modifier.padding(top = if (idx > 0) 4.dp else 0.dp)
                         )
                     }
                     is MdBlock.Paragraph -> {
-                        val suffix = if (isStreaming && isLast) " ▍" else ""
-                        Text(
-                            text = parseInlineMarkdown(
-                                text = block.text + suffix,
+                        val displaySource = if (isStreaming && isLast) "${block.text} ▍" else block.text
+                        val annotated = remember(displaySource, linkColor, inlineCodeBg, inlineCodeFg) {
+                            parseInlineMarkdown(
+                                text = displaySource,
                                 linkColor = linkColor,
                                 inlineCodeBg = inlineCodeBg,
                                 inlineCodeFg = inlineCodeFg,
-                                onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } }
-                            ),
+                                onOpenUrl = onOpenUrl
+                            )
+                        }
+                        Text(
+                            text = annotated,
                             style = MaterialTheme.typography.bodyLarge,
                             color = textColor
                         )
@@ -124,13 +138,21 @@ fun MarkdownRenderer(
                         )
                     }
                     is MdBlock.BlockQuote -> {
-                        val borderColor = MaterialTheme.colorScheme.outline
+                        val annotated = remember(block.text, linkColor, inlineCodeBg, inlineCodeFg) {
+                            parseInlineMarkdown(
+                                text = block.text,
+                                linkColor = linkColor,
+                                inlineCodeBg = inlineCodeBg,
+                                inlineCodeFg = inlineCodeFg,
+                                onOpenUrl = onOpenUrl
+                            )
+                        }
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .drawBehind {
                                     drawLine(
-                                        color = borderColor,
+                                        color = quoteBorderColor,
                                         start = Offset(3.dp.toPx(), 2.dp.toPx()),
                                         end = Offset(3.dp.toPx(), size.height - 2.dp.toPx()),
                                         strokeWidth = 2.5.dp.toPx()
@@ -139,13 +161,7 @@ fun MarkdownRenderer(
                                 .padding(start = 14.dp, top = 2.dp, bottom = 2.dp)
                         ) {
                             Text(
-                                text = parseInlineMarkdown(
-                                    text = block.text,
-                                    linkColor = linkColor,
-                                    inlineCodeBg = inlineCodeBg,
-                                    inlineCodeFg = inlineCodeFg,
-                                    onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } }
-                                ),
+                                text = annotated,
                                 style = MaterialTheme.typography.bodyMedium.copy(fontStyle = FontStyle.Italic),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -153,6 +169,15 @@ fun MarkdownRenderer(
                     }
                     is MdBlock.BulletItem -> {
                         val indentDp = (block.indent.coerceAtMost(3) * 14).dp
+                        val annotated = remember(block.text, linkColor, inlineCodeBg, inlineCodeFg) {
+                            parseInlineMarkdown(
+                                text = block.text,
+                                linkColor = linkColor,
+                                inlineCodeBg = inlineCodeBg,
+                                inlineCodeFg = inlineCodeFg,
+                                onOpenUrl = onOpenUrl
+                            )
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -166,13 +191,7 @@ fun MarkdownRenderer(
                                 modifier = Modifier.width(if (block.marker.length > 2) 26.dp else 18.dp)
                             )
                             Text(
-                                text = parseInlineMarkdown(
-                                    text = block.text,
-                                    linkColor = linkColor,
-                                    inlineCodeBg = inlineCodeBg,
-                                    inlineCodeFg = inlineCodeFg,
-                                    onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } }
-                                ),
+                                text = annotated,
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = textColor,
                                 modifier = Modifier.weight(1f)
@@ -186,7 +205,7 @@ fun MarkdownRenderer(
                             linkColor = linkColor,
                             inlineCodeBg = inlineCodeBg,
                             inlineCodeFg = inlineCodeFg,
-                            onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } }
+                            onOpenUrl = onOpenUrl
                         )
                     }
                     MdBlock.HorizontalRule -> {
@@ -200,10 +219,20 @@ fun MarkdownRenderer(
             }
         }
     }
+
+    if (isStreaming) {
+        Box(modifier = modifier.fillMaxWidth()) {
+            content()
+        }
+    } else {
+        SelectionContainer(modifier = modifier.fillMaxWidth()) {
+            content()
+        }
+    }
 }
 
 /**
- * ChatGPT-style dark-header code block with crisp syntax colors and one-tap Copy button.
+ * ChatGPT-style dark-header code block with memoized syntax highlighting and one-tap Copy button.
  */
 @Composable
 private fun MarkdownCodeBlock(
@@ -216,8 +245,8 @@ private fun MarkdownCodeBlock(
     val clipboard = LocalClipboardManager.current
     var copied by remember(code) { mutableStateOf(false) }
 
-    LaunchedEffect(copied) {
-        if (copied) {
+    if (copied) {
+        LaunchedEffect(Unit) {
             delay(1800)
             copied = false
         }
@@ -226,13 +255,19 @@ private fun MarkdownCodeBlock(
     val darkSyntaxPalette = remember(agyColors) {
         agyColors.toDarkSyntaxColors()
     }
-    val highlighted = remember(code, language, darkSyntaxPalette, agyColors.markdownCodeText) {
-        SyntaxHighlighter.highlight(
-            code = code,
-            language = language,
-            colors = darkSyntaxPalette,
-            defaultTextColor = agyColors.markdownCodeText
-        )
+    // Defer highlighting on huge actively-streaming fences to maintain 60fps until closed
+    val shouldHighlight = !isUnclosed || code.length <= 3500
+    val highlighted = remember(code, language, shouldHighlight, darkSyntaxPalette, agyColors.markdownCodeText) {
+        if (shouldHighlight) {
+            SyntaxHighlighter.highlight(
+                code = code,
+                language = language,
+                colors = darkSyntaxPalette,
+                defaultTextColor = agyColors.markdownCodeText
+            )
+        } else {
+            AnnotatedString(code)
+        }
     }
 
     Column(
@@ -324,7 +359,17 @@ private fun MarkdownTable(
     onOpenUrl: (String) -> Unit
 ) {
     val agyColors = AgyTheme.colors
-    val colCount = maxOf(headers.size, rows.maxOfOrNull { it.size } ?: 0).coerceAtLeast(1)
+    val colCount = remember(headers, rows) {
+        maxOf(headers.size, rows.maxOfOrNull { it.size } ?: 0).coerceAtLeast(1)
+    }
+    val parsedHeaders = remember(headers, linkColor, inlineCodeBg, inlineCodeFg) {
+        headers.map { parseInlineMarkdown(it, linkColor, inlineCodeBg, inlineCodeFg, onOpenUrl) }
+    }
+    val parsedRows = remember(rows, linkColor, inlineCodeBg, inlineCodeFg) {
+        rows.map { row ->
+            row.map { parseInlineMarkdown(it, linkColor, inlineCodeBg, inlineCodeFg, onOpenUrl) }
+        }
+    }
 
     Surface(
         shape = RoundedCornerShape(10.dp),
@@ -334,7 +379,7 @@ private fun MarkdownTable(
             .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(10.dp))
     ) {
         Column(modifier = Modifier.horizontalScroll(rememberScrollState())) {
-            if (headers.isNotEmpty()) {
+            if (parsedHeaders.isNotEmpty()) {
                 Row(
                     modifier = Modifier
                         .background(agyColors.codeHeaderBackground)
@@ -342,9 +387,8 @@ private fun MarkdownTable(
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     for (c in 0 until colCount) {
-                        val cell = headers.getOrElse(c) { "" }
                         Text(
-                            text = parseInlineMarkdown(cell, linkColor, inlineCodeBg, inlineCodeFg, onOpenUrl),
+                            text = parsedHeaders.getOrElse(c) { AnnotatedString("") },
                             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                             color = MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier.width(120.dp)
@@ -353,22 +397,21 @@ private fun MarkdownTable(
                 }
                 HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
             }
-            rows.forEachIndexed { rowIdx, row ->
+            parsedRows.forEachIndexed { rowIdx, row ->
                 Row(
                     modifier = Modifier.padding(vertical = 8.dp, horizontal = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     for (c in 0 until colCount) {
-                        val cell = row.getOrElse(c) { "" }
                         Text(
-                            text = parseInlineMarkdown(cell, linkColor, inlineCodeBg, inlineCodeFg, onOpenUrl),
+                            text = row.getOrElse(c) { AnnotatedString("") },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier.width(120.dp)
                         )
                     }
                 }
-                if (rowIdx < rows.lastIndex) {
+                if (rowIdx < parsedRows.lastIndex) {
                     HorizontalDivider(
                         thickness = 1.dp,
                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
@@ -379,13 +422,21 @@ private fun MarkdownTable(
     }
 }
 
+@Immutable
 private sealed interface MdBlock {
+    @Immutable
     data class Heading(val level: Int, val text: String) : MdBlock
+    @Immutable
     data class Paragraph(val text: String) : MdBlock
+    @Immutable
     data class CodeBlock(val language: String, val code: String, val unclosed: Boolean) : MdBlock
+    @Immutable
     data class BlockQuote(val text: String) : MdBlock
+    @Immutable
     data class BulletItem(val indent: Int, val marker: String, val text: String) : MdBlock
+    @Immutable
     data class Table(val headers: List<String>, val rows: List<List<String>>) : MdBlock
+    @Immutable
     data object HorizontalRule : MdBlock
 }
 

@@ -137,6 +137,34 @@ interface SessionDao {
         updatedAt: String
     )
 
+    @Query(
+        """
+        UPDATE sessions
+        SET agent_activity_json = :agentActivityJson,
+            subagent_count = :subagentCount,
+            running_subagent_count = :runningSubagentCount,
+            has_swarm = :hasSwarm,
+            swarm_working_count = :swarmWorkingCount,
+            swarm_member_count = :swarmMemberCount,
+            updated_at = CASE WHEN :updatedAt != '' THEN :updatedAt ELSE updated_at END
+        WHERE server_id = :serverId AND session_id = :sessionId
+        """
+    )
+    suspend fun updateAgentActivity(
+        serverId: String,
+        sessionId: String,
+        agentActivityJson: String,
+        subagentCount: Int,
+        runningSubagentCount: Int,
+        hasSwarm: Boolean,
+        swarmWorkingCount: Int,
+        swarmMemberCount: Int,
+        updatedAt: String
+    )
+
+    @Query("SELECT agent_activity_json FROM sessions WHERE server_id = :serverId AND session_id = :sessionId LIMIT 1")
+    fun observeAgentActivityJson(serverId: String, sessionId: String): Flow<String?>
+
     @Query("DELETE FROM sessions WHERE server_id = :serverId AND session_id = :sessionId")
     suspend fun deleteById(serverId: String, sessionId: String)
 

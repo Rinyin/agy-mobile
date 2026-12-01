@@ -2,6 +2,7 @@
 
 package com.agymobile.model
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -21,6 +22,7 @@ enum class RiskLevel(val wireValue: String) {
     }
 }
 
+@Immutable
 @Serializable
 data class PermissionOption(
     @SerialName("option_id")
@@ -94,6 +96,7 @@ data class PendingPermissionsResponse(
 /**
  * UI & Service domain model for a pending permission approval request.
  */
+@Immutable
 data class PendingPermission(
     val reqId: String,
     val sessionId: String,

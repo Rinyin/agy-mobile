@@ -111,7 +111,9 @@ import com.agymobile.model.SessionStatus
 import com.agymobile.model.SessionSummary
 import com.agymobile.state.AgyMainViewModel
 import com.agymobile.state.AgyUiState
+import com.agymobile.state.PROJECT_FILTER_NONE
 import com.agymobile.state.WorkspaceTab
+import com.agymobile.ui.components.AgentSwarmPanelSheet
 import com.agymobile.ui.components.ContextUsageSheet
 import com.agymobile.ui.components.ContextUsageSummaryRow
 import com.agymobile.ui.components.PermissionApprovalSheet
@@ -142,6 +144,7 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
         var showPairingScreen by rememberSaveable { mutableStateOf(false) }
         var showModelConfigSheet by rememberSaveable { mutableStateOf(false) }
         var showContextUsageSheet by rememberSaveable { mutableStateOf(false) }
+        var showAgentActivitySheet by rememberSaveable { mutableStateOf(false) }
         var showNewSessionDialog by rememberSaveable { mutableStateOf(false) }
         var showSettingsSheet by rememberSaveable { mutableStateOf(false) }
         var serverPendingRemoval by remember { mutableStateOf<ServerProfile?>(null) }
@@ -217,7 +220,7 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                             }
                         },
                         onNewSession = {
-                            if (uiState.projects.isNotEmpty()) {
+                            if (uiState.activeServer != null) {
                                 showNewSessionDialog = true
                             } else {
                                 showPairingScreen = true
@@ -278,10 +281,19 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                                     uiState = uiState,
                                     onOpenModelConfigSheet = { showModelConfigSheet = true },
                                     onOpenContextUsageSheet = { showContextUsageSheet = true },
-                                    onComposerTextChange = viewModel::updateComposerText,
+                                    onOpenAgentActivitySheet = {
+                                        showAgentActivitySheet = true
+                                        viewModel.refreshSessionActivity()
+                                    },
+                                    onConsumeRollbackText = { viewModel.updateComposerText("") },
                                     onStageAttachmentUri = viewModel::stageAttachmentUri,
                                     onRemoveStagedAttachment = viewModel::removeStagedAttachment,
-                                    onSendPrompt = viewModel::sendPrompt,
+                                    onSendPrompt = { text, mode ->
+                                        viewModel.sendPrompt(text = text, mode = mode)
+                                    },
+                                    onInterruptAndSend = viewModel::interruptAndSend,
+                                    onCancelQueuedPrompt = viewModel::cancelQueuedPrompt,
+                                    onInterruptQueuedPrompt = viewModel::interruptAndSendQueuedPrompt,
                                     onCancelTurn = viewModel::cancelActiveTurn,
                                     onOpenPermissionSheet = viewModel::openPermissionSheet,
                                     onQuickRespondPermission = viewModel::respondPermission,
@@ -351,6 +363,16 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
             )
         }
 
+        // Subagent Tracker & Swarm Panel BottomSheet
+        if (showAgentActivitySheet && uiState.activeSession != null) {
+            AgentSwarmPanelSheet(
+                activity = uiState.activeAgentActivity,
+                isLoading = uiState.isLoadingActivity,
+                onRefresh = viewModel::refreshSessionActivity,
+                onDismiss = { showAgentActivitySheet = false }
+            )
+        }
+
         // Graded Permission Approval BottomSheet (including deep-linked req_id from high-risk notifications)
         val activePermission = uiState.activePermissionSheet
         if (activePermission != null) {
@@ -364,11 +386,11 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
             )
         }
 
-        // New Session Dialog (project selector, optional title, --sandbox toggle)
+        // New Session Dialog (supports projectless CLI default session + whitelisted projects + --sandbox)
         if (showNewSessionDialog) {
             NewSessionDialog(
                 projects = uiState.projects,
-                defaultProjectId = uiState.selectedProjectId ?: uiState.activeProject?.id,
+                defaultProjectId = uiState.selectedProjectId?.takeUnless { it == PROJECT_FILTER_NONE },
                 onConfirm = { projectId, sandbox, title ->
                     showNewSessionDialog = false
                     viewModel.createSession(projectId = projectId, sandbox = sandbox, title = title)
@@ -631,8 +653,8 @@ private fun AuthRequiredBanner(
     val clipboard = LocalClipboardManager.current
     var copied by remember { mutableStateOf(false) }
 
-    LaunchedEffect(copied) {
-        if (copied) {
+    if (copied) {
+        LaunchedEffect(Unit) {
             delay(1600)
             copied = false
         }
@@ -1039,8 +1061,8 @@ private fun AgyDrawerContent(
 
             HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
 
-            // Project filter chips (whitelisted projects with git branch & dirty count badges)
-            if (uiState.projects.isNotEmpty()) {
+            // Project filter chips: 全部 / 无项目 (CLI) / whitelisted projects
+            if (uiState.activeServer != null) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1067,6 +1089,13 @@ private fun AgyDrawerContent(
                             selected = uiState.selectedProjectId == null,
                             onClick = { onSelectProjectFilter(null) }
                         )
+                        ProjectFilterChip(
+                            name = "无项目 (CLI)",
+                            branch = null,
+                            dirtyCount = 0,
+                            selected = uiState.selectedProjectId == PROJECT_FILTER_NONE,
+                            onClick = { onSelectProjectFilter(PROJECT_FILTER_NONE) }
+                        )
                         uiState.projects.forEach { project ->
                             ProjectFilterChip(
                                 name = project.name,
@@ -1081,7 +1110,7 @@ private fun AgyDrawerContent(
                 HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
             }
 
-            // Sessions header + New Session button
+            // Sessions header + New Session button (always available once connected to a server)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1094,7 +1123,7 @@ private fun AgyDrawerContent(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                if (uiState.projects.isNotEmpty()) {
+                if (uiState.activeServer != null) {
                     TextButton(onClick = onCreateSessionClick) {
                         Icon(
                             imageVector = Icons.Filled.Add,
@@ -1116,7 +1145,7 @@ private fun AgyDrawerContent(
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 if (uiState.filteredSessions.isEmpty()) {
-                    item(key = "empty_sessions") {
+                    item(key = "empty_sessions", contentType = "empty_sessions") {
                         Text(
                             text = "暂无会话，点击右上角新建。",
                             style = MaterialTheme.typography.bodySmall,
@@ -1125,7 +1154,11 @@ private fun AgyDrawerContent(
                         )
                     }
                 } else {
-                    items(items = uiState.filteredSessions, key = { it.sessionId }) { session ->
+                    items(
+                        items = uiState.filteredSessions,
+                        key = { it.sessionId },
+                        contentType = { "drawer_session_row" }
+                    ) { session ->
                         val pendingForSession = uiState.allPendingPermissions.count {
                             it.serverId == uiState.activeServerId && it.sessionId == session.sessionId
                         }
@@ -1312,6 +1345,19 @@ private fun DrawerSessionRow(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
+                    if (session.isProjectless) {
+                        Surface(
+                            shape = RoundedCornerShape(4.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer
+                        ) {
+                            Text(
+                                text = "CLI",
+                                style = AgyTheme.codeTypography.badgeMono,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
                     if (session.isSandbox) {
                         Icon(
                             imageVector = Icons.Filled.Shield,
@@ -1326,6 +1372,15 @@ private fun DrawerSessionRow(
                         hasPending -> add("待审批")
                         status == SessionStatus.RUNNING -> add("运行中")
                         status == SessionStatus.ERROR -> add("异常")
+                    }
+                    if (session.hasSwarm) {
+                        if (session.swarmWorkingCount > 0) {
+                            add("Swarm ${session.swarmWorkingCount}工作中")
+                        } else {
+                            add("Swarm")
+                        }
+                    } else if (session.subagentCount > 0) {
+                        add("${session.subagentCount}子代理")
                     }
                     if (session.model.isNotBlank()) add(session.model)
                 }.joinToString(" · ")
@@ -1717,13 +1772,13 @@ private fun ModelAndSessionConfigSheet(
 private fun NewSessionDialog(
     projects: List<ProjectSummary>,
     defaultProjectId: String?,
-    onConfirm: (projectId: String, sandbox: Boolean, title: String) -> Unit,
+    onConfirm: (projectId: String?, sandbox: Boolean, title: String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    // Null represents a projectless (CLI default workspace) session.
     var selectedProjectId by remember(projects, defaultProjectId) {
         mutableStateOf(
             defaultProjectId?.takeIf { id -> projects.any { it.id == id } }
-                ?: projects.firstOrNull()?.id.orEmpty()
         )
     }
     var title by remember { mutableStateOf("") }
@@ -1742,10 +1797,64 @@ private fun NewSessionDialog(
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
-                        text = "选择白名单项目",
+                        text = "工作区 / 项目",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+
+                    // First option: Projectless CLI default session (always available even with 0 projects)
+                    val projectlessSelected = selectedProjectId == null
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (projectlessSelected) {
+                            MaterialTheme.colorScheme.surfaceContainer
+                        } else {
+                            Color.Transparent
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            if (projectlessSelected) {
+                                MaterialTheme.colorScheme.onSurface
+                            } else {
+                                MaterialTheme.colorScheme.outlineVariant
+                            }
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { selectedProjectId = null }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "无项目（CLI 默认会话）",
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontWeight = if (projectlessSelected) FontWeight.SemiBold else FontWeight.Normal
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "通用对话 / 使用服务器默认 CLI 工作区",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (projectlessSelected) {
+                                Icon(
+                                    imageVector = Icons.Filled.Check,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+
                     projects.forEach { proj ->
                         val selected = proj.id == selectedProjectId
                         Surface(
@@ -1840,11 +1949,8 @@ private fun NewSessionDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    if (selectedProjectId.isNotBlank()) {
-                        onConfirm(selectedProjectId, sandbox, title.trim())
-                    }
+                    onConfirm(selectedProjectId, sandbox, title.trim())
                 },
-                enabled = selectedProjectId.isNotBlank(),
                 shape = RoundedCornerShape(999.dp)
             ) {
                 Text("创建")

@@ -303,3 +303,49 @@ VALUES ('legacy-1', 'p1', '/tmp/p1', 'standard', 'Legacy Session', 'idle', '2026
 	}
 	defer st2.Close()
 }
+
+func TestListSessionsProjectlessFilterAndUserChunkCompaction(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "bridge.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	_ = st.UpsertSession(ctx, Session{SessionID: "s-proj", ProjectID: "demo", Cwd: "/tmp/demo"})
+	_ = st.UpsertSession(ctx, Session{SessionID: "s-cli", ProjectID: "", Cwd: "/tmp/workspace"})
+
+	all, err := st.ListSessions(ctx, "")
+	if err != nil || len(all) != 2 {
+		t.Fatalf("expected 2 total sessions, got %d err=%v", len(all), err)
+	}
+
+	for _, sentinel := range []string{"_none", "__none__"} {
+		cliOnly, err := st.ListSessions(ctx, sentinel)
+		if err != nil || len(cliOnly) != 1 || cliOnly[0].SessionID != "s-cli" {
+			t.Fatalf("filter %q expected [s-cli], got %+v err=%v", sentinel, cliOnly, err)
+		}
+	}
+
+	projOnly, err := st.ListSessions(ctx, "demo")
+	if err != nil || len(projOnly) != 1 || projOnly[0].SessionID != "s-proj" {
+		t.Fatalf("filter demo expected [s-proj], got %+v err=%v", projOnly, err)
+	}
+
+	// Verify consecutive user_message_chunk runs compact cleanly.
+	_, _ = st.AppendEvent(ctx, "s-cli", "session.update", map[string]any{"kind": "user_message_chunk", "text": "Hello "})
+	_, _ = st.AppendEvent(ctx, "s-cli", "session.update", map[string]any{"kind": "user_message_chunk", "text": "CLI"})
+	removed, err := st.CompactSessionChunks(ctx, "s-cli")
+	if err != nil || removed != 1 {
+		t.Fatalf("expected 1 compacted user_message_chunk, removed=%d err=%v", removed, err)
+	}
+	evs, _ := st.ListSessionEvents(ctx, "s-cli", 0, 10)
+	if len(evs) != 1 {
+		t.Fatalf("expected 1 event after compaction, got %d", len(evs))
+	}
+	var p map[string]any
+	_ = json.Unmarshal(evs[0].Payload, &p)
+	if p["kind"] != "user_message_chunk" || p["text"] != "Hello CLI" {
+		t.Fatalf("unexpected compacted user_message_chunk: %+v", p)
+	}
+}

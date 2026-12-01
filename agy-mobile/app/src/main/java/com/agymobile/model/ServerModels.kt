@@ -2,6 +2,7 @@
 
 package com.agymobile.model
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -32,6 +33,7 @@ enum class ConnectionState {
  * Persisted non-secret server profile. Bearer tokens are NEVER stored here;
  * they live exclusively in Android Keystore via TokenVault.
  */
+@Immutable
 data class ServerProfile(
     val id: String,
     val name: String,
@@ -51,6 +53,7 @@ data class ServerProfile(
 /**
  * Response from GET /api/v1/info.
  */
+@Immutable
 @Serializable
 data class ServerInfo(
     @SerialName("server_name")
@@ -83,6 +86,7 @@ data class ServerInfo(
  * Parsed result of a pairing QR URI:
  * agybridge://v1/pair?name=ubuntu-dev-01&url=http%3A%2F%2F100.64.0.10%3A8787&token=<raw-token>
  */
+@Immutable
 data class PairingPayload(
     val name: String,
     val baseUrl: String,

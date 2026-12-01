@@ -12,6 +12,8 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"agy-bridge/internal/agentviz"
 )
 
 var (
@@ -56,18 +58,24 @@ func ComputeUsagePercent(used, window int64) float64 {
 
 // Session represents a stored ACP session row.
 type Session struct {
-	SessionID     string        `json:"session_id"`
-	ProjectID     string        `json:"project_id"`
-	Cwd           string        `json:"cwd"`
-	Pool          string        `json:"pool"` // standard | sandbox
-	Title         string        `json:"title"`
-	Status        string        `json:"status"` // idle | running | waiting_permission | error
-	Model         string        `json:"model"`
-	ThinkingLevel string        `json:"thinking_level"`
-	Mode          string        `json:"mode"`
-	ContextUsage  *ContextUsage `json:"context_usage,omitempty"`
-	CreatedAt     time.Time     `json:"created_at"`
-	UpdatedAt     time.Time     `json:"updated_at"`
+	SessionID            string        `json:"session_id"`
+	ProjectID            string        `json:"project_id"`
+	Cwd                  string        `json:"cwd"`
+	Pool                 string        `json:"pool"` // standard | sandbox
+	Title                string        `json:"title"`
+	Status               string        `json:"status"` // idle | running | waiting_permission | error
+	Model                string        `json:"model"`
+	ThinkingLevel        string        `json:"thinking_level"`
+	Mode                 string        `json:"mode"`
+	ContextUsage         *ContextUsage `json:"context_usage,omitempty"`
+	AgentActivityJSON    string        `json:"-"`
+	SubagentCount        int           `json:"subagent_count,omitempty"`
+	RunningSubagentCount int           `json:"running_subagent_count,omitempty"`
+	HasSwarm             bool          `json:"has_swarm,omitempty"`
+	SwarmWorkingCount    int           `json:"swarm_working_count,omitempty"`
+	SwarmMemberCount     int           `json:"swarm_member_count,omitempty"`
+	CreatedAt            time.Time     `json:"created_at"`
+	UpdatedAt            time.Time     `json:"updated_at"`
 }
 
 // Event matches the Section 4.3 WebSocket / REST event envelope.
@@ -161,18 +169,19 @@ func (s *Store) init() error {
 
 	schema := `
 CREATE TABLE IF NOT EXISTS sessions (
-    session_id         TEXT PRIMARY KEY,
-    project_id         TEXT NOT NULL,
-    cwd                TEXT NOT NULL,
-    pool               TEXT NOT NULL DEFAULT 'standard',
-    title              TEXT NOT NULL DEFAULT '',
-    status             TEXT NOT NULL DEFAULT 'idle',
-    model              TEXT DEFAULT '',
-    thinking_level     TEXT DEFAULT '',
-    mode               TEXT DEFAULT '',
-    context_usage_json TEXT NOT NULL DEFAULT '',
-    created_at         DATETIME NOT NULL,
-    updated_at         DATETIME NOT NULL
+    session_id          TEXT PRIMARY KEY,
+    project_id          TEXT NOT NULL,
+    cwd                 TEXT NOT NULL,
+    pool                TEXT NOT NULL DEFAULT 'standard',
+    title               TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL DEFAULT 'idle',
+    model               TEXT DEFAULT '',
+    thinking_level      TEXT DEFAULT '',
+    mode                TEXT DEFAULT '',
+    context_usage_json  TEXT NOT NULL DEFAULT '',
+    agent_activity_json TEXT NOT NULL DEFAULT '',
+    created_at          DATETIME NOT NULL,
+    updated_at          DATETIME NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS events (
@@ -221,13 +230,14 @@ CREATE INDEX IF NOT EXISTS idx_attachments_created_at ON attachments(created_at)
 	return nil
 }
 
-// migrateSessionsContextUsage idempotently adds context_usage_json to legacy sessions tables.
+// migrateSessionsContextUsage idempotently adds context_usage_json and agent_activity_json
+// to legacy sessions tables.
 func (s *Store) migrateSessionsContextUsage(ctx context.Context) error {
 	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(sessions);`)
 	if err != nil {
 		return fmt.Errorf("inspect sessions table_info: %w", err)
 	}
-	hasCol := false
+	cols := make(map[string]bool)
 	for rows.Next() {
 		var (
 			cid       int
@@ -241,9 +251,7 @@ func (s *Store) migrateSessionsContextUsage(ctx context.Context) error {
 			_ = rows.Close()
 			return fmt.Errorf("scan table_info(sessions): %w", err)
 		}
-		if name == "context_usage_json" {
-			hasCol = true
-		}
+		cols[name] = true
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
@@ -251,9 +259,14 @@ func (s *Store) migrateSessionsContextUsage(ctx context.Context) error {
 	}
 	_ = rows.Close()
 
-	if !hasCol {
+	if !cols["context_usage_json"] {
 		if _, err := s.db.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN context_usage_json TEXT NOT NULL DEFAULT '';`); err != nil {
 			return fmt.Errorf("migrate sessions add context_usage_json: %w", err)
+		}
+	}
+	if !cols["agent_activity_json"] {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN agent_activity_json TEXT NOT NULL DEFAULT '';`); err != nil {
+			return fmt.Errorf("migrate sessions add agent_activity_json: %w", err)
 		}
 	}
 	return nil
@@ -284,19 +297,20 @@ func (s *Store) UpsertSession(ctx context.Context, sess Session) error {
 
 	const q = `
 INSERT INTO sessions (
-    session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, context_usage_json, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, context_usage_json, agent_activity_json, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(session_id) DO UPDATE SET
-    project_id         = excluded.project_id,
-    cwd                = excluded.cwd,
-    pool               = excluded.pool,
-    title              = CASE WHEN excluded.title != '' THEN excluded.title ELSE sessions.title END,
-    status             = excluded.status,
-    model              = CASE WHEN excluded.model != '' THEN excluded.model ELSE sessions.model END,
-    thinking_level     = CASE WHEN excluded.thinking_level != '' THEN excluded.thinking_level ELSE sessions.thinking_level END,
-    mode               = CASE WHEN excluded.mode != '' THEN excluded.mode ELSE sessions.mode END,
-    context_usage_json = CASE WHEN excluded.context_usage_json != '' THEN excluded.context_usage_json ELSE sessions.context_usage_json END,
-    updated_at         = excluded.updated_at;
+    project_id          = excluded.project_id,
+    cwd                 = excluded.cwd,
+    pool                = excluded.pool,
+    title               = CASE WHEN excluded.title != '' THEN excluded.title ELSE sessions.title END,
+    status              = excluded.status,
+    model               = CASE WHEN excluded.model != '' THEN excluded.model ELSE sessions.model END,
+    thinking_level      = CASE WHEN excluded.thinking_level != '' THEN excluded.thinking_level ELSE sessions.thinking_level END,
+    mode                = CASE WHEN excluded.mode != '' THEN excluded.mode ELSE sessions.mode END,
+    context_usage_json  = CASE WHEN excluded.context_usage_json != '' THEN excluded.context_usage_json ELSE sessions.context_usage_json END,
+    agent_activity_json = CASE WHEN excluded.agent_activity_json != '' THEN excluded.agent_activity_json ELSE sessions.agent_activity_json END,
+    updated_at          = excluded.updated_at;
 `
 	_, err := s.db.ExecContext(ctx, q,
 		sess.SessionID,
@@ -309,6 +323,7 @@ ON CONFLICT(session_id) DO UPDATE SET
 		sess.ThinkingLevel,
 		sess.Mode,
 		usageJSON,
+		sess.AgentActivityJSON,
 		sess.CreatedAt.UTC().Format(time.RFC3339Nano),
 		sess.UpdatedAt.UTC().Format(time.RFC3339Nano),
 	)
@@ -321,7 +336,7 @@ ON CONFLICT(session_id) DO UPDATE SET
 // GetSession fetches a single session by ID.
 func (s *Store) GetSession(ctx context.Context, sessionID string) (*Session, error) {
 	const q = `
-SELECT session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, context_usage_json, created_at, updated_at
+SELECT session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, context_usage_json, agent_activity_json, created_at, updated_at
 FROM sessions WHERE session_id = ?;`
 	row := s.db.QueryRowContext(ctx, q, sessionID)
 	sess, err := scanSession(row)
@@ -335,15 +350,43 @@ FROM sessions WHERE session_id = ?;`
 }
 
 // ListSessions lists sessions, optionally filtered by projectID.
+// When projectID is "", returns all sessions (including projectless CLI sessions).
+// When projectID is "_none" or "__none__", returns only projectless CLI sessions (project_id = '').
 // Active sessions (waiting_permission, running) are ordered first, then by updated_at descending.
 func (s *Store) ListSessions(ctx context.Context, projectID string) ([]Session, error) {
 	var (
 		rows *sql.Rows
 		err  error
 	)
-	if projectID != "" {
+	switch projectID {
+	case "":
 		const q = `
-SELECT session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, context_usage_json, created_at, updated_at
+SELECT session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, context_usage_json, agent_activity_json, created_at, updated_at
+FROM sessions
+ORDER BY
+    CASE status
+        WHEN 'waiting_permission' THEN 0
+        WHEN 'running' THEN 1
+        ELSE 2
+    END ASC,
+    updated_at DESC;`
+		rows, err = s.db.QueryContext(ctx, q)
+	case "_none", "__none__":
+		const q = `
+SELECT session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, context_usage_json, agent_activity_json, created_at, updated_at
+FROM sessions
+WHERE project_id = ''
+ORDER BY
+    CASE status
+        WHEN 'waiting_permission' THEN 0
+        WHEN 'running' THEN 1
+        ELSE 2
+    END ASC,
+    updated_at DESC;`
+		rows, err = s.db.QueryContext(ctx, q)
+	default:
+		const q = `
+SELECT session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, context_usage_json, agent_activity_json, created_at, updated_at
 FROM sessions
 WHERE project_id = ?
 ORDER BY
@@ -354,18 +397,6 @@ ORDER BY
     END ASC,
     updated_at DESC;`
 		rows, err = s.db.QueryContext(ctx, q, projectID)
-	} else {
-		const q = `
-SELECT session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, context_usage_json, created_at, updated_at
-FROM sessions
-ORDER BY
-    CASE status
-        WHEN 'waiting_permission' THEN 0
-        WHEN 'running' THEN 1
-        ELSE 2
-    END ASC,
-    updated_at DESC;`
-		rows, err = s.db.QueryContext(ctx, q)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("list sessions: %w", err)
@@ -504,6 +535,35 @@ func (s *Store) UpdateSessionContextUsage(ctx context.Context, sessionID string,
 		return nil, fmt.Errorf("commit context usage tx: %w", err)
 	}
 	return &cur, nil
+}
+
+// GetSessionAgentActivityJSON returns the raw stored agent_activity_json for a session.
+func (s *Store) GetSessionAgentActivityJSON(ctx context.Context, sessionID string) (string, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT agent_activity_json FROM sessions WHERE session_id = ?;`, sessionID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("get session agent activity %s: %w", sessionID, err)
+	}
+	return raw, nil
+}
+
+// UpdateSessionAgentActivityJSON persists serialized agent_activity_json on a session row.
+func (s *Store) UpdateSessionAgentActivityJSON(ctx context.Context, sessionID, activityJSON string) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET agent_activity_json = ?, updated_at = ? WHERE session_id = ?;`,
+		activityJSON, now, sessionID,
+	)
+	if err != nil {
+		return fmt.Errorf("update session agent activity %s: %w", sessionID, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // DeleteSession removes a session and cleans up its stored events, permissions, and attachment files.
@@ -851,11 +911,12 @@ func scanSession(r rowScanner) (Session, error) {
 	var (
 		sess                   Session
 		usageJSON              string
+		activityJSON           string
 		createdStr, updatedStr string
 	)
 	if err := r.Scan(
 		&sess.SessionID, &sess.ProjectID, &sess.Cwd, &sess.Pool, &sess.Title,
-		&sess.Status, &sess.Model, &sess.ThinkingLevel, &sess.Mode, &usageJSON, &createdStr, &updatedStr,
+		&sess.Status, &sess.Model, &sess.ThinkingLevel, &sess.Mode, &usageJSON, &activityJSON, &createdStr, &updatedStr,
 	); err != nil {
 		return Session{}, err
 	}
@@ -865,9 +926,22 @@ func scanSession(r rowScanner) (Session, error) {
 			sess.ContextUsage = &u
 		}
 	}
+	if activityJSON != "" {
+		sess.AgentActivityJSON = activityJSON
+		populateActivitySummary(&sess, activityJSON)
+	}
 	sess.CreatedAt = parseTime(createdStr)
 	sess.UpdatedAt = parseTime(updatedStr)
 	return sess, nil
+}
+
+func populateActivitySummary(sess *Session, activityJSON string) {
+	sum := agentviz.Summary(agentviz.UnmarshalActivity(activityJSON))
+	sess.SubagentCount = sum.SubagentCount
+	sess.RunningSubagentCount = sum.RunningSubagentCount
+	sess.HasSwarm = sum.HasSwarm
+	sess.SwarmWorkingCount = sum.SwarmWorkingCount
+	sess.SwarmMemberCount = sum.SwarmMemberCount
 }
 
 func scanEvents(rows *sql.Rows) ([]Event, error) {

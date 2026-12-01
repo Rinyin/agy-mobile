@@ -26,10 +26,11 @@ type SnapshotProvider func(ctx context.Context) (SyncSnapshotPayload, error)
 
 // SyncSnapshotPayload matches Section 4.3 `sync.snapshot` payload.
 type SyncSnapshotPayload struct {
-	LatestSeq          int64            `json:"latest_seq"`
-	ActiveTaskCount    int              `json:"active_task_count"`
-	PendingPermissions []any            `json:"pending_permissions"`
-	SessionsSummary    []store.Session  `json:"sessions_summary"`
+	LatestSeq          int64                 `json:"latest_seq"`
+	ActiveTaskCount    int                   `json:"active_task_count"`
+	PendingPermissions []any                 `json:"pending_permissions"`
+	SessionsSummary    []store.Session       `json:"sessions_summary"`
+	QueuedPrompts      []QueuedPromptSummary `json:"queued_prompts,omitempty"`
 }
 
 // Hub manages active WebSocket subscribers and broadcasts monotonic events.

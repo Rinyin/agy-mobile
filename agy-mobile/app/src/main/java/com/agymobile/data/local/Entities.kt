@@ -4,6 +4,7 @@ import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
+import com.agymobile.model.AgentActivity
 import com.agymobile.model.AgyJson
 import com.agymobile.model.ContextUsage
 import com.agymobile.model.EventEnvelope
@@ -139,25 +140,46 @@ data class SessionEntity(
     val mode: String = "",
     @ColumnInfo(name = "context_usage_json", defaultValue = "''")
     val contextUsageJson: String = "",
+    @ColumnInfo(name = "agent_activity_json", defaultValue = "''")
+    val agentActivityJson: String = "",
+    @ColumnInfo(name = "subagent_count", defaultValue = "0")
+    val subagentCount: Int = 0,
+    @ColumnInfo(name = "running_subagent_count", defaultValue = "0")
+    val runningSubagentCount: Int = 0,
+    @ColumnInfo(name = "has_swarm", defaultValue = "0")
+    val hasSwarm: Boolean = false,
+    @ColumnInfo(name = "swarm_working_count", defaultValue = "0")
+    val swarmWorkingCount: Int = 0,
+    @ColumnInfo(name = "swarm_member_count", defaultValue = "0")
+    val swarmMemberCount: Int = 0,
     @ColumnInfo(name = "created_at")
     val createdAt: String = "",
     @ColumnInfo(name = "updated_at")
     val updatedAt: String = ""
 ) {
-    fun toDomain(): SessionSummary = SessionSummary(
-        sessionId = sessionId,
-        projectId = projectId,
-        cwd = cwd,
-        pool = pool,
-        title = title,
-        status = status,
-        model = model,
-        thinkingLevel = thinkingLevel,
-        mode = mode,
-        contextUsage = decodeContextUsage(contextUsageJson),
-        createdAt = createdAt,
-        updatedAt = updatedAt
-    )
+    fun toDomain(): SessionSummary {
+        val decodedActivity = decodeAgentActivity(agentActivityJson)
+        return SessionSummary(
+            sessionId = sessionId,
+            projectId = projectId,
+            cwd = cwd,
+            pool = pool,
+            title = title,
+            status = status,
+            model = model,
+            thinkingLevel = thinkingLevel,
+            mode = mode,
+            contextUsage = decodeContextUsage(contextUsageJson),
+            subagentCount = decodedActivity?.subagents?.size ?: subagentCount,
+            runningSubagentCount = decodedActivity?.runningSubagentCount ?: runningSubagentCount,
+            hasSwarm = decodedActivity?.hasSwarm ?: hasSwarm,
+            swarmWorkingCount = decodedActivity?.swarm?.workingCount ?: swarmWorkingCount,
+            swarmMemberCount = decodedActivity?.swarm?.activeMemberCount ?: swarmMemberCount,
+            agentActivity = decodedActivity,
+            createdAt = createdAt,
+            updatedAt = updatedAt
+        )
+    }
 
     companion object {
         fun decodeContextUsage(raw: String): ContextUsage? {
@@ -172,21 +194,42 @@ data class SessionEntity(
             return AgyJson.encodeToString(ContextUsage.serializer(), usage)
         }
 
-        fun fromDomain(serverId: String, session: SessionSummary): SessionEntity = SessionEntity(
-            serverId = serverId,
-            sessionId = session.sessionId,
-            projectId = session.projectId,
-            cwd = session.cwd,
-            pool = session.pool,
-            title = session.title,
-            status = session.status,
-            model = session.model,
-            thinkingLevel = session.thinkingLevel,
-            mode = session.mode,
-            contextUsageJson = encodeContextUsage(session.contextUsage),
-            createdAt = session.createdAt,
-            updatedAt = session.updatedAt
-        )
+        fun decodeAgentActivity(raw: String): AgentActivity? {
+            if (raw.isBlank()) return null
+            return runCatching {
+                AgyJson.decodeFromString(AgentActivity.serializer(), raw)
+            }.getOrNull()
+        }
+
+        fun encodeAgentActivity(activity: AgentActivity?): String {
+            if (activity == null) return ""
+            return AgyJson.encodeToString(AgentActivity.serializer(), activity)
+        }
+
+        fun fromDomain(serverId: String, session: SessionSummary): SessionEntity {
+            val act = session.agentActivity
+            return SessionEntity(
+                serverId = serverId,
+                sessionId = session.sessionId,
+                projectId = session.projectId,
+                cwd = session.cwd,
+                pool = session.pool,
+                title = session.title,
+                status = session.status,
+                model = session.model,
+                thinkingLevel = session.thinkingLevel,
+                mode = session.mode,
+                contextUsageJson = encodeContextUsage(session.contextUsage),
+                agentActivityJson = encodeAgentActivity(act),
+                subagentCount = act?.subagents?.size ?: session.subagentCount,
+                runningSubagentCount = act?.runningSubagentCount ?: session.runningSubagentCount,
+                hasSwarm = act?.hasSwarm ?: session.hasSwarm,
+                swarmWorkingCount = act?.swarm?.workingCount ?: session.swarmWorkingCount,
+                swarmMemberCount = act?.swarm?.activeMemberCount ?: session.swarmMemberCount,
+                createdAt = session.createdAt,
+                updatedAt = session.updatedAt
+            )
+        }
     }
 }
 

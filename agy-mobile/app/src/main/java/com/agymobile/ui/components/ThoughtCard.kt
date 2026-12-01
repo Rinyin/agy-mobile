@@ -1,6 +1,7 @@
 package com.agymobile.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.clickable
@@ -30,12 +31,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.agymobile.model.ChatItem
 
 /**
  * ChatGPT-style quiet single-line thinking disclosure ("已思考 ▸" / "正在思考…").
- * Borderless on the clean canvas until tapped to expand.
+ * Optimized for 60fps streaming: avoids height animation overhead on live-streaming text
+ * and uses snappy tween expand/collapse on explicit user tap.
  */
 @Composable
 fun ThoughtCard(
@@ -91,30 +94,59 @@ fun ThoughtCard(
             )
         }
 
-        AnimatedVisibility(
-            visible = expanded && item.text.isNotBlank(),
-            enter = expandVertically(),
-            exit = shrinkVertically()
-        ) {
-            SelectionContainer {
-                Text(
-                    text = item.text.trimEnd() + if (item.isStreaming) " ▍" else "",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp, bottom = 4.dp, start = 4.dp)
-                        .drawBehind {
-                            drawLine(
-                                color = guideLineColor,
-                                start = Offset(0f, 2.dp.toPx()),
-                                end = Offset(0f, size.height - 2.dp.toPx()),
-                                strokeWidth = 2.dp.toPx()
-                            )
-                        }
-                        .padding(start = 12.dp)
+        if (item.isStreaming) {
+            if (expanded && item.text.isNotBlank()) {
+                ThoughtBodyText(
+                    text = "${item.text.trimEnd()} ▍",
+                    guideLineColor = guideLineColor,
+                    selectable = false
+                )
+            }
+        } else {
+            AnimatedVisibility(
+                visible = expanded && item.text.isNotBlank(),
+                enter = expandVertically(animationSpec = tween(durationMillis = 150)),
+                exit = shrinkVertically(animationSpec = tween(durationMillis = 120))
+            ) {
+                ThoughtBodyText(
+                    text = item.text.trimEnd(),
+                    guideLineColor = guideLineColor,
+                    selectable = true
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun ThoughtBodyText(
+    text: String,
+    guideLineColor: Color,
+    selectable: Boolean
+) {
+    val body: @Composable () -> Unit = {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 4.dp, bottom = 4.dp, start = 4.dp)
+                .drawBehind {
+                    drawLine(
+                        color = guideLineColor,
+                        start = Offset(0f, 2.dp.toPx()),
+                        end = Offset(0f, size.height - 2.dp.toPx()),
+                        strokeWidth = 2.dp.toPx()
+                    )
+                }
+                .padding(start = 12.dp)
+        )
+    }
+
+    if (selectable) {
+        SelectionContainer { body() }
+    } else {
+        body()
     }
 }

@@ -227,8 +227,8 @@ fun PermissionApprovalSheet(
     val clipboard = LocalClipboardManager.current
     var copiedCommand by remember(permission.reqId) { mutableStateOf(false) }
 
-    LaunchedEffect(copiedCommand) {
-        if (copiedCommand) {
+    if (copiedCommand) {
+        LaunchedEffect(Unit) {
             delay(1600)
             copiedCommand = false
         }

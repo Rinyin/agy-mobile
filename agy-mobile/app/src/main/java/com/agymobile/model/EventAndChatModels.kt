@@ -2,6 +2,7 @@
 
 package com.agymobile.model
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -39,6 +40,9 @@ data class EventsListResponse(
 object EventType {
     const val SYNC_SNAPSHOT = "sync.snapshot"
     const val TURN_STARTED = "turn.started"
+    const val TURN_QUEUED = "turn.queued"
+    const val TURN_DEQUEUED = "turn.dequeued"
+    const val TURN_QUEUE_CANCELLED = "turn.queue_cancelled"
     const val SESSION_UPDATE = "session.update"
     const val PERMISSION_REQUESTED = "permission.requested"
     const val PERMISSION_RESOLVED = "permission.resolved"
@@ -48,6 +52,7 @@ object EventType {
 }
 
 object SessionUpdateKind {
+    const val USER_MESSAGE_CHUNK = "user_message_chunk"
     const val MESSAGE_CHUNK = "message_chunk"
     const val THOUGHT_CHUNK = "thought_chunk"
     const val TOOL_CALL = "tool_call"
@@ -56,8 +61,10 @@ object SessionUpdateKind {
     const val DIFF = "diff"
     const val CONFIG_UPDATE = "config_update"
     const val USAGE_UPDATE = "usage_update"
+    const val AGENT_ACTIVITY_UPDATE = "agent_activity_update"
 }
 
+@Immutable
 @Serializable
 data class AttachmentSummary(
     @SerialName("attachment_id")
@@ -86,6 +93,7 @@ enum class AttachmentUploadState {
     FAILED
 }
 
+@Immutable
 data class PendingAttachment(
     val localId: String,
     val uriString: String,
@@ -101,6 +109,7 @@ data class PendingAttachment(
         get() = kind.equals("image", ignoreCase = true) || mimeType.startsWith("image/", ignoreCase = true)
 }
 
+@Immutable
 @Serializable
 data class PlanStep(
     @SerialName("id")
@@ -115,11 +124,13 @@ data class PlanStep(
 /**
  * UI-ready chat timeline items produced by merging streaming EventEnvelopes.
  */
+@Immutable
 sealed interface ChatItem {
     val id: String
     val seq: Long
     val timestamp: String
 
+    @Immutable
     data class UserMessage(
         override val id: String,
         override val seq: Long,
@@ -129,6 +140,7 @@ sealed interface ChatItem {
         val attachments: List<AttachmentSummary> = emptyList()
     ) : ChatItem
 
+    @Immutable
     data class AgentMessage(
         override val id: String,
         override val seq: Long,
@@ -137,6 +149,7 @@ sealed interface ChatItem {
         val isStreaming: Boolean = false
     ) : ChatItem
 
+    @Immutable
     data class ThoughtBlock(
         override val id: String,
         override val seq: Long,
@@ -145,6 +158,7 @@ sealed interface ChatItem {
         val isStreaming: Boolean = false
     ) : ChatItem
 
+    @Immutable
     data class PlanCard(
         override val id: String,
         override val seq: Long,
@@ -152,6 +166,7 @@ sealed interface ChatItem {
         val steps: List<PlanStep>
     ) : ChatItem
 
+    @Immutable
     data class ToolCallCard(
         override val id: String,
         override val seq: Long,
@@ -165,6 +180,7 @@ sealed interface ChatItem {
         val diffPreview: String? = null
     ) : ChatItem
 
+    @Immutable
     data class DiffSnippet(
         override val id: String,
         override val seq: Long,
@@ -173,6 +189,7 @@ sealed interface ChatItem {
         val unifiedDiff: String
     ) : ChatItem
 
+    @Immutable
     data class ErrorNotice(
         override val id: String,
         override val seq: Long,
@@ -181,6 +198,7 @@ sealed interface ChatItem {
         val message: String
     ) : ChatItem
 
+    @Immutable
     data class SystemNotice(
         override val id: String,
         override val seq: Long,

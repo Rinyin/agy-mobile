@@ -241,12 +241,20 @@ fun DiffScreen(
         }
 
         // Body
+        val isProjectlessSession = uiState.activeSession != null && uiState.activeSession?.projectId.isNullOrBlank()
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
         ) {
             when {
+                isProjectlessSession -> {
+                    DiffEmptyState(
+                        title = "当前为无项目（CLI）会话",
+                        subtitle = "未绑定代码仓库；如需查看 Diff 与文件树，请在新建会话时选择项目。",
+                        onRefresh = null
+                    )
+                }
                 uiState.activeProject == null -> {
                     DiffEmptyState(
                         title = "未选择项目",
@@ -395,7 +403,11 @@ private fun ChangedFilesFullList(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.surface)
     ) {
-        items(items = files, key = { it.path }) { file ->
+        items(
+            items = files,
+            key = { it.path },
+            contentType = { "diff_file_row" }
+        ) { file ->
             val selected = file.path == selectedPath
             val fileName = file.path.substringAfterLast('/')
             val parentDir = file.path.substringBeforeLast('/', "")

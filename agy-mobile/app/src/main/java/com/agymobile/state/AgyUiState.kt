@@ -1,5 +1,7 @@
 package com.agymobile.state
 
+import androidx.compose.runtime.Immutable
+import com.agymobile.model.AgentActivity
 import com.agymobile.model.ChatItem
 import com.agymobile.model.ConnectionState
 import com.agymobile.model.ContextUsage
@@ -11,6 +13,7 @@ import com.agymobile.model.GitStatusResponse
 import com.agymobile.model.PendingAttachment
 import com.agymobile.model.PendingPermission
 import com.agymobile.model.ProjectSummary
+import com.agymobile.model.QueuedPromptItem
 import com.agymobile.model.ServerProfile
 import com.agymobile.model.SessionConfigOptions
 import com.agymobile.model.SessionSummary
@@ -20,6 +23,12 @@ enum class WorkspaceTab {
     DIFF,
     FILES
 }
+
+/**
+ * Sentinel filter value for `AgyUiState.selectedProjectId` matching projectless (CLI) sessions
+ * whose `projectId` is blank. `null` means all sessions.
+ */
+const val PROJECT_FILTER_NONE = "__none__"
 
 /**
  * Navigation & deep-link extras shared between MainActivity, NotificationHelper, and UI.
@@ -33,6 +42,7 @@ object AgyIntentExtras {
 /**
  * Immutable top-level UI state observed by Jetpack Compose screens via StateFlow.
  */
+@Immutable
 data class AgyUiState(
     // Multi-server & connection status
     val servers: List<ServerProfile> = emptyList(),
@@ -59,6 +69,11 @@ data class AgyUiState(
     val isSendingPrompt: Boolean = false,
     val composerText: String = "",
     val stagedAttachments: List<PendingAttachment> = emptyList(),
+    val queuedPrompts: List<QueuedPromptItem> = emptyList(),
+
+    // Subagent tracker & Swarm panel
+    val activeAgentActivity: AgentActivity? = null,
+    val isLoadingActivity: Boolean = false,
 
     // Permission approval sheet
     val activePermissionSheet: PendingPermission? = null,
@@ -101,17 +116,21 @@ data class AgyUiState(
 
     val activeProject: ProjectSummary?
         get() {
-            val sessionProjectId = activeSession?.projectId?.ifBlank { null }
-            val targetId = sessionProjectId ?: selectedProjectId
-            return projects.firstOrNull { it.id == targetId } ?: projects.firstOrNull()
+            val session = activeSession
+            if (session != null) {
+                val pid = session.projectId.ifBlank { null } ?: return null
+                return projects.firstOrNull { it.id == pid }
+            }
+            val filterId = selectedProjectId?.takeUnless { it == PROJECT_FILTER_NONE }
+            return projects.firstOrNull { it.id == filterId }
         }
 
     val filteredSessions: List<SessionSummary>
         get() {
-            val base = if (selectedProjectId == null) {
-                sessions
-            } else {
-                sessions.filter { it.projectId == selectedProjectId }
+            val base = when (selectedProjectId) {
+                null -> sessions
+                PROJECT_FILTER_NONE -> sessions.filter { it.isProjectless }
+                else -> sessions.filter { it.projectId == selectedProjectId }
             }
             return base.sortedWith(
                 compareBy<SessionSummary> {
@@ -134,4 +153,8 @@ data class AgyUiState(
 
     val hasGlobalActiveTasks: Boolean
         get() = globalRunningCount > 0 || globalPendingPermissionCount > 0
+
+    companion object {
+        const val PROJECT_FILTER_NONE = "__none__"
+    }
 }

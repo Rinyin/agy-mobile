@@ -1,13 +1,17 @@
 package com.agymobile
 
 import com.agymobile.data.repository.ChatEventAccumulator
+import com.agymobile.data.repository.IncrementalChatAccumulator
+import com.agymobile.data.repository.OptimisticUserMessage
 import com.agymobile.model.AgyJson
+import com.agymobile.model.AttachmentSummary
 import com.agymobile.model.ChatItem
 import com.agymobile.model.EventEnvelope
 import com.agymobile.model.EventType
 import kotlinx.serialization.json.JsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -182,5 +186,189 @@ class ChatEventAccumulatorTest {
         val err = result.items[0] as ChatItem.ErrorNotice
         assertEquals("AGY_AUTH_REQUIRED", err.errorCode)
         assertTrue(err.message.contains("Authentication"))
+    }
+
+    @Test
+    fun `parses bridge string turn_started with attachments and merges user_message_chunk history replay`() {
+        val events = listOf(
+            // Historical CLI session replay via ACP user_message_chunk
+            EventEnvelope(
+                seq = 1,
+                ts = "2026-12-02T02:00:00Z",
+                sessionId = "s_cli",
+                type = EventType.SESSION_UPDATE,
+                payload = jsonObj("""{"kind":"user_message_chunk","text":"你好，请帮我"}""")
+            ),
+            EventEnvelope(
+                seq = 2,
+                ts = "2026-12-02T02:00:00Z",
+                sessionId = "s_cli",
+                type = EventType.SESSION_UPDATE,
+                payload = jsonObj("""{"kind":"user_message_chunk","text":"检查一下日志。"}""")
+            ),
+            EventEnvelope(
+                seq = 3,
+                ts = "2026-12-02T02:00:01Z",
+                sessionId = "s_cli",
+                type = EventType.SESSION_UPDATE,
+                payload = jsonObj("""{"kind":"message_chunk","text":"好的，正在查看。"}""")
+            ),
+            // Live mobile prompt turn.started with string user_message (exact agy-bridge server.go format)
+            EventEnvelope(
+                seq = 4,
+                ts = "2026-12-02T02:01:00Z",
+                sessionId = "s_cli",
+                type = EventType.TURN_STARTED,
+                payload = jsonObj(
+                    """
+                    {
+                      "turn_id": "turn_ab12",
+                      "user_message": "再看看截图",
+                      "attachments": [
+                        {"attachment_id": "att_9", "kind": "image", "filename": "err.png", "mime_type": "image/png", "size": 1024}
+                      ]
+                    }
+                    """.trimIndent()
+                )
+            ),
+            // Echoed user_message_chunk right after turn.started must NOT create a duplicate bubble
+            EventEnvelope(
+                seq = 5,
+                ts = "2026-12-02T02:01:00Z",
+                sessionId = "s_cli",
+                type = EventType.SESSION_UPDATE,
+                payload = jsonObj("""{"kind":"user_message_chunk","text":"再看看截图"}""")
+            )
+        )
+
+        val result = ChatEventAccumulator.accumulate(events)
+        assertEquals(3, result.items.size)
+
+        val historicalUser = result.items[0] as ChatItem.UserMessage
+        assertEquals("你好，请帮我检查一下日志。", historicalUser.text)
+
+        val historicalAgent = result.items[1] as ChatItem.AgentMessage
+        assertEquals("好的，正在查看。", historicalAgent.text)
+        assertFalse(historicalAgent.isStreaming)
+
+        val mobileUser = result.items[2] as ChatItem.UserMessage
+        assertEquals("turn_ab12", mobileUser.turnId)
+        assertEquals("再看看截图", mobileUser.text)
+        assertEquals(1, mobileUser.attachments.size)
+        assertEquals("att_9", mobileUser.attachments[0].attachmentId)
+    }
+
+    @Test
+    fun `optimistic user message shows immediately and deduplicates cleanly when turn_started arrives`() {
+        val acc = IncrementalChatAccumulator()
+        val opt = OptimisticUserMessage(
+            localId = "local_1",
+            turnId = "turn_99",
+            text = "运行测试",
+            attachments = listOf(AttachmentSummary(attachmentId = "a1", filename = "log.txt")),
+            baselineMaxSeq = 0L,
+            timestamp = "2026-12-02T02:05:00Z"
+        )
+
+        // Before server confirms: optimistic bubble is visible
+        val before = acc.snapshot(listOf(opt))
+        assertEquals(1, before.items.size)
+        val pendingMsg = before.items[0] as ChatItem.UserMessage
+        assertEquals("运行测试", pendingMsg.text)
+        assertEquals("opt_local_1", pendingMsg.id)
+
+        // When server turn.started arrives: optimistic bubble deduplicates seamlessly
+        acc.append(
+            EventEnvelope(
+                seq = 10,
+                ts = "2026-12-02T02:05:01Z",
+                sessionId = "s1",
+                type = EventType.TURN_STARTED,
+                payload = jsonObj("""{"turn_id":"turn_99","user_message":"运行测试"}""")
+            )
+        )
+        val after = acc.snapshot(listOf(opt))
+        assertEquals(1, after.items.size)
+        val confirmedMsg = after.items[0] as ChatItem.UserMessage
+        assertEquals("user_turn_99", confirmedMsg.id)
+        assertEquals("运行测试", confirmedMsg.text)
+        assertTrue(acc.isConfirmedByServer(opt))
+    }
+
+    @Test
+    fun `incremental accumulator extracts agent_activity_update and matches batch output on out-of-order replay`() {
+        val acc = IncrementalChatAccumulator()
+        assertTrue(
+            acc.append(
+                EventEnvelope(
+                    seq = 30,
+                    ts = "2026-12-02T02:10:02Z",
+                    sessionId = "s1",
+                    type = EventType.SESSION_UPDATE,
+                    payload = jsonObj("""{"kind":"message_chunk","text":" world"}""")
+                )
+            )
+        )
+        // Out-of-order earlier chunk arrives
+        assertTrue(
+            acc.append(
+                EventEnvelope(
+                    seq = 29,
+                    ts = "2026-12-02T02:10:01Z",
+                    sessionId = "s1",
+                    type = EventType.SESSION_UPDATE,
+                    payload = jsonObj("""{"kind":"message_chunk","text":"hello"}""")
+                )
+            )
+        )
+        // Duplicate seq ignored
+        assertFalse(
+            acc.append(
+                EventEnvelope(
+                    seq = 29,
+                    ts = "2026-12-02T02:10:01Z",
+                    sessionId = "s1",
+                    type = EventType.SESSION_UPDATE,
+                    payload = jsonObj("""{"kind":"message_chunk","text":"hello"}""")
+                )
+            )
+        )
+        assertTrue(
+            acc.append(
+                EventEnvelope(
+                    seq = 31,
+                    ts = "2026-12-02T02:10:03Z",
+                    sessionId = "s1",
+                    type = EventType.SESSION_UPDATE,
+                    payload = jsonObj(
+                        """
+                        {
+                          "kind": "agent_activity_update",
+                          "activity": {
+                            "subagents": [
+                              {"id": "sub_1", "role": "researcher", "status": "running", "prompt": "Check logs"}
+                            ],
+                            "swarm": {
+                              "active": true,
+                              "title": "AgyMobile v0.3",
+                              "members": [{"name": "android-core", "state": "working", "last_post_seq": 100}],
+                              "messages": [{"seq": 100, "agent": "android-core", "text": "Contract ready", "kind": "post"}],
+                              "board_head": 100
+                            }
+                          }
+                        }
+                        """.trimIndent()
+                    )
+                )
+            )
+        )
+
+        val snap = acc.snapshot()
+        assertEquals(1, snap.items.size)
+        assertEquals("hello world", (snap.items[0] as ChatItem.AgentMessage).text)
+        assertNotNull(snap.latestAgentActivity)
+        assertEquals(1, snap.latestAgentActivity!!.runningSubagentCount)
+        assertTrue(snap.latestAgentActivity!!.hasSwarm)
+        assertEquals("AgyMobile v0.3", snap.latestAgentActivity!!.swarm!!.title)
     }
 }

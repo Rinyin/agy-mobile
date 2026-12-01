@@ -169,6 +169,16 @@ fun FilesGitScreen(
 
         HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
 
+        val isProjectlessSession = uiState.activeSession != null && uiState.activeSession?.projectId.isNullOrBlank()
+        if (isProjectlessSession) {
+            FilesEmptyState(
+                title = "当前为无项目（CLI）会话",
+                subtitle = "未绑定代码仓库；如需查看 Diff 与文件树，请在新建会话时选择项目。",
+                onRetry = null
+            )
+            return
+        }
+
         if (uiState.activeProject == null) {
             FilesEmptyState(
                 title = "未选择项目",
@@ -324,7 +334,7 @@ private fun DirectoryTreePane(
             else -> {
                 LazyColumn(modifier = Modifier.fillMaxSize()) {
                     if (segments.isNotEmpty()) {
-                        item(key = "parent_dir") {
+                        item(key = "parent_dir", contentType = "parent_dir") {
                             val parentPath = segments.dropLast(1).joinToString("/")
                             Row(
                                 modifier = Modifier
@@ -353,7 +363,11 @@ private fun DirectoryTreePane(
                         }
                     }
 
-                    items(items = entries, key = { it.path }) { entry ->
+                    items(
+                        items = entries,
+                        key = { it.path },
+                        contentType = { if (it.isDir) "tree_dir" else "tree_file" }
+                    ) { entry ->
                         FileTreeEntryRow(
                             entry = entry,
                             onClick = {
@@ -474,8 +488,8 @@ private fun SourceFileViewer(
     val clipboard = LocalClipboardManager.current
     var copied by remember(file?.path) { mutableStateOf(false) }
 
-    LaunchedEffect(copied) {
-        if (copied) {
+    if (copied) {
+        LaunchedEffect(Unit) {
             delay(1600)
             copied = false
         }
@@ -660,7 +674,11 @@ private fun SourceFileViewer(
                                 .fillMaxSize()
                                 .padding(vertical = 8.dp)
                         ) {
-                            itemsIndexed(items = highlightedLines) { index, lineText ->
+                            itemsIndexed(
+                                items = highlightedLines,
+                                key = { index, _ -> index },
+                                contentType = { _, _ -> "code_line" }
+                            ) { index, lineText ->
                                 SourceCodeLineRow(
                                     lineNumber = index + 1,
                                     content = lineText,
@@ -690,7 +708,11 @@ private fun SourceFileViewer(
                                     .fillMaxHeight()
                                     .padding(vertical = 8.dp)
                             ) {
-                                itemsIndexed(items = highlightedLines) { index, lineText ->
+                                itemsIndexed(
+                                    items = highlightedLines,
+                                    key = { index, _ -> index },
+                                    contentType = { _, _ -> "code_line" }
+                                ) { index, lineText ->
                                     SourceCodeLineRow(
                                         lineNumber = index + 1,
                                         content = lineText,
@@ -760,7 +782,7 @@ private fun GitOverviewPane(
         modifier = Modifier.fillMaxSize()
     ) {
         if (!error.isNullOrBlank()) {
-            item(key = "git_error") {
+            item(key = "git_error", contentType = "git_error") {
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -780,13 +802,13 @@ private fun GitOverviewPane(
         }
 
         if (gitStatus != null) {
-            item(key = "git_branch_card") {
+            item(key = "git_branch_card", contentType = "git_branch") {
                 GitBranchHeader(status = gitStatus)
                 HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
             }
 
             if (gitStatus.dirtyCount == 0) {
-                item(key = "git_clean") {
+                item(key = "git_clean", contentType = "git_clean") {
                     Text(
                         text = "工作区干净，暂无未提交改动。",
                         style = MaterialTheme.typography.bodySmall,
@@ -797,10 +819,14 @@ private fun GitOverviewPane(
                 }
             } else {
                 if (gitStatus.staged.isNotEmpty()) {
-                    item(key = "hdr_staged") {
+                    item(key = "hdr_staged", contentType = "git_section_header") {
                         GitSectionHeader("已暂存（${gitStatus.staged.size}）")
                     }
-                    items(items = gitStatus.staged, key = { "staged_${it.path}" }) { entry ->
+                    items(
+                        items = gitStatus.staged,
+                        key = { "staged_${it.path}" },
+                        contentType = { "git_status_entry" }
+                    ) { entry ->
                         GitStatusEntryRow(
                             entry = entry,
                             onClick = { onInspectDiffEntry(entry.path, true) }
@@ -813,10 +839,14 @@ private fun GitOverviewPane(
                 }
 
                 if (gitStatus.unstaged.isNotEmpty()) {
-                    item(key = "hdr_unstaged") {
+                    item(key = "hdr_unstaged", contentType = "git_section_header") {
                         GitSectionHeader("未暂存（${gitStatus.unstaged.size}）")
                     }
-                    items(items = gitStatus.unstaged, key = { "unstaged_${it.path}" }) { entry ->
+                    items(
+                        items = gitStatus.unstaged,
+                        key = { "unstaged_${it.path}" },
+                        contentType = { "git_status_entry" }
+                    ) { entry ->
                         GitStatusEntryRow(
                             entry = entry,
                             onClick = { onInspectDiffEntry(entry.path, false) }
@@ -829,10 +859,14 @@ private fun GitOverviewPane(
                 }
 
                 if (gitStatus.untracked.isNotEmpty()) {
-                    item(key = "hdr_untracked") {
+                    item(key = "hdr_untracked", contentType = "git_section_header") {
                         GitSectionHeader("未跟踪（${gitStatus.untracked.size}）")
                     }
-                    items(items = gitStatus.untracked, key = { "untracked_${it.path}" }) { entry ->
+                    items(
+                        items = gitStatus.untracked,
+                        key = { "untracked_${it.path}" },
+                        contentType = { "git_status_entry" }
+                    ) { entry ->
                         GitStatusEntryRow(
                             entry = entry.copy(status = "?"),
                             onClick = null
@@ -847,7 +881,7 @@ private fun GitOverviewPane(
         }
 
         // Recent commits
-        item(key = "hdr_log") {
+        item(key = "hdr_log", contentType = "git_section_header") {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -872,7 +906,7 @@ private fun GitOverviewPane(
         }
 
         if (gitLog.isEmpty()) {
-            item(key = "empty_log") {
+            item(key = "empty_log", contentType = "git_empty") {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -885,13 +919,17 @@ private fun GitOverviewPane(
                 }
             }
         } else {
-            items(items = gitLog, key = { it.hash }) { commit ->
+            items(
+                items = gitLog,
+                key = { it.hash },
+                contentType = { "git_commit" }
+            ) { commit ->
                 GitCommitRow(commit = commit)
                 HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
             }
         }
 
-        item(key = "git_bottom_pad") {
+        item(key = "git_bottom_pad", contentType = "git_spacer") {
             Spacer(modifier = Modifier.height(24.dp))
         }
     }

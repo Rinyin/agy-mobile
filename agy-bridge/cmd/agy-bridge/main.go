@@ -96,6 +96,9 @@ func runServe(args []string) error {
 	if err := os.MkdirAll(cfg.Storage.UploadDir, 0700); err != nil {
 		return fmt.Errorf("create upload_dir: %w", err)
 	}
+	if err := os.MkdirAll(cfg.DefaultWorkspaceDir(), 0755); err != nil {
+		return fmt.Errorf("create default workspace dir: %w", err)
+	}
 
 	dbPath := filepath.Join(cfg.Storage.DataDir, "bridge.db")
 	st, err := store.Open(dbPath)
@@ -292,7 +295,7 @@ func tryReloadSystemdUserService(cfgPath string) bool {
 	}
 	reloadCtx, reloadCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer reloadCancel()
-	return exec.CommandContext(reloadCtx, "systemctl", "--user", "kill", "-s", "HUP", "agy-bridge.service").Run() == nil
+	return exec.CommandContext(reloadCtx, "systemctl", "--user", "kill", "--kill-who=main", "-s", "HUP", "agy-bridge.service").Run() == nil
 }
 
 func runDoctor(args []string) error {

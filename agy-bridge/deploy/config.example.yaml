@@ -12,6 +12,8 @@ server:
 agy:
   # Explicit absolute path to the official unmodified `agy` binary (avoids systemd PATH issues).
   binary_path: "/usr/local/bin/agy"
+  # Optional default working directory for projectless / CLI sessions (defaults to <data_dir>/workspace).
+  # default_cwd: "/home/youruser/.local/share/agy-bridge/workspace"
   # Optional extra environment variables passed to `agy acp` (e.g., HTTP_PROXY).
   # NEVER store Google OAuth credentials here; authenticate directly via `agy acp --login`.
   extra_env: []

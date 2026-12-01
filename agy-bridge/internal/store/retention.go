@@ -310,7 +310,7 @@ func extractCompactableChunk(evType, payload string) (kind string, text string, 
 		return "", "", nil, false
 	}
 	k, _ := m["kind"].(string)
-	if k != "message_chunk" && k != "thought_chunk" {
+	if k != "message_chunk" && k != "thought_chunk" && k != "user_message_chunk" {
 		return "", "", nil, false
 	}
 	if t, exists := m["text"].(string); exists {

@@ -43,6 +43,8 @@ func TestHelperServerMockACP(t *testing.T) {
 	}
 
 	permResultCh := make(chan json.RawMessage, 4)
+	steerArrivalCh := make(chan struct{}, 4)
+	cancelCh := make(chan struct{}, 4)
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -65,6 +67,11 @@ func TestHelperServerMockACP(t *testing.T) {
 		}
 
 		switch env.Method {
+		case "session/cancel":
+			select {
+			case cancelCh <- struct{}{}:
+			default:
+			}
 		case "initialize":
 			send(map[string]any{
 				"jsonrpc": "2.0",
@@ -80,14 +87,31 @@ func TestHelperServerMockACP(t *testing.T) {
 			})
 
 		case "session/list":
-			send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": map[string]any{"sessions": []any{}}})
+			listSessions := []map[string]any{}
+			if cliDir := os.Getenv("MOCK_CLI_WORKSPACE"); cliDir != "" {
+				listSessions = append(listSessions, map[string]any{
+					"sessionId": "sess-cli-hist-1",
+					"cwd":       cliDir,
+					"title":     "CLI Historical Session",
+					"updatedAt": "2026-12-01T10:00:00Z",
+				})
+			}
+			send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": map[string]any{"sessions": listSessions}})
 
 		case "session/new":
+			var p struct {
+				Cwd string `json:"cwd"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			sid := "sess-e2e-1"
+			if strings.HasSuffix(p.Cwd, "workspace") {
+				sid = "sess-cli-" + fmt.Sprintf("%d", time.Now().UnixNano())
+			}
 			send(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      env.ID,
 				"result": map[string]any{
-					"sessionId": "sess-e2e-1",
+					"sessionId": sid,
 					"modes": map[string]any{
 						"currentModeId":  "default",
 						"availableModes": []map[string]any{{"id": "default", "name": "Default"}, {"id": "plan", "name": "Plan"}},
@@ -96,6 +120,47 @@ func TestHelperServerMockACP(t *testing.T) {
 						{"id": "model", "name": "Model", "category": "model", "currentValue": "gemini-4-neon", "options": []map[string]any{{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}}},
 						{"id": "thought_level", "name": "Thinking Level", "category": "thought_level", "currentValue": "high", "options": []map[string]any{{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}}},
 					},
+				},
+			})
+
+		case "session/load":
+			var p struct {
+				SessionID string `json:"sessionId"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			// Replay historical user_message_chunk and agent_message_chunk during session/load.
+			send(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"sessionId": p.SessionID,
+					"update": map[string]any{
+						"sessionUpdate": "user_message_chunk",
+						"content":       map[string]any{"type": "text", "text": "replayed user question"},
+					},
+				},
+			})
+			send(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"sessionId": p.SessionID,
+					"update": map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": "replayed agent answer"},
+					},
+				},
+			})
+			send(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      env.ID,
+				"result": map[string]any{
+					"sessionId": p.SessionID,
+					"modes": map[string]any{
+						"currentModeId":  "default",
+						"availableModes": []map[string]any{{"id": "default", "name": "Default"}},
+					},
+					"configOptions": []map[string]any{},
 				},
 			})
 
@@ -126,7 +191,205 @@ func TestHelperServerMockACP(t *testing.T) {
 			}
 			_ = json.Unmarshal(env.Params, &p)
 			reqID := env.ID
-			go func() {
+			text := ""
+			if len(p.Prompt) > 0 {
+				text = p.Prompt[0].Text
+			}
+
+			switch {
+			case strings.Contains(text, "[slow-steer]"):
+				go func() {
+					// Wait for concurrent [steer-now] prompt, then resolve early WITHOUT usage (mirrors agy acp v1.5.21).
+					select {
+					case <-steerArrivalCh:
+					case <-time.After(3 * time.Second):
+					}
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      reqID,
+						"result":  map[string]any{"stopReason": "end_turn"},
+					})
+				}()
+
+			case strings.Contains(text, "[steer-now]"):
+				select {
+				case steerArrivalCh <- struct{}{}:
+				default:
+				}
+				go func() {
+					time.Sleep(120 * time.Millisecond)
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": p.SessionID,
+							"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "steered-ok"}},
+						},
+					})
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      reqID,
+						"result": map[string]any{
+							"stopReason": "end_turn",
+							"usage":      map[string]any{"inputTokens": 200, "outputTokens": 50, "totalTokens": 250},
+						},
+					})
+				}()
+
+			case strings.Contains(text, "[slow-queue]"):
+				go func() {
+					time.Sleep(180 * time.Millisecond)
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": p.SessionID,
+							"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "first-done"}},
+						},
+					})
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      reqID,
+						"result":  map[string]any{"stopReason": "end_turn"},
+					})
+				}()
+
+			case strings.Contains(text, "[queued-followup]"):
+				go func() {
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": p.SessionID,
+							"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "queued-done"}},
+						},
+					})
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      reqID,
+						"result":  map[string]any{"stopReason": "end_turn"},
+					})
+				}()
+
+			case strings.Contains(text, "[slow-interrupt]"):
+				go func() {
+					select {
+					case <-cancelCh:
+					case <-time.After(5 * time.Second):
+					}
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      reqID,
+						"result":  map[string]any{"stopReason": "cancelled"},
+					})
+				}()
+
+			case strings.Contains(text, "[interrupt-now]"):
+				go func() {
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": p.SessionID,
+							"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "interrupted-ok"}},
+						},
+					})
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      reqID,
+						"result":  map[string]any{"stopReason": "end_turn"},
+					})
+				}()
+
+			case strings.Contains(text, "[agentviz-swarm]"):
+				go func() {
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": p.SessionID,
+							"update": map[string]any{
+								"sessionUpdate": "tool_call",
+								"toolCallId":    "tc-sw-title",
+								"name":          "swarm",
+								"title":         "Run swarm",
+								"status":        "completed",
+								"args":          map[string]any{"action": "title", "title": "AgyMobile Build"},
+							},
+						},
+					})
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": p.SessionID,
+							"update": map[string]any{
+								"sessionUpdate": "tool_call",
+								"toolCallId":    "tc-sw-add",
+								"name":          "swarm",
+								"title":         "Run swarm",
+								"status":        "completed",
+								"rawInput":      map[string]any{"action": "add", "name": "worker-a", "brief": "Implement API"},
+							},
+						},
+					})
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": p.SessionID,
+							"update": map[string]any{
+								"sessionUpdate": "tool_call",
+								"toolCallId":    "tc-plan",
+								"name":          "write_file",
+								"title":         "Write plan.json",
+								"status":        "completed",
+								"rawInput": map[string]any{
+									"Path":    "/tmp/swarm/plan.json",
+									"Content": `{"goal":{"title":"Ship v0.3","line":"Zero lag"},"tasks":{"worker-a":"Build backend"},"threads":[{"id":"t1","title":"Backend","goal":"Ship","tasks":["worker-a"]}]}`,
+								},
+							},
+						},
+					})
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": p.SessionID,
+							"update": map[string]any{
+								"sessionUpdate": "tool_call_update",
+								"toolCallId":    "tc-board",
+								"name":          "read_board",
+								"title":         "Run read_board",
+								"status":        "completed",
+								"rawOutput":     map[string]any{"head": 2, "messages": []map[string]any{{"seq": 2, "agent": "worker-a", "text": "@coordinator [done] ready", "time": "2026-12-02 03:00:00", "kind": "post"}}},
+							},
+						},
+					})
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": p.SessionID,
+							"update": map[string]any{
+								"sessionUpdate": "tool_call",
+								"toolCallId":    "tc-sub-1",
+								"name":          "invoke_subagent",
+								"title":         "Run invoke_subagent",
+								"status":        "running",
+								"rawInput":      map[string]any{"name": "reviewer", "prompt": "Audit diffs"},
+							},
+						},
+					})
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      reqID,
+						"result":  map[string]any{"stopReason": "end_turn"},
+					})
+				}()
+
+			default:
+				go func() {
 				// 0. Emit context window usage_update.
 				send(map[string]any{
 					"jsonrpc": "2.0",
@@ -177,22 +440,23 @@ func TestHelperServerMockACP(t *testing.T) {
 						"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "resolved:" + string(resRaw)}},
 					},
 				})
-				send(map[string]any{
-					"jsonrpc": "2.0",
-					"id":      reqID,
-					"result": map[string]any{
-						"stopReason": "end_turn",
-						"usage": map[string]any{
-							"inputTokens":       11250,
-							"outputTokens":      33,
-							"cachedReadTokens":  0,
-							"cachedWriteTokens": 0,
-							"thoughtTokens":     31,
-							"totalTokens":       11283,
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      reqID,
+						"result": map[string]any{
+							"stopReason": "end_turn",
+							"usage": map[string]any{
+								"inputTokens":       11250,
+								"outputTokens":      33,
+								"cachedReadTokens":  0,
+								"cachedWriteTokens": 0,
+								"thoughtTokens":     31,
+								"totalTokens":       11283,
+							},
 						},
-					},
-				})
-			}()
+					})
+				}()
+			}
 
 		case "session/close":
 			send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": map[string]any{}})
@@ -269,7 +533,10 @@ func setupTestServer(t *testing.T) (*httptest.Server, *Server, string, string) {
 		Store:  st,
 		ProcessFactory: func(pool string, opts acp.RPCOptions) (*acp.RPCClient, error) {
 			cmd := exec.Command(os.Args[0], "-test.run=TestHelperServerMockACP")
-			cmd.Env = append(os.Environ(), "GO_WANT_SERVER_MOCK_ACP=1")
+			cmd.Env = append(os.Environ(),
+				"GO_WANT_SERVER_MOCK_ACP=1",
+				"MOCK_CLI_WORKSPACE="+cfg.DefaultWorkspaceDir(),
+			)
 			return acp.StartProcessRPC(cmd, opts)
 		},
 	})
@@ -620,23 +887,60 @@ func TestEndToEndRESTAuthFilesGitPermissionsAndWSReplay(t *testing.T) {
 		t.Fatalf("unexpected git diff: %q", gdRes.Diff)
 	}
 
-	// Trigger a second prompt (which blocks on permission) -> second concurrent prompt MUST return 409 SESSION_BUSY -> then cancel!
+	// Trigger a second prompt (which blocks on permission) -> second concurrent prompt MUST enqueue (202 queued=true) -> cancel queued item -> cancel active turn!
 	r = doReq(t, "POST", ts.URL+"/api/v1/sessions/"+sid+"/prompt", token, strings.NewReader(`{"text":"second turn"}`), "application/json")
 	if r.StatusCode != http.StatusAccepted {
 		t.Fatalf("expected 202 on second prompt, got %d", r.StatusCode)
 	}
 	_ = r.Body.Close()
 
-	r = doReq(t, "POST", ts.URL+"/api/v1/sessions/"+sid+"/prompt", token, strings.NewReader(`{"text":"concurrent turn"}`), "application/json")
-	if r.StatusCode != http.StatusConflict {
-		t.Fatalf("expected 409 SESSION_BUSY on concurrent prompt, got %d", r.StatusCode)
+	// Wait until mock ACP emits its pending permission so session is waiting_permission.
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		pr := doReq(t, "GET", ts.URL+"/api/v1/permissions/pending", token, nil, "")
+		var pList struct {
+			Permissions []map[string]any `json:"permissions"`
+		}
+		_ = json.NewDecoder(pr.Body).Decode(&pList)
+		_ = pr.Body.Close()
+		if len(pList.Permissions) > 0 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
-	var busyErr apiErrorEnvelope
-	_ = json.NewDecoder(r.Body).Decode(&busyErr)
+
+	r = doReq(t, "POST", ts.URL+"/api/v1/sessions/"+sid+"/prompt", token, strings.NewReader(`{"text":"queued interjection","mode":"auto"}`), "application/json")
+	if r.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 queued interjection while waiting_permission, got %d", r.StatusCode)
+	}
+	var qResp struct {
+		QueueID  string `json:"queue_id"`
+		Accepted bool   `json:"accepted"`
+		Queued   bool   `json:"queued"`
+		Position int    `json:"position"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&qResp)
 	_ = r.Body.Close()
-	if busyErr.Error.Code != CodeSessionBusy {
-		t.Fatalf("expected SESSION_BUSY error code, got %+v", busyErr)
+	if !qResp.Accepted || !qResp.Queued || qResp.QueueID == "" || qResp.Position != 1 {
+		t.Fatalf("unexpected queued response: %+v", qResp)
 	}
+
+	// Verify GET /queue lists it and DELETE /queue/{queue_id} cancels it cleanly.
+	rq := doReq(t, "GET", ts.URL+"/api/v1/sessions/"+sid+"/queue", token, nil, "")
+	var qList struct {
+		QueuedPrompts []QueuedPromptSummary `json:"queued_prompts"`
+	}
+	_ = json.NewDecoder(rq.Body).Decode(&qList)
+	_ = rq.Body.Close()
+	if len(qList.QueuedPrompts) != 1 || qList.QueuedPrompts[0].QueueID != qResp.QueueID {
+		t.Fatalf("expected 1 queued prompt in GET /queue, got %+v", qList.QueuedPrompts)
+	}
+
+	rd := doReq(t, "DELETE", ts.URL+"/api/v1/sessions/"+sid+"/queue/"+qResp.QueueID, token, nil, "")
+	if rd.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on DELETE queued prompt, got %d", rd.StatusCode)
+	}
+	_ = rd.Body.Close()
 
 	r = doReq(t, "POST", ts.URL+"/api/v1/sessions/"+sid+"/cancel", token, strings.NewReader(`{}`), "application/json")
 	if r.StatusCode != http.StatusOK {
@@ -656,4 +960,379 @@ func TestEndToEndRESTAuthFilesGitPermissionsAndWSReplay(t *testing.T) {
 		t.Fatalf("expected 404 after deleting session, got %d", r.StatusCode)
 	}
 	_ = r.Body.Close()
+}
+
+func TestProjectlessCLISessionAndUserMessageChunkReplay(t *testing.T) {
+	ts, srv, token, _ := setupTestServer(t)
+
+	// 1. Create projectless session with empty `{}` JSON body -> 201 OK with project_id == "" and default workspace cwd.
+	r := doReq(t, "POST", ts.URL+"/api/v1/sessions", token, strings.NewReader(`{}`), "application/json")
+	if r.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 for projectless {}, got %d", r.StatusCode)
+	}
+	var c1 struct {
+		Session store.Session `json:"session"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&c1)
+	_ = r.Body.Close()
+	if c1.Session.ProjectID != "" || c1.Session.Cwd != srv.cfg.DefaultWorkspaceDir() {
+		t.Fatalf("unexpected projectless session: %+v", c1.Session)
+	}
+
+	// 2. Also accept explicit sentinels ("_cli", "none"), while still rejecting unknown project IDs with 404.
+	for _, body := range []string{`{"project_id":"_cli"}`, `{"project_id":"none"}`} {
+		rc := doReq(t, "POST", ts.URL+"/api/v1/sessions", token, strings.NewReader(body), "application/json")
+		if rc.StatusCode != http.StatusCreated {
+			t.Fatalf("expected 201 for %s, got %d", body, rc.StatusCode)
+		}
+		_ = rc.Body.Close()
+	}
+	rBad := doReq(t, "POST", ts.URL+"/api/v1/sessions", token, strings.NewReader(`{"project_id":"does-not-exist"}`), "application/json")
+	if rBad.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown project_id, got %d", rBad.StatusCode)
+	}
+	_ = rBad.Body.Close()
+
+	// 3. Create one project-bound session and verify GET /sessions filtering (all vs _none vs __none__ vs demo) + CLI session/list sync.
+	rp := doReq(t, "POST", ts.URL+"/api/v1/sessions", token, strings.NewReader(`{"project_id":"demo"}`), "application/json")
+	if rp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 for demo session, got %d", rp.StatusCode)
+	}
+	_ = rp.Body.Close()
+
+	rAll := doReq(t, "GET", ts.URL+"/api/v1/sessions?sync=true", token, nil, "")
+	var allList struct {
+		Sessions []store.Session `json:"sessions"`
+	}
+	_ = json.NewDecoder(rAll.Body).Decode(&allList)
+	_ = rAll.Body.Close()
+	var sawHistCLI bool
+	for _, s := range allList.Sessions {
+		if s.SessionID == "sess-cli-hist-1" && s.ProjectID == "" {
+			sawHistCLI = true
+		}
+	}
+	if !sawHistCLI {
+		t.Fatalf("expected synced historical CLI session sess-cli-hist-1, got %+v", allList.Sessions)
+	}
+
+	for _, sentinel := range []string{"_none", "__none__"} {
+		rNone := doReq(t, "GET", ts.URL+"/api/v1/sessions?project_id="+sentinel, token, nil, "")
+		var noneList struct {
+			Sessions []store.Session `json:"sessions"`
+		}
+		_ = json.NewDecoder(rNone.Body).Decode(&noneList)
+		_ = rNone.Body.Close()
+		if len(noneList.Sessions) < 3 {
+			t.Fatalf("filter %s expected >=3 projectless sessions, got %+v", sentinel, noneList.Sessions)
+		}
+		for _, s := range noneList.Sessions {
+			if s.ProjectID != "" {
+				t.Fatalf("filter %s returned non-projectless session %+v", sentinel, s)
+			}
+		}
+	}
+
+	// 4. Activate historical CLI session (triggers session/load) and verify replayed user_message_chunk is persisted!
+	rAct := doReq(t, "POST", ts.URL+"/api/v1/sessions/sess-cli-hist-1/activate", token, strings.NewReader(`{}`), "application/json")
+	if rAct.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 activating sess-cli-hist-1, got %d", rAct.StatusCode)
+	}
+	_ = rAct.Body.Close()
+
+	var sawUserChunk bool
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		rEv := doReq(t, "GET", ts.URL+"/api/v1/sessions/sess-cli-hist-1/events?after_seq=0&limit=50", token, nil, "")
+		var evResp struct {
+			Events []store.Event `json:"events"`
+		}
+		_ = json.NewDecoder(rEv.Body).Decode(&evResp)
+		_ = rEv.Body.Close()
+		for _, ev := range evResp.Events {
+			if ev.Type == "session.update" {
+				var p map[string]any
+				_ = json.Unmarshal(ev.Payload, &p)
+				if p["kind"] == "user_message_chunk" && p["text"] == "replayed user question" {
+					sawUserChunk = true
+					break
+				}
+			}
+		}
+		if sawUserChunk {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !sawUserChunk {
+		t.Fatalf("expected replayed user_message_chunk in sess-cli-hist-1 events")
+	}
+
+	// 5. Security check: fsgit project routes must still reject _none / non-whitelisted IDs.
+	rTree := doReq(t, "GET", ts.URL+"/api/v1/projects/_none/tree?path=", token, nil, "")
+	if rTree.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for /projects/_none/tree, got %d", rTree.StatusCode)
+	}
+	_ = rTree.Body.Close()
+}
+
+func TestMidRunInterjectionSteerQueueAndInterrupt(t *testing.T) {
+	ts, _, token, _ := setupTestServer(t)
+
+	rc := doReq(t, "POST", ts.URL+"/api/v1/sessions", token, strings.NewReader(`{}`), "application/json")
+	if rc.StatusCode != http.StatusCreated {
+		t.Fatalf("create session failed: %d", rc.StatusCode)
+	}
+	var created struct {
+		SessionID string `json:"session_id"`
+	}
+	_ = json.NewDecoder(rc.Body).Decode(&created)
+	_ = rc.Body.Close()
+	sid := created.SessionID
+
+	// 1. Native concurrent steer: prompt #1 resolves early without usage, prompt #2 finishes with usage -> ONLY 1 turn.completed!
+	r1 := doReq(t, "POST", ts.URL+"/api/v1/sessions/"+sid+"/prompt", token, strings.NewReader(`{"text":"[slow-steer]","mode":"auto"}`), "application/json")
+	if r1.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 for slow-steer, got %d", r1.StatusCode)
+	}
+	_ = r1.Body.Close()
+
+	time.Sleep(30 * time.Millisecond)
+	r2 := doReq(t, "POST", ts.URL+"/api/v1/sessions/"+sid+"/prompt", token, strings.NewReader(`{"text":"[steer-now]","mode":"steer"}`), "application/json")
+	if r2.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 for steer-now, got %d", r2.StatusCode)
+	}
+	var steerResp map[string]any
+	_ = json.NewDecoder(r2.Body).Decode(&steerResp)
+	_ = r2.Body.Close()
+	if steerResp["queued"] != false || steerResp["steered"] != true {
+		t.Fatalf("expected steered=true queued=false, got %+v", steerResp)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	var completedCount int
+	var gotSteeredText bool
+	var lastSeq int64
+	for time.Now().Before(deadline) {
+		er := doReq(t, "GET", ts.URL+"/api/v1/sessions/"+sid+"/events?after_seq=0&limit=100", token, nil, "")
+		var evResp struct {
+			Events []store.Event `json:"events"`
+		}
+		_ = json.NewDecoder(er.Body).Decode(&evResp)
+		_ = er.Body.Close()
+		completedCount = 0
+		gotSteeredText = false
+		for _, ev := range evResp.Events {
+			if ev.Seq > lastSeq {
+				lastSeq = ev.Seq
+			}
+			if ev.Type == "turn.completed" {
+				completedCount++
+			}
+			if ev.Type == "session.update" && strings.Contains(string(ev.Payload), "steered-ok") {
+				gotSteeredText = true
+			}
+		}
+		if completedCount >= 1 && gotSteeredText {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if completedCount != 1 || !gotSteeredText {
+		t.Fatalf("expected exactly 1 turn.completed with steered-ok, got completed=%d text=%v", completedCount, gotSteeredText)
+	}
+
+	// 2. Explicit FIFO queue mode -> auto-dequeues after first turn finishes!
+	rq1 := doReq(t, "POST", ts.URL+"/api/v1/sessions/"+sid+"/prompt", token, strings.NewReader(`{"text":"[slow-queue]","mode":"auto"}`), "application/json")
+	if rq1.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 slow-queue, got %d", rq1.StatusCode)
+	}
+	_ = rq1.Body.Close()
+
+	rq2 := doReq(t, "POST", ts.URL+"/api/v1/sessions/"+sid+"/prompt", token, strings.NewReader(`{"text":"[queued-followup]","mode":"queue"}`), "application/json")
+	if rq2.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 queued-followup, got %d", rq2.StatusCode)
+	}
+	var qResp map[string]any
+	_ = json.NewDecoder(rq2.Body).Decode(&qResp)
+	_ = rq2.Body.Close()
+	if qResp["queued"] != true || qResp["position"].(float64) != 1 {
+		t.Fatalf("expected queued=true position=1, got %+v", qResp)
+	}
+
+	var sawDequeued, sawQueuedDone bool
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		er := doReq(t, "GET", fmt.Sprintf("%s/api/v1/sessions/%s/events?after_seq=%d&limit=100", ts.URL, sid, lastSeq), token, nil, "")
+		var evResp struct {
+			Events []store.Event `json:"events"`
+		}
+		_ = json.NewDecoder(er.Body).Decode(&evResp)
+		_ = er.Body.Close()
+		sawDequeued = false
+		sawQueuedDone = false
+		for _, ev := range evResp.Events {
+			if ev.Type == "turn.dequeued" {
+				sawDequeued = true
+			}
+			if ev.Type == "session.update" && strings.Contains(string(ev.Payload), "queued-done") {
+				sawQueuedDone = true
+			}
+		}
+		if sawDequeued && sawQueuedDone {
+			if len(evResp.Events) > 0 {
+				lastSeq = evResp.Events[len(evResp.Events)-1].Seq
+			}
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !sawDequeued || !sawQueuedDone {
+		t.Fatalf("expected turn.dequeued & queued-done, got dequeued=%v done=%v", sawDequeued, sawQueuedDone)
+	}
+
+	// 3. Interrupt mode -> cancels active slow-interrupt and completes interrupt-now!
+	ri1 := doReq(t, "POST", ts.URL+"/api/v1/sessions/"+sid+"/prompt", token, strings.NewReader(`{"text":"[slow-interrupt]"}`), "application/json")
+	if ri1.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 slow-interrupt, got %d", ri1.StatusCode)
+	}
+	_ = ri1.Body.Close()
+	time.Sleep(30 * time.Millisecond)
+
+	ri2 := doReq(t, "POST", ts.URL+"/api/v1/sessions/"+sid+"/prompt", token, strings.NewReader(`{"text":"[interrupt-now]","mode":"interrupt"}`), "application/json")
+	if ri2.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 interrupt-now, got %d", ri2.StatusCode)
+	}
+	_ = ri2.Body.Close()
+
+	var sawInterruptedOK bool
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		er := doReq(t, "GET", fmt.Sprintf("%s/api/v1/sessions/%s/events?after_seq=%d&limit=100", ts.URL, sid, lastSeq), token, nil, "")
+		var evResp struct {
+			Events []store.Event `json:"events"`
+		}
+		_ = json.NewDecoder(er.Body).Decode(&evResp)
+		_ = er.Body.Close()
+		for _, ev := range evResp.Events {
+			if ev.Type == "session.update" && strings.Contains(string(ev.Payload), "interrupted-ok") {
+				sawInterruptedOK = true
+			}
+		}
+		if sawInterruptedOK {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !sawInterruptedOK {
+		t.Fatalf("expected interrupted-ok after interrupt mode")
+	}
+}
+
+func TestAgentVizSwarmSubagentTracking(t *testing.T) {
+	ts, _, token, _ := setupTestServer(t)
+
+	rc := doReq(t, "POST", ts.URL+"/api/v1/sessions", token, strings.NewReader(`{"project_id":"demo"}`), "application/json")
+	var created struct {
+		SessionID string `json:"session_id"`
+	}
+	_ = json.NewDecoder(rc.Body).Decode(&created)
+	_ = rc.Body.Close()
+	sid := created.SessionID
+
+	rp := doReq(t, "POST", ts.URL+"/api/v1/sessions/"+sid+"/prompt", token, strings.NewReader(`{"text":"[agentviz-swarm]"}`), "application/json")
+	if rp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 agentviz-swarm, got %d", rp.StatusCode)
+	}
+	_ = rp.Body.Close()
+
+	// Wait for turn.completed and verify agent_activity_update event was emitted.
+	var sawActivityUpdate bool
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		er := doReq(t, "GET", ts.URL+"/api/v1/sessions/"+sid+"/events?after_seq=0&limit=100", token, nil, "")
+		var evResp struct {
+			Events []store.Event `json:"events"`
+		}
+		_ = json.NewDecoder(er.Body).Decode(&evResp)
+		_ = er.Body.Close()
+		var done bool
+		for _, ev := range evResp.Events {
+			if ev.Type == "session.update" && strings.Contains(string(ev.Payload), `"agent_activity_update"`) {
+				sawActivityUpdate = true
+			}
+			if ev.Type == "turn.completed" {
+				done = true
+			}
+		}
+		if done {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !sawActivityUpdate {
+		t.Fatalf("expected agent_activity_update event")
+	}
+
+	// Verify GET /api/v1/sessions/{id}/activity returns populated subagents, swarm roster, plan threads, and board messages.
+	ra := doReq(t, "GET", ts.URL+"/api/v1/sessions/"+sid+"/activity", token, nil, "")
+	if ra.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 GET /activity, got %d", ra.StatusCode)
+	}
+	var actResp struct {
+		Activity struct {
+			Subagents []struct {
+				Role   string `json:"role"`
+				Status string `json:"status"`
+			} `json:"subagents"`
+			Swarm *struct {
+				Title     string `json:"title"`
+				GoalTitle string `json:"goal_title"`
+				Members   []struct {
+					Name string `json:"name"`
+					Task string `json:"task"`
+				} `json:"members"`
+				Threads []struct {
+					Title string `json:"title"`
+				} `json:"threads"`
+				Messages []struct {
+					Seq   int    `json:"seq"`
+					Agent string `json:"agent"`
+				} `json:"messages"`
+			} `json:"swarm"`
+		} `json:"activity"`
+		QueuedPrompts []QueuedPromptSummary `json:"queued_prompts"`
+	}
+	_ = json.NewDecoder(ra.Body).Decode(&actResp)
+	_ = ra.Body.Close()
+
+	if len(actResp.Activity.Subagents) != 1 || actResp.Activity.Subagents[0].Status != "running" {
+		t.Fatalf("unexpected subagents: %+v", actResp.Activity.Subagents)
+	}
+	if actResp.Activity.Swarm == nil || actResp.Activity.Swarm.Title != "AgyMobile Build" || actResp.Activity.Swarm.GoalTitle != "Ship v0.3" {
+		t.Fatalf("unexpected swarm: %+v", actResp.Activity.Swarm)
+	}
+	if len(actResp.Activity.Swarm.Members) == 0 || len(actResp.Activity.Swarm.Threads) != 1 || len(actResp.Activity.Swarm.Messages) == 0 {
+		t.Fatalf("expected swarm members/threads/messages, got %+v", actResp.Activity.Swarm)
+	}
+
+	// Verify GET /api/v1/sessions summary counters reflect agentviz state.
+	rs := doReq(t, "GET", ts.URL+"/api/v1/sessions", token, nil, "")
+	var sList struct {
+		Sessions []store.Session `json:"sessions"`
+	}
+	_ = json.NewDecoder(rs.Body).Decode(&sList)
+	_ = rs.Body.Close()
+	var found bool
+	for _, s := range sList.Sessions {
+		if s.SessionID == sid {
+			found = true
+			if s.SubagentCount != 1 || s.RunningSubagentCount != 1 || !s.HasSwarm || s.SwarmMemberCount < 1 {
+				t.Fatalf("unexpected session activity summary counters: %+v", s)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("session %s not found in GET /sessions", sid)
+	}
 }

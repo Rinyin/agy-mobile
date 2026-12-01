@@ -10,7 +10,9 @@ import com.agymobile.model.DiffLineType
 import com.agymobile.model.EventEnvelope
 import com.agymobile.model.EventType
 import com.agymobile.model.PatchSessionConfigRequest
+import com.agymobile.model.PromptMode
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -358,5 +360,102 @@ class BridgeRestAndWebSocketTest {
         assertFalse(AgyRepository.shouldAdvanceAckedSeq(snapshotZeroSeq))
         assertFalse(AgyRepository.shouldAdvanceAckedSeq(zeroSeqEvent))
         assertTrue(AgyRepository.shouldAdvanceAckedSeq(realEvent))
+    }
+
+    @Test
+    fun `supports projectless createSession, mid-run interjection queue and cancel, and session activity endpoint`(): Unit = runBlocking {
+        // 1. Projectless CLI session creation sends empty project_id
+        server.enqueue(
+            MockResponse().setResponseCode(201).setBody(
+                """{"session":{"session_id":"sess_cli","project_id":"","cwd":"/home/u/.local/share/agy-bridge/workspace","status":"idle"}}"""
+            )
+        )
+        val created = restClient.createSession(baseUrl, "tok", CreateSessionRequest(projectId = "", sandbox = false))
+        val createReq = server.takeRequest(5, TimeUnit.SECONDS)!!
+        assertEquals("/api/v1/sessions", createReq.path)
+        assertTrue(createReq.body.readUtf8().contains("\"project_id\":\"\""))
+        assertEquals("sess_cli", created.resolvedSessionId())
+        assertTrue(created.session!!.isProjectless)
+
+        // 2. Mid-run interjection queued response
+        server.enqueue(
+            MockResponse().setResponseCode(202).setBody(
+                """{"turn_id":"","queue_id":"q_77","accepted":true,"queued":true,"position":1}"""
+            )
+        )
+        val queuedResp = restClient.sendPrompt(
+            baseUrl = baseUrl,
+            token = "tok",
+            sessionId = "sess_cli",
+            text = "先别改这个文件",
+            mode = PromptMode.QUEUE
+        )
+        val promptReq = server.takeRequest(5, TimeUnit.SECONDS)!!
+        assertTrue(promptReq.body.readUtf8().contains("\"mode\":\"queue\""))
+        assertTrue(queuedResp.queued)
+        assertEquals("q_77", queuedResp.queueId)
+        assertEquals(1, queuedResp.position)
+
+        // 3. Cancel queued prompt
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"cancelled":true}"""))
+        restClient.cancelQueuedPrompt(baseUrl, "tok", "sess_cli", "q_77")
+        val cancelReq = server.takeRequest(5, TimeUnit.SECONDS)!!
+        assertEquals("DELETE", cancelReq.method)
+        assertEquals("/api/v1/sessions/sess_cli/queue/q_77", cancelReq.path)
+
+        // 4. Fetch session activity (subagents + swarm + queued_prompts)
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "activity": {
+                    "subagents": [
+                      {
+                        "id": "conv_1",
+                        "tool_call_id": "tc_sub_1",
+                        "role": "debugger",
+                        "type_name": "code-investigator",
+                        "model": "gemini-4-neon",
+                        "status": "running",
+                        "prompt": "Trace crash",
+                        "last_update": "Inspecting stack"
+                      }
+                    ],
+                    "swarm": {
+                      "active": true,
+                      "title": "AgyMobile Swarm",
+                      "goal_title": "Ship v0.3",
+                      "goal_line": "60fps + Swarm panel",
+                      "members": [
+                        {"name": "android-core", "role": "worker", "model": "Gemini", "state": "working", "task": "Data layer", "last_post_seq": 100}
+                      ],
+                      "threads": [
+                        {"id": "t1", "title": "Android", "goal": "Smooth UI", "tasks": ["T1"]}
+                      ],
+                      "messages": [
+                        {"seq": 100, "agent": "android-core", "text": "@android-ui ready", "time": "2026-12-02 02:59:21", "kind": "post"}
+                      ],
+                      "board_head": 100
+                    }
+                  },
+                  "queued_prompts": [
+                    {"queue_id": "q_88", "text": "追加一个单测", "position": 1}
+                  ]
+                }
+                """.trimIndent()
+            )
+        )
+        val actResp = restClient.getSessionActivity(baseUrl, "tok", "sess_cli")
+        val actReq = server.takeRequest(5, TimeUnit.SECONDS)!!
+        assertEquals("GET", actReq.method)
+        assertEquals("/api/v1/sessions/sess_cli/activity", actReq.path)
+        assertNotNull(actResp.activity)
+        assertEquals(1, actResp.activity!!.subagents.size)
+        assertEquals("debugger", actResp.activity!!.subagents[0].role)
+        assertTrue(actResp.activity!!.hasSwarm)
+        assertEquals(1, actResp.activity!!.swarm!!.workingCount)
+        assertEquals(100, actResp.activity!!.swarm!!.boardHead)
+        assertEquals(1, actResp.queuedPrompts.size)
+        assertEquals("q_88", actResp.queuedPrompts[0].queueId)
     }
 }

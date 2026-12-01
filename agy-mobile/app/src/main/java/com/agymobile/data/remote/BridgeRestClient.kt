@@ -22,11 +22,13 @@ import com.agymobile.model.PendingPermissionWire
 import com.agymobile.model.PendingPermissionsResponse
 import com.agymobile.model.ProjectSummary
 import com.agymobile.model.ProjectsListResponse
+import com.agymobile.model.PromptMode
 import com.agymobile.model.PromptRequest
 import com.agymobile.model.PromptResponse
 import com.agymobile.model.RespondPermissionRequest
 import com.agymobile.model.RespondPermissionResponse
 import com.agymobile.model.ServerInfo
+import com.agymobile.model.SessionActivityResponse
 import com.agymobile.model.SessionSummary
 import com.agymobile.model.SessionsListResponse
 import kotlinx.coroutines.Dispatchers
@@ -200,6 +202,52 @@ class BridgeRestClient(
             PromptResponse(accepted = true)
         } else {
             AgyJson.decodeFromString(PromptResponse.serializer(), body)
+        }
+    }
+
+    suspend fun sendPrompt(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+        text: String,
+        attachmentIds: List<String> = emptyList(),
+        mode: String = PromptMode.AUTO
+    ): PromptResponse = sendPrompt(
+        baseUrl = baseUrl,
+        token = token,
+        sessionId = sessionId,
+        request = PromptRequest(text = text, attachmentIds = attachmentIds, mode = mode)
+    )
+
+    suspend fun cancelQueuedPrompt(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+        queueId: String
+    ) {
+        val url = buildUrl(baseUrl, "api", "v1", "sessions", sessionId, "queue", queueId)
+        executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .delete()
+                .bearer(token)
+                .build()
+        )
+    }
+
+    suspend fun getSessionActivity(
+        baseUrl: String,
+        token: String,
+        sessionId: String
+    ): SessionActivityResponse {
+        val url = buildUrl(baseUrl, "api", "v1", "sessions", sessionId, "activity")
+        val body = executeJsonRequest(
+            Request.Builder().url(url).get().bearer(token).build()
+        )
+        return if (body.isBlank()) {
+            SessionActivityResponse()
+        } else {
+            AgyJson.decodeFromString(SessionActivityResponse.serializer(), body)
         }
     }
 

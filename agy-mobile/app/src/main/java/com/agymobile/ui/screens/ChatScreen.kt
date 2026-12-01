@@ -9,7 +9,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -24,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -32,16 +32,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tune
@@ -62,9 +64,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,8 +76,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
@@ -83,16 +89,22 @@ import com.agymobile.model.AttachmentUploadState
 import com.agymobile.model.ChatItem
 import com.agymobile.model.PendingAttachment
 import com.agymobile.model.PendingPermission
+import com.agymobile.model.PromptMode
+import com.agymobile.model.QueuedPromptItem
 import com.agymobile.model.SessionStatus
 import com.agymobile.model.SessionSummary
 import com.agymobile.state.AgyUiState
+import com.agymobile.ui.components.AgentActivityChip
+import com.agymobile.ui.components.ChatTimelineEntry
 import com.agymobile.ui.components.ContextUsageChip
 import com.agymobile.ui.components.MarkdownRenderer
+import com.agymobile.ui.components.OperationGroupCard
 import com.agymobile.ui.components.PermissionApprovalBanner
 import com.agymobile.ui.components.PlanCard
 import com.agymobile.ui.components.ThoughtCard
 import com.agymobile.ui.components.ToolCallCard
 import com.agymobile.ui.components.UnifiedDiffPreview
+import com.agymobile.ui.components.buildChatTimelineEntries
 import com.agymobile.ui.theme.AgyTheme
 import java.util.Locale
 import kotlinx.coroutines.delay
@@ -103,10 +115,14 @@ fun ChatScreen(
     uiState: AgyUiState,
     onOpenModelConfigSheet: () -> Unit,
     onOpenContextUsageSheet: () -> Unit,
-    onComposerTextChange: (String) -> Unit,
+    onOpenAgentActivitySheet: () -> Unit,
+    onConsumeRollbackText: () -> Unit,
     onStageAttachmentUri: (String) -> Unit,
     onRemoveStagedAttachment: (String) -> Unit,
-    onSendPrompt: () -> Unit,
+    onSendPrompt: (text: String, mode: String) -> Unit,
+    onInterruptAndSend: (text: String) -> Unit,
+    onCancelQueuedPrompt: (queueId: String) -> Unit,
+    onInterruptQueuedPrompt: (QueuedPromptItem) -> Unit,
     onCancelTurn: () -> Unit,
     onOpenPermissionSheet: (PendingPermission) -> Unit,
     onQuickRespondPermission: (reqId: String, optionId: String) -> Unit,
@@ -116,8 +132,36 @@ fun ChatScreen(
     modifier: Modifier = Modifier
 ) {
     val activeSession = uiState.activeSession
+    val sessionKey = "${uiState.activeServerId.orEmpty()}::${uiState.activeSessionId.orEmpty()}"
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
+
+    val isTurnActive = activeSession?.parsedStatus == SessionStatus.RUNNING ||
+        activeSession?.parsedStatus == SessionStatus.WAITING_PERMISSION
+
+    // Memoized timeline grouping consecutive Thought / ToolCall / Plan operations per turn
+    val timelineEntries = remember(uiState.chatItems, isTurnActive) {
+        buildChatTimelineEntries(uiState.chatItems, isSessionActive = isTurnActive)
+    }
+
+    // Per-session user expand/collapse overrides for operation groups; auto-clears active group override on completion
+    val groupExpandOverrides = remember(sessionKey) { mutableStateMapOf<String, Boolean>() }
+    var lastActiveGroupId by remember(sessionKey) { mutableStateOf<String?>(null) }
+
+    val currentActiveGroupId = remember(timelineEntries) {
+        (timelineEntries.lastOrNull() as? ChatTimelineEntry.OperationGroup)
+            ?.takeIf { it.isActive }
+            ?.groupId
+    }
+
+    LaunchedEffect(currentActiveGroupId) {
+        val prev = lastActiveGroupId
+        if (prev != null && prev != currentActiveGroupId) {
+            // Task / active group just completed -> clear any override so it auto-collapses cleanly
+            groupExpandOverrides.remove(prev)
+        }
+        lastActiveGroupId = currentActiveGroupId
+    }
 
     val isNearBottom by remember {
         derivedStateOf {
@@ -125,6 +169,36 @@ fun ChatScreen(
             if (total == 0) return@derivedStateOf true
             val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
             lastVisible >= total - 2
+        }
+    }
+
+    // Auto-scroll to bottom when opening / switching to a session (without fighting manual scroll-up)
+    var didInitialScroll by remember(sessionKey) { mutableStateOf(false) }
+
+    LaunchedEffect(listState.isScrollInProgress, sessionKey) {
+        if (listState.isScrollInProgress) {
+            didInitialScroll = true
+        }
+    }
+
+    LaunchedEffect(sessionKey, timelineEntries.size, uiState.isLoadingHistory) {
+        if (timelineEntries.isEmpty()) return@LaunchedEffect
+        if (!didInitialScroll) {
+            listState.scrollToItem(timelineEntries.size)
+            if (!uiState.isLoadingHistory) {
+                didInitialScroll = true
+            }
+        }
+    }
+
+    val lastUserMessageId = remember(uiState.chatItems) {
+        uiState.chatItems.lastOrNull { it is ChatItem.UserMessage }?.id
+    }
+
+    // Always jump to bottom immediately when the user sends a new message
+    LaunchedEffect(lastUserMessageId, sessionKey) {
+        if (lastUserMessageId != null && timelineEntries.isNotEmpty()) {
+            listState.scrollToItem(timelineEntries.size)
         }
     }
 
@@ -137,9 +211,10 @@ fun ChatScreen(
         }
     }
 
-    LaunchedEffect(uiState.chatItems.size, lastItemSignature) {
-        if (uiState.chatItems.isNotEmpty() && isNearBottom) {
-            listState.scrollToItem(uiState.chatItems.lastIndex)
+    // Smooth 60fps follow during streaming: non-animated scrollToItem ONLY when near bottom
+    LaunchedEffect(timelineEntries.size, lastItemSignature) {
+        if (timelineEntries.isNotEmpty() && isNearBottom) {
+            listState.scrollToItem(timelineEntries.size)
         }
     }
 
@@ -174,17 +249,18 @@ fun ChatScreen(
             )
         }
 
-        // Subtle one-line session parameter strip + context occupancy pill
+        // Subtle one-line session parameter strip + optional Swarm/Subagent chip + Context occupancy pill
         if (activeSession != null) {
             QuietSessionMetaStrip(
                 session = activeSession,
                 uiState = uiState,
                 onOpenModelConfig = onOpenModelConfigSheet,
+                onOpenAgentActivity = onOpenAgentActivitySheet,
                 onOpenContextUsage = onOpenContextUsageSheet
             )
         }
 
-        // Clean full-bleed chat canvas
+        // Clean full-bleed chat canvas (tightly scoped so typing never recomposes the list)
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -192,7 +268,6 @@ fun ChatScreen(
         ) {
             if (activeSession == null) {
                 EmptySessionPlaceholder(
-                    hasProjects = uiState.projects.isNotEmpty(),
                     onCreateSession = onOpenNewSessionDialog,
                     onOpenDrawer = onOpenDrawer
                 )
@@ -202,31 +277,22 @@ fun ChatScreen(
                     projectName = uiState.activeProject?.name
                 )
             } else {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
-                ) {
-                    items(
-                        items = uiState.chatItems,
-                        key = { it.id }
-                    ) { item ->
-                        ChatTimelineItem(
-                            item = item,
-                            onInspectDiffPath = onInspectDiffPath
-                        )
-                    }
-                    item(key = "bottom_spacer") {
-                        Spacer(modifier = Modifier.height(6.dp))
-                    }
-                }
+                ChatTimelineList(
+                    entries = timelineEntries,
+                    listState = listState,
+                    groupExpandOverrides = groupExpandOverrides,
+                    onToggleOperationGroup = { groupId, defaultExpanded ->
+                        val current = groupExpandOverrides[groupId] ?: defaultExpanded
+                        groupExpandOverrides[groupId] = !current
+                    },
+                    onInspectDiffPath = onInspectDiffPath
+                )
 
-                if (!isNearBottom && uiState.chatItems.size > 2) {
+                if (!isNearBottom && timelineEntries.size > 2) {
                     SmallFloatingActionButton(
                         onClick = {
                             coroutineScope.launch {
-                                listState.animateScrollToItem(uiState.chatItems.lastIndex)
+                                listState.scrollToItem(timelineEntries.size)
                             }
                         },
                         containerColor = MaterialTheme.colorScheme.surface,
@@ -257,14 +323,25 @@ fun ChatScreen(
             )
         }
 
-        // Signature ChatGPT-style floating pill composer
+        // Queued mid-run interjections strip
+        if (uiState.queuedPrompts.isNotEmpty()) {
+            QueuedPromptsStrip(
+                queuedPrompts = uiState.queuedPrompts,
+                onInterruptQueued = onInterruptQueuedPrompt,
+                onCancelQueued = onCancelQueuedPrompt,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
+            )
+        }
+
+        // Signature ChatGPT-style floating pill composer (isolated TextField state + mid-run interjection)
         ChatComposerBar(
-            text = uiState.composerText,
+            sessionKey = activeSession?.sessionId.orEmpty(),
+            rollbackText = uiState.composerText,
+            onConsumeRollbackText = onConsumeRollbackText,
             stagedAttachments = uiState.stagedAttachments,
             isSending = uiState.isSendingPrompt,
-            isRunning = activeSession?.parsedStatus == SessionStatus.RUNNING,
+            isRunning = isTurnActive,
             hasSession = activeSession != null,
-            onTextChange = onComposerTextChange,
             onPickImage = {
                 imagePickerLauncher.launch(
                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -274,22 +351,80 @@ fun ChatScreen(
                 filePickerLauncher.launch(arrayOf("*/*"))
             },
             onRemoveAttachment = onRemoveStagedAttachment,
-            onSend = onSendPrompt,
+            onSend = { text, mode ->
+                onSendPrompt(text, mode)
+                if (timelineEntries.isNotEmpty()) {
+                    coroutineScope.launch { listState.scrollToItem(timelineEntries.size) }
+                }
+            },
+            onInterruptAndSend = { text ->
+                onInterruptAndSend(text)
+                if (timelineEntries.isNotEmpty()) {
+                    coroutineScope.launch { listState.scrollToItem(timelineEntries.size) }
+                }
+            },
             onCancel = onCancelTurn
         )
     }
 }
 
 /**
- * Quiet, understated single-line metadata strip showing current Thinking / Mode / Sandbox state
- * on the left (opens Model / Thinking / Execution Mode BottomSheet) and the compact
- * [ContextUsageChip] on the right (opens ContextUsageSheet).
+ * Isolated LazyColumn scope taking ONLY grouped [entries], [listState], and callbacks.
+ * Because [ChatTimelineEntry] & [ChatItem] are `@Immutable`, Compose skips this entire list
+ * when composer or sheet states change.
+ */
+@Composable
+private fun ChatTimelineList(
+    entries: List<ChatTimelineEntry>,
+    listState: LazyListState,
+    groupExpandOverrides: Map<String, Boolean>,
+    onToggleOperationGroup: (groupId: String, defaultExpanded: Boolean) -> Unit,
+    onInspectDiffPath: (String) -> Unit
+) {
+    LazyColumn(
+        state = listState,
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        items(
+            items = entries,
+            key = { it.stableKey },
+            contentType = { it.contentType }
+        ) { entry ->
+            when (entry) {
+                is ChatTimelineEntry.Single -> ChatTimelineItem(
+                    item = entry.item,
+                    onInspectDiffPath = onInspectDiffPath
+                )
+                is ChatTimelineEntry.OperationGroup -> {
+                    val expanded = groupExpandOverrides[entry.groupId] ?: entry.isActive
+                    OperationGroupCard(
+                        group = entry,
+                        expanded = expanded,
+                        onToggleExpanded = {
+                            onToggleOperationGroup(entry.groupId, entry.isActive)
+                        }
+                    )
+                }
+            }
+        }
+        item(key = "bottom_spacer", contentType = "bottom_spacer") {
+            Spacer(modifier = Modifier.height(6.dp))
+        }
+    }
+}
+
+/**
+ * Quiet, understated single-line metadata strip showing current Thinking / Mode / CLI / Sandbox
+ * on the left and optional [AgentActivityChip] + [ContextUsageChip] on the right.
  */
 @Composable
 private fun QuietSessionMetaStrip(
     session: SessionSummary,
     uiState: AgyUiState,
     onOpenModelConfig: () -> Unit,
+    onOpenAgentActivity: () -> Unit,
     onOpenContextUsage: () -> Unit
 ) {
     val cfg = uiState.activeSessionConfig
@@ -311,7 +446,7 @@ private fun QuietSessionMetaStrip(
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         Row(
             modifier = Modifier
@@ -320,7 +455,7 @@ private fun QuietSessionMetaStrip(
                 .clickable(onClick = onOpenModelConfig)
                 .padding(horizontal = 2.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Icon(
                 imageVector = Icons.Filled.Tune,
@@ -336,13 +471,26 @@ private fun QuietSessionMetaStrip(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false)
             )
+            if (session.isProjectless) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer
+                ) {
+                    Text(
+                        text = "CLI",
+                        style = AgyTheme.codeTypography.badgeMono,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                    )
+                }
+            }
             if (session.isSandbox) {
                 Surface(
                     shape = RoundedCornerShape(999.dp),
                     color = AgyTheme.colors.sandboxContainer
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
@@ -361,6 +509,12 @@ private fun QuietSessionMetaStrip(
                 }
             }
         }
+
+        AgentActivityChip(
+            activity = uiState.activeAgentActivity,
+            session = session,
+            onClick = onOpenAgentActivity
+        )
 
         ContextUsageChip(
             usage = uiState.activeContextUsage,
@@ -390,36 +544,37 @@ private fun ChatTimelineItem(
 }
 
 /**
- * ChatGPT-style right-aligned soft neutral pill bubble (20dp corners, max ~82% width, no shadow/border).
+ * ChatGPT-style right-aligned soft neutral pill bubble (20dp corners, max ~82% screen width).
+ * Avoids BoxWithConstraints/SubcomposeLayout inside LazyColumn for silky 60fps scrolling.
  */
 @Composable
 private fun UserMessageBubble(item: ChatItem.UserMessage) {
-    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-        val bubbleMaxWidth = maxWidth * 0.82f
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.End
+    val screenWidthDp = LocalConfiguration.current.screenWidthDp
+    val bubbleMaxWidth = remember(screenWidthDp) { (screenWidthDp * 0.82f).dp }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.End
+    ) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = AgyTheme.colors.userBubble,
+            modifier = Modifier.widthIn(max = bubbleMaxWidth)
         ) {
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = AgyTheme.colors.userBubble,
-                modifier = Modifier.widthIn(max = bubbleMaxWidth)
+            Column(
+                modifier = Modifier.padding(horizontal = 15.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 15.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    if (item.attachments.isNotEmpty()) {
-                        UserAttachmentsStrip(attachments = item.attachments)
-                    }
-                    if (item.text.isNotBlank()) {
-                        SelectionContainer {
-                            Text(
-                                text = item.text,
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
+                if (item.attachments.isNotEmpty()) {
+                    UserAttachmentsStrip(attachments = item.attachments)
+                }
+                if (item.text.isNotBlank()) {
+                    SelectionContainer {
+                        Text(
+                            text = item.text,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
                     }
                 }
             }
@@ -502,8 +657,8 @@ private fun AgentMessageView(item: ChatItem.AgentMessage) {
     val clipboard = LocalClipboardManager.current
     var copied by remember(item.id) { mutableStateOf(false) }
 
-    LaunchedEffect(copied) {
-        if (copied) {
+    if (copied) {
+        LaunchedEffect(Unit) {
             delay(1600)
             copied = false
         }
@@ -652,27 +807,127 @@ private fun SystemNoticeRow(item: ChatItem.SystemNotice) {
 }
 
 /**
- * Signature ChatGPT-style floating pill composer:
- * Rounded 26dp pill (#F4F4F4 / #2F2F2F), leading `+` attachment menu (Image / File),
- * borderless input, and high-contrast monochrome circular Send (↑) / Stop (■) button.
+ * Compact neutral strip displaying queued mid-run interjections with
+ * immediate "立即打断发送" and "取消" actions.
+ */
+@Composable
+private fun QueuedPromptsStrip(
+    queuedPrompts: List<QueuedPromptItem>,
+    onInterruptQueued: (QueuedPromptItem) -> Unit,
+    onCancelQueued: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        queuedPrompts.forEach { item ->
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Schedule,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                        tint = AgyTheme.colors.warning
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "排队插话中 · 第 ${item.position.coerceAtLeast(1)} 位",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = item.text.ifBlank { "（附件消息）" },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    TextButton(
+                        onClick = { onInterruptQueued(item) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = "立即打断",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                    IconButton(
+                        onClick = { onCancelQueued(item.queueId) },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "取消排队",
+                            modifier = Modifier.size(15.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Signature ChatGPT-style floating pill composer with:
+ * - Local isolated TextField state so typing NEVER recomposes the chat LazyColumn
+ * - Never blocked during active runs: supports mid-run interjection (排队插话 / 打断并发送)
+ *   alongside the circular Stop (■) button.
  */
 @Composable
 private fun ChatComposerBar(
-    text: String,
+    sessionKey: String,
+    rollbackText: String,
+    onConsumeRollbackText: () -> Unit,
     stagedAttachments: List<PendingAttachment>,
     isSending: Boolean,
     isRunning: Boolean,
     hasSession: Boolean,
-    onTextChange: (String) -> Unit,
     onPickImage: () -> Unit,
     onPickFile: () -> Unit,
     onRemoveAttachment: (String) -> Unit,
-    onSend: () -> Unit,
+    onSend: (text: String, mode: String) -> Unit,
+    onInterruptAndSend: (text: String) -> Unit,
     onCancel: () -> Unit
 ) {
     val agyColors = AgyTheme.colors
-    val canSend = hasSession && !isSending && (text.isNotBlank() || stagedAttachments.isNotEmpty())
+    var draftText by rememberSaveable(sessionKey) { mutableStateOf("") }
+    var preferInterrupt by rememberSaveable(sessionKey) { mutableStateOf(false) }
     var showAttachMenu by remember { mutableStateOf(false) }
+
+    // Restore text cleanly if a send failed and ViewModel rolled back `composerText`
+    LaunchedEffect(rollbackText) {
+        if (rollbackText.isNotBlank()) {
+            if (draftText.isBlank()) {
+                draftText = rollbackText
+            }
+            onConsumeRollbackText()
+        }
+    }
+
+    // Reset interrupt toggle when turn finishes
+    LaunchedEffect(isRunning) {
+        if (!isRunning) {
+            preferInterrupt = false
+        }
+    }
+
+    val hasInput = draftText.isNotBlank() || stagedAttachments.isNotEmpty()
+    val canSend = hasSession && !isSending && hasInput
 
     Column(
         modifier = Modifier
@@ -699,6 +954,28 @@ private fun ChatComposerBar(
             }
         }
 
+        // Sleek mid-run interjection mode toggle when typing while Agent is running
+        if (isRunning && hasInput) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                InterjectionModeChip(
+                    label = "排队插话",
+                    icon = Icons.Filled.Schedule,
+                    selected = !preferInterrupt,
+                    onClick = { preferInterrupt = false }
+                )
+                InterjectionModeChip(
+                    label = "打断并发送",
+                    icon = Icons.Filled.Bolt,
+                    selected = preferInterrupt,
+                    onClick = { preferInterrupt = true }
+                )
+            }
+        }
+
         Surface(
             shape = RoundedCornerShape(26.dp),
             color = agyColors.composerBackground,
@@ -710,7 +987,7 @@ private fun ChatComposerBar(
                     .fillMaxWidth()
                     .padding(start = 6.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
                 verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 // Leading `+` button opening Image / File attachment menu
                 Box {
@@ -763,15 +1040,19 @@ private fun ChatComposerBar(
                     }
                 }
 
-                // Borderless input
+                // Borderless input (NEVER disabled while running so user can interject freely!)
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .padding(horizontal = 4.dp, vertical = 9.dp)
                 ) {
-                    if (text.isEmpty()) {
+                    if (draftText.isEmpty()) {
                         Text(
-                            text = if (hasSession) "向 Agent 发送指令…" else "请先选择或新建会话",
+                            text = when {
+                                !hasSession -> "请先选择或新建会话"
+                                isRunning -> "运行中，输入以插话或补充指令…"
+                                else -> "向 Agent 发送指令…"
+                            },
                             style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -779,8 +1060,8 @@ private fun ChatComposerBar(
                         )
                     }
                     BasicTextField(
-                        value = text,
-                        onValueChange = onTextChange,
+                        value = draftText,
+                        onValueChange = { draftText = it },
                         enabled = hasSession,
                         maxLines = 5,
                         textStyle = MaterialTheme.typography.bodyLarge.copy(
@@ -791,11 +1072,23 @@ private fun ChatComposerBar(
                     )
                 }
 
-                // High-contrast monochrome circular Send (↑) / Stop (■) button
+                // Trailing action buttons:
+                // - Running & empty: circular Stop (■)
+                // - Running & non-empty: compact Stop (■) + high-contrast Send/Interject (↑)
+                // - Idle: high-contrast Send (↑)
                 if (isRunning) {
                     Surface(
                         shape = CircleShape,
-                        color = agyColors.sendButtonBackground,
+                        color = if (hasInput) {
+                            MaterialTheme.colorScheme.surface
+                        } else {
+                            agyColors.sendButtonBackground
+                        },
+                        border = if (hasInput) {
+                            BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        } else {
+                            null
+                        },
                         modifier = Modifier
                             .size(38.dp)
                             .clip(CircleShape)
@@ -805,12 +1098,18 @@ private fun ChatComposerBar(
                             Icon(
                                 imageVector = Icons.Filled.Stop,
                                 contentDescription = "停止生成",
-                                tint = agyColors.sendButtonContent,
+                                tint = if (hasInput) {
+                                    MaterialTheme.colorScheme.onSurface
+                                } else {
+                                    agyColors.sendButtonContent
+                                },
                                 modifier = Modifier.size(18.dp)
                             )
                         }
                     }
-                } else {
+                }
+
+                if (!isRunning || hasInput) {
                     Surface(
                         shape = CircleShape,
                         color = if (canSend) {
@@ -821,7 +1120,15 @@ private fun ChatComposerBar(
                         modifier = Modifier
                             .size(38.dp)
                             .clip(CircleShape)
-                            .clickable(enabled = canSend, onClick = onSend)
+                            .clickable(enabled = canSend) {
+                                val textToSend = draftText
+                                draftText = ""
+                                if (isRunning && preferInterrupt) {
+                                    onInterruptAndSend(textToSend)
+                                } else {
+                                    onSend(textToSend, PromptMode.AUTO)
+                                }
+                            }
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             if (isSending) {
@@ -832,8 +1139,12 @@ private fun ChatComposerBar(
                                 )
                             } else {
                                 Icon(
-                                    imageVector = Icons.Filled.ArrowUpward,
-                                    contentDescription = "发送",
+                                    imageVector = if (isRunning && preferInterrupt) {
+                                        Icons.Filled.Bolt
+                                    } else {
+                                        Icons.Filled.ArrowUpward
+                                    },
+                                    contentDescription = if (isRunning) "插话发送" else "发送",
                                     tint = if (canSend) {
                                         agyColors.sendButtonContent
                                     } else {
@@ -846,6 +1157,60 @@ private fun ChatComposerBar(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun InterjectionModeChip(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = if (selected) {
+            MaterialTheme.colorScheme.onSurface
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerLow
+        },
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (selected) {
+                MaterialTheme.colorScheme.onSurface
+            } else {
+                MaterialTheme.colorScheme.outlineVariant
+            }
+        ),
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                modifier = Modifier.size(13.dp),
+                tint = if (selected) {
+                    MaterialTheme.colorScheme.surface
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                }
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (selected) {
+                    MaterialTheme.colorScheme.surface
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                }
+            )
         }
     }
 }
@@ -944,7 +1309,6 @@ private fun StagedAttachmentChip(
 
 @Composable
 private fun EmptySessionPlaceholder(
-    hasProjects: Boolean,
     onCreateSession: () -> Unit,
     onOpenDrawer: () -> Unit
 ) {
@@ -962,29 +1326,23 @@ private fun EmptySessionPlaceholder(
         )
         Spacer(modifier = Modifier.height(8.dp))
         Text(
-            text = if (hasProjects) {
-                "新建会话开始编码，或从侧边栏切换历史会话。"
-            } else {
-                "当前服务器暂无白名单项目，请检查 agy-bridge 配置。"
-            },
+            text = "新建项目会话或无项目 CLI 对话，或从侧边栏恢复历史会话。",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(modifier = Modifier.height(22.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            if (hasProjects) {
-                Button(
-                    onClick = onCreateSession,
-                    shape = RoundedCornerShape(999.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Add,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("新建会话")
-                }
+            Button(
+                onClick = onCreateSession,
+                shape = RoundedCornerShape(999.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Add,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("新建会话")
             }
             OutlinedButton(
                 onClick = onOpenDrawer,
@@ -1015,7 +1373,11 @@ private fun EmptyConversationPlaceholder(
         )
         Spacer(modifier = Modifier.height(8.dp))
         val subtitle = buildList {
-            if (!projectName.isNullOrBlank()) add(projectName)
+            if (session.isProjectless) {
+                add("无项目（CLI 默认会话）")
+            } else if (!projectName.isNullOrBlank()) {
+                add(projectName)
+            }
             if (session.cwd.isNotBlank()) add(session.cwd)
         }.joinToString(" · ")
         if (subtitle.isNotBlank()) {

@@ -373,6 +373,18 @@ func (r *PromptResult) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// ToolRawData preserves full untruncated tool call/update fields for downstream
+// structured extractors (e.g., agentviz subagent & swarm tracking) without bloating chat payloads.
+type ToolRawData struct {
+	ToolCallID  string
+	ToolName    string
+	Title       string
+	Status      string
+	RawInput    json.RawMessage
+	RawOutput   json.RawMessage
+	ContentText string
+}
+
 // NormalizedUpdate is the result of parsing an ACP `session/update` notification.
 type NormalizedUpdate struct {
 	SessionID string
@@ -389,6 +401,7 @@ type NormalizedUpdate struct {
 	ThinkingValue  string
 	HasConfigDelta bool
 	Usage          *UsageUpdate
+	ToolRaw        *ToolRawData
 }
 
 // NormalizeSessionUpdate parses an ACP `session/update` notification payload
@@ -422,6 +435,7 @@ func NormalizeSessionUpdate(paramsRaw json.RawMessage) (*NormalizedUpdate, bool)
 		if text == "" {
 			return res, true
 		}
+		res.Kind = "message_chunk"
 		res.EmitEvent = true
 		res.Payload = map[string]any{
 			"kind": "message_chunk",
@@ -434,6 +448,7 @@ func NormalizeSessionUpdate(paramsRaw json.RawMessage) (*NormalizedUpdate, bool)
 		if text == "" {
 			return res, true
 		}
+		res.Kind = "thought_chunk"
 		res.EmitEvent = true
 		res.Payload = map[string]any{
 			"kind": "thought_chunk",
@@ -441,40 +456,96 @@ func NormalizeSessionUpdate(paramsRaw json.RawMessage) (*NormalizedUpdate, bool)
 		}
 		return res, true
 
+	case "user_message_chunk":
+		text := extractUpdateContentText(upd)
+		if text == "" {
+			return res, true
+		}
+		res.Kind = "user_message_chunk"
+		res.EmitEvent = true
+		res.Payload = map[string]any{
+			"kind": "user_message_chunk",
+			"text": text,
+		}
+		return res, true
+
 	case "tool_call":
+		toolCallID := extractString(upd, "toolCallId", "tool_call_id", "id")
+		toolName := extractString(upd, "toolName", "tool_name", "name", "kind")
+		title := extractString(upd, "title")
+		status := defaultString(extractString(upd, "status"), "running")
+		if toolName == "" {
+			toolName = title
+		}
 		payload := map[string]any{
 			"kind":         "tool_call",
-			"tool_call_id": extractString(upd, "toolCallId", "tool_call_id", "id"),
-			"tool_name":    extractString(upd, "toolName", "tool_name", "name", "kind"),
-			"title":        extractString(upd, "title"),
-			"status":       defaultString(extractString(upd, "status"), "running"),
+			"tool_call_id": toolCallID,
+			"tool_name":    toolName,
+			"title":        title,
+			"status":       status,
 		}
-		if payload["tool_name"] == "" {
-			payload["tool_name"] = payload["title"]
-		}
-		if rawIn, ok := firstRaw(upd, "rawInput", "raw_input", "input", "arguments"); ok {
+		var rawInputCopy json.RawMessage
+		if rawIn, ok := firstRaw(upd, "rawInput", "raw_input", "args", "input", "arguments"); ok {
+			rawInputCopy = append(json.RawMessage(nil), rawIn...)
 			payload["input_summary"] = summarizeRawJSON(rawIn, 400)
 		}
+		var rawOutputCopy json.RawMessage
+		if rawOut, ok := firstRaw(upd, "rawOutput", "raw_output", "output"); ok {
+			rawOutputCopy = append(json.RawMessage(nil), rawOut...)
+		}
+		res.Kind = "tool_call"
 		res.EmitEvent = true
 		res.Payload = payload
+		res.ToolRaw = &ToolRawData{
+			ToolCallID:  toolCallID,
+			ToolName:    toolName,
+			Title:       title,
+			Status:      status,
+			RawInput:    rawInputCopy,
+			RawOutput:   rawOutputCopy,
+			ContentText: extractFullToolOutput(upd),
+		}
 		return res, true
 
 	case "tool_call_update":
+		toolCallID := extractString(upd, "toolCallId", "tool_call_id", "id")
+		toolName := extractString(upd, "toolName", "tool_name", "name")
+		title := extractString(upd, "title")
+		status := extractString(upd, "status")
 		payload := map[string]any{
 			"kind":         "tool_call_update",
-			"tool_call_id": extractString(upd, "toolCallId", "tool_call_id", "id"),
-			"tool_name":    extractString(upd, "toolName", "tool_name", "name"),
-			"title":        extractString(upd, "title"),
-			"status":       extractString(upd, "status"),
+			"tool_call_id": toolCallID,
+			"tool_name":    toolName,
+			"title":        title,
+			"status":       status,
 		}
+		var rawInputCopy json.RawMessage
+		if rawIn, ok := firstRaw(upd, "rawInput", "raw_input", "args", "input", "arguments"); ok {
+			rawInputCopy = append(json.RawMessage(nil), rawIn...)
+		}
+		var rawOutputCopy json.RawMessage
+		if rawOut, ok := firstRaw(upd, "rawOutput", "raw_output", "output"); ok {
+			rawOutputCopy = append(json.RawMessage(nil), rawOut...)
+		}
+		fullOut := extractFullToolOutput(upd)
 		if outText := extractToolOutput(upd); outText != "" {
 			payload["output"] = outText
 		}
 		if diff := extractDiffPreview(upd); diff != "" {
 			payload["diff_preview"] = diff
 		}
+		res.Kind = "tool_call_update"
 		res.EmitEvent = true
 		res.Payload = payload
+		res.ToolRaw = &ToolRawData{
+			ToolCallID:  toolCallID,
+			ToolName:    toolName,
+			Title:       title,
+			Status:      status,
+			RawInput:    rawInputCopy,
+			RawOutput:   rawOutputCopy,
+			ContentText: fullOut,
+		}
 		return res, true
 
 	case "plan":
@@ -581,8 +652,9 @@ func NormalizeSessionUpdate(paramsRaw json.RawMessage) (*NormalizedUpdate, bool)
 		}
 		return res, true
 
-	case "available_commands_update", "user_message_chunk":
+	case "available_commands_update":
 		// Explicitly ignored for chat stream (avoids bloating SQLite/WS).
+		res.Kind = "available_commands_update"
 		res.EmitEvent = false
 		return res, true
 
@@ -617,6 +689,24 @@ func extractToolOutput(upd map[string]json.RawMessage) string {
 		}
 		return summarizeRawJSON(rawOut, 4000)
 	}
+	return extractContentArrayText(upd)
+}
+
+func extractFullToolOutput(upd map[string]json.RawMessage) string {
+	if t := extractContentArrayText(upd); t != "" {
+		return t
+	}
+	if rawOut, ok := firstRaw(upd, "rawOutput", "raw_output", "output"); ok {
+		var s string
+		if json.Unmarshal(rawOut, &s) == nil {
+			return s
+		}
+		return strings.TrimSpace(string(rawOut))
+	}
+	return ""
+}
+
+func extractContentArrayText(upd map[string]json.RawMessage) string {
 	if contentRaw, ok := firstRaw(upd, "content"); ok {
 		var items []map[string]json.RawMessage
 		if json.Unmarshal(contentRaw, &items) == nil {
@@ -629,13 +719,23 @@ func extractToolOutput(upd map[string]json.RawMessage) string {
 							parts = append(parts, t)
 						}
 					}
-				} else if t := extractString(it, "text"); t != "" {
+				} else if t := extractString(it, "text", "newText", "new_text"); t != "" {
 					parts = append(parts, t)
 				}
 			}
 			if len(parts) > 0 {
 				return strings.Join(parts, "\n")
 			}
+		}
+		var singleObj map[string]json.RawMessage
+		if json.Unmarshal(contentRaw, &singleObj) == nil {
+			if t := extractString(singleObj, "text"); t != "" {
+				return t
+			}
+		}
+		var s string
+		if json.Unmarshal(contentRaw, &s) == nil && s != "" {
+			return s
 		}
 	}
 	return ""

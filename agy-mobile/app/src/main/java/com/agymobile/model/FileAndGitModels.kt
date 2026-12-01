@@ -2,11 +2,13 @@
 
 package com.agymobile.model
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonNames
 
+@Immutable
 @Serializable
 data class FileTreeEntry(
     @SerialName("name")
@@ -35,6 +37,7 @@ data class FileTreeResponse(
     val entries: List<FileTreeEntry> = emptyList()
 )
 
+@Immutable
 @Serializable
 data class FileContentResponse(
     @SerialName("project_id")
@@ -58,6 +61,7 @@ data class FileContentResponse(
     val message: String = ""
 )
 
+@Immutable
 @Serializable
 data class GitStatusEntry(
     @SerialName("path")
@@ -74,6 +78,7 @@ data class GitStatusEntry(
     val deletions: Int = 0
 )
 
+@Immutable
 @Serializable
 data class GitStatusResponse(
     @SerialName("branch")
@@ -106,6 +111,7 @@ enum class DiffLineType {
     DELETE
 }
 
+@Immutable
 data class DiffLine(
     val type: DiffLineType,
     val oldLineNumber: Int?,
@@ -113,11 +119,13 @@ data class DiffLine(
     val content: String
 )
 
+@Immutable
 data class DiffHunk(
     val header: String,
     val lines: List<DiffLine>
 )
 
+@Immutable
 data class GitDiffFile(
     val path: String,
     val oldPath: String? = null,
@@ -141,6 +149,7 @@ data class GitDiffResponse(
     fun parsedFiles(): List<GitDiffFile> = UnifiedDiffParser.parse(unifiedDiff)
 }
 
+@Immutable
 @Serializable
 data class GitLogEntry(
     @SerialName("hash")

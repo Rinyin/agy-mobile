@@ -1,5 +1,7 @@
 package com.agymobile.data.repository
 
+import com.agymobile.model.AgentActivity
+import com.agymobile.model.AttachmentSummary
 import com.agymobile.model.AttachmentUploadResult
 import com.agymobile.model.ChatItem
 import com.agymobile.model.ConnectionState
@@ -11,8 +13,12 @@ import com.agymobile.model.GitStatusResponse
 import com.agymobile.model.PendingAttachment
 import com.agymobile.model.PendingPermission
 import com.agymobile.model.ProjectSummary
+import com.agymobile.model.PromptMode
+import com.agymobile.model.PromptResponse
+import com.agymobile.model.QueuedPromptItem
 import com.agymobile.model.RespondPermissionResponse
 import com.agymobile.model.ServerProfile
+import com.agymobile.model.SessionActivityResponse
 import com.agymobile.model.SessionConfigOptions
 import com.agymobile.model.SessionSummary
 import kotlinx.coroutines.flow.Flow
@@ -33,6 +39,8 @@ interface AgyRepositoryContract {
     fun observeSessions(serverId: String): Flow<List<SessionSummary>>
     fun observeChatItems(serverId: String, sessionId: String): Flow<List<ChatItem>>
     fun observeSessionConfig(serverId: String, sessionId: String): StateFlow<SessionConfigOptions>
+    fun observeAgentActivity(serverId: String, sessionId: String): Flow<AgentActivity?>
+    fun observeQueuedPrompts(serverId: String, sessionId: String): StateFlow<List<QueuedPromptItem>>
 
     suspend fun startMonitoringAllServers()
     suspend fun connectServer(serverId: String)
@@ -45,13 +53,14 @@ interface AgyRepositoryContract {
 
     suspend fun createSession(
         serverId: String,
-        projectId: String,
-        sandbox: Boolean,
-        title: String?
+        projectId: String? = null,
+        sandbox: Boolean = false,
+        title: String? = null
     ): Result<SessionSummary>
 
     suspend fun activateSession(serverId: String, sessionId: String): Result<SessionConfigOptions>
     suspend fun syncSessionEvents(serverId: String, sessionId: String): Result<Unit>
+    suspend fun refreshSessionActivity(serverId: String, sessionId: String): Result<SessionActivityResponse>
     suspend fun deleteSession(serverId: String, sessionId: String): Result<Unit>
 
     suspend fun updateSessionConfig(
@@ -74,8 +83,12 @@ interface AgyRepositoryContract {
         serverId: String,
         sessionId: String,
         text: String,
-        attachmentIds: List<String>
-    ): Result<String>
+        attachmentIds: List<String>,
+        mode: String = PromptMode.AUTO,
+        attachments: List<AttachmentSummary> = emptyList()
+    ): Result<PromptResponse>
+
+    suspend fun cancelQueuedPrompt(serverId: String, sessionId: String, queueId: String): Result<Unit>
 
     suspend fun cancelTurn(serverId: String, sessionId: String): Result<Unit>
 

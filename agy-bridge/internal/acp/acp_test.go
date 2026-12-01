@@ -500,3 +500,20 @@ func TestNormalizeUsageUpdateAndPromptUsage(t *testing.T) {
 		t.Fatalf("unexpected PromptResult.Usage: %+v", pr.Usage)
 	}
 }
+
+func TestNormalizeUserMessageChunk(t *testing.T) {
+	raw, _ := json.Marshal(map[string]any{
+		"sessionId": "s-hist",
+		"update": map[string]any{
+			"sessionUpdate": "user_message_chunk",
+			"content":       map[string]any{"type": "text", "text": "hello from cli history"},
+		},
+	})
+	norm, ok := NormalizeSessionUpdate(raw)
+	if !ok || !norm.EmitEvent || norm.Kind != "user_message_chunk" {
+		t.Fatalf("expected emitted user_message_chunk, got %+v ok=%v", norm, ok)
+	}
+	if norm.Payload["kind"] != "user_message_chunk" || norm.Payload["text"] != "hello from cli history" {
+		t.Fatalf("unexpected user_message_chunk payload: %+v", norm.Payload)
+	}
+}

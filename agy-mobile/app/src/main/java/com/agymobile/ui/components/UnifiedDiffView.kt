@@ -164,6 +164,13 @@ fun UnifiedDiffLazyList(
                             is DiffDisplayRow.EmptyPatch -> "ep_${row.path}_$idx"
                             is DiffDisplayRow.Line -> "ln_${idx}_${row.line.oldLineNumber}_${row.line.newLineNumber}"
                         }
+                    },
+                    contentType = { _, row ->
+                        when (row) {
+                            is DiffDisplayRow.FileHeader -> "diff_file_header"
+                            is DiffDisplayRow.EmptyPatch -> "diff_empty_patch"
+                            is DiffDisplayRow.Line -> "diff_line_${row.line.type.name}"
+                        }
                     }
                 ) { _, row ->
                     DiffDisplayRowItem(row = row, wrapLines = true)
@@ -194,6 +201,13 @@ fun UnifiedDiffLazyList(
                                 is DiffDisplayRow.FileHeader -> "fh_${row.file.path}_$idx"
                                 is DiffDisplayRow.EmptyPatch -> "ep_${row.path}_$idx"
                                 is DiffDisplayRow.Line -> "ln_${idx}_${row.line.oldLineNumber}_${row.line.newLineNumber}"
+                            }
+                        },
+                        contentType = { _, row ->
+                            when (row) {
+                                is DiffDisplayRow.FileHeader -> "diff_file_header"
+                                is DiffDisplayRow.EmptyPatch -> "diff_empty_patch"
+                                is DiffDisplayRow.Line -> "diff_line_${row.line.type.name}"
                             }
                         }
                     ) { _, row ->

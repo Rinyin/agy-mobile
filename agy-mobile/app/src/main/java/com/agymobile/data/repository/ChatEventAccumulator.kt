@@ -1,5 +1,6 @@
 package com.agymobile.data.repository
 
+import com.agymobile.model.AgentActivity
 import com.agymobile.model.AgyJson
 import com.agymobile.model.AttachmentSummary
 import com.agymobile.model.ChatItem
@@ -18,298 +19,513 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
-import kotlinx.serialization.json.jsonPrimitive
+
+data class OptimisticUserMessage(
+    val localId: String,
+    val turnId: String = "",
+    val text: String,
+    val attachments: List<AttachmentSummary> = emptyList(),
+    val baselineMaxSeq: Long = 0L,
+    val timestamp: String = ""
+)
 
 data class AccumulatedSessionTimeline(
     val items: List<ChatItem>,
     val latestConfig: SessionConfigOptions? = null,
     val latestTitle: String? = null,
-    val latestContextUsage: ContextUsage? = null
+    val latestContextUsage: ContextUsage? = null,
+    val latestAgentActivity: AgentActivity? = null
 )
 
 /**
+ * Incremental O(1)-per-chunk chat event accumulator for smooth 60fps streaming.
+ * Fast-paths in-order WebSocket chunks in O(1) while automatically re-sorting & deduplicating
+ * if an out-of-order replay event arrives.
+ */
+class IncrementalChatAccumulator(
+    initialConfig: SessionConfigOptions? = null
+) {
+    private val rawBySeq = LinkedHashMap<Long, EventEnvelope>()
+    private val zeroSeqEvents = ArrayList<EventEnvelope>()
+    private var maxSeq: Long = 0L
+
+    private val items = ArrayList<ChatItem>()
+    private val toolIndexById = HashMap<String, Int>()
+    private var currentTurnPlanIndex: Int? = null
+    private var initialConfigSnapshot: SessionConfigOptions? = initialConfig
+
+    var latestConfig: SessionConfigOptions? = initialConfig
+        private set
+    var latestTitle: String? = null
+        private set
+    var latestContextUsage: ContextUsage? = null
+        private set
+    var latestAgentActivity: AgentActivity? = null
+        private set
+
+    fun currentMaxSeq(): Long = maxSeq
+
+    fun reset(
+        events: List<EventEnvelope>,
+        initialConfig: SessionConfigOptions? = this.initialConfigSnapshot
+    ) {
+        initialConfigSnapshot = initialConfig
+        rawBySeq.clear()
+        zeroSeqEvents.clear()
+        maxSeq = 0L
+        for (ev in events) {
+            if (ev.seq > 0L) {
+                rawBySeq[ev.seq] = ev
+                if (ev.seq > maxSeq) maxSeq = ev.seq
+            } else {
+                zeroSeqEvents.add(ev)
+            }
+        }
+        rebuildFromRaw()
+    }
+
+    /**
+     * Appends a single event in O(1) when arriving in monotonic `seq` order.
+     * Returns `true` if state changed, `false` if duplicate `seq` was ignored.
+     */
+    fun append(envelope: EventEnvelope): Boolean {
+        if (envelope.seq > 0L) {
+            if (rawBySeq.containsKey(envelope.seq)) {
+                return false
+            }
+            rawBySeq[envelope.seq] = envelope
+            if (envelope.seq > maxSeq) {
+                maxSeq = envelope.seq
+                applySingleEvent(envelope)
+            } else {
+                rebuildFromRaw()
+            }
+            return true
+        }
+        zeroSeqEvents.add(envelope)
+        applySingleEvent(envelope)
+        return true
+    }
+
+    fun appendAll(events: List<EventEnvelope>): Boolean {
+        if (events.isEmpty()) return false
+        var changed = false
+        var needsRebuild = false
+        for (ev in events) {
+            if (ev.seq > 0L) {
+                if (rawBySeq.containsKey(ev.seq)) continue
+                rawBySeq[ev.seq] = ev
+                changed = true
+                if (ev.seq > maxSeq && !needsRebuild) {
+                    maxSeq = ev.seq
+                    applySingleEvent(ev)
+                } else {
+                    if (ev.seq > maxSeq) maxSeq = ev.seq
+                    needsRebuild = true
+                }
+            } else {
+                zeroSeqEvents.add(ev)
+                changed = true
+                if (!needsRebuild) {
+                    applySingleEvent(ev)
+                }
+            }
+        }
+        if (needsRebuild) {
+            rebuildFromRaw()
+        }
+        return changed
+    }
+
+    fun snapshot(
+        optimisticMessages: List<OptimisticUserMessage> = emptyList()
+    ): AccumulatedSessionTimeline {
+        val baseItems = if (optimisticMessages.isEmpty()) {
+            items.toList()
+        } else {
+            val out = ArrayList<ChatItem>(items.size + optimisticMessages.size)
+            out.addAll(items)
+            for ((idx, opt) in optimisticMessages.withIndex()) {
+                if (!isConfirmedByServer(opt)) {
+                    out.add(
+                        ChatItem.UserMessage(
+                            id = "opt_${opt.localId}",
+                            seq = Long.MAX_VALUE - (optimisticMessages.size - idx),
+                            timestamp = opt.timestamp,
+                            turnId = opt.turnId,
+                            text = opt.text,
+                            attachments = opt.attachments
+                        )
+                    )
+                }
+            }
+            out
+        }
+        return AccumulatedSessionTimeline(
+            items = baseItems,
+            latestConfig = latestConfig,
+            latestTitle = latestTitle,
+            latestContextUsage = latestContextUsage,
+            latestAgentActivity = latestAgentActivity
+        )
+    }
+
+    fun isConfirmedByServer(opt: OptimisticUserMessage): Boolean {
+        val optNorm = opt.text.trim()
+        for (i in items.indices.reversed()) {
+            val item = items[i] as? ChatItem.UserMessage ?: continue
+            if (opt.turnId.isNotBlank() && item.turnId == opt.turnId) {
+                return true
+            }
+            if (item.seq > opt.baselineMaxSeq && item.text.trim() == optNorm) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun rebuildFromRaw() {
+        items.clear()
+        toolIndexById.clear()
+        currentTurnPlanIndex = null
+        latestConfig = initialConfigSnapshot
+        latestTitle = null
+        latestContextUsage = null
+        latestAgentActivity = null
+
+        val ordered = rawBySeq.values.sortedBy { it.seq }
+        for (ev in ordered) {
+            applySingleEvent(ev)
+        }
+        for (ev in zeroSeqEvents) {
+            applySingleEvent(ev)
+        }
+    }
+
+    private fun finalizeStreamingItems() {
+        for (i in items.indices) {
+            when (val item = items[i]) {
+                is ChatItem.AgentMessage -> if (item.isStreaming) {
+                    items[i] = item.copy(isStreaming = false)
+                }
+                is ChatItem.ThoughtBlock -> if (item.isStreaming) {
+                    items[i] = item.copy(isStreaming = false)
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    private fun applySingleEvent(env: EventEnvelope) {
+        when (env.type) {
+            EventType.TURN_STARTED -> {
+                finalizeStreamingItems()
+                currentTurnPlanIndex = null
+                val turnId = env.payload.stringField("turn_id", "turnId").orEmpty()
+                val (text, attachments) = ChatEventAccumulator.extractUserMessage(env.payload)
+                if (text.isNotBlank() || attachments.isNotEmpty()) {
+                    items.add(
+                        ChatItem.UserMessage(
+                            id = "user_${turnId.ifBlank { env.seq.toString() }}",
+                            seq = env.seq,
+                            timestamp = env.ts,
+                            turnId = turnId,
+                            text = text,
+                            attachments = attachments
+                        )
+                    )
+                }
+            }
+
+            EventType.SESSION_UPDATE -> {
+                val body = (env.payload["update"] as? JsonObject) ?: env.payload
+                val rawKind = (
+                    env.payload.stringField("kind", "sessionUpdate", "session_update")
+                        ?: body.stringField("kind", "sessionUpdate", "session_update")
+                        ?: ""
+                    ).lowercase()
+
+                when (rawKind) {
+                    SessionUpdateKind.USER_MESSAGE_CHUNK -> {
+                        val delta = ChatEventAccumulator.extractChunkText(body)
+                            ?: ChatEventAccumulator.extractChunkText(env.payload)
+                            ?: ""
+                        if (delta.isNotEmpty()) {
+                            val last = items.lastOrNull()
+                            if (last is ChatItem.UserMessage && last.turnId.isEmpty()) {
+                                // Merge consecutive user_message_chunk frames from ACP session/load replay
+                                items[items.lastIndex] = last.copy(text = last.text + delta)
+                            } else if (last is ChatItem.UserMessage && last.turnId.isNotEmpty()) {
+                                // Avoid duplicate user bubble if live ACP echoes user_message_chunk after turn.started
+                                val trimmedDelta = delta.trim()
+                                if (trimmedDelta.isNotEmpty() && !last.text.contains(trimmedDelta)) {
+                                    items.add(
+                                        ChatItem.UserMessage(
+                                            id = "user_chunk_${env.seq}",
+                                            seq = env.seq,
+                                            timestamp = env.ts,
+                                            turnId = "",
+                                            text = delta
+                                        )
+                                    )
+                                }
+                            } else {
+                                finalizeStreamingItems()
+                                currentTurnPlanIndex = null
+                                items.add(
+                                    ChatItem.UserMessage(
+                                        id = "user_chunk_${env.seq}",
+                                        seq = env.seq,
+                                        timestamp = env.ts,
+                                        turnId = "",
+                                        text = delta
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    SessionUpdateKind.MESSAGE_CHUNK, "agent_message_chunk" -> {
+                        val delta = ChatEventAccumulator.extractChunkText(body)
+                            ?: ChatEventAccumulator.extractChunkText(env.payload)
+                            ?: ""
+                        if (delta.isNotEmpty()) {
+                            val last = items.lastOrNull()
+                            if (last is ChatItem.AgentMessage && last.isStreaming) {
+                                items[items.lastIndex] = last.copy(text = last.text + delta)
+                            } else {
+                                finalizeStreamingItems()
+                                items.add(
+                                    ChatItem.AgentMessage(
+                                        id = "msg_${env.seq}",
+                                        seq = env.seq,
+                                        timestamp = env.ts,
+                                        text = delta,
+                                        isStreaming = true
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    SessionUpdateKind.THOUGHT_CHUNK, "agent_thought_chunk" -> {
+                        val delta = ChatEventAccumulator.extractChunkText(body)
+                            ?: ChatEventAccumulator.extractChunkText(env.payload)
+                            ?: ""
+                        if (delta.isNotEmpty()) {
+                            val last = items.lastOrNull()
+                            if (last is ChatItem.ThoughtBlock && last.isStreaming) {
+                                items[items.lastIndex] = last.copy(text = last.text + delta)
+                            } else {
+                                finalizeStreamingItems()
+                                items.add(
+                                    ChatItem.ThoughtBlock(
+                                        id = "thought_${env.seq}",
+                                        seq = env.seq,
+                                        timestamp = env.ts,
+                                        text = delta,
+                                        isStreaming = true
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    SessionUpdateKind.TOOL_CALL, SessionUpdateKind.TOOL_CALL_UPDATE -> {
+                        val toolId = body.stringField("tool_call_id", "toolCallId", "id")
+                            ?: env.payload.stringField("tool_call_id", "toolCallId", "id")
+                            ?: "tool_${env.seq}"
+                        val toolName = body.stringField("tool_name", "toolName", "name", "tool")
+                            ?: env.payload.stringField("tool_name", "toolName", "name", "tool")
+                            ?: body.stringField("kind")?.takeUnless {
+                                it.equals(SessionUpdateKind.TOOL_CALL, ignoreCase = true) ||
+                                    it.equals(SessionUpdateKind.TOOL_CALL_UPDATE, ignoreCase = true)
+                            }
+                            ?: ""
+                        val title = body.stringField("title")
+                            ?: env.payload.stringField("title")
+                            ?: ""
+                        val status = body.stringField("status")
+                            ?: env.payload.stringField("status")
+                            ?: if (rawKind == SessionUpdateKind.TOOL_CALL) "running" else ""
+                        val inputSummary = ChatEventAccumulator.extractTextOrJson(
+                            body["input_summary"] ?: body["inputSummary"] ?: body["rawInput"]
+                                ?: body["arguments"] ?: body["input"]
+                                ?: env.payload["input_summary"] ?: env.payload["inputSummary"]
+                        )
+                        val output = ChatEventAccumulator.extractToolOutput(body)
+                            .ifBlank { ChatEventAccumulator.extractToolOutput(env.payload) }
+                        val diffPreview = body.stringField("diff_preview", "diffPreview", "diff")
+                            ?: env.payload.stringField("diff_preview", "diffPreview")
+
+                        val existingIdx = toolIndexById[toolId]
+                        if (existingIdx != null && existingIdx in items.indices) {
+                            val existing = items[existingIdx] as? ChatItem.ToolCallCard
+                            if (existing != null) {
+                                items[existingIdx] = existing.copy(
+                                    toolName = toolName.ifBlank { existing.toolName },
+                                    title = title.ifBlank { existing.title },
+                                    status = status.ifBlank { existing.status },
+                                    inputSummary = inputSummary.ifBlank { existing.inputSummary },
+                                    output = ChatEventAccumulator.mergeToolOutput(existing.output, output),
+                                    diffPreview = diffPreview?.ifBlank { null } ?: existing.diffPreview
+                                )
+                            }
+                        } else {
+                            finalizeStreamingItems()
+                            val card = ChatItem.ToolCallCard(
+                                id = "tool_$toolId",
+                                seq = env.seq,
+                                timestamp = env.ts,
+                                toolCallId = toolId,
+                                toolName = toolName.ifBlank { title.ifBlank { "Tool" } },
+                                title = title.ifBlank { toolName },
+                                status = status.ifBlank { "running" },
+                                inputSummary = inputSummary,
+                                output = output,
+                                diffPreview = diffPreview?.ifBlank { null }
+                            )
+                            toolIndexById[toolId] = items.size
+                            items.add(card)
+                        }
+                    }
+
+                    SessionUpdateKind.PLAN -> {
+                        val steps = ChatEventAccumulator.extractPlanSteps(body)
+                            .ifEmpty { ChatEventAccumulator.extractPlanSteps(env.payload) }
+                        if (steps.isNotEmpty()) {
+                            val idx = currentTurnPlanIndex
+                            if (idx != null && idx in items.indices && items[idx] is ChatItem.PlanCard) {
+                                val prev = items[idx] as ChatItem.PlanCard
+                                items[idx] = prev.copy(steps = steps, timestamp = env.ts)
+                            } else {
+                                finalizeStreamingItems()
+                                currentTurnPlanIndex = items.size
+                                items.add(
+                                    ChatItem.PlanCard(
+                                        id = "plan_${env.seq}",
+                                        seq = env.seq,
+                                        timestamp = env.ts,
+                                        steps = steps
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    SessionUpdateKind.DIFF -> {
+                        val path = body.stringField("path", "file", "filename")
+                            ?: env.payload.stringField("path", "file")
+                            ?: ""
+                        val diff = body.stringField("unified_diff", "unifiedDiff", "diff", "patch")
+                            ?: env.payload.stringField("unified_diff", "unifiedDiff", "diff", "patch")
+                            ?: ""
+                        if (diff.isNotBlank()) {
+                            finalizeStreamingItems()
+                            items.add(
+                                ChatItem.DiffSnippet(
+                                    id = "diff_${env.seq}",
+                                    seq = env.seq,
+                                    timestamp = env.ts,
+                                    path = path,
+                                    unifiedDiff = diff
+                                )
+                            )
+                        }
+                    }
+
+                    SessionUpdateKind.CONFIG_UPDATE,
+                    "config_option_update",
+                    "current_mode_update" -> {
+                        latestConfig = ChatEventAccumulator.mergeConfigUpdate(
+                            current = latestConfig,
+                            payload = body,
+                            outerPayload = env.payload
+                        )
+                    }
+
+                    "session_info_update" -> {
+                        val title = body.stringField("title") ?: env.payload.stringField("title")
+                        if (!title.isNullOrBlank()) {
+                            latestTitle = title
+                        }
+                    }
+
+                    SessionUpdateKind.USAGE_UPDATE -> {
+                        val parsed = ChatEventAccumulator.extractContextUsage(body, env.ts)
+                            ?: ChatEventAccumulator.extractContextUsage(env.payload, env.ts)
+                        if (parsed != null) {
+                            latestContextUsage = latestContextUsage?.mergeWith(parsed) ?: parsed
+                        }
+                    }
+
+                    SessionUpdateKind.AGENT_ACTIVITY_UPDATE -> {
+                        val parsed = ChatEventAccumulator.extractAgentActivity(body)
+                            ?: ChatEventAccumulator.extractAgentActivity(env.payload)
+                        if (parsed != null) {
+                            latestAgentActivity = parsed
+                        }
+                    }
+                }
+            }
+
+            EventType.TURN_COMPLETED -> {
+                finalizeStreamingItems()
+                ChatEventAccumulator.extractContextUsage(env.payload, env.ts)?.let { parsed ->
+                    latestContextUsage = latestContextUsage?.mergeWith(parsed) ?: parsed
+                }
+                val stopReason = env.payload.stringField("stop_reason", "stopReason").orEmpty()
+                if (stopReason.equals("cancelled", ignoreCase = true) ||
+                    stopReason.equals("canceled", ignoreCase = true)
+                ) {
+                    items.add(
+                        ChatItem.SystemNotice(
+                            id = "cancel_${env.seq}",
+                            seq = env.seq,
+                            timestamp = env.ts,
+                            message = "已中断当前生成"
+                        )
+                    )
+                }
+            }
+
+            EventType.TURN_FAILED -> {
+                finalizeStreamingItems()
+                val errorCode = env.payload.stringField("error_code", "errorCode", "code").orEmpty()
+                val message = env.payload.stringField("message", "error").orEmpty()
+                    .ifBlank { "执行失败 ($errorCode)" }
+                items.add(
+                    ChatItem.ErrorNotice(
+                        id = "err_${env.seq}",
+                        seq = env.seq,
+                        timestamp = env.ts,
+                        errorCode = errorCode,
+                        message = message
+                    )
+                )
+            }
+
+            else -> Unit
+        }
+    }
+}
+
+/**
  * Pure-Kotlin deterministic accumulator folding ordered [EventEnvelope] streams into
- * UI-ready [ChatItem] lists (merging `message_chunk` & `thought_chunk`, updating `tool_call`,
- * `plan`, `diff`, `config_update`, and `session_info_update`).
+ * UI-ready [ChatItem] lists (merging `user_message_chunk`, `message_chunk` & `thought_chunk`,
+ * updating `tool_call`, `plan`, `diff`, `config_update`, `usage_update`, `agent_activity_update`,
+ * and `session_info_update`).
  */
 object ChatEventAccumulator {
 
     fun accumulate(
         events: List<EventEnvelope>,
-        initialConfig: SessionConfigOptions? = null
+        initialConfig: SessionConfigOptions? = null,
+        optimisticMessages: List<OptimisticUserMessage> = emptyList()
     ): AccumulatedSessionTimeline {
-        if (events.isEmpty()) {
-            return AccumulatedSessionTimeline(items = emptyList(), latestConfig = initialConfig)
-        }
-
-        val ordered = deduplicateAndSort(events)
-        val items = mutableListOf<ChatItem>()
-        val toolIndexById = HashMap<String, Int>()
-        var currentTurnPlanIndex: Int? = null
-        var latestConfig: SessionConfigOptions? = initialConfig
-        var latestTitle: String? = null
-        var latestContextUsage: ContextUsage? = null
-
-        fun finalizeStreamingItems() {
-            for (i in items.indices) {
-                when (val item = items[i]) {
-                    is ChatItem.AgentMessage -> if (item.isStreaming) {
-                        items[i] = item.copy(isStreaming = false)
-                    }
-                    is ChatItem.ThoughtBlock -> if (item.isStreaming) {
-                        items[i] = item.copy(isStreaming = false)
-                    }
-                    else -> Unit
-                }
-            }
-        }
-
-        for (env in ordered) {
-            when (env.type) {
-                EventType.TURN_STARTED -> {
-                    finalizeStreamingItems()
-                    currentTurnPlanIndex = null
-                    val turnId = env.payload.stringField("turn_id", "turnId").orEmpty()
-                    val (text, attachments) = extractUserMessage(env.payload)
-                    if (text.isNotBlank() || attachments.isNotEmpty()) {
-                        items.add(
-                            ChatItem.UserMessage(
-                                id = "user_${turnId.ifBlank { env.seq.toString() }}",
-                                seq = env.seq,
-                                timestamp = env.ts,
-                                turnId = turnId,
-                                text = text,
-                                attachments = attachments
-                            )
-                        )
-                    }
-                }
-
-                EventType.SESSION_UPDATE -> {
-                    val body = (env.payload["update"] as? JsonObject) ?: env.payload
-                    val rawKind = (
-                        env.payload.stringField("kind", "sessionUpdate", "session_update")
-                            ?: body.stringField("kind", "sessionUpdate", "session_update")
-                            ?: ""
-                        ).lowercase()
-
-                    when (rawKind) {
-                        SessionUpdateKind.MESSAGE_CHUNK, "agent_message_chunk" -> {
-                            val delta = extractChunkText(body) ?: extractChunkText(env.payload) ?: ""
-                            if (delta.isNotEmpty()) {
-                                val last = items.lastOrNull()
-                                if (last is ChatItem.AgentMessage && last.isStreaming) {
-                                    items[items.lastIndex] = last.copy(text = last.text + delta)
-                                } else {
-                                    finalizeStreamingItems()
-                                    items.add(
-                                        ChatItem.AgentMessage(
-                                            id = "msg_${env.seq}",
-                                            seq = env.seq,
-                                            timestamp = env.ts,
-                                            text = delta,
-                                            isStreaming = true
-                                        )
-                                    )
-                                }
-                            }
-                        }
-
-                        SessionUpdateKind.THOUGHT_CHUNK, "agent_thought_chunk" -> {
-                            val delta = extractChunkText(body) ?: extractChunkText(env.payload) ?: ""
-                            if (delta.isNotEmpty()) {
-                                val last = items.lastOrNull()
-                                if (last is ChatItem.ThoughtBlock && last.isStreaming) {
-                                    items[items.lastIndex] = last.copy(text = last.text + delta)
-                                } else {
-                                    finalizeStreamingItems()
-                                    items.add(
-                                        ChatItem.ThoughtBlock(
-                                            id = "thought_${env.seq}",
-                                            seq = env.seq,
-                                            timestamp = env.ts,
-                                            text = delta,
-                                            isStreaming = true
-                                        )
-                                    )
-                                }
-                            }
-                        }
-
-                        SessionUpdateKind.TOOL_CALL, SessionUpdateKind.TOOL_CALL_UPDATE -> {
-                            val toolId = body.stringField("tool_call_id", "toolCallId", "id")
-                                ?: env.payload.stringField("tool_call_id", "toolCallId", "id")
-                                ?: "tool_${env.seq}"
-                            val toolName = body.stringField("tool_name", "toolName", "name", "tool")
-                                ?: env.payload.stringField("tool_name", "toolName", "name", "tool")
-                                ?: body.stringField("kind")?.takeUnless {
-                                    it.equals(SessionUpdateKind.TOOL_CALL, ignoreCase = true) ||
-                                        it.equals(SessionUpdateKind.TOOL_CALL_UPDATE, ignoreCase = true)
-                                }
-                                ?: ""
-                            val title = body.stringField("title")
-                                ?: env.payload.stringField("title")
-                                ?: ""
-                            val status = body.stringField("status")
-                                ?: env.payload.stringField("status")
-                                ?: if (rawKind == SessionUpdateKind.TOOL_CALL) "running" else ""
-                            val inputSummary = extractTextOrJson(
-                                body["input_summary"] ?: body["inputSummary"] ?: body["rawInput"]
-                                    ?: body["arguments"] ?: body["input"]
-                                    ?: env.payload["input_summary"] ?: env.payload["inputSummary"]
-                            )
-                            val output = extractToolOutput(body).ifBlank { extractToolOutput(env.payload) }
-                            val diffPreview = body.stringField("diff_preview", "diffPreview", "diff")
-                                ?: env.payload.stringField("diff_preview", "diffPreview")
-
-                            val existingIdx = toolIndexById[toolId]
-                            if (existingIdx != null && existingIdx in items.indices) {
-                                val existing = items[existingIdx] as? ChatItem.ToolCallCard
-                                if (existing != null) {
-                                    items[existingIdx] = existing.copy(
-                                        toolName = toolName.ifBlank { existing.toolName },
-                                        title = title.ifBlank { existing.title },
-                                        status = status.ifBlank { existing.status },
-                                        inputSummary = inputSummary.ifBlank { existing.inputSummary },
-                                        output = mergeToolOutput(existing.output, output),
-                                        diffPreview = diffPreview?.ifBlank { null } ?: existing.diffPreview
-                                    )
-                                }
-                            } else {
-                                finalizeStreamingItems()
-                                val card = ChatItem.ToolCallCard(
-                                    id = "tool_$toolId",
-                                    seq = env.seq,
-                                    timestamp = env.ts,
-                                    toolCallId = toolId,
-                                    toolName = toolName.ifBlank { title.ifBlank { "Tool" } },
-                                    title = title.ifBlank { toolName },
-                                    status = status.ifBlank { "running" },
-                                    inputSummary = inputSummary,
-                                    output = output,
-                                    diffPreview = diffPreview?.ifBlank { null }
-                                )
-                                toolIndexById[toolId] = items.size
-                                items.add(card)
-                            }
-                        }
-
-                        SessionUpdateKind.PLAN -> {
-                            val steps = extractPlanSteps(body).ifEmpty { extractPlanSteps(env.payload) }
-                            if (steps.isNotEmpty()) {
-                                val idx = currentTurnPlanIndex
-                                if (idx != null && idx in items.indices && items[idx] is ChatItem.PlanCard) {
-                                    val prev = items[idx] as ChatItem.PlanCard
-                                    items[idx] = prev.copy(steps = steps, timestamp = env.ts)
-                                } else {
-                                    finalizeStreamingItems()
-                                    currentTurnPlanIndex = items.size
-                                    items.add(
-                                        ChatItem.PlanCard(
-                                            id = "plan_${env.seq}",
-                                            seq = env.seq,
-                                            timestamp = env.ts,
-                                            steps = steps
-                                        )
-                                    )
-                                }
-                            }
-                        }
-
-                        SessionUpdateKind.DIFF -> {
-                            val path = body.stringField("path", "file", "filename")
-                                ?: env.payload.stringField("path", "file")
-                                ?: ""
-                            val diff = body.stringField("unified_diff", "unifiedDiff", "diff", "patch")
-                                ?: env.payload.stringField("unified_diff", "unifiedDiff", "diff", "patch")
-                                ?: ""
-                            if (diff.isNotBlank()) {
-                                finalizeStreamingItems()
-                                items.add(
-                                    ChatItem.DiffSnippet(
-                                        id = "diff_${env.seq}",
-                                        seq = env.seq,
-                                        timestamp = env.ts,
-                                        path = path,
-                                        unifiedDiff = diff
-                                    )
-                                )
-                            }
-                        }
-
-                        SessionUpdateKind.CONFIG_UPDATE,
-                        "config_option_update",
-                        "current_mode_update" -> {
-                            latestConfig = mergeConfigUpdate(
-                                current = latestConfig,
-                                payload = body,
-                                outerPayload = env.payload
-                            )
-                        }
-
-                        "session_info_update" -> {
-                            val title = body.stringField("title") ?: env.payload.stringField("title")
-                            if (!title.isNullOrBlank()) {
-                                latestTitle = title
-                            }
-                        }
-
-                        SessionUpdateKind.USAGE_UPDATE -> {
-                            val parsed = extractContextUsage(body, env.ts)
-                                ?: extractContextUsage(env.payload, env.ts)
-                            if (parsed != null) {
-                                latestContextUsage = latestContextUsage?.mergeWith(parsed) ?: parsed
-                            }
-                        }
-                    }
-                }
-
-                EventType.TURN_COMPLETED -> {
-                    finalizeStreamingItems()
-                    extractContextUsage(env.payload, env.ts)?.let { parsed ->
-                        latestContextUsage = latestContextUsage?.mergeWith(parsed) ?: parsed
-                    }
-                    val stopReason = env.payload.stringField("stop_reason", "stopReason").orEmpty()
-                    if (stopReason.equals("cancelled", ignoreCase = true) ||
-                        stopReason.equals("canceled", ignoreCase = true)
-                    ) {
-                        items.add(
-                            ChatItem.SystemNotice(
-                                id = "cancel_${env.seq}",
-                                seq = env.seq,
-                                timestamp = env.ts,
-                                message = "已中断当前生成"
-                            )
-                        )
-                    }
-                }
-
-                EventType.TURN_FAILED -> {
-                    finalizeStreamingItems()
-                    val errorCode = env.payload.stringField("error_code", "errorCode", "code").orEmpty()
-                    val message = env.payload.stringField("message", "error").orEmpty()
-                        .ifBlank { "执行失败 ($errorCode)" }
-                    items.add(
-                        ChatItem.ErrorNotice(
-                            id = "err_${env.seq}",
-                            seq = env.seq,
-                            timestamp = env.ts,
-                            errorCode = errorCode,
-                            message = message
-                        )
-                    )
-                }
-
-                else -> Unit
-            }
-        }
-
-        return AccumulatedSessionTimeline(
-            items = items,
-            latestConfig = latestConfig,
-            latestTitle = latestTitle,
-            latestContextUsage = latestContextUsage
-        )
+        val acc = IncrementalChatAccumulator(initialConfig = initialConfig)
+        acc.reset(events = events, initialConfig = initialConfig)
+        return acc.snapshot(optimisticMessages = optimisticMessages)
     }
 
     /**
@@ -368,20 +584,17 @@ object ChatEventAccumulator {
         }
     }
 
-    private fun deduplicateAndSort(events: List<EventEnvelope>): List<EventEnvelope> {
-        val bySeq = LinkedHashMap<Long, EventEnvelope>()
-        val zeroSeq = mutableListOf<EventEnvelope>()
-        for (ev in events) {
-            if (ev.seq > 0L) {
-                bySeq[ev.seq] = ev
-            } else {
-                zeroSeq.add(ev)
-            }
-        }
-        return bySeq.values.sortedBy { it.seq } + zeroSeq
+    fun extractAgentActivity(payload: JsonObject): AgentActivity? {
+        val target = (payload["activity"] as? JsonObject)
+            ?: (payload["agent_activity"] as? JsonObject)
+            ?: payload.takeIf { it.containsKey("subagents") || it.containsKey("swarm") }
+            ?: return null
+        return runCatching {
+            AgyJson.decodeFromJsonElement<AgentActivity>(target)
+        }.getOrNull()
     }
 
-    private fun extractUserMessage(payload: JsonObject): Pair<String, List<AttachmentSummary>> {
+    internal fun extractUserMessage(payload: JsonObject): Pair<String, List<AttachmentSummary>> {
         val userMsgElem = payload["user_message"] ?: payload["userMessage"]
         if (userMsgElem is JsonPrimitive) {
             val attachments = parseAttachments(payload["attachments"])
@@ -404,7 +617,7 @@ object ChatEventAccumulator {
         }.getOrDefault(emptyList())
     }
 
-    private fun extractChunkText(obj: JsonObject): String? {
+    internal fun extractChunkText(obj: JsonObject): String? {
         obj.stringField("text", "delta")?.let { return it }
         val content = obj["content"]
         return when (content) {
@@ -417,7 +630,7 @@ object ChatEventAccumulator {
         }
     }
 
-    private fun extractToolOutput(obj: JsonObject): String {
+    internal fun extractToolOutput(obj: JsonObject): String {
         val direct = obj["output"] ?: obj["rawOutput"] ?: obj["result"] ?: obj["content"]
         if (direct == null) return ""
         return when (direct) {
@@ -439,14 +652,14 @@ object ChatEventAccumulator {
         }
     }
 
-    private fun mergeToolOutput(existing: String, incoming: String): String {
+    internal fun mergeToolOutput(existing: String, incoming: String): String {
         if (incoming.isBlank()) return existing
         if (existing.isBlank()) return incoming
         if (incoming.startsWith(existing)) return incoming
         return if (existing.endsWith(incoming)) existing else "$existing\n$incoming"
     }
 
-    private fun extractPlanSteps(obj: JsonObject): List<PlanStep> {
+    internal fun extractPlanSteps(obj: JsonObject): List<PlanStep> {
         val arr = (obj["steps"] ?: obj["entries"] ?: obj["plan"]) as? JsonArray ?: return emptyList()
         return arr.mapIndexedNotNull { idx, elem ->
             when (elem) {
@@ -467,7 +680,7 @@ object ChatEventAccumulator {
         }
     }
 
-    private fun mergeConfigUpdate(
+    internal fun mergeConfigUpdate(
         current: SessionConfigOptions?,
         payload: JsonObject,
         outerPayload: JsonObject
@@ -501,22 +714,22 @@ object ChatEventAccumulator {
         )
     }
 
-    private fun extractTextOrJson(element: JsonElement?): String {
+    internal fun extractTextOrJson(element: JsonElement?): String {
         if (element == null) return ""
         return when (element) {
             is JsonPrimitive -> element.contentOrNull.orEmpty()
             else -> element.toString()
         }
     }
+}
 
-    private fun JsonObject.stringField(vararg keys: String): String? {
-        for (key in keys) {
-            val elem = this[key] ?: continue
-            if (elem is JsonPrimitive) {
-                val value = elem.contentOrNull
-                if (!value.isNullOrBlank()) return value
-            }
+private fun JsonObject.stringField(vararg keys: String): String? {
+    for (key in keys) {
+        val elem = this[key] ?: continue
+        if (elem is JsonPrimitive) {
+            val value = elem.contentOrNull
+            if (!value.isNullOrBlank()) return value
         }
-        return null
     }
+    return null
 }

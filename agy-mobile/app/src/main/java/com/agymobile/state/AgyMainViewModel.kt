@@ -4,10 +4,13 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.agymobile.data.repository.AgyRepositoryContract
+import com.agymobile.model.AttachmentSummary
 import com.agymobile.model.AttachmentUploadState
 import com.agymobile.model.ConnectionState
 import com.agymobile.model.PendingAttachment
 import com.agymobile.model.PendingPermission
+import com.agymobile.model.PromptMode
+import com.agymobile.model.QueuedPromptItem
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -32,6 +35,8 @@ class AgyMainViewModel(
     private var sessionsJob: Job? = null
     private var chatJob: Job? = null
     private var configJob: Job? = null
+    private var activityJob: Job? = null
+    private var queueJob: Job? = null
 
     init {
         observeGlobalState()
@@ -119,12 +124,14 @@ class AgyMainViewModel(
         sessionsJob?.cancel()
         chatJob?.cancel()
         configJob?.cancel()
+        activityJob?.cancel()
+        queueJob?.cancel()
 
         projectsJob = viewModelScope.launch {
             repository.observeProjects(serverId).collectLatest { projects ->
                 _uiState.update { state ->
                     val keepSelected = state.selectedProjectId?.takeIf { pid ->
-                        projects.any { it.id == pid }
+                        pid == PROJECT_FILTER_NONE || projects.any { it.id == pid }
                     }
                     state.copy(
                         projects = projects,
@@ -153,7 +160,15 @@ class AgyMainViewModel(
                 } else if (nextSession == null) {
                     chatJob?.cancel()
                     configJob?.cancel()
-                    _uiState.update { it.copy(chatItems = emptyList()) }
+                    activityJob?.cancel()
+                    queueJob?.cancel()
+                    _uiState.update {
+                        it.copy(
+                            chatItems = emptyList(),
+                            activeAgentActivity = null,
+                            queuedPrompts = emptyList()
+                        )
+                    }
                 }
             }
         }
@@ -169,6 +184,8 @@ class AgyMainViewModel(
         sessionsJob?.cancel()
         chatJob?.cancel()
         configJob?.cancel()
+        activityJob?.cancel()
+        queueJob?.cancel()
         _uiState.update {
             it.copy(
                 projects = emptyList(),
@@ -176,6 +193,8 @@ class AgyMainViewModel(
                 sessions = emptyList(),
                 activeSessionId = null,
                 chatItems = emptyList(),
+                queuedPrompts = emptyList(),
+                activeAgentActivity = null,
                 diffFiles = emptyList(),
                 rawUnifiedDiff = "",
                 treeEntries = emptyList(),
@@ -189,6 +208,8 @@ class AgyMainViewModel(
     private fun bindActiveSession(serverId: String, sessionId: String) {
         chatJob?.cancel()
         configJob?.cancel()
+        activityJob?.cancel()
+        queueJob?.cancel()
 
         chatJob = viewModelScope.launch {
             repository.observeChatItems(serverId, sessionId).collectLatest { items ->
@@ -202,10 +223,23 @@ class AgyMainViewModel(
             }
         }
 
+        activityJob = viewModelScope.launch {
+            repository.observeAgentActivity(serverId, sessionId).collectLatest { activity ->
+                _uiState.update { it.copy(activeAgentActivity = activity) }
+            }
+        }
+
+        queueJob = viewModelScope.launch {
+            repository.observeQueuedPrompts(serverId, sessionId).collectLatest { queue ->
+                _uiState.update { it.copy(queuedPrompts = queue) }
+            }
+        }
+
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingHistory = true) }
             repository.activateSession(serverId, sessionId)
             repository.syncSessionEvents(serverId, sessionId)
+            repository.refreshSessionActivity(serverId, sessionId)
             _uiState.update { it.copy(isLoadingHistory = false) }
         }
     }
@@ -375,20 +409,35 @@ class AgyMainViewModel(
         bindActiveSession(targetServerId, sessionId)
     }
 
-    fun createSession(projectId: String, sandbox: Boolean, title: String = "") {
+    fun createSession(projectId: String? = null, sandbox: Boolean = false, title: String = "") {
         val serverId = _uiState.value.activeServerId ?: return
+        val normalizedProjectId = projectId?.trim()?.takeUnless {
+            it.isEmpty() || it == PROJECT_FILTER_NONE
+        }
         viewModelScope.launch {
             repository.createSession(
                 serverId = serverId,
-                projectId = projectId,
+                projectId = normalizedProjectId,
                 sandbox = sandbox,
                 title = title.ifBlank { null }
             ).onSuccess { session ->
+                val label = when {
+                    sandbox && session.isProjectless -> "已创建无项目沙箱会话"
+                    sandbox -> "已创建沙箱会话"
+                    session.isProjectless -> "已创建无项目 (CLI) 会话"
+                    else -> "已创建新会话"
+                }
                 _uiState.update {
                     it.copy(
                         activeSessionId = session.sessionId,
                         selectedTab = WorkspaceTab.CHAT,
-                        snackbarMessage = if (sandbox) "已创建沙箱会话" else "已创建新会话"
+                        diffFiles = emptyList(),
+                        rawUnifiedDiff = "",
+                        treeEntries = emptyList(),
+                        openedFile = null,
+                        gitStatus = null,
+                        gitLog = emptyList(),
+                        snackbarMessage = label
                     )
                 }
                 bindActiveSession(serverId, session.sessionId)
@@ -488,23 +537,44 @@ class AgyMainViewModel(
     }
 
     fun sendPrompt() {
+        sendPrompt(_uiState.value.composerText, mode = PromptMode.AUTO)
+    }
+
+    /**
+     * Submits a prompt (supporting both idle turns and mid-run interjection modes:
+     * `"auto"`, `"steer"`, `"queue"`, `"interrupt"`). Accepts explicit text so the composer
+     * can keep local TextField state without recomposing the entire screen on every keystroke.
+     */
+    fun sendPrompt(text: String, mode: String = PromptMode.AUTO) {
         val state = _uiState.value
         val serverId = state.activeServerId ?: return
         val sessionId = state.activeSessionId ?: run {
             _uiState.update { it.copy(snackbarMessage = "请先选择或新建一个会话") }
             return
         }
-        val text = state.composerText.trim()
+        val cleanText = text.trim()
         val attachments = state.stagedAttachments
-        if (text.isBlank() && attachments.isEmpty()) return
+        if (cleanText.isBlank() && attachments.isEmpty()) return
 
         viewModelScope.launch {
             _uiState.update { it.copy(isSendingPrompt = true) }
             val uploadedIds = mutableListOf<String>()
+            val uploadedSummaries = mutableListOf<AttachmentSummary>()
 
             for (att in attachments) {
-                if (att.uploadedResult != null) {
-                    uploadedIds.add(att.uploadedResult.attachmentId)
+                val existingUpload = att.uploadedResult
+                if (existingUpload != null) {
+                    uploadedIds.add(existingUpload.attachmentId)
+                    uploadedSummaries.add(
+                        AttachmentSummary(
+                            attachmentId = existingUpload.attachmentId,
+                            kind = existingUpload.kind,
+                            filename = existingUpload.filename.ifBlank { att.filename },
+                            mimeType = existingUpload.mimeType.ifBlank { att.mimeType },
+                            size = existingUpload.size.takeIf { it > 0L } ?: att.sizeBytes,
+                            localPreviewUri = att.uriString
+                        )
+                    )
                     continue
                 }
                 updateAttachmentState(att.localId, AttachmentUploadState.UPLOADING)
@@ -515,6 +585,7 @@ class AgyMainViewModel(
                     _uiState.update {
                         it.copy(
                             isSendingPrompt = false,
+                            composerText = it.composerText.ifBlank { cleanText },
                             snackbarMessage = "附件 ${att.filename} 上传失败：$msg"
                         )
                     }
@@ -522,6 +593,16 @@ class AgyMainViewModel(
                 }
                 val result = uploadRes.getOrThrow()
                 uploadedIds.add(result.attachmentId)
+                uploadedSummaries.add(
+                    AttachmentSummary(
+                        attachmentId = result.attachmentId,
+                        kind = result.kind,
+                        filename = result.filename.ifBlank { att.filename },
+                        mimeType = result.mimeType.ifBlank { att.mimeType },
+                        size = result.size.takeIf { it > 0L } ?: att.sizeBytes,
+                        localPreviewUri = att.uriString
+                    )
+                )
                 _uiState.update { s ->
                     s.copy(
                         stagedAttachments = s.stagedAttachments.map {
@@ -539,27 +620,100 @@ class AgyMainViewModel(
                 }
             }
 
+            _uiState.update {
+                it.copy(
+                    composerText = "",
+                    stagedAttachments = emptyList()
+                )
+            }
+
             repository.sendPrompt(
                 serverId = serverId,
                 sessionId = sessionId,
-                text = text,
-                attachmentIds = uploadedIds
-            ).onSuccess {
+                text = cleanText,
+                attachmentIds = uploadedIds,
+                mode = mode,
+                attachments = uploadedSummaries
+            ).onSuccess { resp ->
+                val hint = when {
+                    resp.queued -> "已加入插话队列（第 ${resp.position.coerceAtLeast(1)} 位）"
+                    mode == PromptMode.INTERRUPT -> "已打断当前生成并发送新指令"
+                    else -> null
+                }
                 _uiState.update {
                     it.copy(
                         isSendingPrompt = false,
-                        composerText = "",
-                        stagedAttachments = emptyList()
+                        snackbarMessage = hint ?: it.snackbarMessage
                     )
                 }
             }.onFailure { err ->
                 _uiState.update {
                     it.copy(
                         isSendingPrompt = false,
+                        composerText = it.composerText.ifBlank { cleanText },
+                        stagedAttachments = it.stagedAttachments.ifEmpty { attachments },
                         snackbarMessage = "发送失败：${err.message}"
                     )
                 }
             }
+        }
+    }
+
+    /**
+     * Cancels the currently running turn and immediately sends [text] as the next prompt.
+     */
+    fun interruptAndSend(text: String) {
+        sendPrompt(text = text, mode = PromptMode.INTERRUPT)
+    }
+
+    /**
+     * Cancels a queued mid-run interjection prompt by [queueId].
+     */
+    fun cancelQueuedPrompt(queueId: String) {
+        val serverId = _uiState.value.activeServerId ?: return
+        val sessionId = _uiState.value.activeSessionId ?: return
+        viewModelScope.launch {
+            repository.cancelQueuedPrompt(serverId, sessionId, queueId)
+                .onSuccess {
+                    _uiState.update { it.copy(snackbarMessage = "已取消排队插话") }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(snackbarMessage = "取消排队失败：${err.message}") }
+                }
+        }
+    }
+
+    /**
+     * Promotes a queued interjection immediately: cancels it from queue and dispatches via `mode = "interrupt"`.
+     */
+    fun interruptAndSendQueuedPrompt(item: QueuedPromptItem) {
+        val serverId = _uiState.value.activeServerId ?: return
+        val sessionId = _uiState.value.activeSessionId ?: return
+        viewModelScope.launch {
+            repository.cancelQueuedPrompt(serverId, sessionId, item.queueId)
+            repository.sendPrompt(
+                serverId = serverId,
+                sessionId = sessionId,
+                text = item.text,
+                attachmentIds = item.attachments.mapNotNull { it.attachmentId.ifBlank { null } },
+                mode = PromptMode.INTERRUPT,
+                attachments = item.attachments
+            ).onFailure { err ->
+                _uiState.update { it.copy(snackbarMessage = "立即打断发送失败：${err.message}") }
+            }
+        }
+    }
+
+    /**
+     * Manually refreshes subagent tracker, Swarm board, and queued interjections for the active session.
+     */
+    fun refreshSessionActivity() {
+        val serverId = _uiState.value.activeServerId ?: return
+        val sessionId = _uiState.value.activeSessionId ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingActivity = true) }
+            repository.refreshSessionActivity(serverId, sessionId)
+            _uiState.update { it.copy(isLoadingActivity = false) }
         }
     }
 
@@ -716,7 +870,19 @@ class AgyMainViewModel(
 
     fun loadDiff(path: String? = null, staged: Boolean = _uiState.value.diffStaged) {
         val serverId = _uiState.value.activeServerId ?: return
-        val projectId = _uiState.value.activeProject?.id ?: return
+        val projectId = _uiState.value.activeProject?.id
+        if (projectId == null) {
+            _uiState.update {
+                it.copy(
+                    isLoadingDiff = false,
+                    diffFiles = emptyList(),
+                    rawUnifiedDiff = "",
+                    selectedDiffFilePath = null,
+                    diffError = null
+                )
+            }
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingDiff = true, diffError = null, diffStaged = staged) }
             repository.fetchGitDiff(serverId, projectId, path, staged)
@@ -759,7 +925,19 @@ class AgyMainViewModel(
 
     fun loadTree(path: String = "") {
         val serverId = _uiState.value.activeServerId ?: return
-        val projectId = _uiState.value.activeProject?.id ?: return
+        val projectId = _uiState.value.activeProject?.id
+        if (projectId == null) {
+            _uiState.update {
+                it.copy(
+                    isLoadingTree = false,
+                    currentTreePath = "",
+                    treeEntries = emptyList(),
+                    openedFile = null,
+                    filesError = null
+                )
+            }
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingTree = true, filesError = null) }
             repository.fetchProjectTree(serverId, projectId, path)
@@ -806,7 +984,18 @@ class AgyMainViewModel(
 
     fun loadGitOverview() {
         val serverId = _uiState.value.activeServerId ?: return
-        val projectId = _uiState.value.activeProject?.id ?: return
+        val projectId = _uiState.value.activeProject?.id
+        if (projectId == null) {
+            _uiState.update {
+                it.copy(
+                    isLoadingGit = false,
+                    gitStatus = null,
+                    gitLog = emptyList(),
+                    filesError = null
+                )
+            }
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingGit = true, filesError = null) }
             val statusRes = repository.fetchGitStatus(serverId, projectId)

@@ -16,8 +16,10 @@ import com.agymobile.data.remote.NetworkMonitor
 import com.agymobile.data.remote.PairingUriParser
 import com.agymobile.data.security.AndroidKeystoreTokenVault
 import com.agymobile.data.security.TokenVault
+import com.agymobile.model.AgentActivity
 import com.agymobile.model.AgyJson
 import com.agymobile.model.ApiErrorCode
+import com.agymobile.model.AttachmentSummary
 import com.agymobile.model.AttachmentUploadResult
 import com.agymobile.model.BridgeApiException
 import com.agymobile.model.ChatItem
@@ -36,28 +38,37 @@ import com.agymobile.model.PendingAttachment
 import com.agymobile.model.PendingPermission
 import com.agymobile.model.PendingPermissionWire
 import com.agymobile.model.ProjectSummary
+import com.agymobile.model.PromptMode
 import com.agymobile.model.PromptRequest
+import com.agymobile.model.PromptResponse
+import com.agymobile.model.QueuedPromptItem
 import com.agymobile.model.RespondPermissionResponse
 import com.agymobile.model.ServerProfile
+import com.agymobile.model.SessionActivityResponse
 import com.agymobile.model.SessionConfigOptions
 import com.agymobile.model.SessionSummary
+import com.agymobile.model.SessionUpdateKind
 import com.agymobile.service.ActiveTaskMonitorService
 import com.agymobile.service.NotificationHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
@@ -68,12 +79,14 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Full data & realtime orchestration repository connecting:
- * - Room cache (`AgyDatabase`)
+ * - Room cache (`AgyDatabase`, v3 with `context_usage_json` & `agent_activity_json`)
  * - Android Keystore AES-256-GCM Bearer tokens (`TokenVault`)
  * - REST API (`BridgeRestClient`)
  * - Persistent WebSockets (`BridgeWebSocketClient`) with `after_seq` replay
- * - Network transition monitor (`NetworkMonitor`)
- * - Foreground service & graded permission notifications
+ * - Per-session incremental O(1) timeline buffer with 40ms UI throttling & batched Room persistence
+ * - Optimistic user message rendering & mid-run interjection queue management
+ * - Subagent tracker & Swarm panel live activity state
+ * - Network transition monitor (`NetworkMonitor`) & Foreground service / graded notifications
  */
 class AgyRepository(
     private val appContext: Context,
@@ -83,6 +96,7 @@ class AgyRepository(
 ) : AgyRepositoryContract {
 
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val computeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val appPrefs: SharedPreferences =
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -94,6 +108,7 @@ class AgyRepository(
     private val wsClients = ConcurrentHashMap<String, BridgeWebSocketClient>()
     private val wsJobs = ConcurrentHashMap<String, Job>()
     private val sessionConfigs = ConcurrentHashMap<String, MutableStateFlow<SessionConfigOptions>>()
+    private val sessionStreams = ConcurrentHashMap<String, SessionStreamController>()
     private val notifiedPermissionIds = ConcurrentHashMap.newKeySet<String>()
 
     private val _connectionStates = MutableStateFlow<Map<String, ConnectionState>>(emptyMap())
@@ -154,31 +169,265 @@ class AgyRepository(
     override fun observeSessions(serverId: String): Flow<List<SessionSummary>> =
         sessionDao.observeByServer(serverId).map { list -> list.map { it.toDomain() } }
 
-    override fun observeChatItems(serverId: String, sessionId: String): Flow<List<ChatItem>> =
-        cachedEventDao.observeBySession(serverId, sessionId)
-            .map { entities ->
-                val envelopes = entities.map { it.toEnvelope() }
-                val configFlow = configFlowFor(serverId, sessionId)
-                val timeline = ChatEventAccumulator.accumulate(
-                    events = envelopes,
-                    initialConfig = configFlow.value
-                )
-                timeline.latestConfig?.let { cfg ->
-                    if (cfg.configOptions.isNotEmpty() || cfg.modes.isNotEmpty() || cfg.currentModeId != null) {
-                        configFlow.value = cfg
-                    }
-                }
-                timeline.items
-            }
-            .flowOn(Dispatchers.Default)
+    override fun observeChatItems(serverId: String, sessionId: String): Flow<List<ChatItem>> {
+        val controller = streamFor(serverId, sessionId)
+        computeScope.launch { controller.ensureHydrated() }
+        return controller.chatItems.asStateFlow()
+    }
 
     override fun observeSessionConfig(serverId: String, sessionId: String): StateFlow<SessionConfigOptions> =
         configFlowFor(serverId, sessionId).asStateFlow()
 
+    override fun observeAgentActivity(serverId: String, sessionId: String): Flow<AgentActivity?> {
+        val controller = streamFor(serverId, sessionId)
+        computeScope.launch { controller.ensureHydrated() }
+        return controller.agentActivity.asStateFlow()
+    }
+
+    override fun observeQueuedPrompts(serverId: String, sessionId: String): StateFlow<List<QueuedPromptItem>> =
+        streamFor(serverId, sessionId).queuedPrompts.asStateFlow()
+
+    private fun sessionKey(serverId: String, sessionId: String): String = "$serverId::$sessionId"
+
     private fun configFlowFor(serverId: String, sessionId: String): MutableStateFlow<SessionConfigOptions> =
-        sessionConfigs.computeIfAbsent("$serverId::$sessionId") {
+        sessionConfigs.computeIfAbsent(sessionKey(serverId, sessionId)) {
             MutableStateFlow(SessionConfigOptions())
         }
+
+    private fun streamFor(serverId: String, sessionId: String): SessionStreamController =
+        sessionStreams.computeIfAbsent(sessionKey(serverId, sessionId)) {
+            SessionStreamController(serverId = serverId, sessionId = sessionId)
+        }
+
+    // -------------------------------------------------------------------------
+    // Per-Session Incremental O(1) Timeline + Throttled UI + Batched Room Writer
+    // -------------------------------------------------------------------------
+
+    private inner class SessionStreamController(
+        private val serverId: String,
+        private val sessionId: String
+    ) {
+        private val mutex = Mutex()
+        @Volatile
+        private var hydrated = false
+        private val accumulator = IncrementalChatAccumulator()
+        private val optimisticMessages = ArrayList<OptimisticUserMessage>()
+        private val pendingPersist = ArrayList<CachedEventEntity>()
+        private var pendingMaxSeq: Long = 0L
+        private var uiFlushJob: Job? = null
+        private var dbFlushJob: Job? = null
+
+        val chatItems = MutableStateFlow<List<ChatItem>>(emptyList())
+        val queuedPrompts = MutableStateFlow<List<QueuedPromptItem>>(emptyList())
+        val agentActivity = MutableStateFlow<AgentActivity?>(null)
+
+        suspend fun ensureHydrated() {
+            if (hydrated) return
+            val existingEntities = withContext(Dispatchers.IO) {
+                cachedEventDao.getBySession(serverId, sessionId)
+            }
+            val sessionRow = withContext(Dispatchers.IO) {
+                sessionDao.getById(serverId, sessionId)
+            }
+            withContext(Dispatchers.Default) {
+                mutex.withLock {
+                    if (hydrated) return@withLock
+                    hydrated = true
+                    val envelopes = existingEntities.map { it.toEnvelope() }
+                    val cfgFlow = configFlowFor(serverId, sessionId)
+                    accumulator.reset(events = envelopes, initialConfig = cfgFlow.value)
+                    pruneConfirmedOptimisticsLocked()
+                    val snap = accumulator.snapshot(optimisticMessages)
+                    chatItems.value = snap.items
+                    snap.latestConfig?.let { cfg ->
+                        if (cfg.configOptions.isNotEmpty() || cfg.modes.isNotEmpty() || cfg.currentModeId != null) {
+                            cfgFlow.value = cfg
+                        }
+                    }
+                    val cachedActivity = sessionRow?.let { SessionEntity.decodeAgentActivity(it.agentActivityJson) }
+                    val resolvedActivity = snap.latestAgentActivity ?: cachedActivity
+                    if (resolvedActivity != null && agentActivity.value == null) {
+                        agentActivity.value = resolvedActivity
+                    }
+                }
+            }
+        }
+
+        suspend fun appendLiveEvent(
+            envelope: EventEnvelope,
+            immediateUi: Boolean,
+            immediatePersist: Boolean
+        ) {
+            ensureHydrated()
+            val shouldFlushDbNow = withContext(Dispatchers.Default) {
+                mutex.withLock {
+                    val changed = accumulator.append(envelope)
+                    if (envelope.type == EventType.TURN_STARTED) {
+                        pruneConfirmedOptimisticsLocked()
+                    }
+                    if (envelope.seq > 0L && envelope.sessionId.isNotBlank()) {
+                        pendingPersist.add(CachedEventEntity.fromEnvelope(serverId, envelope))
+                        if (envelope.seq > pendingMaxSeq) {
+                            pendingMaxSeq = envelope.seq
+                        }
+                    }
+                    accumulator.latestAgentActivity?.let { act ->
+                        if (agentActivity.value != act) {
+                            agentActivity.value = act
+                        }
+                    }
+                    if (immediateUi) {
+                        uiFlushJob?.cancel()
+                        uiFlushJob = null
+                        chatItems.value = accumulator.snapshot(optimisticMessages).items
+                    } else if (changed && uiFlushJob?.isActive != true) {
+                        uiFlushJob = computeScope.launch {
+                            delay(STREAM_UI_THROTTLE_MS)
+                            mutex.withLock {
+                                chatItems.value = accumulator.snapshot(optimisticMessages).items
+                                uiFlushJob = null
+                            }
+                        }
+                    }
+
+                    val flushNow = immediatePersist || pendingPersist.size >= PERSIST_BATCH_SIZE
+                    if (!flushNow && pendingPersist.isNotEmpty() && dbFlushJob?.isActive != true) {
+                        dbFlushJob = repoScope.launch {
+                            delay(PERSIST_FLUSH_DELAY_MS)
+                            flushPendingPersist()
+                        }
+                    }
+                    flushNow
+                }
+            }
+            if (shouldFlushDbNow) {
+                flushPendingPersist()
+            }
+        }
+
+        suspend fun appendSyncedEvents(events: List<EventEnvelope>): AccumulatedSessionTimeline {
+            ensureHydrated()
+            return withContext(Dispatchers.Default) {
+                mutex.withLock {
+                    accumulator.appendAll(events)
+                    pruneConfirmedOptimisticsLocked()
+                    uiFlushJob?.cancel()
+                    uiFlushJob = null
+                    val snap = accumulator.snapshot(optimisticMessages)
+                    chatItems.value = snap.items
+                    snap.latestAgentActivity?.let { agentActivity.value = it }
+                    snap
+                }
+            }
+        }
+
+        suspend fun addOptimisticMessage(
+            text: String,
+            attachments: List<AttachmentSummary>
+        ): String {
+            ensureHydrated()
+            val localId = UUID.randomUUID().toString()
+            withContext(Dispatchers.Default) {
+                mutex.withLock {
+                    optimisticMessages.add(
+                        OptimisticUserMessage(
+                            localId = localId,
+                            text = text,
+                            attachments = attachments,
+                            baselineMaxSeq = accumulator.currentMaxSeq(),
+                            timestamp = Instant.now().toString()
+                        )
+                    )
+                    uiFlushJob?.cancel()
+                    uiFlushJob = null
+                    chatItems.value = accumulator.snapshot(optimisticMessages).items
+                }
+            }
+            return localId
+        }
+
+        suspend fun markOptimisticTurnId(localId: String, turnId: String) {
+            withContext(Dispatchers.Default) {
+                mutex.withLock {
+                    val idx = optimisticMessages.indexOfFirst { it.localId == localId }
+                    if (idx >= 0) {
+                        optimisticMessages[idx] = optimisticMessages[idx].copy(turnId = turnId)
+                    }
+                    pruneConfirmedOptimisticsLocked()
+                    chatItems.value = accumulator.snapshot(optimisticMessages).items
+                }
+            }
+        }
+
+        suspend fun removeOptimisticMessage(localId: String) {
+            withContext(Dispatchers.Default) {
+                mutex.withLock {
+                    val removed = optimisticMessages.removeAll { it.localId == localId }
+                    if (removed) {
+                        uiFlushJob?.cancel()
+                        uiFlushJob = null
+                        chatItems.value = accumulator.snapshot(optimisticMessages).items
+                    }
+                }
+            }
+        }
+
+        fun upsertQueuedPrompt(item: QueuedPromptItem) {
+            queuedPrompts.update { current ->
+                val filtered = current.filterNot { it.queueId == item.queueId }
+                (filtered + item).sortedBy { it.position }
+            }
+        }
+
+        fun removeQueuedPrompt(queueId: String) {
+            if (queueId.isBlank()) return
+            queuedPrompts.update { current ->
+                current.filterNot { it.queueId == queueId }
+                    .mapIndexed { idx, item -> item.copy(position = idx + 1) }
+            }
+        }
+
+        fun replaceQueuedPrompts(items: List<QueuedPromptItem>) {
+            queuedPrompts.value = items.sortedBy { it.position }
+        }
+
+        fun updateAgentActivity(activity: AgentActivity?) {
+            if (activity != null) {
+                agentActivity.value = activity
+            }
+        }
+
+        suspend fun flushPendingPersist() {
+            val (batch, maxSeq) = mutex.withLock {
+                dbFlushJob?.cancel()
+                dbFlushJob = null
+                if (pendingPersist.isEmpty()) {
+                    return
+                }
+                val copy = pendingPersist.toList()
+                val seq = pendingMaxSeq
+                pendingPersist.clear()
+                pendingMaxSeq = 0L
+                copy to seq
+            }
+            withContext(Dispatchers.IO) {
+                cachedEventDao.upsertAll(batch)
+                if (maxSeq > 0L) {
+                    serverDao.advanceLastAckedSeq(serverId, maxSeq)
+                }
+            }
+        }
+
+        fun dispose() {
+            uiFlushJob?.cancel()
+            dbFlushJob?.cancel()
+        }
+
+        private fun pruneConfirmedOptimisticsLocked() {
+            if (optimisticMessages.isEmpty()) return
+            optimisticMessages.removeAll { opt -> accumulator.isConfirmedByServer(opt) }
+        }
+    }
 
     // -------------------------------------------------------------------------
     // Server Lifecycle & WebSocket Management
@@ -263,7 +512,7 @@ class AgyRepository(
 
         runCatching { restClient.listSessions(server.baseUrl, token) }
             .onSuccess { sessions ->
-                val merged = mergeSessionsWithCachedUsage(serverId, sessions)
+                val merged = mergeSessionsWithCachedMetadata(serverId, sessions)
                 sessionDao.replaceForServer(
                     serverId = serverId,
                     sessions = merged
@@ -338,6 +587,13 @@ class AgyRepository(
 
     override suspend fun removeServer(serverId: String) {
         disconnectServer(serverId)
+        val prefix = "$serverId::"
+        sessionStreams.keys.filter { it.startsWith(prefix) }.forEach { key ->
+            sessionStreams.remove(key)?.dispose()
+        }
+        sessionConfigs.keys.filter { it.startsWith(prefix) }.forEach { key ->
+            sessionConfigs.remove(key)
+        }
         tokenVault.deleteToken(serverId)
         cachedEventDao.deleteByServer(serverId)
         sessionDao.deleteByServer(serverId)
@@ -348,26 +604,42 @@ class AgyRepository(
         _authBanners.update { it - serverId }
     }
 
-    private fun disconnectServer(serverId: String) {
+    private suspend fun disconnectServer(serverId: String) {
+        flushAllPendingPersistForServer(serverId)
         wsClients.remove(serverId)?.stop()
         wsJobs.remove(serverId)?.cancel()
     }
 
+    private suspend fun flushAllPendingPersistForServer(serverId: String) {
+        val prefix = "$serverId::"
+        val controllers = sessionStreams.entries
+            .filter { it.key.startsWith(prefix) }
+            .map { it.value }
+        for (controller in controllers) {
+            controller.flushPendingPersist()
+        }
+    }
+
     // -------------------------------------------------------------------------
-    // Sessions, Prompts, Config, Attachments
+    // Sessions, Prompts, Mid-Run Interjection, Config, Attachments, Activity
     // -------------------------------------------------------------------------
 
     override suspend fun createSession(
         serverId: String,
-        projectId: String,
+        projectId: String?,
         sandbox: Boolean,
         title: String?
     ): Result<SessionSummary> = runCatching {
         val (server, token) = requireServerCredentials(serverId)
+        val effectiveProjectId = projectId?.trim().orEmpty()
         val resp = restClient.createSession(
             baseUrl = server.baseUrl,
             token = token,
-            request = CreateSessionRequest(projectId = projectId, sandbox = sandbox, title = title)
+            request = CreateSessionRequest(
+                projectId = effectiveProjectId,
+                sandbox = sandbox,
+                title = title
+            )
         )
         val sid = resp.resolvedSessionId()
         require(sid.isNotBlank()) { "服务端未返回有效 session_id" }
@@ -376,7 +648,7 @@ class AgyRepository(
 
         val summary = resp.session ?: SessionSummary(
             sessionId = sid,
-            projectId = projectId,
+            projectId = effectiveProjectId,
             pool = if (sandbox) "sandbox" else "standard",
             title = title.orEmpty(),
             status = "idle",
@@ -399,18 +671,24 @@ class AgyRepository(
         val cfg = resp.toSessionConfigOptions()
         configFlowFor(serverId, sessionId).value = cfg
         resp.session?.let { incomingSession ->
-            val merged = mergeSessionsWithCachedUsage(serverId, listOf(incomingSession)).first()
+            val merged = mergeSessionsWithCachedMetadata(serverId, listOf(incomingSession)).first()
             sessionDao.upsert(merged)
+            incomingSession.agentActivity?.let { streamFor(serverId, sessionId).updateAgentActivity(it) }
         }
         cfg
     }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
 
     override suspend fun syncSessionEvents(serverId: String, sessionId: String): Result<Unit> = runCatching {
         val (server, token) = requireServerCredentials(serverId)
+        val controller = streamFor(serverId, sessionId)
+        controller.ensureHydrated()
+        controller.flushPendingPersist()
+
         var cursor = cachedEventDao.getMaxSeqForSession(serverId, sessionId)
         val pageSize = 200
         var pagesFetched = 0
         val maxPages = 25
+        val fetchedEnvelopes = ArrayList<EventEnvelope>()
 
         while (pagesFetched < maxPages) {
             val resp = restClient.getSessionEvents(
@@ -422,13 +700,14 @@ class AgyRepository(
             )
             if (resp.events.isEmpty()) break
 
-            val entities = resp.events.map { ev ->
-                val effectiveEnv = if (ev.sessionId.isBlank()) ev.copy(sessionId = sessionId) else ev
-                CachedEventEntity.fromEnvelope(serverId, effectiveEnv)
+            val normalized = resp.events.map { ev ->
+                if (ev.sessionId.isBlank()) ev.copy(sessionId = sessionId) else ev
             }
+            val entities = normalized.map { CachedEventEntity.fromEnvelope(serverId, it) }
             cachedEventDao.upsertAll(entities)
+            fetchedEnvelopes.addAll(normalized)
 
-            val maxInPage = resp.events.maxOfOrNull { it.seq } ?: cursor
+            val maxInPage = normalized.maxOfOrNull { it.seq } ?: cursor
             if (maxInPage > cursor) {
                 cursor = maxInPage
                 serverDao.advanceLastAckedSeq(serverId, maxInPage)
@@ -439,23 +718,40 @@ class AgyRepository(
             pagesFetched++
         }
 
-        // Hydrate ContextUsage from synced session events if not yet present on the session row.
-        val synced = cachedEventDao.getBySession(serverId, sessionId)
-        if (synced.isNotEmpty()) {
-            val acc = ChatEventAccumulator.accumulate(synced.map { it.toEnvelope() })
+        if (fetchedEnvelopes.isNotEmpty()) {
+            val acc = controller.appendSyncedEvents(fetchedEnvelopes)
             acc.latestContextUsage?.let { usage ->
                 mergeSessionContextUsage(serverId, sessionId, usage, usage.updatedAt)
+            }
+            acc.latestAgentActivity?.let { activity ->
+                persistSessionAgentActivity(serverId, sessionId, activity, activity.updatedAt)
             }
         }
         Unit
     }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
 
+    override suspend fun refreshSessionActivity(
+        serverId: String,
+        sessionId: String
+    ): Result<SessionActivityResponse> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        val resp = restClient.getSessionActivity(server.baseUrl, token, sessionId)
+        val controller = streamFor(serverId, sessionId)
+        controller.replaceQueuedPrompts(resp.queuedPrompts)
+        resp.activity?.let { act ->
+            controller.updateAgentActivity(act)
+            persistSessionAgentActivity(serverId, sessionId, act, act.updatedAt)
+        }
+        resp
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
     override suspend fun deleteSession(serverId: String, sessionId: String): Result<Unit> = runCatching {
         val (server, token) = requireServerCredentials(serverId)
         restClient.deleteSession(server.baseUrl, token, sessionId)
+        sessionStreams.remove(sessionKey(serverId, sessionId))?.dispose()
         cachedEventDao.deleteBySession(serverId, sessionId)
         sessionDao.deleteById(serverId, sessionId)
-        sessionConfigs.remove("$serverId::$sessionId")
+        sessionConfigs.remove(sessionKey(serverId, sessionId))
         Unit
     }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
 
@@ -560,27 +856,87 @@ class AgyRepository(
         serverId: String,
         sessionId: String,
         text: String,
-        attachmentIds: List<String>
-    ): Result<String> = runCatching {
+        attachmentIds: List<String>,
+        mode: String,
+        attachments: List<AttachmentSummary>
+    ): Result<PromptResponse> {
+        val controller = streamFor(serverId, sessionId)
+        val optimisticLocalId = if (mode != PromptMode.QUEUE) {
+            controller.addOptimisticMessage(text = text, attachments = attachments)
+        } else {
+            null
+        }
+
+        val result = runCatching {
+            val (server, token) = requireServerCredentials(serverId)
+            val resp = restClient.sendPrompt(
+                baseUrl = server.baseUrl,
+                token = token,
+                sessionId = sessionId,
+                request = PromptRequest(
+                    text = text,
+                    attachmentIds = attachmentIds,
+                    mode = mode
+                )
+            )
+            if (resp.queued) {
+                // Move out of live chat optimistic bubble into the visible queuedPrompts bar
+                if (optimisticLocalId != null) {
+                    controller.removeOptimisticMessage(optimisticLocalId)
+                }
+                if (resp.queueId.isNotBlank()) {
+                    controller.upsertQueuedPrompt(
+                        QueuedPromptItem(
+                            queueId = resp.queueId,
+                            text = text,
+                            attachments = attachments,
+                            position = resp.position.coerceAtLeast(1),
+                            createdAt = Instant.now().toString()
+                        )
+                    )
+                }
+            } else {
+                if (optimisticLocalId != null && resp.turnId.isNotBlank()) {
+                    controller.markOptimisticTurnId(optimisticLocalId, resp.turnId)
+                }
+                sessionDao.updateStatus(serverId, sessionId, "running", Instant.now().toString())
+                ActiveTaskMonitorService.startOrUpdate(
+                    context = appContext,
+                    runningCount = (_globalRunningCount.value + 1).coerceAtLeast(1),
+                    pendingPermissionCount = _allPendingPermissions.value.size
+                )
+                // If WebSocket isn't currently open, backfill events cleanly in background
+                if (_connectionStates.value[serverId] != ConnectionState.CONNECTED) {
+                    repoScope.launch { syncSessionEvents(serverId, sessionId) }
+                }
+            }
+            resp
+        }
+
+        if (result.isFailure) {
+            if (optimisticLocalId != null) {
+                controller.removeOptimisticMessage(optimisticLocalId)
+            }
+            handleAuthErrorIfNeeded(serverId, result.exceptionOrNull()!!)
+        }
+        return result
+    }
+
+    override suspend fun cancelQueuedPrompt(
+        serverId: String,
+        sessionId: String,
+        queueId: String
+    ): Result<Unit> = runCatching {
         val (server, token) = requireServerCredentials(serverId)
-        val resp = restClient.sendPrompt(
-            baseUrl = server.baseUrl,
-            token = token,
-            sessionId = sessionId,
-            request = PromptRequest(text = text, attachmentIds = attachmentIds)
-        )
-        sessionDao.updateStatus(serverId, sessionId, "running", Instant.now().toString())
-        ActiveTaskMonitorService.startOrUpdate(
-            context = appContext,
-            runningCount = (_globalRunningCount.value + 1).coerceAtLeast(1),
-            pendingPermissionCount = _allPendingPermissions.value.size
-        )
-        resp.turnId
+        restClient.cancelQueuedPrompt(server.baseUrl, token, sessionId, queueId)
+        streamFor(serverId, sessionId).removeQueuedPrompt(queueId)
+        Unit
     }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
 
     override suspend fun cancelTurn(serverId: String, sessionId: String): Result<Unit> = runCatching {
         val (server, token) = requireServerCredentials(serverId)
         restClient.cancelTurn(server.baseUrl, token, sessionId)
+        Unit
     }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
 
     override suspend fun respondPermission(
@@ -661,12 +1017,20 @@ class AgyRepository(
     // -------------------------------------------------------------------------
 
     private suspend fun handleWebSocketEvent(serverId: String, envelope: EventEnvelope) {
+        var watermarkDeferredToBatch = false
+
         when (envelope.type) {
             EventType.SYNC_SNAPSHOT -> handleSyncSnapshot(serverId, envelope)
 
             EventType.TURN_STARTED -> {
-                if (envelope.sessionId.isNotBlank() && envelope.seq > 0L) {
-                    cachedEventDao.upsert(CachedEventEntity.fromEnvelope(serverId, envelope))
+                if (envelope.sessionId.isNotBlank()) {
+                    val controller = streamFor(serverId, envelope.sessionId)
+                    controller.appendLiveEvent(
+                        envelope = envelope,
+                        immediateUi = true,
+                        immediatePersist = true
+                    )
+                    watermarkDeferredToBatch = envelope.seq > 0L
                     sessionDao.updateStatus(
                         serverId = serverId,
                         sessionId = envelope.sessionId,
@@ -676,11 +1040,54 @@ class AgyRepository(
                 }
             }
 
-            EventType.SESSION_UPDATE -> {
-                if (envelope.sessionId.isNotBlank() && envelope.seq > 0L) {
-                    cachedEventDao.upsert(CachedEventEntity.fromEnvelope(serverId, envelope))
+            EventType.TURN_QUEUED -> {
+                if (envelope.sessionId.isNotBlank()) {
+                    val item = runCatching {
+                        AgyJson.decodeFromJsonElement<QueuedPromptItem>(envelope.payload)
+                    }.getOrNull()
+                    if (item != null && item.queueId.isNotBlank()) {
+                        streamFor(serverId, envelope.sessionId).upsertQueuedPrompt(item)
+                    }
                 }
-                applySessionUpdateSideEffects(serverId, envelope)
+            }
+
+            EventType.TURN_DEQUEUED, EventType.TURN_QUEUE_CANCELLED -> {
+                if (envelope.sessionId.isNotBlank()) {
+                    val queueId = (envelope.payload["queue_id"] ?: envelope.payload["queueId"])
+                        ?.let { (it as? JsonPrimitive)?.contentOrNull }
+                        .orEmpty()
+                    if (queueId.isNotBlank()) {
+                        streamFor(serverId, envelope.sessionId).removeQueuedPrompt(queueId)
+                    }
+                }
+            }
+
+            EventType.SESSION_UPDATE -> {
+                if (envelope.sessionId.isNotBlank()) {
+                    val body = (envelope.payload["update"] as? JsonObject) ?: envelope.payload
+                    val rawKind = (
+                        (envelope.payload["kind"] ?: envelope.payload["sessionUpdate"]
+                            ?: body["kind"] ?: body["sessionUpdate"]) as? JsonPrimitive
+                        )?.contentOrNull.orEmpty().lowercase()
+
+                    val isHighFreqChunk = rawKind == SessionUpdateKind.MESSAGE_CHUNK ||
+                        rawKind == "agent_message_chunk" ||
+                        rawKind == SessionUpdateKind.THOUGHT_CHUNK ||
+                        rawKind == "agent_thought_chunk" ||
+                        rawKind == SessionUpdateKind.USER_MESSAGE_CHUNK ||
+                        rawKind == SessionUpdateKind.TOOL_CALL_UPDATE
+
+                    val controller = streamFor(serverId, envelope.sessionId)
+                    controller.appendLiveEvent(
+                        envelope = envelope,
+                        immediateUi = !isHighFreqChunk,
+                        immediatePersist = !isHighFreqChunk
+                    )
+                    watermarkDeferredToBatch = envelope.seq > 0L
+                    if (!isHighFreqChunk) {
+                        applySessionUpdateSideEffects(serverId, envelope, body, rawKind)
+                    }
+                }
             }
 
             EventType.PERMISSION_REQUESTED -> {
@@ -690,6 +1097,7 @@ class AgyRepository(
                 val domain = wire.toDomain(serverId = serverId, fallbackSessionId = envelope.sessionId)
                 addOrUpdatePendingPermission(domain, notify = true)
                 if (domain.sessionId.isNotBlank()) {
+                    streamFor(serverId, domain.sessionId).flushPendingPersist()
                     sessionDao.updateStatus(
                         serverId = serverId,
                         sessionId = domain.sessionId,
@@ -726,9 +1134,15 @@ class AgyRepository(
             }
 
             EventType.TURN_COMPLETED -> {
-                if (envelope.sessionId.isNotBlank() && envelope.seq > 0L) {
-                    cachedEventDao.upsert(CachedEventEntity.fromEnvelope(serverId, envelope))
+                if (envelope.sessionId.isNotBlank()) {
                     val ts = envelope.ts.ifBlank { Instant.now().toString() }
+                    val controller = streamFor(serverId, envelope.sessionId)
+                    controller.appendLiveEvent(
+                        envelope = envelope,
+                        immediateUi = true,
+                        immediatePersist = true
+                    )
+                    watermarkDeferredToBatch = envelope.seq > 0L
                     sessionDao.updateStatus(
                         serverId = serverId,
                         sessionId = envelope.sessionId,
@@ -758,8 +1172,14 @@ class AgyRepository(
             }
 
             EventType.TURN_FAILED -> {
-                if (envelope.sessionId.isNotBlank() && envelope.seq > 0L) {
-                    cachedEventDao.upsert(CachedEventEntity.fromEnvelope(serverId, envelope))
+                if (envelope.sessionId.isNotBlank()) {
+                    val controller = streamFor(serverId, envelope.sessionId)
+                    controller.appendLiveEvent(
+                        envelope = envelope,
+                        immediateUi = true,
+                        immediatePersist = true
+                    )
+                    watermarkDeferredToBatch = envelope.seq > 0L
                     val errorCode = (envelope.payload["error_code"] as? JsonPrimitive)?.contentOrNull.orEmpty()
                     val message = (envelope.payload["message"] as? JsonPrimitive)?.contentOrNull.orEmpty()
                     val isCancelled = errorCode.equals("CANCELLED", ignoreCase = true) ||
@@ -802,8 +1222,9 @@ class AgyRepository(
         }
 
         // Advance durable watermark ONLY after persisting/handling real events (NEVER on sync.snapshot,
-        // because ServeWS sends sync.snapshot before replaying events with seq > after_seq).
-        if (shouldAdvanceAckedSeq(envelope)) {
+        // and flush any buffered lower-seq session events first so watermark never leaps over unpersisted chunks).
+        if (!watermarkDeferredToBatch && shouldAdvanceAckedSeq(envelope)) {
+            flushAllPendingPersistForServer(serverId)
             serverDao.advanceLastAckedSeq(serverId, envelope.seq)
         }
     }
@@ -819,7 +1240,7 @@ class AgyRepository(
                 AgyJson.decodeFromJsonElement<List<SessionSummary>>(sessionsArr)
             }.getOrNull()
             if (summaries != null) {
-                sessionDao.upsertAll(mergeSessionsWithCachedUsage(serverId, summaries))
+                sessionDao.upsertAll(mergeSessionsWithCachedMetadata(serverId, summaries))
             }
         }
 
@@ -831,40 +1252,85 @@ class AgyRepository(
             val domainPerms = wires.map { it.toDomain(serverId = serverId) }
             replaceServerPendingPermissions(serverId, domainPerms, notifyNew = true)
         }
+
+        // Hydrate queued_prompts (flat array with session_id per item, map keyed by session_id,
+        // or omitted when Go serializes an empty slice with omitempty -> clears stale local queues).
+        val queuedElem = payload["queued_prompts"] ?: payload["queuedPrompts"]
+        val grouped = parseSnapshotQueuedPrompts(queuedElem, envelope.sessionId)
+        val prefix = "$serverId::"
+        // Clear stale queues for any loaded session streams absent from the authoritative snapshot
+        for ((key, controller) in sessionStreams.entries) {
+            if (!key.startsWith(prefix)) continue
+            val sid = key.removePrefix(prefix)
+            if (sid !in grouped) {
+                controller.replaceQueuedPrompts(emptyList())
+            }
+        }
+        for ((sid, items) in grouped) {
+            streamFor(serverId, sid).replaceQueuedPrompts(items)
+        }
     }
 
-    private suspend fun applySessionUpdateSideEffects(serverId: String, envelope: EventEnvelope) {
+    private suspend fun applySessionUpdateSideEffects(
+        serverId: String,
+        envelope: EventEnvelope,
+        body: JsonObject,
+        rawKind: String
+    ) {
         if (envelope.sessionId.isBlank()) return
-        val accumulated = ChatEventAccumulator.accumulate(
-            events = listOf(envelope),
-            initialConfig = configFlowFor(serverId, envelope.sessionId).value
-        )
-        accumulated.latestConfig?.let { cfg ->
-            if (cfg.configOptions.isNotEmpty() || cfg.modes.isNotEmpty() || cfg.currentModeId != null) {
-                configFlowFor(serverId, envelope.sessionId).value = cfg
-                sessionDao.updateConfig(
-                    serverId = serverId,
-                    sessionId = envelope.sessionId,
-                    model = cfg.modelOption?.currentValue.orEmpty(),
-                    thinkingLevel = cfg.thinkingOption?.currentValue.orEmpty(),
-                    mode = cfg.resolvedCurrentModeId.orEmpty(),
-                    updatedAt = envelope.ts.ifBlank { Instant.now().toString() }
+        val ts = envelope.ts.ifBlank { Instant.now().toString() }
+
+        when (rawKind) {
+            SessionUpdateKind.CONFIG_UPDATE,
+            "config_option_update",
+            "current_mode_update" -> {
+                val flow = configFlowFor(serverId, envelope.sessionId)
+                val merged = ChatEventAccumulator.mergeConfigUpdate(
+                    current = flow.value,
+                    payload = body,
+                    outerPayload = envelope.payload
                 )
+                if (merged != flow.value &&
+                    (merged.configOptions.isNotEmpty() || merged.modes.isNotEmpty() || merged.currentModeId != null)
+                ) {
+                    flow.value = merged
+                    sessionDao.updateConfig(
+                        serverId = serverId,
+                        sessionId = envelope.sessionId,
+                        model = merged.modelOption?.currentValue.orEmpty(),
+                        thinkingLevel = merged.thinkingOption?.currentValue.orEmpty(),
+                        mode = merged.resolvedCurrentModeId.orEmpty(),
+                        updatedAt = ts
+                    )
+                }
             }
-        }
-        accumulated.latestTitle?.let { newTitle ->
-            val existing = sessionDao.getById(serverId, envelope.sessionId)
-            if (existing != null && existing.title != newTitle) {
-                sessionDao.upsert(existing.copy(title = newTitle))
+
+            "session_info_update" -> {
+                val newTitle = ((body["title"] ?: envelope.payload["title"]) as? JsonPrimitive)
+                    ?.contentOrNull?.takeIf { it.isNotBlank() }
+                if (newTitle != null) {
+                    val existing = sessionDao.getById(serverId, envelope.sessionId)
+                    if (existing != null && existing.title != newTitle) {
+                        sessionDao.upsert(existing.copy(title = newTitle))
+                    }
+                }
             }
-        }
-        accumulated.latestContextUsage?.let { usage ->
-            mergeSessionContextUsage(
-                serverId = serverId,
-                sessionId = envelope.sessionId,
-                incoming = usage,
-                timestamp = envelope.ts.ifBlank { Instant.now().toString() }
-            )
+
+            SessionUpdateKind.USAGE_UPDATE -> {
+                val usage = ChatEventAccumulator.extractContextUsage(body, ts)
+                    ?: ChatEventAccumulator.extractContextUsage(envelope.payload, ts)
+                if (usage != null) {
+                    mergeSessionContextUsage(serverId, envelope.sessionId, usage, ts)
+                }
+            }
+
+            SessionUpdateKind.AGENT_ACTIVITY_UPDATE -> {
+                val activity = ChatEventAccumulator.extractAgentActivity(body)
+                    ?: ChatEventAccumulator.extractAgentActivity(envelope.payload)
+                if (activity != null) {
+                    persistSessionAgentActivity(serverId, envelope.sessionId, activity, ts)
+                }
+            }
         }
     }
 
@@ -885,21 +1351,58 @@ class AgyRepository(
         )
     }
 
-    private suspend fun mergeSessionsWithCachedUsage(
+    private suspend fun persistSessionAgentActivity(
+        serverId: String,
+        sessionId: String,
+        activity: AgentActivity,
+        timestamp: String
+    ) {
+        sessionDao.updateAgentActivity(
+            serverId = serverId,
+            sessionId = sessionId,
+            agentActivityJson = SessionEntity.encodeAgentActivity(activity),
+            subagentCount = activity.subagents.size,
+            runningSubagentCount = activity.runningSubagentCount,
+            hasSwarm = activity.hasSwarm,
+            swarmWorkingCount = activity.swarm?.workingCount ?: 0,
+            swarmMemberCount = activity.swarm?.activeMemberCount ?: 0,
+            updatedAt = timestamp
+        )
+    }
+
+    private suspend fun mergeSessionsWithCachedMetadata(
         serverId: String,
         summaries: List<SessionSummary>
     ): List<SessionEntity> {
         val existingById = sessionDao.getByServer(serverId).associateBy { it.sessionId }
         return summaries.map { summary ->
-            val existingUsage = existingById[summary.sessionId]
-                ?.let { SessionEntity.decodeContextUsage(it.contextUsageJson) }
+            val existingRow = existingById[summary.sessionId]
+            val existingUsage = existingRow?.let { SessionEntity.decodeContextUsage(it.contextUsageJson) }
             val mergedUsage = when {
                 summary.contextUsage != null && existingUsage != null ->
                     existingUsage.mergeWith(summary.contextUsage)
                 summary.contextUsage != null -> summary.contextUsage
                 else -> existingUsage
             }
-            SessionEntity.fromDomain(serverId, summary.copy(contextUsage = mergedUsage))
+            val existingActivity = existingRow?.let { SessionEntity.decodeAgentActivity(it.agentActivityJson) }
+            val countersMatchCached = existingActivity != null &&
+                summary.subagentCount == existingActivity.subagents.size &&
+                summary.runningSubagentCount == existingActivity.runningSubagentCount &&
+                summary.hasSwarm == existingActivity.hasSwarm &&
+                summary.swarmWorkingCount == (existingActivity.swarm?.workingCount ?: 0) &&
+                summary.swarmMemberCount == (existingActivity.swarm?.activeMemberCount ?: 0)
+            val mergedActivity = when {
+                summary.agentActivity != null -> summary.agentActivity
+                countersMatchCached -> existingActivity
+                else -> null
+            }
+            SessionEntity.fromDomain(
+                serverId,
+                summary.copy(
+                    contextUsage = mergedUsage,
+                    agentActivity = mergedActivity
+                )
+            )
         }
     }
 
@@ -930,7 +1433,6 @@ class AgyRepository(
         val currentForServer = _allPendingPermissions.value.filter { it.serverId == serverId }
         val newIds = newPermsForServer.map { it.reqId }.toSet()
 
-        // Cancel notifications for permissions resolved while disconnected
         for (old in currentForServer) {
             if (old.reqId !in newIds) {
                 notifiedPermissionIds.remove(old.reqId)
@@ -990,6 +1492,9 @@ class AgyRepository(
         private const val PREFS_NAME = "agy_mobile_settings"
         private const val KEY_HIDE_LOW_RISK_LOCKSCREEN = "hide_low_risk_lockscreen"
         private const val MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+        internal const val STREAM_UI_THROTTLE_MS = 40L
+        private const val PERSIST_FLUSH_DELAY_MS = 250L
+        private const val PERSIST_BATCH_SIZE = 20
 
         /**
          * Determines whether an incoming WebSocket envelope may advance the durable `last_acked_seq`.
@@ -997,6 +1502,38 @@ class AgyRepository(
          */
         fun shouldAdvanceAckedSeq(envelope: EventEnvelope): Boolean =
             envelope.type != EventType.SYNC_SNAPSHOT && envelope.seq > 0L
+
+        /**
+         * Parses `queued_prompts` from `sync.snapshot` whether encoded as a flat array of items
+         * carrying `session_id` (matching `agy-bridge` `hub.go`) or a map keyed by `session_id`.
+         */
+        fun parseSnapshotQueuedPrompts(
+            queuedElem: JsonElement?,
+            fallbackSessionId: String = ""
+        ): Map<String, List<QueuedPromptItem>> = when (queuedElem) {
+            is JsonObject -> {
+                buildMap {
+                    for ((sid, arr) in queuedElem) {
+                        if (arr is JsonArray && sid.isNotBlank()) {
+                            val items = runCatching {
+                                AgyJson.decodeFromJsonElement<List<QueuedPromptItem>>(arr)
+                            }.getOrDefault(emptyList())
+                            put(sid, items.sortedBy { it.position })
+                        }
+                    }
+                }
+            }
+            is JsonArray -> {
+                val decoded = runCatching {
+                    AgyJson.decodeFromJsonElement<List<QueuedPromptItem>>(queuedElem)
+                }.getOrDefault(emptyList())
+                decoded
+                    .groupBy { it.sessionId.ifBlank { fallbackSessionId } }
+                    .filterKeys { it.isNotBlank() }
+                    .mapValues { (_, list) -> list.sortedBy { it.position } }
+            }
+            else -> emptyMap()
+        }
 
         fun create(application: Application): AgyRepository {
             val db = AgyDatabase.getInstance(application)
