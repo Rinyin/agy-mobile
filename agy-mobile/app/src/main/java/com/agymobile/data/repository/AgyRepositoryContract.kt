@@ -18,6 +18,7 @@ import com.agymobile.model.ProjectSummary
 import com.agymobile.model.PromptMode
 import com.agymobile.model.PromptResponse
 import com.agymobile.model.QueuedPromptItem
+import com.agymobile.model.QuotaSnapshot
 import com.agymobile.model.RespondPermissionResponse
 import com.agymobile.model.ServerProfile
 import com.agymobile.model.SessionActivityResponse
@@ -135,6 +136,8 @@ interface AgyRepositoryContract {
     ): Result<GitDiffResponse>
 
     suspend fun fetchGitLog(serverId: String, projectId: String, limit: Int = 30): Result<GitLogResponse>
+
+    suspend fun getQuota(serverId: String, refresh: Boolean = false): Result<QuotaSnapshot>
 
     fun setHideLowRiskOnLockscreen(hide: Boolean)
 }

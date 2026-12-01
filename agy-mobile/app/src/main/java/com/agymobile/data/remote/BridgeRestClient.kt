@@ -26,6 +26,7 @@ import com.agymobile.model.ProjectsListResponse
 import com.agymobile.model.PromptMode
 import com.agymobile.model.PromptRequest
 import com.agymobile.model.PromptResponse
+import com.agymobile.model.QuotaSnapshot
 import com.agymobile.model.RespondPermissionRequest
 import com.agymobile.model.RespondPermissionResponse
 import com.agymobile.model.ServerInfo
@@ -82,6 +83,22 @@ class BridgeRestClient(
             Request.Builder().url(url).get().bearer(token).build()
         )
         return AgyJson.decodeFromString(ServerInfo.serializer(), body)
+    }
+
+    suspend fun getQuota(
+        baseUrl: String,
+        token: String,
+        refresh: Boolean = false
+    ): QuotaSnapshot {
+        val url = buildUrl(baseUrl, "api", "v1", "quota") {
+            if (refresh) {
+                addQueryParameter("refresh", "true")
+            }
+        }
+        val body = executeJsonRequest(
+            Request.Builder().url(url).get().bearer(token).build()
+        )
+        return AgyJson.decodeFromString(QuotaSnapshot.serializer(), body)
     }
 
     suspend fun listProjects(baseUrl: String, token: String): List<ProjectSummary> {

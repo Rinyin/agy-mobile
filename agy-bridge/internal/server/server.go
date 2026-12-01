@@ -68,6 +68,10 @@ type Server struct {
 	syncMu       sync.Mutex
 	lastListSync time.Time
 	shuttingDown atomic.Bool
+
+	quota      *quotaService
+	rootCtx    context.Context
+	rootCancel context.CancelFunc
 }
 
 // Options configures Server construction.
@@ -85,6 +89,7 @@ func New(opts Options) *Server {
 		logger = slog.Default()
 	}
 
+	rootCtx, rootCancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg:              opts.Config,
 		store:            opts.Store,
@@ -93,6 +98,8 @@ func New(opts Options) *Server {
 		tokenSHA256:      opts.Config.Server.TokenSHA256,
 		activeTurns:      make(map[string]*sessionTurnState),
 		activityTrackers: make(map[string]*agentviz.Tracker),
+		rootCtx:          rootCtx,
+		rootCancel:       rootCancel,
 	}
 
 	s.hub = NewHub(opts.Store, s.buildSnapshot, logger)
@@ -117,6 +124,8 @@ func New(opts Options) *Server {
 		OnServerStatus:   s.onACPServerStatus,
 		ProcessFactory:   opts.ProcessFactory,
 	})
+
+	s.quota = newQuotaService(binPath, opts.Config.Agy.ExtraEnv, s.acpMgr.CachedTier, rootCtx)
 
 	// Restore persisted session pool routing from SQLite.
 	if st := opts.Store; st != nil {
@@ -169,6 +178,9 @@ func (s *Server) currentTokenHash() string {
 // Shutdown gracefully stops running turns, pending permissions, WS connections, and ACP pools.
 func (s *Server) Shutdown() {
 	s.shuttingDown.Store(true)
+	if s.rootCancel != nil {
+		s.rootCancel()
+	}
 	s.turnsMu.Lock()
 	for sid, st := range s.activeTurns {
 		st.skipAutoDequeue = true
@@ -198,6 +210,7 @@ func (s *Server) registerRoutes() {
 
 	// System & projects
 	s.mux.Handle("GET /api/v1/info", authed(s.handleInfo))
+	s.mux.Handle("GET /api/v1/quota", authed(s.handleGetQuota))
 	s.mux.Handle("GET /api/v1/projects", authed(s.handleListProjects))
 
 	// Sessions

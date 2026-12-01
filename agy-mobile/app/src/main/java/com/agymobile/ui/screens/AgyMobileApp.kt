@@ -61,6 +61,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.DataUsage
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DrawerValue
@@ -123,6 +124,8 @@ import com.agymobile.ui.components.AgentSwarmPanelSheet
 import com.agymobile.ui.components.AttachmentPreviewDialog
 import com.agymobile.ui.components.ContextUsageSheet
 import com.agymobile.ui.components.PermissionApprovalSheet
+import com.agymobile.ui.components.QuotaSheet
+import com.agymobile.ui.components.buildQuotaDrawerSummary
 import com.agymobile.ui.theme.AgyMobileTheme
 import com.agymobile.ui.theme.AgyTheme
 import kotlinx.coroutines.delay
@@ -150,10 +153,16 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
         var showPairingScreen by rememberSaveable { mutableStateOf(false) }
         var showContextUsageSheet by rememberSaveable { mutableStateOf(false) }
         var showAgentActivitySheet by rememberSaveable { mutableStateOf(false) }
+        var showQuotaSheet by rememberSaveable { mutableStateOf(false) }
         var showNewSessionDialog by rememberSaveable { mutableStateOf(false) }
         var showSettingsSheet by rememberSaveable { mutableStateOf(false) }
         var serverPendingRemoval by remember { mutableStateOf<ServerProfile?>(null) }
         var sessionPendingDeletion by remember { mutableStateOf<SessionSummary?>(null) }
+
+        val openQuotaSheet: () -> Unit = {
+            showQuotaSheet = true
+            viewModel.loadQuota(forceRefresh = false)
+        }
 
         LaunchedEffect(uiState.snackbarMessage) {
             val msg = uiState.snackbarMessage
@@ -165,6 +174,7 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
 
         // System Back returns from DIFF/FILES to CHAT (when no file viewer is open), or from a subagent session to parent
         val canBackToChat = !showPairingScreen &&
+            !showQuotaSheet &&
             !drawerState.isOpen &&
             uiState.attachmentPreview == null &&
             uiState.activePermissionSheet == null &&
@@ -176,6 +186,7 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
         }
 
         val canBackToParent = !showPairingScreen &&
+            !showQuotaSheet &&
             !drawerState.isOpen &&
             uiState.attachmentPreview == null &&
             uiState.activePermissionSheet == null &&
@@ -227,6 +238,10 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                         showNewSessionDialog = true
                     },
                     onRequestDeleteSession = { sessionPendingDeletion = it },
+                    onOpenQuota = {
+                        scope.launch { drawerState.close() }
+                        openQuotaSheet()
+                    },
                     onOpenSettings = {
                         scope.launch { drawerState.close() }
                         showSettingsSheet = true
@@ -283,6 +298,7 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                                     showAgentActivitySheet = true
                                     viewModel.refreshSessionActivity()
                                 },
+                                onOpenQuotaSheet = openQuotaSheet,
                                 onAttachmentClick = viewModel::openAttachmentPreview,
                                 onPendingAttachmentClick = viewModel::openPendingAttachmentPreview,
                                 onConsumeRollbackText = { viewModel.updateComposerText("") },
@@ -417,6 +433,17 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                 },
                 onRefresh = viewModel::refreshSessionActivity,
                 onDismiss = { showAgentActivitySheet = false }
+            )
+        }
+
+        // Account Quota & AI Credits BottomSheet
+        if (showQuotaSheet) {
+            QuotaSheet(
+                snapshot = uiState.quotaSnapshot,
+                isLoading = uiState.isLoadingQuota,
+                error = uiState.quotaError,
+                onRefresh = { viewModel.loadQuota(forceRefresh = true) },
+                onDismiss = { showQuotaSheet = false }
             )
         }
 
@@ -801,6 +828,7 @@ private fun AgyDrawerContent(
     onSelectSession: (String) -> Unit,
     onCreateSessionClick: () -> Unit,
     onRequestDeleteSession: (SessionSummary) -> Unit,
+    onOpenQuota: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     val agyColors = AgyTheme.colors
@@ -1215,7 +1243,52 @@ private fun AgyDrawerContent(
                 }
             }
 
-            // Sticky footer: Settings & Notifications
+            // Sticky footer: Account Quota + Settings & Notifications
+            if (uiState.activeServer != null) {
+                val quotaSummary = buildQuotaDrawerSummary(uiState.quotaSnapshot)
+                HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onOpenQuota)
+                        .padding(horizontal = 16.dp, vertical = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.DataUsage,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(1.dp)
+                    ) {
+                        Text(
+                            text = "账户额度",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        if (!quotaSummary.isNullOrBlank()) {
+                            Text(
+                                text = quotaSummary,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Icon(
+                        imageVector = Icons.Filled.ChevronRight,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
             HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
             Row(
                 modifier = Modifier

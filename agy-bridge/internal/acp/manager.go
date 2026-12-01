@@ -78,6 +78,7 @@ type PoolManager struct {
 	sessionPools map[string]string       // sessionId -> "standard" | "sandbox"
 	sessionMetas map[string]*SessionMeta // sessionId -> latest configOptions/modes
 	activePool   map[string]bool         // sessionId -> currently loaded/active in pool
+	cachedTier   *QuotaTier              // latest observed _meta.antigravity.tier
 
 	statusMu   sync.RWMutex
 	agyReady   bool
@@ -159,6 +160,22 @@ func (m *PoolManager) CachedSessionMeta(sessionID string) *SessionMeta {
 	return cloneSessionMeta(m.sessionMetas[sessionID])
 }
 
+// CachedTier returns a copy of the most recently observed subscription tier from
+// ACP session/new, session/load, or session/resume `_meta.antigravity.tier`.
+func (m *PoolManager) CachedTier() *QuotaTier {
+	m.metaMu.RLock()
+	defer m.metaMu.RUnlock()
+	return cloneQuotaTier(m.cachedTier)
+}
+
+func cloneQuotaTier(t *QuotaTier) *QuotaTier {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	return &cp
+}
+
 func cloneSessionMeta(sm *SessionMeta) *SessionMeta {
 	if sm == nil {
 		return nil
@@ -169,6 +186,7 @@ func cloneSessionMeta(sm *SessionMeta) *SessionMeta {
 		cp.Modes = make([]ModeOption, len(sm.Modes))
 		copy(cp.Modes, sm.Modes)
 	}
+	cp.Tier = cloneQuotaTier(sm.Tier)
 	return &cp
 }
 
@@ -255,6 +273,9 @@ func (m *PoolManager) NewSession(ctx context.Context, cwd string, sandbox bool) 
 	m.sessionPools[meta.SessionID] = pool
 	m.sessionMetas[meta.SessionID] = cloneSessionMeta(&meta)
 	m.activePool[meta.SessionID] = true
+	if meta.Tier != nil {
+		m.cachedTier = cloneQuotaTier(meta.Tier)
+	}
 	m.metaMu.Unlock()
 
 	return cloneSessionMeta(&meta), nil
@@ -329,6 +350,9 @@ func (m *PoolManager) ActivateSession(ctx context.Context, sessionID, cwd, pool 
 	m.sessionPools[sessionID] = pool
 	m.sessionMetas[sessionID] = cloneSessionMeta(&meta)
 	m.activePool[sessionID] = true
+	if meta.Tier != nil {
+		m.cachedTier = cloneQuotaTier(meta.Tier)
+	}
 	m.metaMu.Unlock()
 
 	return cloneSessionMeta(&meta), nil

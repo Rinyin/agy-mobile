@@ -128,6 +128,7 @@ fun ChatScreen(
     onSelectTab: (WorkspaceTab) -> Unit,
     onOpenContextUsageSheet: () -> Unit,
     onOpenAgentActivitySheet: () -> Unit,
+    onOpenQuotaSheet: () -> Unit = {},
     onAttachmentClick: (AttachmentSummary) -> Unit,
     onPendingAttachmentClick: (PendingAttachment) -> Unit,
     onConsumeRollbackText: () -> Unit,
@@ -367,6 +368,7 @@ fun ChatScreen(
             onSelectThinking = { onUpdateSessionConfig(null, it, null) },
             onSelectMode = { onUpdateSessionConfig(null, null, it) },
             onRefreshConfig = onRefreshSessionConfig,
+            onOpenQuota = onOpenQuotaSheet,
             rollbackText = uiState.composerText,
             onConsumeRollbackText = onConsumeRollbackText,
             stagedAttachments = uiState.stagedAttachments,
@@ -982,6 +984,7 @@ private fun ChatComposerBar(
     onSelectThinking: (String) -> Unit,
     onSelectMode: (String) -> Unit,
     onRefreshConfig: () -> Unit,
+    onOpenQuota: () -> Unit,
     rollbackText: String,
     onConsumeRollbackText: () -> Unit,
     stagedAttachments: List<PendingAttachment>,
@@ -1130,6 +1133,7 @@ private fun ChatComposerBar(
                             onSelectThinking = onSelectThinking,
                             onSelectMode = onSelectMode,
                             onRefreshOptions = onRefreshConfig,
+                            onOpenQuota = onOpenQuota,
                             onDismiss = { onPlusMenuPageChange(null) }
                         )
                     }

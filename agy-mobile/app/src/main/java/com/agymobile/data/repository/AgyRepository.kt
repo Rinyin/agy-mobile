@@ -44,6 +44,7 @@ import com.agymobile.model.PromptMode
 import com.agymobile.model.PromptRequest
 import com.agymobile.model.PromptResponse
 import com.agymobile.model.QueuedPromptItem
+import com.agymobile.model.QuotaSnapshot
 import com.agymobile.model.RespondPermissionResponse
 import com.agymobile.model.ServerProfile
 import com.agymobile.model.SessionActivityResponse
@@ -1246,6 +1247,14 @@ class AgyRepository(
         val (server, token) = requireServerCredentials(serverId)
         restClient.getGitLog(server.baseUrl, token, projectId, limit)
     }
+
+    override suspend fun getQuota(
+        serverId: String,
+        refresh: Boolean
+    ): Result<QuotaSnapshot> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        restClient.getQuota(server.baseUrl, token, refresh = refresh)
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
 
     override fun setHideLowRiskOnLockscreen(hide: Boolean) {
         _hideLowRiskOnLockscreen.value = hide

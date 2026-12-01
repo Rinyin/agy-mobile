@@ -202,6 +202,13 @@ func (m *ModeOption) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// QuotaTier represents the account subscription tier returned in ACP `_meta.antigravity.tier`.
+type QuotaTier struct {
+	Name       string `json:"name"`
+	ID         string `json:"id"`
+	UpgradeURI string `json:"upgrade_uri"`
+}
+
 // SessionMeta holds normalized metadata returned by session/new, session/load, session/resume, or config changes.
 type SessionMeta struct {
 	SessionID            string         `json:"session_id"`
@@ -210,6 +217,7 @@ type SessionMeta struct {
 	CurrentModeID        string         `json:"current_mode_id,omitempty"`
 	CurrentModel         string         `json:"model,omitempty"`
 	CurrentThinkingLevel string         `json:"thinking_level,omitempty"`
+	Tier                 *QuotaTier     `json:"tier,omitempty"`
 }
 
 func parseSessionMetaRaw(raw map[string]json.RawMessage) SessionMeta {
@@ -279,7 +287,45 @@ func parseSessionMetaRaw(raw map[string]json.RawMessage) SessionMeta {
 		}
 	}
 
+	meta.Tier = parseQuotaTierRaw(raw)
+
 	return meta
+}
+
+func parseQuotaTierRaw(raw map[string]json.RawMessage) *QuotaTier {
+	metaRaw, ok := firstRaw(raw, "_meta", "meta")
+	if !ok {
+		return nil
+	}
+	var metaMap map[string]json.RawMessage
+	if json.Unmarshal(metaRaw, &metaMap) != nil {
+		return nil
+	}
+	agRaw, ok := firstRaw(metaMap, "antigravity")
+	if !ok {
+		return nil
+	}
+	var agMap map[string]json.RawMessage
+	if json.Unmarshal(agRaw, &agMap) != nil {
+		return nil
+	}
+	tierRaw, ok := firstRaw(agMap, "tier")
+	if !ok {
+		return nil
+	}
+	var tierMap map[string]json.RawMessage
+	if json.Unmarshal(tierRaw, &tierMap) != nil {
+		return nil
+	}
+	tier := &QuotaTier{
+		Name:       extractString(tierMap, "name"),
+		ID:         extractString(tierMap, "id"),
+		UpgradeURI: extractString(tierMap, "upgradeUri", "upgrade_uri"),
+	}
+	if tier.Name == "" && tier.ID == "" && tier.UpgradeURI == "" {
+		return nil
+	}
+	return tier
 }
 
 // ThinkingConfigID returns the actual ACP configId for thinking level in this session

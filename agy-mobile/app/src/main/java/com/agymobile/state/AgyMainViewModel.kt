@@ -8,6 +8,7 @@ import com.agymobile.data.repository.AgyRepositoryContract
 import com.agymobile.model.AttachmentPreviewState
 import com.agymobile.model.AttachmentSummary
 import com.agymobile.model.AttachmentUploadState
+import com.agymobile.model.BridgeApiException
 import com.agymobile.model.ChatItem
 import com.agymobile.model.ConnectionState
 import com.agymobile.model.PendingAttachment
@@ -44,6 +45,7 @@ class AgyMainViewModel(
     private var previewJob: Job? = null
     private var sessionSyncJob: Job? = null
     private var subagentOpenJob: Job? = null
+    private var quotaJob: Job? = null
     private val inFlightThumbnailIds = mutableSetOf<String>()
     private val failedThumbnailIds = mutableSetOf<String>()
 
@@ -135,6 +137,15 @@ class AgyMainViewModel(
         configJob?.cancel()
         activityJob?.cancel()
         queueJob?.cancel()
+        quotaJob?.cancel()
+        quotaJob = null
+        _uiState.update {
+            it.copy(
+                quotaSnapshot = null,
+                isLoadingQuota = false,
+                quotaError = null
+            )
+        }
 
         projectsJob = viewModelScope.launch {
             repository.observeProjects(serverId).collectLatest { projects ->
@@ -201,6 +212,8 @@ class AgyMainViewModel(
         sessionSyncJob = null
         subagentOpenJob?.cancel()
         subagentOpenJob = null
+        quotaJob?.cancel()
+        quotaJob = null
         inFlightThumbnailIds.clear()
         failedThumbnailIds.clear()
         _uiState.update {
@@ -219,7 +232,10 @@ class AgyMainViewModel(
                 treeEntries = emptyList(),
                 openedFile = null,
                 gitStatus = null,
-                gitLog = emptyList()
+                gitLog = emptyList(),
+                quotaSnapshot = null,
+                isLoadingQuota = false,
+                quotaError = null
             )
         }
     }
@@ -293,6 +309,8 @@ class AgyMainViewModel(
         sessionSyncJob = null
         subagentOpenJob?.cancel()
         subagentOpenJob = null
+        quotaJob?.cancel()
+        quotaJob = null
         failedThumbnailIds.clear()
         _uiState.update {
             it.copy(
@@ -308,7 +326,10 @@ class AgyMainViewModel(
                 treeEntries = emptyList(),
                 currentTreePath = "",
                 gitStatus = null,
-                gitLog = emptyList()
+                gitLog = emptyList(),
+                quotaSnapshot = null,
+                isLoadingQuota = false,
+                quotaError = null
             )
         }
         bindActiveServer(serverId)
@@ -1268,6 +1289,48 @@ class AgyMainViewModel(
                     gitLog = logRes.getOrNull()?.entries ?: state.gitLog,
                     filesError = statusRes.exceptionOrNull()?.message ?: logRes.exceptionOrNull()?.message
                 )
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Account Quota & AI Credits
+    // -------------------------------------------------------------------------
+
+    /**
+     * Fetches official Antigravity model quota, subscription tier, and AI credits
+     * from `GET /api/v1/quota` (with `?refresh=true` when [forceRefresh] is true).
+     */
+    fun loadQuota(forceRefresh: Boolean = false) {
+        val serverId = _uiState.value.activeServerId ?: return
+        if (!forceRefresh && quotaJob?.isActive == true) return
+        if (forceRefresh) {
+            quotaJob?.cancel()
+        }
+        _uiState.update { it.copy(isLoadingQuota = true, quotaError = null) }
+        quotaJob = viewModelScope.launch {
+            val result = repository.getQuota(serverId, refresh = forceRefresh)
+            if (!isActive || _uiState.value.activeServerId != serverId) return@launch
+            result.onSuccess { snapshot ->
+                _uiState.update {
+                    it.copy(
+                        quotaSnapshot = snapshot,
+                        isLoadingQuota = false,
+                        quotaError = null
+                    )
+                }
+            }.onFailure { err ->
+                val message = when {
+                    err is BridgeApiException && err.httpStatus == 404 ->
+                        "当前 Bridge 版本暂不支持额度查询，请升级 agy-bridge"
+                    else -> err.message ?: "获取额度失败"
+                }
+                _uiState.update {
+                    it.copy(
+                        isLoadingQuota = false,
+                        quotaError = message
+                    )
+                }
             }
         }
     }

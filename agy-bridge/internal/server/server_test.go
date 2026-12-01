@@ -120,6 +120,15 @@ func TestHelperServerMockACP(t *testing.T) {
 						{"id": "model", "name": "Model", "category": "model", "currentValue": "gemini-4-neon", "options": []map[string]any{{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}}},
 						{"id": "thought_level", "name": "Thinking Level", "category": "thought_level", "currentValue": "high", "options": []map[string]any{{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}}},
 					},
+					"_meta": map[string]any{
+						"antigravity": map[string]any{
+							"tier": map[string]any{
+								"name":       "Google AI Ultra",
+								"id":         "g1-ultra-tier",
+								"upgradeUri": "",
+							},
+						},
+					},
 				},
 			})
 

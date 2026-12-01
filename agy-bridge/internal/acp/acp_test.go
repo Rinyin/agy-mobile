@@ -126,6 +126,48 @@ func TestHelperMockACP(t *testing.T) {
 							"options": []map[string]any{{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}},
 						},
 					},
+					"_meta": map[string]any{
+						"antigravity": map[string]any{
+							"tier": map[string]any{
+								"name":       "Google AI Ultra",
+								"id":         "g1-ultra-tier",
+								"upgradeUri": "",
+							},
+						},
+					},
+				},
+			})
+
+		case "session/load", "session/resume":
+			var p struct {
+				SessionID string `json:"sessionId"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			tierName := "Google AI Pro"
+			tierID := "g1-pro-tier"
+			if env.Method == "session/resume" {
+				tierName = "Google AI Ultra"
+				tierID = "g1-ultra-tier"
+			}
+			send(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      env.ID,
+				"result": map[string]any{
+					"sessionId": p.SessionID,
+					"modes": map[string]any{
+						"currentModeId":  "default",
+						"availableModes": []map[string]any{{"id": "default", "name": "Default"}},
+					},
+					"configOptions": []map[string]any{},
+					"_meta": map[string]any{
+						"antigravity": map[string]any{
+							"tier": map[string]any{
+								"name":       tierName,
+								"id":         tierID,
+								"upgradeUri": "https://example.com/upgrade",
+							},
+						},
+					},
 				},
 			})
 
@@ -515,5 +557,64 @@ func TestNormalizeUserMessageChunk(t *testing.T) {
 	}
 	if norm.Payload["kind"] != "user_message_chunk" || norm.Payload["text"] != "hello from cli history" {
 		t.Fatalf("unexpected user_message_chunk payload: %+v", norm.Payload)
+	}
+}
+
+func TestPoolManagerCachedTierCapture(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	mgr := NewPoolManager(ManagerOptions{
+		ProcessFactory: mockFactory(t, ""),
+	})
+	defer mgr.Close()
+
+	if _, err := mgr.Start(ctx); err != nil {
+		t.Fatalf("Start error: %v", err)
+	}
+	if mgr.CachedTier() != nil {
+		t.Fatalf("expected nil CachedTier before any session call, got %+v", mgr.CachedTier())
+	}
+
+	// 1. session/new captures _meta.antigravity.tier.
+	meta, err := mgr.NewSession(ctx, "/tmp/proj", false)
+	if err != nil {
+		t.Fatalf("NewSession error: %v", err)
+	}
+	if meta.Tier == nil || meta.Tier.Name != "Google AI Ultra" || meta.Tier.ID != "g1-ultra-tier" {
+		t.Fatalf("unexpected meta.Tier: %+v", meta.Tier)
+	}
+	tier := mgr.CachedTier()
+	if tier == nil || tier.Name != "Google AI Ultra" || tier.ID != "g1-ultra-tier" {
+		t.Fatalf("unexpected CachedTier after NewSession: %+v", tier)
+	}
+	// Mutating returned copy must not corrupt internal cache.
+	tier.Name = "mutated"
+	if mgr.CachedTier().Name != "Google AI Ultra" {
+		t.Fatalf("CachedTier did not return a defensive copy")
+	}
+
+	// 2. session/load updates CachedTier.
+	loadMeta, err := mgr.ActivateSession(ctx, "hist-load-1", "/tmp/proj", PoolStandard, false)
+	if err != nil {
+		t.Fatalf("ActivateSession load error: %v", err)
+	}
+	if loadMeta.Tier == nil || loadMeta.Tier.Name != "Google AI Pro" || loadMeta.Tier.UpgradeURI != "https://example.com/upgrade" {
+		t.Fatalf("unexpected loadMeta.Tier: %+v", loadMeta.Tier)
+	}
+	if got := mgr.CachedTier(); got == nil || got.ID != "g1-pro-tier" {
+		t.Fatalf("expected CachedTier updated from session/load, got %+v", got)
+	}
+
+	// 3. session/resume updates CachedTier.
+	resMeta, err := mgr.ActivateSession(ctx, "hist-resume-2", "/tmp/proj", PoolStandard, true)
+	if err != nil {
+		t.Fatalf("ActivateSession resume error: %v", err)
+	}
+	if resMeta.Tier == nil || resMeta.Tier.ID != "g1-ultra-tier" {
+		t.Fatalf("unexpected resMeta.Tier: %+v", resMeta.Tier)
+	}
+	if got := mgr.CachedTier(); got == nil || got.ID != "g1-ultra-tier" {
+		t.Fatalf("expected CachedTier updated from session/resume, got %+v", got)
 	}
 }

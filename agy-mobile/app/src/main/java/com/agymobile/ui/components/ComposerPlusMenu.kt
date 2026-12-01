@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.DataUsage
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Tune
@@ -90,6 +91,7 @@ fun ComposerPlusMenuPopup(
     onSelectThinking: (String) -> Unit,
     onSelectMode: (String) -> Unit,
     onRefreshOptions: () -> Unit,
+    onOpenQuota: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val density = LocalDensity.current
@@ -236,6 +238,11 @@ fun ComposerPlusMenuPopup(
                                     onSelectModel(value)
                                 }
                                 onDismiss()
+                            },
+                            footerActionLabel = "查看模型额度",
+                            onFooterAction = {
+                                onDismiss()
+                                onOpenQuota()
                             }
                         )
                     }
@@ -371,7 +378,9 @@ private fun PlusMenuOptionSubPage(
     choices: List<ConfigOptionChoice>,
     onBack: () -> Unit,
     onRefresh: () -> Unit,
-    onSelect: (String) -> Unit
+    onSelect: (String) -> Unit,
+    footerActionLabel: String? = null,
+    onFooterAction: (() -> Unit)? = null
 ) {
     val agyColors = AgyTheme.colors
 
@@ -508,6 +517,41 @@ private fun PlusMenuOptionSubPage(
                         }
                     }
                 }
+            }
+        }
+
+        if (!footerActionLabel.isNullOrBlank() && onFooterAction != null) {
+            HorizontalDivider(
+                thickness = 0.5.dp,
+                color = MaterialTheme.colorScheme.outlineVariant
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = onFooterAction)
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.DataUsage,
+                    contentDescription = null,
+                    modifier = Modifier.size(15.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = footerActionLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f)
+                )
+                Icon(
+                    imageVector = Icons.Filled.ChevronRight,
+                    contentDescription = null,
+                    modifier = Modifier.size(15.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }

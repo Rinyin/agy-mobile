@@ -15,6 +15,7 @@ import com.agymobile.model.PatchSessionConfigRequest
 import com.agymobile.model.PromptMode
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -620,5 +621,123 @@ class BridgeRestAndWebSocketTest {
         assertEquals("child_uuid_1", resp.session!!.sessionId)
         assertEquals("verifier", resp.session!!.title)
         assertEquals("gemini-4-neon", resp.toSessionConfigOptions().modelOption?.currentValue)
+    }
+
+    @Test
+    fun `getQuota decodes model groups, buckets, credits, tier, refresh query, and unavailable mode`(): Unit = runBlocking {
+        // 1. Default cached fetch (no refresh param)
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "available": true,
+                  "unavailable_reason": "",
+                  "tier": {
+                    "name": "Google AI Ultra",
+                    "id": "g1-ultra-tier",
+                    "upgrade_uri": ""
+                  },
+                  "description": "Within each group, models share a weekly limit and a 5-hour limit.",
+                  "groups": [
+                    {
+                      "name": "Gemini Models",
+                      "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon",
+                      "buckets": [
+                        {
+                          "id": "gemini-weekly",
+                          "name": "Weekly Limit Remaining",
+                          "description": "You have used some of your weekly limit.",
+                          "window": "weekly",
+                          "remaining_fraction": 0.9186,
+                          "remaining_percent": 91.9,
+                          "reset_time": "2026-12-08T08:01:17Z"
+                        },
+                        {
+                          "id": "gemini-5h",
+                          "name": "Five Hour Limit Remaining",
+                          "window": "5h",
+                          "remaining_fraction": 0.9115,
+                          "remaining_percent": 0.0,
+                          "reset_time": "2026-12-01T23:01:17Z"
+                        }
+                      ]
+                    },
+                    {
+                      "name": "Claude and GPT models",
+                      "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+                      "buckets": [
+                        {
+                          "id": "3p-5h",
+                          "name": "Five Hour Limit Remaining",
+                          "window": "5h",
+                          "remaining_fraction": 1.0,
+                          "remaining_percent": 100.0,
+                          "reset_time": ""
+                        }
+                      ]
+                    }
+                  ],
+                  "credits": {
+                    "available": true,
+                    "remaining_credits": 250.5
+                  },
+                  "fetched_at": "2026-12-02T04:05:00Z"
+                }
+                """.trimIndent()
+            )
+        )
+
+        val snap = restClient.getQuota(baseUrl = baseUrl, token = "quota-tok", refresh = false)
+        val req1 = server.takeRequest(5, TimeUnit.SECONDS)!!
+        assertEquals("GET", req1.method)
+        assertEquals("/api/v1/quota", req1.path)
+        assertEquals("Bearer quota-tok", req1.getHeader("Authorization"))
+        assertTrue(snap.available)
+        assertEquals("Google AI Ultra", snap.tier?.name)
+        assertEquals("g1-ultra-tier", snap.tier?.id)
+        assertEquals(2, snap.groups.size)
+        assertEquals("Gemini Models", snap.groups[0].name)
+        assertEquals(2, snap.groups[0].buckets.size)
+        assertEquals(91.9, snap.groups[0].buckets[0].effectivePercent, 0.001)
+        assertEquals(0.9186f, snap.groups[0].buckets[0].fraction, 0.0005f)
+        // Fallback computation from remainingFraction when remainingPercent is 0
+        assertEquals(91.2, snap.groups[0].buckets[1].effectivePercent, 0.001)
+        // Unused 5h bucket with normalized blank reset_time
+        assertEquals("", snap.groups[1].buckets[0].resetTime)
+        assertEquals(100.0, snap.groups[1].buckets[0].effectivePercent, 0.001)
+        assertEquals(1.0f, snap.groups[1].buckets[0].fraction, 0.0005f)
+        assertTrue(snap.credits.available)
+        assertEquals(250.5, snap.credits.remainingCredits, 0.001)
+        assertEquals("2026-12-02T04:05:00Z", snap.fetchedAt)
+
+        // 2. Force refresh + unavailable (e.g. GEMINI_API_KEY mode)
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "available": false,
+                  "unavailable_reason": "Usage limits are not available when using GEMINI_API_KEY.",
+                  "tier": null,
+                  "description": "",
+                  "groups": [],
+                  "credits": {
+                    "available": false,
+                    "remaining_credits": 0
+                  },
+                  "fetched_at": "2026-12-02T04:06:00Z"
+                }
+                """.trimIndent()
+            )
+        )
+
+        val unavail = restClient.getQuota(baseUrl = baseUrl, token = "quota-tok", refresh = true)
+        val req2 = server.takeRequest(5, TimeUnit.SECONDS)!!
+        assertEquals("GET", req2.method)
+        assertEquals("/api/v1/quota?refresh=true", req2.path)
+        assertFalse(unavail.available)
+        assertTrue(unavail.unavailableReason.contains("GEMINI_API_KEY"))
+        assertNull(unavail.tier)
+        assertTrue(unavail.groups.isEmpty())
+        assertFalse(unavail.credits.available)
     }
 }

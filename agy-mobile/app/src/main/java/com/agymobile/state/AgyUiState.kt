@@ -15,6 +15,7 @@ import com.agymobile.model.PendingAttachment
 import com.agymobile.model.PendingPermission
 import com.agymobile.model.ProjectSummary
 import com.agymobile.model.QueuedPromptItem
+import com.agymobile.model.QuotaSnapshot
 import com.agymobile.model.ServerProfile
 import com.agymobile.model.SessionConfigOptions
 import com.agymobile.model.SessionSummary
@@ -112,6 +113,11 @@ data class AgyUiState(
     val gitLog: List<GitLogEntry> = emptyList(),
     val isLoadingGit: Boolean = false,
     val filesError: String? = null,
+
+    // Account quota & AI credits
+    val quotaSnapshot: QuotaSnapshot? = null,
+    val isLoadingQuota: Boolean = false,
+    val quotaError: String? = null,
 
     // Pairing & settings
     val isPairingInProgress: Boolean = false,
