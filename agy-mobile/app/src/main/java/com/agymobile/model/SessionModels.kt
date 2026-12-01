@@ -12,6 +12,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonPrimitive
+import java.util.Locale
+import kotlin.math.round
 
 /**
  * Whitelisted server project summary returned by GET /api/v1/projects.
@@ -61,6 +63,160 @@ enum class SessionStatus(val wireValue: String) {
 }
 
 /**
+ * Session context window occupancy & token breakdown (synced from ACP `usage_update`
+ * and `session/prompt` result `usage`).
+ */
+@Serializable
+data class ContextUsage(
+    @SerialName("used_tokens")
+    @JsonNames("usedTokens", "used")
+    val usedTokens: Long = 0L,
+    @SerialName("context_window_size")
+    @JsonNames("contextWindowSize", "size")
+    val contextWindowSize: Long = 0L,
+    @SerialName("usage_percent")
+    @JsonNames("usagePercent")
+    val usagePercent: Double = 0.0,
+    @SerialName("input_tokens")
+    @JsonNames("inputTokens")
+    val inputTokens: Long = 0L,
+    @SerialName("output_tokens")
+    @JsonNames("outputTokens")
+    val outputTokens: Long = 0L,
+    @SerialName("cached_read_tokens")
+    @JsonNames("cachedReadTokens")
+    val cachedReadTokens: Long = 0L,
+    @SerialName("cached_write_tokens")
+    @JsonNames("cachedWriteTokens")
+    val cachedWriteTokens: Long = 0L,
+    @SerialName("thought_tokens")
+    @JsonNames("thoughtTokens")
+    val thoughtTokens: Long = 0L,
+    @SerialName("total_tokens")
+    @JsonNames("totalTokens")
+    val totalTokens: Long = 0L,
+    @SerialName("updated_at")
+    @JsonNames("updatedAt")
+    val updatedAt: String = ""
+) {
+    val hasWindowData: Boolean
+        get() = contextWindowSize > 0L
+
+    val hasBreakdownData: Boolean
+        get() = inputTokens > 0L || outputTokens > 0L || cachedReadTokens > 0L ||
+            cachedWriteTokens > 0L || thoughtTokens > 0L || totalTokens > 0L
+
+    val effectiveUsedTokens: Long
+        get() = when {
+            usedTokens > 0L -> usedTokens
+            totalTokens > 0L -> totalTokens
+            else -> 0L
+        }
+
+    val computedPercent: Double
+        get() = when {
+            contextWindowSize > 0L -> {
+                val raw = (effectiveUsedTokens.toDouble() / contextWindowSize.toDouble()) * 100.0
+                (round(raw * 100.0) / 100.0).coerceIn(0.0, 100.0)
+            }
+            usagePercent > 0.0 -> usagePercent.coerceIn(0.0, 100.0)
+            else -> 0.0
+        }
+
+    val fraction: Float
+        get() = (computedPercent / 100.0).toFloat().coerceIn(0f, 1f)
+
+    val remainingTokens: Long
+        get() = if (contextWindowSize > 0L) {
+            (contextWindowSize - effectiveUsedTokens).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+
+    /**
+     * Merges partial updates (`usage_update` window metrics and `turn.completed` token breakdown)
+     * without clearing previously populated fields. When `incoming` carries token breakdown data,
+     * all 6 breakdown fields are replaced atomically so zero values in a newer turn clear stale
+     * values from an earlier turn.
+     */
+    fun mergeWith(incoming: ContextUsage): ContextUsage {
+        val nextWindow = if (incoming.contextWindowSize > 0L) incoming.contextWindowSize else contextWindowSize
+        val replaceBreakdown = incoming.hasBreakdownData
+        val nextInput = if (replaceBreakdown) incoming.inputTokens else inputTokens
+        val nextOutput = if (replaceBreakdown) incoming.outputTokens else outputTokens
+        val nextCachedRead = if (replaceBreakdown) incoming.cachedReadTokens else cachedReadTokens
+        val nextCachedWrite = if (replaceBreakdown) incoming.cachedWriteTokens else cachedWriteTokens
+        val nextThought = if (replaceBreakdown) incoming.thoughtTokens else thoughtTokens
+        val nextTotal = if (replaceBreakdown) incoming.totalTokens else totalTokens
+        val nextUsed = when {
+            incoming.usedTokens > 0L -> incoming.usedTokens
+            usedTokens > 0L -> usedTokens
+            nextTotal > 0L -> nextTotal
+            else -> 0L
+        }
+        val nextPercent = when {
+            nextWindow > 0L -> {
+                val raw = (nextUsed.toDouble() / nextWindow.toDouble()) * 100.0
+                (round(raw * 100.0) / 100.0).coerceIn(0.0, 100.0)
+            }
+            incoming.usagePercent > 0.0 -> incoming.usagePercent.coerceIn(0.0, 100.0)
+            else -> usagePercent.coerceIn(0.0, 100.0)
+        }
+        return ContextUsage(
+            usedTokens = nextUsed,
+            contextWindowSize = nextWindow,
+            usagePercent = nextPercent,
+            inputTokens = nextInput,
+            outputTokens = nextOutput,
+            cachedReadTokens = nextCachedRead,
+            cachedWriteTokens = nextCachedWrite,
+            thoughtTokens = nextThought,
+            totalTokens = nextTotal,
+            updatedAt = incoming.updatedAt.ifBlank { updatedAt }
+        )
+    }
+
+    companion object {
+        fun formatTokenCount(tokens: Long): String {
+            val safe = tokens.coerceAtLeast(0L)
+            return when {
+                safe >= 1_000_000L -> {
+                    val v = safe / 1_000_000.0
+                    val num = if (v >= 10.0) {
+                        String.format(Locale.US, "%.1f", v)
+                    } else {
+                        String.format(Locale.US, "%.2f", v)
+                    }.trimEnd('0').trimEnd('.')
+                    "${num}M"
+                }
+                safe >= 1_000L -> {
+                    val v = safe / 1_000.0
+                    val num = if (v >= 100.0) {
+                        String.format(Locale.US, "%.0f", v)
+                    } else {
+                        String.format(Locale.US, "%.1f", v).trimEnd('0').trimEnd('.')
+                    }
+                    "${num}K"
+                }
+                else -> safe.toString()
+            }
+        }
+
+        fun formatExactTokenCount(tokens: Long): String =
+            String.format(Locale.US, "%,d", tokens.coerceAtLeast(0L))
+
+        fun formatPercent(percent: Double): String {
+            val clamped = percent.coerceIn(0.0, 100.0)
+            return when {
+                clamped <= 0.0 -> "0%"
+                clamped < 10.0 -> String.format(Locale.US, "%.1f%%", clamped)
+                else -> String.format(Locale.US, "%.0f%%", clamped)
+            }
+        }
+    }
+}
+
+/**
  * Session summary returned by GET /api/v1/sessions and sync.snapshot.
  */
 @Serializable
@@ -86,6 +242,9 @@ data class SessionSummary(
     val thinkingLevel: String = "",
     @SerialName("mode")
     val mode: String = "",
+    @SerialName("context_usage")
+    @JsonNames("contextUsage")
+    val contextUsage: ContextUsage? = null,
     @SerialName("created_at")
     @JsonNames("createdAt")
     val createdAt: String = "",

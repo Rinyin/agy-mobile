@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"time"
@@ -31,19 +32,42 @@ const (
 	PermStatusCancelled = "cancelled"
 )
 
+// ContextUsage represents a session's context window occupancy and latest turn token breakdown.
+type ContextUsage struct {
+	UsedTokens        int64   `json:"used_tokens"`
+	ContextWindowSize int64   `json:"context_window_size"`
+	UsagePercent      float64 `json:"usage_percent"`
+	InputTokens       int64   `json:"input_tokens"`
+	OutputTokens      int64   `json:"output_tokens"`
+	CachedReadTokens  int64   `json:"cached_read_tokens"`
+	CachedWriteTokens int64   `json:"cached_write_tokens"`
+	ThoughtTokens     int64   `json:"thought_tokens"`
+	TotalTokens       int64   `json:"total_tokens"`
+	UpdatedAt         string  `json:"updated_at"`
+}
+
+// ComputeUsagePercent computes rounded 2-decimal percentage (0 when window <= 0 or used <= 0).
+func ComputeUsagePercent(used, window int64) float64 {
+	if window <= 0 || used <= 0 {
+		return 0
+	}
+	return math.Round((float64(used)/float64(window))*10000) / 100
+}
+
 // Session represents a stored ACP session row.
 type Session struct {
-	SessionID     string    `json:"session_id"`
-	ProjectID     string    `json:"project_id"`
-	Cwd           string    `json:"cwd"`
-	Pool          string    `json:"pool"` // standard | sandbox
-	Title         string    `json:"title"`
-	Status        string    `json:"status"` // idle | running | waiting_permission | error
-	Model         string    `json:"model"`
-	ThinkingLevel string    `json:"thinking_level"`
-	Mode          string    `json:"mode"`
-	CreatedAt     time.Time `json:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	SessionID     string        `json:"session_id"`
+	ProjectID     string        `json:"project_id"`
+	Cwd           string        `json:"cwd"`
+	Pool          string        `json:"pool"` // standard | sandbox
+	Title         string        `json:"title"`
+	Status        string        `json:"status"` // idle | running | waiting_permission | error
+	Model         string        `json:"model"`
+	ThinkingLevel string        `json:"thinking_level"`
+	Mode          string        `json:"mode"`
+	ContextUsage  *ContextUsage `json:"context_usage,omitempty"`
+	CreatedAt     time.Time     `json:"created_at"`
+	UpdatedAt     time.Time     `json:"updated_at"`
 }
 
 // Event matches the Section 4.3 WebSocket / REST event envelope.
@@ -137,17 +161,18 @@ func (s *Store) init() error {
 
 	schema := `
 CREATE TABLE IF NOT EXISTS sessions (
-    session_id      TEXT PRIMARY KEY,
-    project_id      TEXT NOT NULL,
-    cwd             TEXT NOT NULL,
-    pool            TEXT NOT NULL DEFAULT 'standard',
-    title           TEXT NOT NULL DEFAULT '',
-    status          TEXT NOT NULL DEFAULT 'idle',
-    model           TEXT DEFAULT '',
-    thinking_level  TEXT DEFAULT '',
-    mode            TEXT DEFAULT '',
-    created_at      DATETIME NOT NULL,
-    updated_at      DATETIME NOT NULL
+    session_id         TEXT PRIMARY KEY,
+    project_id         TEXT NOT NULL,
+    cwd                TEXT NOT NULL,
+    pool               TEXT NOT NULL DEFAULT 'standard',
+    title              TEXT NOT NULL DEFAULT '',
+    status             TEXT NOT NULL DEFAULT 'idle',
+    model              TEXT DEFAULT '',
+    thinking_level     TEXT DEFAULT '',
+    mode               TEXT DEFAULT '',
+    context_usage_json TEXT NOT NULL DEFAULT '',
+    created_at         DATETIME NOT NULL,
+    updated_at         DATETIME NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS events (
@@ -190,6 +215,47 @@ CREATE INDEX IF NOT EXISTS idx_attachments_created_at ON attachments(created_at)
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("init schema: %w", err)
 	}
+	if err := s.migrateSessionsContextUsage(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+// migrateSessionsContextUsage idempotently adds context_usage_json to legacy sessions tables.
+func (s *Store) migrateSessionsContextUsage(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(sessions);`)
+	if err != nil {
+		return fmt.Errorf("inspect sessions table_info: %w", err)
+	}
+	hasCol := false
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan table_info(sessions): %w", err)
+		}
+		if name == "context_usage_json" {
+			hasCol = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	if !hasCol {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN context_usage_json TEXT NOT NULL DEFAULT '';`); err != nil {
+			return fmt.Errorf("migrate sessions add context_usage_json: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -209,20 +275,28 @@ func (s *Store) UpsertSession(ctx context.Context, sess Session) error {
 		sess.UpdatedAt = now
 	}
 
+	var usageJSON string
+	if sess.ContextUsage != nil {
+		if b, err := json.Marshal(sess.ContextUsage); err == nil {
+			usageJSON = string(b)
+		}
+	}
+
 	const q = `
 INSERT INTO sessions (
-    session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, context_usage_json, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(session_id) DO UPDATE SET
-    project_id     = excluded.project_id,
-    cwd            = excluded.cwd,
-    pool           = excluded.pool,
-    title          = CASE WHEN excluded.title != '' THEN excluded.title ELSE sessions.title END,
-    status         = excluded.status,
-    model          = CASE WHEN excluded.model != '' THEN excluded.model ELSE sessions.model END,
-    thinking_level = CASE WHEN excluded.thinking_level != '' THEN excluded.thinking_level ELSE sessions.thinking_level END,
-    mode           = CASE WHEN excluded.mode != '' THEN excluded.mode ELSE sessions.mode END,
-    updated_at     = excluded.updated_at;
+    project_id         = excluded.project_id,
+    cwd                = excluded.cwd,
+    pool               = excluded.pool,
+    title              = CASE WHEN excluded.title != '' THEN excluded.title ELSE sessions.title END,
+    status             = excluded.status,
+    model              = CASE WHEN excluded.model != '' THEN excluded.model ELSE sessions.model END,
+    thinking_level     = CASE WHEN excluded.thinking_level != '' THEN excluded.thinking_level ELSE sessions.thinking_level END,
+    mode               = CASE WHEN excluded.mode != '' THEN excluded.mode ELSE sessions.mode END,
+    context_usage_json = CASE WHEN excluded.context_usage_json != '' THEN excluded.context_usage_json ELSE sessions.context_usage_json END,
+    updated_at         = excluded.updated_at;
 `
 	_, err := s.db.ExecContext(ctx, q,
 		sess.SessionID,
@@ -234,6 +308,7 @@ ON CONFLICT(session_id) DO UPDATE SET
 		sess.Model,
 		sess.ThinkingLevel,
 		sess.Mode,
+		usageJSON,
 		sess.CreatedAt.UTC().Format(time.RFC3339Nano),
 		sess.UpdatedAt.UTC().Format(time.RFC3339Nano),
 	)
@@ -246,7 +321,7 @@ ON CONFLICT(session_id) DO UPDATE SET
 // GetSession fetches a single session by ID.
 func (s *Store) GetSession(ctx context.Context, sessionID string) (*Session, error) {
 	const q = `
-SELECT session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, created_at, updated_at
+SELECT session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, context_usage_json, created_at, updated_at
 FROM sessions WHERE session_id = ?;`
 	row := s.db.QueryRowContext(ctx, q, sessionID)
 	sess, err := scanSession(row)
@@ -268,7 +343,7 @@ func (s *Store) ListSessions(ctx context.Context, projectID string) ([]Session, 
 	)
 	if projectID != "" {
 		const q = `
-SELECT session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, created_at, updated_at
+SELECT session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, context_usage_json, created_at, updated_at
 FROM sessions
 WHERE project_id = ?
 ORDER BY
@@ -281,7 +356,7 @@ ORDER BY
 		rows, err = s.db.QueryContext(ctx, q, projectID)
 	} else {
 		const q = `
-SELECT session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, created_at, updated_at
+SELECT session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, context_usage_json, created_at, updated_at
 FROM sessions
 ORDER BY
     CASE status
@@ -352,6 +427,83 @@ func (s *Store) UpdateSessionTitle(ctx context.Context, sessionID, title string)
 		return ErrNotFound
 	}
 	return nil
+}
+
+// UpdateSessionContextUsage merges incoming usage_update window metrics and/or prompt token
+// breakdown into a session's persisted ContextUsage and returns the merged snapshot.
+func (s *Store) UpdateSessionContextUsage(ctx context.Context, sessionID string, patch ContextUsage) (*ContextUsage, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin context usage tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	var existingJSON string
+	err = tx.QueryRowContext(ctx, `SELECT context_usage_json FROM sessions WHERE session_id = ?;`, sessionID).Scan(&existingJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read session context usage %s: %w", sessionID, err)
+	}
+
+	var cur ContextUsage
+	if existingJSON != "" {
+		_ = json.Unmarshal([]byte(existingJSON), &cur)
+	}
+
+	if patch.ContextWindowSize > 0 {
+		cur.ContextWindowSize = patch.ContextWindowSize
+	}
+	if patch.UsedTokens > 0 {
+		cur.UsedTokens = patch.UsedTokens
+	}
+
+	hasBreakdown := patch.InputTokens > 0 || patch.OutputTokens > 0 ||
+		patch.CachedReadTokens > 0 || patch.CachedWriteTokens > 0 ||
+		patch.ThoughtTokens > 0 || patch.TotalTokens > 0
+	if hasBreakdown {
+		cur.InputTokens = patch.InputTokens
+		cur.OutputTokens = patch.OutputTokens
+		cur.CachedReadTokens = patch.CachedReadTokens
+		cur.CachedWriteTokens = patch.CachedWriteTokens
+		cur.ThoughtTokens = patch.ThoughtTokens
+		cur.TotalTokens = patch.TotalTokens
+		if cur.UsedTokens == 0 && patch.TotalTokens > 0 {
+			cur.UsedTokens = patch.TotalTokens
+		}
+	}
+
+	if cur.ContextWindowSize > 0 {
+		cur.UsagePercent = ComputeUsagePercent(cur.UsedTokens, cur.ContextWindowSize)
+	} else if patch.UsagePercent > 0 {
+		cur.UsagePercent = math.Round(patch.UsagePercent*100) / 100
+	} else {
+		cur.UsagePercent = 0
+	}
+
+	if patch.UpdatedAt != "" {
+		cur.UpdatedAt = patch.UpdatedAt
+	} else {
+		cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+
+	mergedBytes, err := json.Marshal(cur)
+	if err != nil {
+		return nil, fmt.Errorf("marshal merged context usage: %w", err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE sessions SET context_usage_json = ?, updated_at = ? WHERE session_id = ?;`,
+		string(mergedBytes), now, sessionID,
+	); err != nil {
+		return nil, fmt.Errorf("update session context usage %s: %w", sessionID, err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit context usage tx: %w", err)
+	}
+	return &cur, nil
 }
 
 // DeleteSession removes a session and cleans up its stored events, permissions, and attachment files.
@@ -697,14 +849,21 @@ type rowScanner interface {
 
 func scanSession(r rowScanner) (Session, error) {
 	var (
-		sess                 Session
+		sess                   Session
+		usageJSON              string
 		createdStr, updatedStr string
 	)
 	if err := r.Scan(
 		&sess.SessionID, &sess.ProjectID, &sess.Cwd, &sess.Pool, &sess.Title,
-		&sess.Status, &sess.Model, &sess.ThinkingLevel, &sess.Mode, &createdStr, &updatedStr,
+		&sess.Status, &sess.Model, &sess.ThinkingLevel, &sess.Mode, &usageJSON, &createdStr, &updatedStr,
 	); err != nil {
 		return Session{}, err
+	}
+	if usageJSON != "" {
+		var u ContextUsage
+		if err := json.Unmarshal([]byte(usageJSON), &u); err == nil {
+			sess.ContextUsage = &u
+		}
 	}
 	sess.CreatedAt = parseTime(createdStr)
 	sess.UpdatedAt = parseTime(updatedStr)

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -195,4 +196,110 @@ func TestCleanupExpiredAttachments(t *testing.T) {
 	if _, err := st.GetAttachment(ctx, "att_new"); err != nil {
 		t.Fatalf("expected att_new still in DB, got %v", err)
 	}
+}
+
+func TestLegacyMigrationAndContextUsageMerge(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+
+	// Simulate an existing v1 bridge.db created before context_usage_json existed.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacySchema := `
+CREATE TABLE sessions (
+    session_id      TEXT PRIMARY KEY,
+    project_id      TEXT NOT NULL,
+    cwd             TEXT NOT NULL,
+    pool            TEXT NOT NULL DEFAULT 'standard',
+    title           TEXT NOT NULL DEFAULT '',
+    status          TEXT NOT NULL DEFAULT 'idle',
+    model           TEXT DEFAULT '',
+    thinking_level  TEXT DEFAULT '',
+    mode            TEXT DEFAULT '',
+    created_at      DATETIME NOT NULL,
+    updated_at      DATETIME NOT NULL
+);
+INSERT INTO sessions (session_id, project_id, cwd, pool, title, status, created_at, updated_at)
+VALUES ('legacy-1', 'p1', '/tmp/p1', 'standard', 'Legacy Session', 'idle', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+`
+	if _, err := rawDB.Exec(legacySchema); err != nil {
+		t.Fatalf("seed legacy db: %v", err)
+	}
+	_ = rawDB.Close()
+
+	// Opening via store.Open MUST idempotently migrate and preserve legacy rows.
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open migrated db error: %v", err)
+	}
+	defer st.Close()
+
+	legacySess, err := st.GetSession(ctx, "legacy-1")
+	if err != nil {
+		t.Fatalf("GetSession legacy-1 error: %v", err)
+	}
+	if legacySess.Title != "Legacy Session" || legacySess.ContextUsage != nil {
+		t.Fatalf("unexpected migrated session: %+v", legacySess)
+	}
+
+	// 1. Apply usage_update (used_tokens + context_window_size).
+	u1, err := st.UpdateSessionContextUsage(ctx, "legacy-1", ContextUsage{
+		UsedTokens:        11283,
+		ContextWindowSize: 1048576,
+	})
+	if err != nil {
+		t.Fatalf("UpdateSessionContextUsage window error: %v", err)
+	}
+	if u1.UsedTokens != 11283 || u1.ContextWindowSize != 1048576 || u1.UsagePercent != 1.08 || u1.UpdatedAt == "" {
+		t.Fatalf("unexpected u1: %+v", u1)
+	}
+
+	// 2. Merge prompt token breakdown while preserving context_window_size & used_tokens.
+	u2, err := st.UpdateSessionContextUsage(ctx, "legacy-1", ContextUsage{
+		InputTokens:       11250,
+		OutputTokens:      33,
+		CachedReadTokens:  500,
+		CachedWriteTokens: 100,
+		ThoughtTokens:     31,
+		TotalTokens:       11283,
+	})
+	if err != nil {
+		t.Fatalf("UpdateSessionContextUsage breakdown error: %v", err)
+	}
+	if u2.ContextWindowSize != 1048576 || u2.UsagePercent != 1.08 || u2.InputTokens != 11250 || u2.OutputTokens != 33 || u2.CachedReadTokens != 500 || u2.ThoughtTokens != 31 {
+		t.Fatalf("unexpected merged u2: %+v", u2)
+	}
+
+	// 3. Re-read session via GetSession & ListSessions and confirm context_usage persists cleanly.
+	got, err := st.GetSession(ctx, "legacy-1")
+	if err != nil || got.ContextUsage == nil {
+		t.Fatalf("expected persisted ContextUsage, got %+v err=%v", got, err)
+	}
+	if got.ContextUsage.UsedTokens != 11283 || got.ContextUsage.ThoughtTokens != 31 {
+		t.Fatalf("persisted ContextUsage mismatch: %+v", got.ContextUsage)
+	}
+
+	// 4. Verify breakdown-first fallback sets used_tokens from total_tokens when used_tokens == 0.
+	_ = st.UpsertSession(ctx, Session{SessionID: "fresh-2", ProjectID: "p1", Cwd: "/tmp/p1"})
+	u3, err := st.UpdateSessionContextUsage(ctx, "fresh-2", ContextUsage{
+		InputTokens: 900,
+		OutputTokens: 100,
+		TotalTokens: 1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u3.UsedTokens != 1000 || u3.UsagePercent != 0 {
+		t.Fatalf("expected used_tokens=1000 and usage_percent=0 with unknown window, got %+v", u3)
+	}
+
+	// 5. Re-opening already-migrated DB must stay idempotent.
+	_ = st.Close()
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("re-open migrated db failed: %v", err)
+	}
+	defer st2.Close()
 }

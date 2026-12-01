@@ -4,6 +4,7 @@ import com.agymobile.model.AgyJson
 import com.agymobile.model.AttachmentSummary
 import com.agymobile.model.ChatItem
 import com.agymobile.model.ConfigOption
+import com.agymobile.model.ContextUsage
 import com.agymobile.model.EventEnvelope
 import com.agymobile.model.EventType
 import com.agymobile.model.ModeOption
@@ -22,7 +23,8 @@ import kotlinx.serialization.json.jsonPrimitive
 data class AccumulatedSessionTimeline(
     val items: List<ChatItem>,
     val latestConfig: SessionConfigOptions? = null,
-    val latestTitle: String? = null
+    val latestTitle: String? = null,
+    val latestContextUsage: ContextUsage? = null
 )
 
 /**
@@ -46,6 +48,7 @@ object ChatEventAccumulator {
         var currentTurnPlanIndex: Int? = null
         var latestConfig: SessionConfigOptions? = initialConfig
         var latestTitle: String? = null
+        var latestContextUsage: ContextUsage? = null
 
         fun finalizeStreamingItems() {
             for (i in items.indices) {
@@ -250,11 +253,22 @@ object ChatEventAccumulator {
                                 latestTitle = title
                             }
                         }
+
+                        SessionUpdateKind.USAGE_UPDATE -> {
+                            val parsed = extractContextUsage(body, env.ts)
+                                ?: extractContextUsage(env.payload, env.ts)
+                            if (parsed != null) {
+                                latestContextUsage = latestContextUsage?.mergeWith(parsed) ?: parsed
+                            }
+                        }
                     }
                 }
 
                 EventType.TURN_COMPLETED -> {
                     finalizeStreamingItems()
+                    extractContextUsage(env.payload, env.ts)?.let { parsed ->
+                        latestContextUsage = latestContextUsage?.mergeWith(parsed) ?: parsed
+                    }
                     val stopReason = env.payload.stringField("stop_reason", "stopReason").orEmpty()
                     if (stopReason.equals("cancelled", ignoreCase = true) ||
                         stopReason.equals("canceled", ignoreCase = true)
@@ -293,8 +307,65 @@ object ChatEventAccumulator {
         return AccumulatedSessionTimeline(
             items = items,
             latestConfig = latestConfig,
-            latestTitle = latestTitle
+            latestTitle = latestTitle,
+            latestContextUsage = latestContextUsage
         )
+    }
+
+    /**
+     * Extracts [ContextUsage] from either a `session.update` (`usage_update`) payload
+     * or a `turn.completed` payload (`usage` token breakdown). Handles both nested `usage`
+     * objects and top-level snake_case/camelCase fields.
+     */
+    fun extractContextUsage(payload: JsonObject, fallbackTimestamp: String = ""): ContextUsage? {
+        val nested = (payload["usage"] as? JsonObject)
+            ?: (payload["context_usage"] as? JsonObject)
+            ?: (payload["contextUsage"] as? JsonObject)
+
+        val nestedParsed = nested?.let { obj ->
+            runCatching { AgyJson.decodeFromJsonElement<ContextUsage>(obj) }.getOrNull()
+        }
+
+        val topHasAny = payload.containsKey("used_tokens") ||
+            payload.containsKey("usedTokens") ||
+            payload.containsKey("used") ||
+            payload.containsKey("context_window_size") ||
+            payload.containsKey("contextWindowSize") ||
+            payload.containsKey("size") ||
+            payload.containsKey("input_tokens") ||
+            payload.containsKey("inputTokens") ||
+            payload.containsKey("total_tokens") ||
+            payload.containsKey("totalTokens")
+
+        val topParsed = if (topHasAny) {
+            runCatching { AgyJson.decodeFromJsonElement<ContextUsage>(payload) }.getOrNull()
+        } else {
+            null
+        }
+
+        val combined = when {
+            nestedParsed != null && topParsed != null -> topParsed.mergeWith(nestedParsed)
+            nestedParsed != null -> nestedParsed
+            topParsed != null -> topParsed
+            else -> return null
+        }
+
+        val hasData = combined.usedTokens > 0L ||
+            combined.contextWindowSize > 0L ||
+            combined.usagePercent > 0.0 ||
+            combined.hasBreakdownData
+        if (!hasData) return null
+
+        val stamped = if (combined.updatedAt.isBlank() && fallbackTimestamp.isNotBlank()) {
+            combined.copy(updatedAt = fallbackTimestamp)
+        } else {
+            combined
+        }
+        return if (stamped.usagePercent <= 0.0 && stamped.contextWindowSize > 0L) {
+            stamped.copy(usagePercent = stamped.computedPercent)
+        } else {
+            stamped
+        }
     }
 
     private fun deduplicateAndSort(events: List<EventEnvelope>): List<EventEnvelope> {

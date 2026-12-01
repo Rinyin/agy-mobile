@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [
@@ -12,7 +14,7 @@ import androidx.room.RoomDatabase
         SessionEntity::class,
         CachedEventEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = true
 )
 abstract class AgyDatabase : RoomDatabase() {
@@ -22,6 +24,14 @@ abstract class AgyDatabase : RoomDatabase() {
     abstract fun cachedEventDao(): CachedEventDao
 
     companion object {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE sessions ADD COLUMN context_usage_json TEXT NOT NULL DEFAULT ''"
+                )
+            }
+        }
+
         @Volatile
         private var instance: AgyDatabase? = null
 
@@ -32,6 +42,7 @@ abstract class AgyDatabase : RoomDatabase() {
                     AgyDatabase::class.java,
                     "agy_mobile.db"
                 )
+                    .addMigrations(MIGRATION_1_2)
                     .fallbackToDestructiveMigration()
                     .build()
                     .also { instance = it }

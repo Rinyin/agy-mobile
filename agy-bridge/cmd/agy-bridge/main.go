@@ -197,6 +197,7 @@ func runPair(args []string) error {
 	cfgPath := fs.String("config", config.DefaultConfigPath(), "Path to YAML config file")
 	rawTokenFlag := fs.String("token", "", "Existing raw bearer token matching config.yaml (read-only)")
 	rotate := fs.Bool("rotate", false, "Generate and save a fresh bearer token to config.yaml before printing QR")
+	noReload := fs.Bool("no-reload", false, "Do not automatically send SIGHUP to running systemd user agy-bridge.service after rotating token")
 	urlOverride := fs.String("url", "", "Override server URL embedded in QR code (e.g. http://100.64.0.10:8787)")
 	scheme := fs.String("scheme", "http", "URL scheme when deriving URL from server.listen (http or https)")
 	allowAll := fs.Bool("allow-all-interfaces", false, "Allow config with 0.0.0.0 listen address")
@@ -264,9 +265,34 @@ func runPair(args []string) error {
 	fmt.Printf("\nPairing URI:\n  %s\n", uri)
 	if rotated {
 		fmt.Printf("\nNote: A new bearer token was generated and saved (SHA-256) to %s (mode 0600).\n", *cfgPath)
-		fmt.Printf("      If agy-bridge is already running, reload or restart it: systemctl --user restart agy-bridge\n")
+		if !*noReload && tryReloadSystemdUserService(*cfgPath) {
+			fmt.Printf("      Reloaded active systemd user service agy-bridge.service via SIGHUP (new token is live).\n")
+		} else {
+			fmt.Printf("      If agy-bridge is already running, reload or restart it: systemctl --user reload-or-restart agy-bridge\n")
+		}
 	}
 	return nil
+}
+
+// tryReloadSystemdUserService sends SIGHUP to active user-level agy-bridge.service
+// ONLY when cfgPath matches the default user config path, so temp/test runs never touch the live daemon.
+func tryReloadSystemdUserService(cfgPath string) bool {
+	absCfg, err1 := filepath.Abs(cfgPath)
+	absDef, err2 := filepath.Abs(config.DefaultConfigPath())
+	if err1 != nil || err2 != nil || filepath.Clean(absCfg) != filepath.Clean(absDef) {
+		return false
+	}
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		return false
+	}
+	checkCtx, checkCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer checkCancel()
+	if err := exec.CommandContext(checkCtx, "systemctl", "--user", "is-active", "--quiet", "agy-bridge.service").Run(); err != nil {
+		return false
+	}
+	reloadCtx, reloadCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer reloadCancel()
+	return exec.CommandContext(reloadCtx, "systemctl", "--user", "kill", "-s", "HUP", "agy-bridge.service").Run() == nil
 }
 
 func runDoctor(args []string) error {

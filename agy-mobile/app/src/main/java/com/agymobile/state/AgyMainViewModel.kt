@@ -592,6 +592,43 @@ class AgyMainViewModel(
         }
     }
 
+    /**
+     * Triggers `/compact` on the active session when idle so the user can free context window space.
+     */
+    fun compactActiveSession() {
+        val state = _uiState.value
+        val serverId = state.activeServerId ?: return
+        val sessionId = state.activeSessionId ?: return
+        val isRunning = state.activeSession?.parsedStatus == com.agymobile.model.SessionStatus.RUNNING
+        if (isRunning || state.isSendingPrompt) {
+            _uiState.update { it.copy(snackbarMessage = "当前会话正在运行中，请等待完成后再压缩上下文") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSendingPrompt = true) }
+            repository.sendPrompt(
+                serverId = serverId,
+                sessionId = sessionId,
+                text = "/compact",
+                attachmentIds = emptyList()
+            ).onSuccess {
+                _uiState.update {
+                    it.copy(
+                        isSendingPrompt = false,
+                        snackbarMessage = "已发送上下文压缩指令 (/compact)"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isSendingPrompt = false,
+                        snackbarMessage = "发送 /compact 失败：${err.message}"
+                    )
+                }
+            }
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Graded Permission Approval
     // -------------------------------------------------------------------------

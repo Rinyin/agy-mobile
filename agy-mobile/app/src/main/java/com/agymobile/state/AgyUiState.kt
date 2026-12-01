@@ -2,6 +2,7 @@ package com.agymobile.state
 
 import com.agymobile.model.ChatItem
 import com.agymobile.model.ConnectionState
+import com.agymobile.model.ContextUsage
 import com.agymobile.model.FileContentResponse
 import com.agymobile.model.FileTreeEntry
 import com.agymobile.model.GitDiffFile
@@ -94,6 +95,9 @@ data class AgyUiState(
 
     val activeSession: SessionSummary?
         get() = sessions.firstOrNull { it.sessionId == activeSessionId }
+
+    val activeContextUsage: ContextUsage?
+        get() = activeSession?.contextUsage
 
     val activeProject: ProjectSummary?
         get() {

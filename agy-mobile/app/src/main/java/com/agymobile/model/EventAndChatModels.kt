@@ -55,6 +55,7 @@ object SessionUpdateKind {
     const val PLAN = "plan"
     const val DIFF = "diff"
     const val CONFIG_UPDATE = "config_update"
+    const val USAGE_UPDATE = "usage_update"
 }
 
 @Serializable

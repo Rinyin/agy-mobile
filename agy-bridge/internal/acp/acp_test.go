@@ -445,3 +445,58 @@ func TestPoolManagerConcurrentSetConfigAndCachedMetaNoRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestNormalizeUsageUpdateAndPromptUsage(t *testing.T) {
+	// Standard ACP usage_update payload from real probe.
+	raw, _ := json.Marshal(map[string]any{
+		"sessionId": "s-usage",
+		"update": map[string]any{
+			"sessionUpdate": "usage_update",
+			"used":          11283,
+			"size":          1048576,
+		},
+	})
+	norm, ok := NormalizeSessionUpdate(raw)
+	if !ok || !norm.EmitEvent || norm.Kind != "usage_update" || norm.Usage == nil {
+		t.Fatalf("expected normalized usage_update, got %+v ok=%v", norm, ok)
+	}
+	if norm.Usage.UsedTokens != 11283 || norm.Usage.ContextWindowSize != 1048576 || norm.Usage.UsagePercent != 1.08 {
+		t.Fatalf("unexpected usage_update values: %+v", norm.Usage)
+	}
+
+	// Zero size must produce usage_percent == 0 without NaN/Inf.
+	rawZero, _ := json.Marshal(map[string]any{
+		"session_id": "s-usage",
+		"update": map[string]any{
+			"session_update":      "usage_update",
+			"used_tokens":         500,
+			"context_window_size": 0,
+		},
+	})
+	normZero, ok := NormalizeSessionUpdate(rawZero)
+	if !ok || normZero.Usage == nil || normZero.Usage.UsagePercent != 0 {
+		t.Fatalf("expected usage_percent=0 when size=0, got %+v", normZero)
+	}
+
+	// PromptResult camelCase usage decoding.
+	var pr PromptResult
+	if err := json.Unmarshal([]byte(`{
+		"stopReason": "end_turn",
+		"usage": {
+			"inputTokens": 11250,
+			"outputTokens": 33,
+			"cachedReadTokens": 120,
+			"cachedWriteTokens": 40,
+			"thoughtTokens": 31,
+			"totalTokens": 11283
+		}
+	}`), &pr); err != nil {
+		t.Fatalf("unmarshal PromptResult: %v", err)
+	}
+	if pr.StopReason != "end_turn" || pr.Usage == nil {
+		t.Fatalf("unexpected PromptResult: %+v", pr)
+	}
+	if pr.Usage.InputTokens != 11250 || pr.Usage.OutputTokens != 33 || pr.Usage.CachedReadTokens != 120 || pr.Usage.CachedWriteTokens != 40 || pr.Usage.ThoughtTokens != 31 || pr.Usage.TotalTokens != 11283 {
+		t.Fatalf("unexpected PromptResult.Usage: %+v", pr.Usage)
+	}
+}

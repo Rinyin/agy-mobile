@@ -2,6 +2,7 @@ package acp
 
 import (
 	"encoding/json"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -319,10 +320,42 @@ type EmbeddedResource struct {
 	Text     string `json:"text,omitempty"`
 }
 
+// PromptUsage captures turn token breakdown returned in `session/prompt` result.usage.
+type PromptUsage struct {
+	InputTokens       int64 `json:"input_tokens"`
+	OutputTokens      int64 `json:"output_tokens"`
+	CachedReadTokens  int64 `json:"cached_read_tokens"`
+	CachedWriteTokens int64 `json:"cached_write_tokens"`
+	ThoughtTokens     int64 `json:"thought_tokens"`
+	TotalTokens       int64 `json:"total_tokens"`
+}
+
+// UnmarshalJSON tolerates both camelCase and snake_case ACP usage keys.
+func (u *PromptUsage) UnmarshalJSON(data []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	u.InputTokens = extractInt64(raw, "inputTokens", "input_tokens")
+	u.OutputTokens = extractInt64(raw, "outputTokens", "output_tokens")
+	u.CachedReadTokens = extractInt64(raw, "cachedReadTokens", "cached_read_tokens")
+	u.CachedWriteTokens = extractInt64(raw, "cachedWriteTokens", "cached_write_tokens")
+	u.ThoughtTokens = extractInt64(raw, "thoughtTokens", "thought_tokens")
+	u.TotalTokens = extractInt64(raw, "totalTokens", "total_tokens")
+	return nil
+}
+
+// UsageUpdate captures normalized context window occupancy from `session/update` (`usage_update`).
+type UsageUpdate struct {
+	UsedTokens        int64   `json:"used_tokens"`
+	ContextWindowSize int64   `json:"context_window_size"`
+	UsagePercent      float64 `json:"usage_percent"`
+}
+
 // PromptResult represents the final response from `session/prompt`.
 type PromptResult struct {
-	StopReason string         `json:"stop_reason"`
-	Usage      map[string]any `json:"usage,omitempty"`
+	StopReason string       `json:"stop_reason"`
+	Usage      *PromptUsage `json:"usage,omitempty"`
 }
 
 func (r *PromptResult) UnmarshalJSON(data []byte) error {
@@ -332,7 +365,10 @@ func (r *PromptResult) UnmarshalJSON(data []byte) error {
 	}
 	r.StopReason = extractString(raw, "stopReason", "stop_reason")
 	if v, ok := firstRaw(raw, "usage"); ok {
-		_ = json.Unmarshal(v, &r.Usage)
+		var u PromptUsage
+		if err := json.Unmarshal(v, &u); err == nil {
+			r.Usage = &u
+		}
 	}
 	return nil
 }
@@ -340,6 +376,7 @@ func (r *PromptResult) UnmarshalJSON(data []byte) error {
 // NormalizedUpdate is the result of parsing an ACP `session/update` notification.
 type NormalizedUpdate struct {
 	SessionID string
+	Kind      string
 	// EmitEvent indicates whether this update should be persisted to SQLite & broadcast over WS.
 	EmitEvent bool
 	Payload   map[string]any
@@ -351,6 +388,7 @@ type NormalizedUpdate struct {
 	ModelValue     string
 	ThinkingValue  string
 	HasConfigDelta bool
+	Usage          *UsageUpdate
 }
 
 // NormalizeSessionUpdate parses an ACP `session/update` notification payload
@@ -501,12 +539,49 @@ func NormalizeSessionUpdate(paramsRaw json.RawMessage) (*NormalizedUpdate, bool)
 		return res, true
 
 	case "session_info_update":
+		res.Kind = "session_info_update"
 		res.SessionTitle = extractString(upd, "title")
 		// Side-channel DB title update; no need to spam chat event log.
 		res.EmitEvent = false
 		return res, true
 
-	case "available_commands_update", "usage_update", "user_message_chunk":
+	case "usage_update":
+		used := extractInt64(upd, "used", "usedTokens", "used_tokens")
+		size := extractInt64(upd, "size", "contextWindowSize", "context_window_size", "limit", "maxTokens", "max_tokens")
+		if used == 0 && size == 0 {
+			if nestedRaw, ok := firstRaw(upd, "usage"); ok {
+				var nested map[string]json.RawMessage
+				if json.Unmarshal(nestedRaw, &nested) == nil {
+					used = extractInt64(nested, "used", "usedTokens", "used_tokens")
+					size = extractInt64(nested, "size", "contextWindowSize", "context_window_size", "limit", "maxTokens", "max_tokens")
+				}
+			}
+		}
+		var pct float64
+		if size > 0 && used > 0 {
+			pct = math.Round((float64(used)/float64(size))*10000) / 100
+		}
+		res.Kind = "usage_update"
+		res.Usage = &UsageUpdate{
+			UsedTokens:        used,
+			ContextWindowSize: size,
+			UsagePercent:      pct,
+		}
+		res.EmitEvent = true
+		res.Payload = map[string]any{
+			"kind":                "usage_update",
+			"used_tokens":         used,
+			"context_window_size": size,
+			"usage_percent":       pct,
+			"usage": map[string]any{
+				"used_tokens":         used,
+				"context_window_size": size,
+				"usage_percent":       pct,
+			},
+		}
+		return res, true
+
+	case "available_commands_update", "user_message_chunk":
 		// Explicitly ignored for chat stream (avoids bloating SQLite/WS).
 		res.EmitEvent = false
 		return res, true
@@ -630,6 +705,28 @@ func extractString(m map[string]json.RawMessage, keys ...string) string {
 		}
 	}
 	return ""
+}
+
+func extractInt64(m map[string]json.RawMessage, keys ...string) int64 {
+	for _, k := range keys {
+		if v, ok := m[k]; ok && len(v) > 0 && string(v) != "null" {
+			var n int64
+			if json.Unmarshal(v, &n) == nil {
+				return n
+			}
+			var f float64
+			if json.Unmarshal(v, &f) == nil {
+				return int64(math.Round(f))
+			}
+			var s string
+			if json.Unmarshal(v, &s) == nil {
+				if parsed, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil {
+					return parsed
+				}
+			}
+		}
+	}
+	return 0
 }
 
 func defaultString(s, fallback string) string {

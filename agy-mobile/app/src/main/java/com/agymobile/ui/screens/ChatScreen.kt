@@ -86,6 +86,7 @@ import com.agymobile.model.PendingPermission
 import com.agymobile.model.SessionStatus
 import com.agymobile.model.SessionSummary
 import com.agymobile.state.AgyUiState
+import com.agymobile.ui.components.ContextUsageChip
 import com.agymobile.ui.components.MarkdownRenderer
 import com.agymobile.ui.components.PermissionApprovalBanner
 import com.agymobile.ui.components.PlanCard
@@ -101,6 +102,7 @@ import kotlinx.coroutines.launch
 fun ChatScreen(
     uiState: AgyUiState,
     onOpenModelConfigSheet: () -> Unit,
+    onOpenContextUsageSheet: () -> Unit,
     onComposerTextChange: (String) -> Unit,
     onStageAttachmentUri: (String) -> Unit,
     onRemoveStagedAttachment: (String) -> Unit,
@@ -172,12 +174,13 @@ fun ChatScreen(
             )
         }
 
-        // Subtle one-line session parameter strip (opens unified Model/Thinking/Mode BottomSheet)
+        // Subtle one-line session parameter strip + context occupancy pill
         if (activeSession != null) {
             QuietSessionMetaStrip(
                 session = activeSession,
                 uiState = uiState,
-                onClick = onOpenModelConfigSheet
+                onOpenModelConfig = onOpenModelConfigSheet,
+                onOpenContextUsage = onOpenContextUsageSheet
             )
         }
 
@@ -278,14 +281,16 @@ fun ChatScreen(
 }
 
 /**
- * Quiet, understated single-line metadata strip showing current Thinking / Mode / Sandbox state;
- * tapping opens the sleek Model / Thinking / Execution Mode BottomSheet.
+ * Quiet, understated single-line metadata strip showing current Thinking / Mode / Sandbox state
+ * on the left (opens Model / Thinking / Execution Mode BottomSheet) and the compact
+ * [ContextUsageChip] on the right (opens ContextUsageSheet).
  */
 @Composable
 private fun QuietSessionMetaStrip(
     session: SessionSummary,
     uiState: AgyUiState,
-    onClick: () -> Unit
+    onOpenModelConfig: () -> Unit,
+    onOpenContextUsage: () -> Unit
 ) {
     val cfg = uiState.activeSessionConfig
     val thinkingVal = cfg.thinkingOption?.currentValue?.ifBlank { null }
@@ -301,55 +306,66 @@ private fun QuietSessionMetaStrip(
         if (!modeLabel.isNullOrBlank()) add(modeLabel)
     }
 
-    if (parts.isEmpty() && !session.isSandbox) return
-
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 18.dp, vertical = 6.dp),
+            .padding(horizontal = 16.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Icon(
-            imageVector = Icons.Filled.Tune,
-            contentDescription = "调整运行参数",
-            modifier = Modifier.size(13.dp),
-            tint = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        if (parts.isNotEmpty()) {
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(onClick = onOpenModelConfig)
+                .padding(horizontal = 2.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Tune,
+                contentDescription = "调整运行参数",
+                modifier = Modifier.size(13.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
             Text(
-                text = parts.joinToString(" · "),
+                text = if (parts.isNotEmpty()) parts.joinToString(" · ") else "运行参数",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
             )
-        }
-        if (session.isSandbox) {
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = AgyTheme.colors.sandboxContainer
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+            if (session.isSandbox) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = AgyTheme.colors.sandboxContainer
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.Shield,
-                        contentDescription = "沙箱模式",
-                        modifier = Modifier.size(11.dp),
-                        tint = AgyTheme.colors.sandbox
-                    )
-                    Text(
-                        text = "Sandbox",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = AgyTheme.colors.sandbox
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Shield,
+                            contentDescription = "沙箱模式",
+                            modifier = Modifier.size(11.dp),
+                            tint = AgyTheme.colors.sandbox
+                        )
+                        Text(
+                            text = "Sandbox",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AgyTheme.colors.sandbox
+                        )
+                    }
                 }
             }
         }
+
+        ContextUsageChip(
+            usage = uiState.activeContextUsage,
+            onClick = onOpenContextUsage
+        )
     }
 }
 

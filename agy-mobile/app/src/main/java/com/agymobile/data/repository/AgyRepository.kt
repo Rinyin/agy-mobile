@@ -22,6 +22,7 @@ import com.agymobile.model.AttachmentUploadResult
 import com.agymobile.model.BridgeApiException
 import com.agymobile.model.ChatItem
 import com.agymobile.model.ConnectionState
+import com.agymobile.model.ContextUsage
 import com.agymobile.model.CreateSessionRequest
 import com.agymobile.model.EventEnvelope
 import com.agymobile.model.EventType
@@ -262,9 +263,10 @@ class AgyRepository(
 
         runCatching { restClient.listSessions(server.baseUrl, token) }
             .onSuccess { sessions ->
+                val merged = mergeSessionsWithCachedUsage(serverId, sessions)
                 sessionDao.replaceForServer(
                     serverId = serverId,
-                    sessions = sessions.map { SessionEntity.fromDomain(serverId, it) }
+                    sessions = merged
                 )
             }
             .onFailure { handleAuthErrorIfNeeded(serverId, it) }
@@ -396,7 +398,10 @@ class AgyRepository(
         val resp = restClient.activateSession(server.baseUrl, token, sessionId)
         val cfg = resp.toSessionConfigOptions()
         configFlowFor(serverId, sessionId).value = cfg
-        resp.session?.let { sessionDao.upsert(SessionEntity.fromDomain(serverId, it)) }
+        resp.session?.let { incomingSession ->
+            val merged = mergeSessionsWithCachedUsage(serverId, listOf(incomingSession)).first()
+            sessionDao.upsert(merged)
+        }
         cfg
     }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
 
@@ -433,6 +438,16 @@ class AgyRepository(
             if (resp.events.size < pageSize) break
             pagesFetched++
         }
+
+        // Hydrate ContextUsage from synced session events if not yet present on the session row.
+        val synced = cachedEventDao.getBySession(serverId, sessionId)
+        if (synced.isNotEmpty()) {
+            val acc = ChatEventAccumulator.accumulate(synced.map { it.toEnvelope() })
+            acc.latestContextUsage?.let { usage ->
+                mergeSessionContextUsage(serverId, sessionId, usage, usage.updatedAt)
+            }
+        }
+        Unit
     }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
 
     override suspend fun deleteSession(serverId: String, sessionId: String): Result<Unit> = runCatching {
@@ -713,12 +728,16 @@ class AgyRepository(
             EventType.TURN_COMPLETED -> {
                 if (envelope.sessionId.isNotBlank() && envelope.seq > 0L) {
                     cachedEventDao.upsert(CachedEventEntity.fromEnvelope(serverId, envelope))
+                    val ts = envelope.ts.ifBlank { Instant.now().toString() }
                     sessionDao.updateStatus(
                         serverId = serverId,
                         sessionId = envelope.sessionId,
                         status = "idle",
-                        updatedAt = envelope.ts.ifBlank { Instant.now().toString() }
+                        updatedAt = ts
                     )
+                    ChatEventAccumulator.extractContextUsage(envelope.payload, ts)?.let { usage ->
+                        mergeSessionContextUsage(serverId, envelope.sessionId, usage, ts)
+                    }
                     val session = sessionDao.getById(serverId, envelope.sessionId)
                     val changedFiles = (envelope.payload["changed_files_count"] as? JsonPrimitive)
                         ?.contentOrNull?.toIntOrNull() ?: 0
@@ -800,7 +819,7 @@ class AgyRepository(
                 AgyJson.decodeFromJsonElement<List<SessionSummary>>(sessionsArr)
             }.getOrNull()
             if (summaries != null) {
-                sessionDao.upsertAll(summaries.map { SessionEntity.fromDomain(serverId, it) })
+                sessionDao.upsertAll(mergeSessionsWithCachedUsage(serverId, summaries))
             }
         }
 
@@ -838,6 +857,49 @@ class AgyRepository(
             if (existing != null && existing.title != newTitle) {
                 sessionDao.upsert(existing.copy(title = newTitle))
             }
+        }
+        accumulated.latestContextUsage?.let { usage ->
+            mergeSessionContextUsage(
+                serverId = serverId,
+                sessionId = envelope.sessionId,
+                incoming = usage,
+                timestamp = envelope.ts.ifBlank { Instant.now().toString() }
+            )
+        }
+    }
+
+    private suspend fun mergeSessionContextUsage(
+        serverId: String,
+        sessionId: String,
+        incoming: ContextUsage,
+        timestamp: String
+    ) {
+        val existing = sessionDao.getById(serverId, sessionId) ?: return
+        val existingUsage = SessionEntity.decodeContextUsage(existing.contextUsageJson)
+        val merged = existingUsage?.mergeWith(incoming) ?: incoming
+        sessionDao.updateContextUsage(
+            serverId = serverId,
+            sessionId = sessionId,
+            contextUsageJson = SessionEntity.encodeContextUsage(merged),
+            updatedAt = timestamp
+        )
+    }
+
+    private suspend fun mergeSessionsWithCachedUsage(
+        serverId: String,
+        summaries: List<SessionSummary>
+    ): List<SessionEntity> {
+        val existingById = sessionDao.getByServer(serverId).associateBy { it.sessionId }
+        return summaries.map { summary ->
+            val existingUsage = existingById[summary.sessionId]
+                ?.let { SessionEntity.decodeContextUsage(it.contextUsageJson) }
+            val mergedUsage = when {
+                summary.contextUsage != null && existingUsage != null ->
+                    existingUsage.mergeWith(summary.contextUsage)
+                summary.contextUsage != null -> summary.contextUsage
+                else -> existingUsage
+            }
+            SessionEntity.fromDomain(serverId, summary.copy(contextUsage = mergedUsage))
         }
     }
 

@@ -5,6 +5,7 @@ import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.agymobile.model.AgyJson
+import com.agymobile.model.ContextUsage
 import com.agymobile.model.EventEnvelope
 import com.agymobile.model.ProjectSummary
 import com.agymobile.model.ServerProfile
@@ -136,6 +137,8 @@ data class SessionEntity(
     @ColumnInfo(name = "thinking_level")
     val thinkingLevel: String = "",
     val mode: String = "",
+    @ColumnInfo(name = "context_usage_json", defaultValue = "''")
+    val contextUsageJson: String = "",
     @ColumnInfo(name = "created_at")
     val createdAt: String = "",
     @ColumnInfo(name = "updated_at")
@@ -151,11 +154,24 @@ data class SessionEntity(
         model = model,
         thinkingLevel = thinkingLevel,
         mode = mode,
+        contextUsage = decodeContextUsage(contextUsageJson),
         createdAt = createdAt,
         updatedAt = updatedAt
     )
 
     companion object {
+        fun decodeContextUsage(raw: String): ContextUsage? {
+            if (raw.isBlank()) return null
+            return runCatching {
+                AgyJson.decodeFromString(ContextUsage.serializer(), raw)
+            }.getOrNull()
+        }
+
+        fun encodeContextUsage(usage: ContextUsage?): String {
+            if (usage == null) return ""
+            return AgyJson.encodeToString(ContextUsage.serializer(), usage)
+        }
+
         fun fromDomain(serverId: String, session: SessionSummary): SessionEntity = SessionEntity(
             serverId = serverId,
             sessionId = session.sessionId,
@@ -167,6 +183,7 @@ data class SessionEntity(
             model = session.model,
             thinkingLevel = session.thinkingLevel,
             mode = session.mode,
+            contextUsageJson = encodeContextUsage(session.contextUsage),
             createdAt = session.createdAt,
             updatedAt = session.updatedAt
         )

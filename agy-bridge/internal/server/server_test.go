@@ -127,6 +127,19 @@ func TestHelperServerMockACP(t *testing.T) {
 			_ = json.Unmarshal(env.Params, &p)
 			reqID := env.ID
 			go func() {
+				// 0. Emit context window usage_update.
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": p.SessionID,
+						"update": map[string]any{
+							"sessionUpdate": "usage_update",
+							"used":          11283,
+							"size":          1048576,
+						},
+					},
+				})
 				// 1. Stream a message chunk.
 				send(map[string]any{
 					"jsonrpc": "2.0",
@@ -167,7 +180,17 @@ func TestHelperServerMockACP(t *testing.T) {
 				send(map[string]any{
 					"jsonrpc": "2.0",
 					"id":      reqID,
-					"result":  map[string]any{"stopReason": "end_turn"},
+					"result": map[string]any{
+						"stopReason": "end_turn",
+						"usage": map[string]any{
+							"inputTokens":       11250,
+							"outputTokens":      33,
+							"cachedReadTokens":  0,
+							"cachedWriteTokens": 0,
+							"thoughtTokens":     31,
+							"totalTokens":       11283,
+						},
+					},
 				})
 			}()
 
@@ -448,8 +471,43 @@ func TestEndToEndRESTAuthFilesGitPermissionsAndWSReplay(t *testing.T) {
 		}
 		time.Sleep(30 * time.Millisecond)
 	}
-	if len(allEvents) < 4 || allEvents[len(allEvents)-1].Type != "turn.completed" {
+	if len(allEvents) < 5 || allEvents[len(allEvents)-1].Type != "turn.completed" {
 		t.Fatalf("expected complete turn event sequence, got %+v", allEvents)
+	}
+
+	// Verify usage_update event + turn.completed usage breakdown + GET /sessions context_usage.
+	var sawUsageUpdate bool
+	for _, ev := range allEvents {
+		if ev.Type == "session.update" {
+			var p map[string]any
+			_ = json.Unmarshal(ev.Payload, &p)
+			if p["kind"] == "usage_update" {
+				sawUsageUpdate = true
+				if p["used_tokens"].(float64) != 11283 || p["context_window_size"].(float64) != 1048576 || p["usage_percent"].(float64) != 1.08 {
+					t.Fatalf("unexpected usage_update payload: %+v", p)
+				}
+			}
+		}
+	}
+	if !sawUsageUpdate {
+		t.Fatalf("expected session.update usage_update event in %+v", allEvents)
+	}
+	var completedPayload struct {
+		Usage *store.ContextUsage `json:"usage"`
+	}
+	_ = json.Unmarshal(allEvents[len(allEvents)-1].Payload, &completedPayload)
+	if completedPayload.Usage == nil || completedPayload.Usage.InputTokens != 11250 || completedPayload.Usage.ThoughtTokens != 31 || completedPayload.Usage.ContextWindowSize != 1048576 || completedPayload.Usage.UsagePercent != 1.08 {
+		t.Fatalf("unexpected turn.completed usage: %+v", completedPayload.Usage)
+	}
+
+	sr := doReq(t, "GET", ts.URL+"/api/v1/sessions", token, nil, "")
+	var sessList struct {
+		Sessions []store.Session `json:"sessions"`
+	}
+	_ = json.NewDecoder(sr.Body).Decode(&sessList)
+	_ = sr.Body.Close()
+	if len(sessList.Sessions) == 0 || sessList.Sessions[0].ContextUsage == nil || sessList.Sessions[0].ContextUsage.UsedTokens != 11283 || sessList.Sessions[0].ContextUsage.InputTokens != 11250 {
+		t.Fatalf("expected context_usage on GET /api/v1/sessions, got %+v", sessList.Sessions)
 	}
 
 	// 7. Connect WebSocket with after_seq = second event seq and verify sync.snapshot + exact catchup replay!
@@ -484,6 +542,9 @@ func TestEndToEndRESTAuthFilesGitPermissionsAndWSReplay(t *testing.T) {
 	}
 	if snapPayload.LatestSeq < allEvents[len(allEvents)-1].Seq {
 		t.Fatalf("expected sync.snapshot payload.latest_seq >= %d, got %d", allEvents[len(allEvents)-1].Seq, snapPayload.LatestSeq)
+	}
+	if len(snapPayload.SessionsSummary) == 0 || snapPayload.SessionsSummary[0].ContextUsage == nil || snapPayload.SessionsSummary[0].ContextUsage.UsagePercent != 1.08 {
+		t.Fatalf("expected context_usage in sync.snapshot sessions_summary, got %+v", snapPayload.SessionsSummary)
 	}
 
 	// Next frames MUST be strictly the missed events with seq > afterSeq in order.

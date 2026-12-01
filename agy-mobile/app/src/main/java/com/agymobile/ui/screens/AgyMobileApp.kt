@@ -112,6 +112,8 @@ import com.agymobile.model.SessionSummary
 import com.agymobile.state.AgyMainViewModel
 import com.agymobile.state.AgyUiState
 import com.agymobile.state.WorkspaceTab
+import com.agymobile.ui.components.ContextUsageSheet
+import com.agymobile.ui.components.ContextUsageSummaryRow
 import com.agymobile.ui.components.PermissionApprovalSheet
 import com.agymobile.ui.theme.AgyMobileTheme
 import com.agymobile.ui.theme.AgyTheme
@@ -139,6 +141,7 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
 
         var showPairingScreen by rememberSaveable { mutableStateOf(false) }
         var showModelConfigSheet by rememberSaveable { mutableStateOf(false) }
+        var showContextUsageSheet by rememberSaveable { mutableStateOf(false) }
         var showNewSessionDialog by rememberSaveable { mutableStateOf(false) }
         var showSettingsSheet by rememberSaveable { mutableStateOf(false) }
         var serverPendingRemoval by remember { mutableStateOf<ServerProfile?>(null) }
@@ -274,6 +277,7 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                                 WorkspaceTab.CHAT -> ChatScreen(
                                     uiState = uiState,
                                     onOpenModelConfigSheet = { showModelConfigSheet = true },
+                                    onOpenContextUsageSheet = { showContextUsageSheet = true },
                                     onComposerTextChange = viewModel::updateComposerText,
                                     onStageAttachmentUri = viewModel::stageAttachmentUri,
                                     onRemoveStagedAttachment = viewModel::removeStagedAttachment,
@@ -319,9 +323,31 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                 onSelectModel = { viewModel.updateSessionConfig(model = it) },
                 onSelectThinking = { viewModel.updateSessionConfig(thinkingLevel = it) },
                 onSelectMode = { viewModel.updateSessionConfig(mode = it) },
+                onOpenContextUsage = {
+                    showModelConfigSheet = false
+                    showContextUsageSheet = true
+                },
                 onReconnect = viewModel::reconnectActiveServer,
                 onRefresh = viewModel::refreshServerData,
                 onDismiss = { showModelConfigSheet = false }
+            )
+        }
+
+        // Context Window Occupancy BottomSheet
+        if (showContextUsageSheet && uiState.activeSession != null) {
+            ContextUsageSheet(
+                usage = uiState.activeContextUsage,
+                isSessionRunning = uiState.activeSession?.parsedStatus == SessionStatus.RUNNING,
+                isSendingPrompt = uiState.isSendingPrompt,
+                onCompactContext = {
+                    showContextUsageSheet = false
+                    viewModel.compactActiveSession()
+                },
+                onNewSession = {
+                    showContextUsageSheet = false
+                    showNewSessionDialog = true
+                },
+                onDismiss = { showContextUsageSheet = false }
             )
         }
 
@@ -1359,6 +1385,7 @@ private fun ModelAndSessionConfigSheet(
     onSelectModel: (String) -> Unit,
     onSelectThinking: (String) -> Unit,
     onSelectMode: (String) -> Unit,
+    onOpenContextUsage: () -> Unit,
     onReconnect: () -> Unit,
     onRefresh: () -> Unit,
     onDismiss: () -> Unit
@@ -1633,6 +1660,13 @@ private fun ModelAndSessionConfigSheet(
                         }
                     }
                 }
+            }
+
+            if (session != null) {
+                ContextUsageSummaryRow(
+                    usage = uiState.activeContextUsage,
+                    onClick = onOpenContextUsage
+                )
             }
 
             HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)

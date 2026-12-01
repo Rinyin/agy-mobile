@@ -269,6 +269,33 @@ func (s *Server) onACPUpdate(pool string, upd *acp.NormalizedUpdate) {
 	if upd.HasConfigDelta && upd.SessionID != "" {
 		_ = s.store.UpdateSessionConfig(ctx, upd.SessionID, upd.ModelValue, upd.ThinkingValue, upd.CurrentModeID)
 	}
+	if upd.Usage != nil && upd.SessionID != "" {
+		patch := store.ContextUsage{
+			UsedTokens:        upd.Usage.UsedTokens,
+			ContextWindowSize: upd.Usage.ContextWindowSize,
+			UsagePercent:      upd.Usage.UsagePercent,
+		}
+		merged, err := s.store.UpdateSessionContextUsage(ctx, upd.SessionID, patch)
+		if err == nil && merged != nil {
+			s.emitEvent(upd.SessionID, "session.update", map[string]any{
+				"kind":                "usage_update",
+				"used_tokens":         merged.UsedTokens,
+				"context_window_size": merged.ContextWindowSize,
+				"usage_percent":       merged.UsagePercent,
+				"usage":               merged,
+			})
+			return
+		}
+		patch.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		s.emitEvent(upd.SessionID, "session.update", map[string]any{
+			"kind":                "usage_update",
+			"used_tokens":         patch.UsedTokens,
+			"context_window_size": patch.ContextWindowSize,
+			"usage_percent":       patch.UsagePercent,
+			"usage":               patch,
+		})
+		return
+	}
 	if upd.EmitEvent {
 		s.emitEvent(upd.SessionID, "session.update", upd.Payload)
 	}
@@ -855,17 +882,41 @@ func (s *Server) runTurn(turnCtx context.Context, turnCancel context.CancelFunc,
 
 	dbCtx, dbCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	_ = s.store.UpdateSessionStatus(dbCtx, sess.SessionID, store.StatusIdle)
+	var mergedUsage *store.ContextUsage
+	if res != nil && res.Usage != nil {
+		patch := store.ContextUsage{
+			InputTokens:       res.Usage.InputTokens,
+			OutputTokens:      res.Usage.OutputTokens,
+			CachedReadTokens:  res.Usage.CachedReadTokens,
+			CachedWriteTokens: res.Usage.CachedWriteTokens,
+			ThoughtTokens:     res.Usage.ThoughtTokens,
+			TotalTokens:       res.Usage.TotalTokens,
+		}
+		if u, uerr := s.store.UpdateSessionContextUsage(dbCtx, sess.SessionID, patch); uerr == nil && u != nil {
+			mergedUsage = u
+		} else {
+			if patch.UsedTokens == 0 && patch.TotalTokens > 0 {
+				patch.UsedTokens = patch.TotalTokens
+			}
+			patch.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			mergedUsage = &patch
+		}
+	}
 	dbCancel()
 
 	stopReason := "end_turn"
 	if res != nil && res.StopReason != "" {
 		stopReason = res.StopReason
 	}
-	s.emitEvent(sess.SessionID, "turn.completed", map[string]any{
+	completedPayload := map[string]any{
 		"turn_id":             turnID,
 		"stop_reason":         stopReason,
 		"changed_files_count": changedCount,
-	})
+	}
+	if mergedUsage != nil {
+		completedPayload["usage"] = mergedUsage
+	}
+	s.emitEvent(sess.SessionID, "turn.completed", completedPayload)
 }
 
 func (s *Server) finishTurnFailed(sessionID, turnID string, err error) {

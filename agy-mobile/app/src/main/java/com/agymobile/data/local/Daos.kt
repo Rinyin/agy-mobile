@@ -122,6 +122,21 @@ interface SessionDao {
         updatedAt: String
     )
 
+    @Query(
+        """
+        UPDATE sessions
+        SET context_usage_json = :contextUsageJson,
+            updated_at = CASE WHEN :updatedAt != '' THEN :updatedAt ELSE updated_at END
+        WHERE server_id = :serverId AND session_id = :sessionId
+        """
+    )
+    suspend fun updateContextUsage(
+        serverId: String,
+        sessionId: String,
+        contextUsageJson: String,
+        updatedAt: String
+    )
+
     @Query("DELETE FROM sessions WHERE server_id = :serverId AND session_id = :sessionId")
     suspend fun deleteById(serverId: String, sessionId: String)
 
