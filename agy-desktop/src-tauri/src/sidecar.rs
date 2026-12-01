@@ -1,0 +1,952 @@
+use base64::Engine;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::security::{app_data_dir, detect_best_private_ip, validate_listen_addr};
+use crate::vault::{atomic_write, load_vault, save_vault};
+
+const DEFAULT_REMOTE_PORT: u16 = 8787;
+const MIN_REAL_SIDECAR_BYTES: u64 = 1024;
+const CONFIG_FILE_NAME: &str = "bridge-config.yaml";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalBridgeInfo {
+    pub status: String,
+    pub local_url: String,
+    pub remote_url: String,
+    pub token: String,
+    pub server_name: String,
+    pub pairing_uri: String,
+    pub error: Option<String>,
+}
+
+impl Default for LocalBridgeInfo {
+    fn default() -> Self {
+        Self {
+            status: "stopped".to_string(),
+            local_url: String::new(),
+            remote_url: String::new(),
+            token: String::new(),
+            server_name: default_hostname(),
+            pairing_uri: String::new(),
+            error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BridgeConfigYaml {
+    server: BridgeServerYaml,
+    #[serde(default)]
+    proxy: BridgeProxyYaml,
+    #[serde(default)]
+    agy: BridgeAgyYaml,
+    #[serde(default)]
+    storage: BridgeStorageYaml,
+    #[serde(default)]
+    projects: Vec<serde_yaml::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BridgeServerYaml {
+    name: String,
+    listen: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    local_listen: String,
+    token_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BridgeProxyYaml {
+    #[serde(default = "default_proxy_mode")]
+    mode: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    manual_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    manual_no_proxy: String,
+}
+
+impl Default for BridgeProxyYaml {
+    fn default() -> Self {
+        Self {
+            mode: default_proxy_mode(),
+            manual_url: String::new(),
+            manual_no_proxy: String::new(),
+        }
+    }
+}
+
+fn default_proxy_mode() -> String {
+    "system".to_string()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct BridgeAgyYaml {
+    #[serde(default)]
+    binary_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    default_cwd: String,
+    #[serde(default)]
+    extra_env: Vec<String>,
+    #[serde(default)]
+    disable_telemetry: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BridgeStorageYaml {
+    #[serde(default)]
+    data_dir: String,
+    #[serde(default)]
+    upload_dir: String,
+    #[serde(default = "default_max_upload_mb")]
+    max_upload_mb: i32,
+    #[serde(default = "default_attachment_ttl_hours")]
+    attachment_ttl_hours: i32,
+}
+
+impl Default for BridgeStorageYaml {
+    fn default() -> Self {
+        Self {
+            data_dir: String::new(),
+            upload_dir: String::new(),
+            max_upload_mb: default_max_upload_mb(),
+            attachment_ttl_hours: default_attachment_ttl_hours(),
+        }
+    }
+}
+
+fn default_max_upload_mb() -> i32 {
+    20
+}
+
+fn default_attachment_ttl_hours() -> i32 {
+    168
+}
+
+#[derive(Debug, Deserialize)]
+struct RotateTokenResponse {
+    raw_token: String,
+    #[serde(default)]
+    pairing_uri: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    server_name: String,
+}
+
+/// RAII wrapper around a Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+/// Ensures `agy-bridge.exe` and any spawned `agy.exe` children are automatically terminated
+/// when the app exits or crashes.
+#[cfg(windows)]
+struct JobObjectGuard {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+unsafe impl Send for JobObjectGuard {}
+
+#[cfg(windows)]
+impl JobObjectGuard {
+    fn create_and_assign(child: &Child) -> Result<Self, String> {
+        use std::os::windows::io::AsRawHandle;
+        use std::ptr;
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+
+        let job: HANDLE = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+        if job.is_null() {
+            return Err(format!(
+                "CreateJobObjectW failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+        let ok = unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                CloseHandle(job);
+            }
+            return Err(format!("SetInformationJobObject failed: {err}"));
+        }
+
+        let proc_handle = child.as_raw_handle() as HANDLE;
+        let assigned = unsafe { AssignProcessToJobObject(job, proc_handle) };
+        if assigned == 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                CloseHandle(job);
+            }
+            return Err(format!("AssignProcessToJobObject failed: {err}"));
+        }
+
+        Ok(Self { handle: job })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for JobObjectGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+struct RunningSidecar {
+    child: Child,
+    #[cfg(windows)]
+    _job: Option<JobObjectGuard>,
+}
+
+struct SidecarInner {
+    info: LocalBridgeInfo,
+    running: Option<RunningSidecar>,
+    last_stderr: Arc<Mutex<Vec<String>>>,
+}
+
+pub struct SidecarManager {
+    inner: Mutex<SidecarInner>,
+    lifecycle_lock: tokio::sync::Mutex<()>,
+    vault_lock: Arc<Mutex<()>>,
+}
+
+impl SidecarManager {
+    pub fn new(vault_lock: Arc<Mutex<()>>) -> Self {
+        Self {
+            inner: Mutex::new(SidecarInner {
+                info: LocalBridgeInfo {
+                    status: "starting".to_string(),
+                    ..Default::default()
+                },
+                running: None,
+                last_stderr: Arc::new(Mutex::new(Vec::new())),
+            }),
+            lifecycle_lock: tokio::sync::Mutex::new(()),
+            vault_lock,
+        }
+    }
+
+    pub fn current_info(&self) -> LocalBridgeInfo {
+        let mut guard = self.inner.lock().expect("sidecar lock poisoned");
+        // Verify child process is still alive if we think it is running
+        if guard.info.status == "running" {
+            if let Some(ref mut running) = guard.running {
+                if let Ok(Some(exit_status)) = running.child.try_wait() {
+                    guard.info.status = "error".to_string();
+                    let tail = guard
+                        .last_stderr
+                        .lock()
+                        .map(|v| v.join(" | "))
+                        .unwrap_or_default();
+                    guard.info.error = Some(if tail.is_empty() {
+                        format!("Local agy-bridge exited unexpectedly ({exit_status}).")
+                    } else {
+                        format!("Local agy-bridge exited ({exit_status}): {tail}")
+                    });
+                    guard.running = None;
+                }
+            }
+        }
+        guard.info.clone()
+    }
+
+    pub async fn start_or_ensure(&self) -> LocalBridgeInfo {
+        let _guard = self.lifecycle_lock.lock().await;
+        if self.current_info().status == "running" {
+            return self.current_info();
+        }
+        self.start_locked().await
+    }
+
+    /// Waits for any in-flight startup to finish, then returns the current bridge info
+    /// without endlessly retrying if the bridge previously entered an error state.
+    pub async fn wait_or_get_info(&self) -> LocalBridgeInfo {
+        let is_starting = self.current_info().status == "starting";
+        if is_starting {
+            let _guard = self.lifecycle_lock.lock().await;
+            let info = self.current_info();
+            if info.status == "starting" {
+                return self.start_locked().await;
+            }
+            return info;
+        }
+        self.current_info()
+    }
+
+    pub async fn restart(&self) -> LocalBridgeInfo {
+        let _guard = self.lifecycle_lock.lock().await;
+        self.stop_locked();
+        self.start_locked().await
+    }
+
+    pub fn shutdown(&self) {
+        self.stop_locked();
+    }
+
+    fn stop_locked(&self) {
+        let mut guard = self.inner.lock().expect("sidecar lock poisoned");
+        if let Some(mut running) = guard.running.take() {
+            let _ = running.child.kill();
+            let _ = running.child.wait();
+            // Dropping `_job` closes the Windows Job Object handle, terminating any remaining child tree
+            drop(running);
+        }
+        guard.info.status = "stopped".to_string();
+    }
+
+    async fn start_locked(&self) -> LocalBridgeInfo {
+        {
+            let mut guard = self.inner.lock().expect("sidecar lock poisoned");
+            guard.info.status = "starting".to_string();
+            guard.info.error = None;
+        }
+
+        let setup = {
+            let _vlock = self
+                .vault_lock
+                .lock()
+                .map_err(|_| "Vault lock poisoned".to_string());
+            match _vlock {
+                Ok(_g) => match prepare_config_and_token() {
+                    Ok(s) => s,
+                    Err(err) => {
+                        return self.record_error(err);
+                    }
+                },
+                Err(err) => return self.record_error(err),
+            }
+        };
+
+        let bin_path = match locate_sidecar_binary() {
+            Ok(p) => p,
+            Err(err) => {
+                return self.record_error_with_context(
+                    err,
+                    setup.local_url,
+                    setup.remote_url,
+                    setup.raw_token,
+                    setup.server_name,
+                    setup.pairing_uri,
+                );
+            }
+        };
+
+        let stderr_ring: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut cmd = Command::new(&bin_path);
+        cmd.args(["serve", "--config"])
+            .arg(&setup.config_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                return self.record_error_with_context(
+                    format!("Failed to launch agy-bridge at {}: {err}", bin_path.display()),
+                    setup.local_url,
+                    setup.remote_url,
+                    setup.raw_token,
+                    setup.server_name,
+                    setup.pairing_uri,
+                );
+            }
+        };
+
+        #[cfg(windows)]
+        let job = match JobObjectGuard::create_and_assign(&child) {
+            Ok(j) => Some(j),
+            Err(err) => {
+                tracing::warn!("Could not assign sidecar to Windows Job Object: {err}");
+                None
+            }
+        };
+
+        // Drain stdout & stderr so child pipes never block
+        if let Some(stdout) = child.stdout.take() {
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines().map_while(Result::ok) {
+                    tracing::debug!(target: "agy_bridge_stdout", "{line}");
+                }
+            });
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let ring = Arc::clone(&stderr_ring);
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    tracing::info!(target: "agy_bridge_stderr", "{line}");
+                    if let Ok(mut buf) = ring.lock() {
+                        if buf.len() >= 12 {
+                            buf.remove(0);
+                        }
+                        buf.push(line);
+                    }
+                }
+            });
+        }
+
+        {
+            let mut guard = self.inner.lock().expect("sidecar lock poisoned");
+            guard.running = Some(RunningSidecar {
+                child,
+                #[cfg(windows)]
+                _job: job,
+            });
+            guard.last_stderr = Arc::clone(&stderr_ring);
+            guard.info = LocalBridgeInfo {
+                status: "starting".to_string(),
+                local_url: setup.local_url.clone(),
+                remote_url: setup.remote_url.clone(),
+                token: setup.raw_token.clone(),
+                server_name: setup.server_name.clone(),
+                pairing_uri: setup.pairing_uri.clone(),
+                error: None,
+            };
+        }
+
+        // Wait for GET http://127.0.0.1:<local_port>/api/v1/health
+        let health_url = format!("{}/api/v1/health", setup.local_url);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("reqwest client");
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            // Check if process crashed early
+            {
+                let mut guard = self.inner.lock().expect("sidecar lock poisoned");
+                if let Some(ref mut running) = guard.running {
+                    if let Ok(Some(code)) = running.child.try_wait() {
+                        let tail = stderr_ring
+                            .lock()
+                            .map(|v| v.join(" | "))
+                            .unwrap_or_default();
+                        guard.running = None;
+                        guard.info.status = "error".to_string();
+                        guard.info.error = Some(if tail.is_empty() {
+                            format!("agy-bridge exited immediately ({code}).")
+                        } else {
+                            format!("agy-bridge exited ({code}): {tail}")
+                        });
+                        return guard.info.clone();
+                    }
+                }
+            }
+
+            if let Ok(resp) = client.get(&health_url).send().await {
+                if resp.status().is_success() {
+                    let mut guard = self.inner.lock().expect("sidecar lock poisoned");
+                    guard.info.status = "running".to_string();
+                    guard.info.error = None;
+                    tracing::info!(
+                        local_url = %guard.info.local_url,
+                        remote_url = %guard.info.remote_url,
+                        "Local agy-bridge sidecar is healthy"
+                    );
+                    return guard.info.clone();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+
+        self.stop_locked();
+        let tail = stderr_ring
+            .lock()
+            .map(|v| v.join(" | "))
+            .unwrap_or_default();
+        self.record_error_with_context(
+            if tail.is_empty() {
+                format!("Timed out waiting for local agy-bridge health at {health_url}.")
+            } else {
+                format!("Timed out waiting for agy-bridge health: {tail}")
+            },
+            setup.local_url,
+            setup.remote_url,
+            setup.raw_token,
+            setup.server_name,
+            setup.pairing_uri,
+        )
+    }
+
+    pub async fn rotate_token(&self) -> Result<LocalBridgeInfo, String> {
+        let info = self.current_info();
+        if info.status != "running" || info.local_url.is_empty() || info.token.is_empty() {
+            return Err("Local agy-bridge is not running.".to_string());
+        }
+
+        let url = format!("{}/api/v1/pairing/rotate", info.local_url);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+
+        let resp = client
+            .post(&url)
+            .bearer_auth(&info.token)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|e| format!("Failed to call pairing/rotate: {e}"))?;
+
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("Failed to read pairing/rotate response: {e}"))?;
+
+        if !status.is_success() {
+            return Err(format!(
+                "Local bridge token rotation failed (HTTP {}): {}",
+                status.as_u16(),
+                text
+            ));
+        }
+
+        let parsed: RotateTokenResponse = serde_json::from_str(&text)
+            .map_err(|e| format!("Invalid pairing/rotate JSON: {e}"))?;
+
+        if parsed.raw_token.trim().is_empty() {
+            return Err("Bridge returned empty rotated token.".to_string());
+        }
+
+        // Persist rotated raw token in Windows DPAPI vault under shared vault lock
+        {
+            let _vlock = self
+                .vault_lock
+                .lock()
+                .map_err(|_| "Vault lock poisoned".to_string())?;
+            let mut vault = load_vault()?;
+            vault.local_bridge_token = Some(parsed.raw_token.clone());
+            save_vault(&vault)?;
+        }
+
+        let mut guard = self.inner.lock().expect("sidecar lock poisoned");
+        let server_name = if !parsed.server_name.trim().is_empty() {
+            parsed.server_name
+        } else {
+            guard.info.server_name.clone()
+        };
+        let remote_url = if !parsed.url.trim().is_empty() {
+            parsed.url.trim_end_matches('/').to_string()
+        } else {
+            guard.info.remote_url.clone()
+        };
+        let pairing_uri = if !parsed.pairing_uri.trim().is_empty() {
+            parsed.pairing_uri
+        } else {
+            build_pairing_uri(&server_name, &remote_url, &parsed.raw_token)
+        };
+
+        guard.info.token = parsed.raw_token;
+        guard.info.server_name = server_name;
+        guard.info.remote_url = remote_url;
+        guard.info.pairing_uri = pairing_uri;
+        Ok(guard.info.clone())
+    }
+
+    pub async fn notify_proxy_reload(&self, force: bool) -> Result<(), String> {
+        let info = self.current_info();
+        if info.status != "running" || info.local_url.is_empty() || info.token.is_empty() {
+            return Ok(());
+        }
+
+        let url = format!("{}/api/v1/system/proxy/reload", info.local_url);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|e| e.to_string())?;
+
+        let resp = client
+            .post(&url)
+            .bearer_auth(&info.token)
+            .json(&serde_json::json!({ "force": force }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if !resp.status().is_success() {
+            return Err(format!("Proxy reload returned HTTP {}", resp.status()));
+        }
+        Ok(())
+    }
+
+    fn record_error(&self, err: String) -> LocalBridgeInfo {
+        let mut guard = self.inner.lock().expect("sidecar lock poisoned");
+        guard.info.status = "error".to_string();
+        guard.info.error = Some(err);
+        guard.info.clone()
+    }
+
+    fn record_error_with_context(
+        &self,
+        err: String,
+        local_url: String,
+        remote_url: String,
+        token: String,
+        server_name: String,
+        pairing_uri: String,
+    ) -> LocalBridgeInfo {
+        let mut guard = self.inner.lock().expect("sidecar lock poisoned");
+        guard.info = LocalBridgeInfo {
+            status: "error".to_string(),
+            local_url,
+            remote_url,
+            token,
+            server_name,
+            pairing_uri,
+            error: Some(err),
+        };
+        guard.info.clone()
+    }
+}
+
+impl Drop for SidecarManager {
+    fn drop(&mut self) {
+        self.stop_locked();
+    }
+}
+
+struct PreparedSidecarSetup {
+    config_path: PathBuf,
+    local_url: String,
+    remote_url: String,
+    raw_token: String,
+    server_name: String,
+    pairing_uri: String,
+}
+
+fn prepare_config_and_token() -> Result<PreparedSidecarSetup, String> {
+    let base_dir = app_data_dir()?;
+    fs::create_dir_all(&base_dir).map_err(|e| format!("Failed to create app data dir: {e}"))?;
+
+    let config_path = base_dir.join(CONFIG_FILE_NAME);
+    let data_dir = base_dir.join("bridge-data");
+    let upload_dir = base_dir.join("bridge-uploads");
+    let default_cwd = base_dir.join("workspace");
+    fs::create_dir_all(&data_dir).map_err(|e| format!("Create bridge-data failed: {e}"))?;
+    fs::create_dir_all(&upload_dir).map_err(|e| format!("Create bridge-uploads failed: {e}"))?;
+    fs::create_dir_all(&default_cwd).map_err(|e| format!("Create workspace failed: {e}"))?;
+
+    let existing_cfg: Option<BridgeConfigYaml> = if config_path.exists() {
+        fs::read_to_string(&config_path)
+            .ok()
+            .and_then(|raw| serde_yaml::from_str::<BridgeConfigYaml>(&raw).ok())
+    } else {
+        None
+    };
+
+    let mut vault = load_vault()?;
+    let (raw_token, token_sha256) = match (&vault.local_bridge_token, &existing_cfg) {
+        (Some(tok), Some(cfg))
+            if !tok.trim().is_empty()
+                && hash_token(tok).eq_ignore_ascii_case(cfg.server.token_sha256.trim()) =>
+        {
+            (tok.clone(), hash_token(tok))
+        }
+        (Some(tok), None) if !tok.trim().is_empty() => (tok.clone(), hash_token(tok)),
+        _ => {
+            let (tok, hash) = generate_bearer_token();
+            vault.local_bridge_token = Some(tok.clone());
+            save_vault(&vault)?;
+            (tok, hash)
+        }
+    };
+
+    // Detect Tailscale IP or physical LAN private IP; cleanly fall back to 127.0.0.1 (NEVER 0.0.0.0)
+    let remote_host = detect_best_private_ip()
+        .map(|(ip, _)| ip)
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+
+    let remote_port = pick_available_port(&remote_host, DEFAULT_REMOTE_PORT)?;
+    let remote_listen = format!("{remote_host}:{remote_port}");
+    validate_listen_addr(&remote_listen)?;
+
+    // Dedicated loopback channel so local Tauri UI never breaks if Wi-Fi/Tailscale changes
+    let local_port = pick_free_loopback_port(remote_port)?;
+    let local_listen = format!("127.0.0.1:{local_port}");
+    validate_listen_addr(&local_listen)?;
+
+    let mut cfg = existing_cfg.unwrap_or_else(|| BridgeConfigYaml {
+        server: BridgeServerYaml {
+            name: default_hostname(),
+            listen: remote_listen.clone(),
+            local_listen: local_listen.clone(),
+            token_sha256: token_sha256.clone(),
+        },
+        proxy: BridgeProxyYaml::default(),
+        agy: BridgeAgyYaml {
+            binary_path: String::new(),
+            default_cwd: default_cwd.to_string_lossy().into_owned(),
+            extra_env: Vec::new(),
+            disable_telemetry: false,
+        },
+        storage: BridgeStorageYaml {
+            data_dir: data_dir.to_string_lossy().into_owned(),
+            upload_dir: upload_dir.to_string_lossy().into_owned(),
+            max_upload_mb: default_max_upload_mb(),
+            attachment_ttl_hours: default_attachment_ttl_hours(),
+        },
+        projects: Vec::new(),
+    });
+
+    if cfg.server.name.trim().is_empty() {
+        cfg.server.name = default_hostname();
+    }
+    cfg.server.listen = remote_listen.clone();
+    cfg.server.local_listen = local_listen.clone();
+    cfg.server.token_sha256 = token_sha256;
+
+    if cfg.proxy.mode.trim().is_empty() {
+        cfg.proxy.mode = "system".to_string();
+    }
+    if cfg.storage.data_dir.trim().is_empty() {
+        cfg.storage.data_dir = data_dir.to_string_lossy().into_owned();
+    }
+    if cfg.storage.upload_dir.trim().is_empty() {
+        cfg.storage.upload_dir = upload_dir.to_string_lossy().into_owned();
+    }
+    if cfg.agy.default_cwd.trim().is_empty() {
+        cfg.agy.default_cwd = default_cwd.to_string_lossy().into_owned();
+    }
+
+    let yaml_str =
+        serde_yaml::to_string(&cfg).map_err(|e| format!("Serialize bridge-config.yaml: {e}"))?;
+    atomic_write(&config_path, yaml_str.as_bytes())?;
+
+    let local_url = format!("http://{local_listen}");
+    let remote_url = format!("http://{remote_listen}");
+    let pairing_uri = build_pairing_uri(&cfg.server.name, &remote_url, &raw_token);
+
+    Ok(PreparedSidecarSetup {
+        config_path,
+        local_url,
+        remote_url,
+        raw_token,
+        server_name: cfg.server.name,
+        pairing_uri,
+    })
+}
+
+fn pick_available_port(host: &str, preferred: u16) -> Result<u16, String> {
+    if TcpListener::bind((host, preferred)).is_ok() {
+        return Ok(preferred);
+    }
+    let listener = TcpListener::bind((host, 0))
+        .map_err(|e| format!("Failed to find available port on {host}: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Failed to read local port on {host}: {e}"))?
+        .port();
+    Ok(port)
+}
+
+fn pick_free_loopback_port(avoid_port: u16) -> Result<u16, String> {
+    for _ in 0..8 {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .map_err(|e| format!("Failed to allocate local loopback port: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("Failed to read local loopback port: {e}"))?
+            .port();
+        if port != avoid_port {
+            return Ok(port);
+        }
+    }
+    Err("Unable to allocate distinct local loopback port.".to_string())
+}
+
+pub fn generate_bearer_token() -> (String, String) {
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let raw = format!(
+        "agyb_{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    );
+    let digest = hash_token(&raw);
+    (raw, digest)
+}
+
+pub fn hash_token(raw: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(raw.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Builds the canonical `agybridge://v1/pair?name=...&url=...&token=...` URI
+/// matching `agy-bridge/internal/pairing/pairing.go`.
+pub fn build_pairing_uri(name: &str, url: &str, token: &str) -> String {
+    format!(
+        "agybridge://v1/pair?name={}&url={}&token={}",
+        encode_query_component(name.trim()),
+        encode_query_component(url.trim().trim_end_matches('/')),
+        encode_query_component(token.trim())
+    )
+}
+
+fn encode_query_component(value: &str) -> String {
+    let encoded: String = url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
+    encoded.replace('+', "%20")
+}
+
+fn default_hostname() -> String {
+    #[cfg(windows)]
+    {
+        if let Ok(name) = std::env::var("COMPUTERNAME") {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    if let Ok(name) = std::env::var("HOSTNAME") {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "Antigravity-PC".to_string()
+}
+
+fn is_real_binary(p: &Path) -> bool {
+    p.metadata()
+        .map(|m| m.is_file() && m.len() >= MIN_REAL_SIDECAR_BYTES)
+        .unwrap_or(false)
+}
+
+/// Locates the bundled `agy-bridge` sidecar binary in production or dev layouts.
+pub fn locate_sidecar_binary() -> Result<PathBuf, String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            #[cfg(windows)]
+            {
+                candidates.push(dir.join("agy-bridge.exe"));
+                candidates.push(dir.join("agy-bridge-x86_64-pc-windows-msvc.exe"));
+                candidates.push(dir.join("binaries").join("agy-bridge-x86_64-pc-windows-msvc.exe"));
+                candidates.push(dir.join("binaries").join("agy-bridge.exe"));
+            }
+            #[cfg(not(windows))]
+            {
+                candidates.push(dir.join("agy-bridge"));
+                candidates.push(dir.join("binaries").join("agy-bridge"));
+            }
+        }
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    #[cfg(windows)]
+    {
+        candidates.push(
+            manifest_dir
+                .join("binaries")
+                .join("agy-bridge-x86_64-pc-windows-msvc.exe"),
+        );
+        candidates.push(
+            manifest_dir
+                .join("..")
+                .join("..")
+                .join("dist")
+                .join("agy-bridge-windows-amd64.exe"),
+        );
+        candidates.push(
+            manifest_dir
+                .join("..")
+                .join("..")
+                .join("agy-bridge")
+                .join("agy-bridge.exe"),
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        candidates.push(manifest_dir.join("binaries").join("agy-bridge"));
+        candidates.push(
+            manifest_dir
+                .join("..")
+                .join("..")
+                .join("dist")
+                .join("agy-bridge-linux-amd64"),
+        );
+    }
+
+    for cand in &candidates {
+        if is_real_binary(cand) {
+            return Ok(cand.clone());
+        }
+    }
+
+    Err(format!(
+        "Bundled agy-bridge sidecar binary not found. Checked: {}",
+        candidates
+            .iter()
+            .take(4)
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_valid_agyb_token_and_sha256() {
+        let (tok, digest) = generate_bearer_token();
+        assert!(tok.starts_with("agyb_"));
+        assert_eq!(digest.len(), 64);
+        assert_eq!(hash_token(&tok), digest);
+    }
+
+    #[test]
+    fn builds_canonical_pairing_uri() {
+        let uri = build_pairing_uri(
+            "My Desktop PC",
+            "http://100.64.0.10:8787/",
+            "agyb_test123",
+        );
+        assert_eq!(
+            uri,
+            "agybridge://v1/pair?name=My%20Desktop%20PC&url=http%3A%2F%2F100.64.0.10%3A8787&token=agyb_test123"
+        );
+    }
+}
