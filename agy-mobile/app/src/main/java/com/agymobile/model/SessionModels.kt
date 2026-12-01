@@ -54,6 +54,9 @@ enum class SessionStatus(val wireValue: String) {
     val isActiveTask: Boolean
         get() = this == RUNNING || this == WAITING_PERMISSION
 
+    val isActive: Boolean
+        get() = isActiveTask
+
     companion object {
         fun fromWire(value: String?): SessionStatus = when (value?.lowercase()) {
             "running" -> RUNNING
