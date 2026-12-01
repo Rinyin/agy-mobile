@@ -188,6 +188,7 @@ jobs:
         if: github.event_name == 'push' || inputs.release_tag != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.release_tag }}
           REF_NAME: ${{ github.ref_name }}
@@ -208,16 +209,18 @@ jobs:
             EXTRA_NOTES="> **Note**: Android release signing secrets were not configured for this build. Use \`agy-mobile-debug.apk\` for direct testing or sign \`agy-mobile-release-unsigned.apk\` locally."
           fi
 
-          if timeout 60 gh release view "${TAG}" >/dev/null 2>&1; then
-            timeout 120 gh release upload "${TAG}" dist/* --clobber
+          if timeout 60 gh release view "${TAG}" --repo "${GH_REPO}" >/dev/null 2>&1; then
+            timeout 120 gh release upload "${TAG}" dist/* --repo "${GH_REPO}" --clobber
           else
             if [[ -n "${EXTRA_NOTES}" ]]; then
               timeout 120 gh release create "${TAG}" dist/* \
+                --repo "${GH_REPO}" \
                 --title "AgyMobile ${TAG}" \
                 --notes "${EXTRA_NOTES}" \
                 --generate-notes
             else
               timeout 120 gh release create "${TAG}" dist/* \
+                --repo "${GH_REPO}" \
                 --title "AgyMobile ${TAG}" \
                 --generate-notes
             fi
