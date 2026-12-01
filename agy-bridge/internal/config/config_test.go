@@ -4,6 +4,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -110,12 +112,84 @@ func TestLoadEnforces0600AndParsesConfig(t *testing.T) {
 		t.Fatalf("ProjectByPath failed: %v, %v", p2, ok)
 	}
 
-	// Relax permissions -> Load must refuse.
+	// Relax permissions -> Load must refuse on Unix; on Windows POSIX mode bits are skipped.
 	if err := os.Chmod(cfgPath, 0644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Load(cfgPath, LoadOptions{}); !errors.Is(err, ErrInsecurePermissions) {
-		t.Fatalf("expected ErrInsecurePermissions for 0644 file, got %v", err)
+	if runtime.GOOS != "windows" {
+		if _, err := Load(cfgPath, LoadOptions{}); !errors.Is(err, ErrInsecurePermissions) {
+			t.Fatalf("expected ErrInsecurePermissions for 0644 file, got %v", err)
+		}
+	} else {
+		if _, err := Load(cfgPath, LoadOptions{}); err != nil {
+			t.Fatalf("expected Windows Load to accept user-scoped file without POSIX 0600 error, got %v", err)
+		}
+	}
+}
+
+func TestDualListenerAndProxyValidation(t *testing.T) {
+	_, hash, _ := GenerateToken()
+	base := func(localListen string, proxy ProxyConfig) *Config {
+		c := &Config{
+			Server: ServerConfig{
+				Name:        "win-box",
+				Listen:      "100.64.0.10:8787",
+				LocalListen: localListen,
+				TokenSHA256: hash,
+			},
+			Proxy: proxy,
+		}
+		_ = c.ApplyDefaults()
+		return c
+	}
+
+	// Valid dual listener + manual proxy
+	if err := base("127.0.0.1:8788", ProxyConfig{Mode: "manual", ManualURL: "http://127.0.0.1:7897"}).Validate(false); err != nil {
+		t.Fatalf("expected valid dual-listener config, got %v", err)
+	}
+
+	// Wildcard local_listen must be refused when allowAll=false
+	if err := base("0.0.0.0:8788", ProxyConfig{Mode: "system"}).Validate(false); !errors.Is(err, ErrAllInterfacesForbidden) {
+		t.Fatalf("expected ErrAllInterfacesForbidden for local_listen=0.0.0.0:8788, got %v", err)
+	}
+	if err := base("[::]:8788", ProxyConfig{Mode: "direct"}).Validate(false); !errors.Is(err, ErrAllInterfacesForbidden) {
+		t.Fatalf("expected ErrAllInterfacesForbidden for local_listen=[::]:8788, got %v", err)
+	}
+
+	// Manual mode without URL rejected
+	if err := base("", ProxyConfig{Mode: "manual"}).Validate(false); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for manual proxy without URL, got %v", err)
+	}
+	// Invalid proxy mode rejected
+	if err := base("", ProxyConfig{Mode: "bogus"}).Validate(false); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for bogus proxy mode, got %v", err)
+	}
+}
+
+func TestCaseInsensitiveWindowsGeminiAndProjectPath(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		t.Skip("no home dir")
+	}
+	if !IsGeminiPath(filepath.Join(home, ".gemini", "antigravity")) {
+		t.Fatal("expected ~/.gemini/antigravity to be rejected")
+	}
+	if runtime.GOOS == "windows" {
+		upperGemini := filepath.Join(strings.ToUpper(home), ".GEMINI", "Antigravity")
+		if !IsGeminiPath(upperGemini) {
+			t.Fatalf("expected case-insensitive Windows .GEMINI path %q to be rejected", upperGemini)
+		}
+		trailingDotGemini := filepath.Join(home, ".gemini.", "creds")
+		if !IsGeminiPath(trailingDotGemini) {
+			t.Fatalf("expected NTFS trailing-dot Windows .gemini. path %q to be rejected", trailingDotGemini)
+		}
+		dir := t.TempDir()
+		cfg := &Config{
+			Projects: []ProjectConfig{{ID: "p1", Name: "P1", Path: dir}},
+		}
+		if p, ok := cfg.ProjectByPath(strings.ToUpper(dir)); !ok || p.ID != "p1" {
+			t.Fatalf("expected Windows case-insensitive ProjectByPath match for %q", strings.ToUpper(dir))
+		}
 	}
 }
 

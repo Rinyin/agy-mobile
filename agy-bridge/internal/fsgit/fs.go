@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -96,9 +97,14 @@ func SafeResolvePath(projectRoot, relPath string) (string, error) {
 		return realRoot, nil
 	}
 
-	// Reject any absolute path outright (including Windows-style drive/backslash roots just in case).
-	if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) {
-		return "", fmt.Errorf("%w: absolute path %q is forbidden", ErrPathOutOfBounds, relPath)
+	// Reject any absolute, UNC, or Windows drive-letter / drive-relative path outright
+	// (e.g., /etc/passwd, \Windows, \\server\share, //server/share, C:\foo, C:foo).
+	if filepath.IsAbs(trimmed) ||
+		strings.HasPrefix(trimmed, "/") ||
+		strings.HasPrefix(trimmed, `\`) ||
+		filepath.VolumeName(trimmed) != "" ||
+		hasWindowsDrivePrefix(trimmed) {
+		return "", fmt.Errorf("%w: absolute, UNC, or drive-prefixed path %q is forbidden", ErrPathOutOfBounds, relPath)
 	}
 
 	// Walk segments one-by-one WITHOUT pre-cleaning '..' so a symlink-to-outside followed
@@ -111,8 +117,11 @@ func SafeResolvePath(projectRoot, relPath string) (string, error) {
 		if seg == "" || seg == "." {
 			continue
 		}
+		if runtime.GOOS == "windows" && strings.ContainsRune(seg, ':') {
+			return "", fmt.Errorf("%w: invalid Windows path segment %q", ErrPathOutOfBounds, seg)
+		}
 		if seg == ".." {
-			if cur == realRoot {
+			if fsPathsEqual(cur, realRoot) {
 				return "", fmt.Errorf("%w: path traversal %q", ErrPathOutOfBounds, relPath)
 			}
 			cur = filepath.Dir(cur)
@@ -133,7 +142,7 @@ func SafeResolvePath(projectRoot, relPath string) (string, error) {
 			return "", err
 		}
 
-		if fi.Mode()&os.ModeSymlink != 0 {
+		if isLinkOrJunction(fi.Mode()) {
 			hops++
 			if hops > maxSymlinkHops {
 				return "", fmt.Errorf("%w: symlink loop detected", ErrPathOutOfBounds)
@@ -169,20 +178,21 @@ func SafeResolvePath(projectRoot, relPath string) (string, error) {
 	return cur, nil
 }
 
-// resolveSymlinkTarget resolves a symlink (including nested or dangling chains) to a
-// canonical absolute path so containment checks catch dangling symlinks pointing outside root.
+func isLinkOrJunction(m os.FileMode) bool {
+	return m&os.ModeSymlink != 0 || (runtime.GOOS == "windows" && m&os.ModeIrregular != 0)
+}
+
+// resolveSymlinkTarget resolves a symlink or Windows NTFS directory junction (including nested
+// or dangling chains) to a canonical absolute path so containment checks catch all escapes.
 func resolveSymlinkTarget(absPath string, remainingHops int) (string, error) {
 	cur := filepath.Clean(absPath)
-	if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-		return filepath.Clean(resolved), nil
-	}
 
 	var tail []string
 	hops := 0
 	for {
 		fi, err := os.Lstat(cur)
 		if err == nil {
-			if fi.Mode()&os.ModeSymlink != 0 {
+			if isLinkOrJunction(fi.Mode()) {
 				hops++
 				if hops > remainingHops {
 					return "", fmt.Errorf("too many symlink hops")
@@ -200,9 +210,6 @@ func resolveSymlinkTarget(absPath string, remainingHops int) (string, error) {
 				}
 				cur = filepath.Clean(rebuilt)
 				tail = nil
-				if resolved, e2 := filepath.EvalSymlinks(cur); e2 == nil {
-					return filepath.Clean(resolved), nil
-				}
 				continue
 			}
 
@@ -233,6 +240,21 @@ func resolveSymlinkTarget(absPath string, remainingHops int) (string, error) {
 func isWithinRoot(realRoot, candidate string) bool {
 	realRoot = filepath.Clean(realRoot)
 	candidate = filepath.Clean(candidate)
+	if runtime.GOOS == "windows" {
+		if !strings.EqualFold(filepath.VolumeName(realRoot), filepath.VolumeName(candidate)) {
+			return false
+		}
+		rLow := strings.ToLower(realRoot)
+		cLow := strings.ToLower(candidate)
+		if cLow == rLow {
+			return true
+		}
+		prefix := rLow
+		if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+			prefix += string(filepath.Separator)
+		}
+		return strings.HasPrefix(cLow, prefix)
+	}
 	if candidate == realRoot {
 		return true
 	}
@@ -241,6 +263,23 @@ func isWithinRoot(realRoot, candidate string) bool {
 		prefix += string(filepath.Separator)
 	}
 	return strings.HasPrefix(candidate, prefix)
+}
+
+func fsPathsEqual(a, b string) bool {
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
+func hasWindowsDrivePrefix(p string) bool {
+	if len(p) < 2 || p[1] != ':' {
+		return false
+	}
+	c := p[0]
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
 }
 
 // ListTree returns sorted read-only directory entries under relPath within projectRoot.
@@ -285,15 +324,15 @@ func ListTree(projectRoot, relPath string) ([]TreeEntry, error) {
 		}
 
 		var fi os.FileInfo
-		if de.Type()&os.ModeSymlink != 0 {
-			// Verify the symlink stays strictly inside projectRoot before exposing metadata.
+		if isLinkOrJunction(de.Type()) {
+			// Verify the symlink or Windows NTFS junction stays strictly inside projectRoot before exposing metadata.
 			resolvedEntry, serr := SafeResolvePath(realRoot, entryRel)
 			if serr != nil {
 				continue
 			}
 			fi, err = os.Stat(resolvedEntry)
 			if err != nil {
-				// Skip dangling symlinks.
+				// Skip dangling symlinks/junctions.
 				continue
 			}
 		} else {

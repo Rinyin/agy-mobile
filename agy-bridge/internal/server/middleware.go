@@ -12,6 +12,8 @@ import (
 // Unified API error codes (DESIGN_SPEC Section 4.2).
 const (
 	CodePathOutOfBounds = "PATH_OUT_OF_BOUNDS"
+	CodeForbiddenPath   = "FORBIDDEN_PATH"
+	CodeConflict        = "CONFLICT"
 	CodeUnauthorized    = "UNAUTHORIZED"
 	CodeAgyAuthRequired = "AGY_AUTH_REQUIRED"
 	CodeSessionBusy     = "SESSION_BUSY"

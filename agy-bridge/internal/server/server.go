@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,9 +24,11 @@ import (
 	"agy-bridge/internal/acp"
 	"agy-bridge/internal/agentviz"
 	"agy-bridge/internal/config"
+	"agy-bridge/internal/ecosystem"
 	"agy-bridge/internal/fsgit"
 	"agy-bridge/internal/permission"
 	"agy-bridge/internal/store"
+	"agy-bridge/internal/sysproxy"
 )
 
 const (
@@ -44,9 +47,15 @@ type sessionTurnState struct {
 }
 
 // Server wires HTTP REST endpoints, WebSocket Hub, SQLite Store, ACP PoolManager,
-// permission queue, and read-only fsgit inspection.
+// permission queue, system proxy lifecycle, official ecosystem CLI, and read-only fsgit inspection.
 type Server struct {
-	cfg         *config.Config
+	cfgMu            sync.RWMutex
+	cfg              *config.Config
+	configPath       string
+	lastSavedModTime time.Time
+	localListenAddr  string
+	remoteListenAddr string
+
 	store       *store.Store
 	acpMgr      *acp.PoolManager
 	permQueue   *permission.Queue
@@ -69,17 +78,28 @@ type Server struct {
 	lastListSync time.Time
 	shuttingDown atomic.Bool
 
+	proxyMgr            *sysproxy.Manager
+	proxyMu             sync.Mutex
+	proxyReloadPending  bool
+	proxyLastReloadedAt time.Time
+
 	quota      *quotaService
+	ecosystem  *ecosystem.Service
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
 }
 
 // Options configures Server construction.
 type Options struct {
-	Config         *config.Config
-	Store          *store.Store
-	Logger         *slog.Logger
-	ProcessFactory acp.ProcessFactory // Optional override for unit tests
+	Config           *config.Config
+	ConfigPath       string               // Optional config.yaml path for atomic runtime persistence
+	Store            *store.Store
+	Logger           *slog.Logger
+	ProcessFactory   acp.ProcessFactory   // Optional override for unit tests
+	ProxyManager     *sysproxy.Manager    // Optional override for unit tests
+	Ecosystem        *ecosystem.Service   // Optional override for unit tests
+	LocalListenAddr  string               // Optional bound local listener address
+	RemoteListenAddr string               // Optional bound remote listener address
 }
 
 // New constructs a wired Server instance (call StartACP separately to boot the standard pool).
@@ -89,9 +109,21 @@ func New(opts Options) *Server {
 		logger = slog.Default()
 	}
 
+	remoteAddr := strings.TrimSpace(opts.RemoteListenAddr)
+	if remoteAddr == "" && opts.Config != nil {
+		remoteAddr = strings.TrimSpace(opts.Config.Server.Listen)
+	}
+	localAddr := strings.TrimSpace(opts.LocalListenAddr)
+	if localAddr == "" && opts.Config != nil {
+		localAddr = strings.TrimSpace(opts.Config.Server.LocalListen)
+	}
+
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg:              opts.Config,
+		configPath:       strings.TrimSpace(opts.ConfigPath),
+		localListenAddr:  localAddr,
+		remoteListenAddr: remoteAddr,
 		store:            opts.Store,
 		promptQueue:      newPromptQueue(),
 		logger:           logger,
@@ -100,6 +132,21 @@ func New(opts Options) *Server {
 		activityTrackers: make(map[string]*agentviz.Tracker),
 		rootCtx:          rootCtx,
 		rootCancel:       rootCancel,
+	}
+
+	if opts.ProxyManager != nil {
+		s.proxyMgr = opts.ProxyManager
+	} else {
+		pm, err := sysproxy.NewManager(sysproxy.Config{
+			Mode:          opts.Config.Proxy.Mode,
+			ManualURL:     opts.Config.Proxy.ManualURL,
+			ManualNoProxy: opts.Config.Proxy.ManualNoProxy,
+		})
+		if err != nil {
+			logger.Warn("invalid proxy config; falling back to default proxy mode", "err", err)
+			pm, _ = sysproxy.NewManager(sysproxy.Config{Mode: sysproxy.DefaultMode()})
+		}
+		s.proxyMgr = pm
 	}
 
 	s.hub = NewHub(opts.Store, s.buildSnapshot, logger)
@@ -114,9 +161,12 @@ func New(opts Options) *Server {
 		binPath = resolved
 	}
 
+	initialEnv := s.effectiveChildEnv()
+
 	s.acpMgr = acp.NewPoolManager(acp.ManagerOptions{
 		BinaryPath:       binPath,
 		ExtraEnv:         opts.Config.Agy.ExtraEnv,
+		ProxyEnv:         initialEnv,
 		DisableTelemetry: opts.Config.Agy.DisableTelemetry,
 		Logger:           logger,
 		OnUpdate:         s.onACPUpdate,
@@ -126,6 +176,13 @@ func New(opts Options) *Server {
 	})
 
 	s.quota = newQuotaService(binPath, opts.Config.Agy.ExtraEnv, s.acpMgr.CachedTier, rootCtx)
+	s.quota.SetProxyEnv(initialEnv)
+
+	if opts.Ecosystem != nil {
+		s.ecosystem = opts.Ecosystem
+	} else {
+		s.ecosystem = ecosystem.NewService(binPath, s.effectiveChildEnv)
+	}
 
 	// Restore persisted session pool routing from SQLite.
 	if st := opts.Store; st != nil {
@@ -142,6 +199,108 @@ func New(opts Options) *Server {
 	s.registerRoutes()
 	s.handler = RecoverMiddleware(logger, s.mux)
 	return s
+}
+
+// SetBoundAddresses records actual bound TCP listener addresses (useful when binding ephemeral ports).
+func (s *Server) SetBoundAddresses(remoteAddr, localAddr string) {
+	s.cfgMu.Lock()
+	if strings.TrimSpace(remoteAddr) != "" {
+		s.remoteListenAddr = strings.TrimSpace(remoteAddr)
+	}
+	s.localListenAddr = strings.TrimSpace(localAddr)
+	s.cfgMu.Unlock()
+}
+
+func (s *Server) getRemoteListenAddr() string {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	if s.remoteListenAddr != "" {
+		return s.remoteListenAddr
+	}
+	return s.cfg.Server.Listen
+}
+
+func (s *Server) getLocalListenAddr() string {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	if s.localListenAddr != "" {
+		return s.localListenAddr
+	}
+	return s.cfg.Server.LocalListen
+}
+
+func (s *Server) serverName() string {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return s.cfg.Server.Name
+}
+
+func (s *Server) projectByID(id string) (*config.ProjectConfig, bool) {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return s.cfg.ProjectByID(id)
+}
+
+func (s *Server) projectByPath(p string) (*config.ProjectConfig, bool) {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return s.cfg.ProjectByPath(p)
+}
+
+func (s *Server) snapshotProjects() []config.ProjectConfig {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	out := make([]config.ProjectConfig, len(s.cfg.Projects))
+	copy(out, s.cfg.Projects)
+	return out
+}
+
+// saveConfigLocked atomically persists s.cfg to s.configPath if configured. Caller MUST hold s.cfgMu.Lock().
+func (s *Server) saveConfigLocked() error {
+	if s.configPath == "" {
+		return nil
+	}
+	if err := config.Save(s.configPath, s.cfg); err != nil {
+		return err
+	}
+	if info, err := os.Stat(s.configPath); err == nil {
+		s.lastSavedModTime = info.ModTime()
+	}
+	return nil
+}
+
+// LastSavedConfigModTime returns the mtime of the last config write initiated by Server itself.
+func (s *Server) LastSavedConfigModTime() time.Time {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return s.lastSavedModTime
+}
+
+// ReloadFromConfig applies live-reloaded configuration (token hash, projects, and proxy settings)
+// without restarting active HTTP listeners.
+func (s *Server) ReloadFromConfig(reloaded *config.Config) {
+	if reloaded == nil {
+		return
+	}
+	s.ReloadTokenHash(reloaded.Server.TokenSHA256)
+
+	s.cfgMu.Lock()
+	s.cfg.Server.Name = reloaded.Server.Name
+	s.cfg.Server.TokenSHA256 = reloaded.Server.TokenSHA256
+	s.cfg.Projects = append([]config.ProjectConfig(nil), reloaded.Projects...)
+	prevProxy := s.cfg.Proxy
+	s.cfg.Proxy = reloaded.Proxy
+	s.cfgMu.Unlock()
+
+	if s.proxyMgr != nil && prevProxy != reloaded.Proxy {
+		if _, changed, err := s.proxyMgr.UpdateConfig(sysproxy.Config{
+			Mode:          reloaded.Proxy.Mode,
+			ManualURL:     reloaded.Proxy.ManualURL,
+			ManualNoProxy: reloaded.Proxy.ManualNoProxy,
+		}); err == nil && changed {
+			s.applyProxyReload(false)
+		}
+	}
 }
 
 // Handler returns the root http.Handler (ready for http.Server or httptest.NewServer).
@@ -208,15 +367,36 @@ func (s *Server) registerRoutes() {
 		})
 	}
 
-	// System & projects
+	// System, proxy, pairing & projects
 	s.mux.Handle("GET /api/v1/info", authed(s.handleInfo))
 	s.mux.Handle("GET /api/v1/quota", authed(s.handleGetQuota))
+	s.mux.Handle("GET /api/v1/system/proxy", authed(s.handleGetSystemProxy))
+	s.mux.Handle("PUT /api/v1/system/proxy", authed(s.handlePutSystemProxy))
+	s.mux.Handle("POST /api/v1/system/proxy/reload", authed(s.handleReloadSystemProxy))
+	s.mux.Handle("GET /api/v1/pairing", authed(s.handleGetPairing))
+	s.mux.Handle("POST /api/v1/pairing/rotate", authed(s.handleRotatePairing))
 	s.mux.Handle("GET /api/v1/projects", authed(s.handleListProjects))
+	s.mux.Handle("POST /api/v1/projects", authed(s.handleCreateProject))
+	s.mux.Handle("DELETE /api/v1/projects/{pid}", authed(s.handleDeleteProject))
+
+	// Official Antigravity Ecosystem CLI (MCP, Plugins, Agents)
+	s.mux.Handle("GET /api/v1/ecosystem/mcp", authed(s.handleListMCP))
+	s.mux.Handle("POST /api/v1/ecosystem/mcp", authed(s.handleAddMCP))
+	s.mux.Handle("POST /api/v1/ecosystem/mcp/{name}/enable", authed(s.handleEnableMCP))
+	s.mux.Handle("POST /api/v1/ecosystem/mcp/{name}/disable", authed(s.handleDisableMCP))
+	s.mux.Handle("DELETE /api/v1/ecosystem/mcp/{name}", authed(s.handleRemoveMCP))
+	s.mux.Handle("GET /api/v1/ecosystem/plugins", authed(s.handleListPlugins))
+	s.mux.Handle("POST /api/v1/ecosystem/plugins/install", authed(s.handleInstallPlugin))
+	s.mux.Handle("POST /api/v1/ecosystem/plugins/{name}/enable", authed(s.handleEnablePlugin))
+	s.mux.Handle("POST /api/v1/ecosystem/plugins/{name}/disable", authed(s.handleDisablePlugin))
+	s.mux.Handle("DELETE /api/v1/ecosystem/plugins/{name}", authed(s.handleUninstallPlugin))
+	s.mux.Handle("GET /api/v1/ecosystem/agents", authed(s.handleListAgents))
 
 	// Sessions
 	s.mux.Handle("GET /api/v1/sessions", authed(s.handleListSessions))
 	s.mux.Handle("POST /api/v1/sessions", authed(s.handleCreateSession))
 	s.mux.Handle("POST /api/v1/sessions/{id}/activate", authed(s.handleActivateSession))
+	s.mux.Handle("GET /api/v1/sessions/{id}/commands", authed(s.handleGetSessionCommands))
 	s.mux.Handle("DELETE /api/v1/sessions/{id}", authed(s.handleDeleteSession))
 
 	// Events, prompt, interjection queue, activity, cancel, config, attachments
@@ -439,9 +619,9 @@ func (s *Server) onACPPermissionRequest(reqCtx context.Context, pool string, rpc
 		sess, err := s.store.GetSession(dbCtx, sessionID)
 		cancel()
 		if err == nil && sess != nil {
-			if proj, ok := s.cfg.ProjectByID(sess.ProjectID); ok {
+			if proj, ok := s.projectByID(sess.ProjectID); ok {
 				projectRoot = proj.Path
-			} else if proj, ok := s.cfg.ProjectByPath(sess.Cwd); ok {
+			} else if proj, ok := s.projectByPath(sess.Cwd); ok {
 				projectRoot = proj.Path
 			}
 		}
@@ -552,7 +732,7 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	agyReady, authStatus, agyVersion := s.acpMgr.Status()
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"server_name":              s.cfg.Server.Name,
+		"server_name":              s.serverName(),
 		"bridge_version":           BridgeVersion,
 		"agy_version":              agyVersion,
 		"auth_status":              authStatus,
@@ -560,6 +740,10 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 		"latest_seq":               latestSeq,
 		"active_task_count":        activeTasks,
 		"pending_permission_count": s.permQueue.PendingCount(),
+		"platform":                 runtime.GOOS,
+		"local_listen":             s.getLocalListenAddr(),
+		"remote_listen":            s.getRemoteListenAddr(),
+		"proxy":                    s.currentProxyStatus(),
 	})
 }
 
@@ -568,6 +752,7 @@ func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	activeByProj, _ := s.store.CountActiveSessionsByProject(ctx)
+	projects := s.snapshotProjects()
 
 	type projectSummary struct {
 		ID             string `json:"id"`
@@ -578,8 +763,8 @@ func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 		ActiveSessions int    `json:"active_sessions"`
 	}
 
-	items := make([]projectSummary, 0, len(s.cfg.Projects))
-	for _, p := range s.cfg.Projects {
+	items := make([]projectSummary, 0, len(projects))
+	for _, p := range projects {
 		item := projectSummary{
 			ID:             p.ID,
 			Name:           p.Name,
@@ -638,7 +823,7 @@ func (s *Server) syncSessionsFromACP(ctx context.Context, force bool) error {
 			projectID string
 			cwd       string
 		)
-		if proj, ok := s.cfg.ProjectByPath(it.Cwd); ok {
+		if proj, ok := s.projectByPath(it.Cwd); ok {
 			projectID = proj.ID
 			cwd = proj.Path
 		} else if s.cfg.IsDefaultWorkspacePath(it.Cwd) {
@@ -684,12 +869,19 @@ func isProjectlessID(id string) bool {
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		ProjectID string `json:"project_id"`
-		Sandbox   bool   `json:"sandbox"`
-		Title     string `json:"title"`
+		ProjectID      string   `json:"project_id"`
+		Sandbox        bool     `json:"sandbox"`
+		Title          string   `json:"title"`
+		AdditionalDirs []string `json:"additional_dirs"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 		writeError(w, http.StatusBadRequest, CodeBadRequest, "invalid JSON request body")
+		return
+	}
+
+	additionalDirs, statusCode, errCode, errMsg := validateAdditionalDirs(req.AdditionalDirs)
+	if errCode != "" {
+		writeError(w, statusCode, errCode, errMsg)
 		return
 	}
 
@@ -698,7 +890,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		projectID string
 		cwd       string
 	)
-	if proj, ok := s.cfg.ProjectByID(rawProjectID); ok {
+	if proj, ok := s.projectByID(rawProjectID); ok {
 		projectID = proj.ID
 		cwd = proj.Path
 	} else if isProjectlessID(rawProjectID) {
@@ -716,7 +908,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
 	defer cancel()
 
-	meta, err := s.acpMgr.NewSession(ctx, cwd, req.Sandbox)
+	meta, err := s.acpMgr.NewSession(ctx, cwd, req.Sandbox, additionalDirs...)
 	if err != nil {
 		s.writeACPError(w, err)
 		return
@@ -745,12 +937,14 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	cmds := s.acpMgr.CachedAvailableCommands(sess.SessionID)
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"session":         sess,
-		"session_id":      sess.SessionID,
-		"config_options":  meta.ConfigOptions,
-		"modes":           meta.Modes,
-		"current_mode_id": meta.CurrentModeID,
+		"session":            sess,
+		"session_id":         sess.SessionID,
+		"config_options":     meta.ConfigOptions,
+		"modes":              meta.Modes,
+		"current_mode_id":    meta.CurrentModeID,
+		"available_commands": cmds,
 	})
 }
 
@@ -835,12 +1029,14 @@ func (s *Server) handleActivateSession(w http.ResponseWriter, r *http.Request) {
 		sess = refreshed
 	}
 
+	cmds := s.acpMgr.CachedAvailableCommands(sessionID)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"session":         sess,
-		"session_id":      sessionID,
-		"config_options":  meta.ConfigOptions,
-		"modes":           meta.Modes,
-		"current_mode_id": meta.CurrentModeID,
+		"session":            sess,
+		"session_id":         sessionID,
+		"config_options":     meta.ConfigOptions,
+		"modes":              meta.Modes,
+		"current_mode_id":    meta.CurrentModeID,
+		"available_commands": cmds,
 	})
 }
 
@@ -936,13 +1132,13 @@ func (s *Server) cwdMatchesParent(itemCwd string, parent *store.Session) bool {
 		return false
 	}
 	if parent.ProjectID != "" {
-		proj, ok := s.cfg.ProjectByPath(itemCwd)
+		proj, ok := s.projectByPath(itemCwd)
 		return ok && proj.ID == parent.ProjectID
 	}
 	if s.cfg.IsDefaultWorkspacePath(parent.Cwd) {
 		return s.cfg.IsDefaultWorkspacePath(itemCwd)
 	}
-	return filepath.Clean(itemCwd) == filepath.Clean(parent.Cwd)
+	return config.PathsEqual(itemCwd, parent.Cwd)
 }
 
 func isACPSessionNotFoundError(err error) bool {
@@ -1460,8 +1656,14 @@ func (s *Server) runTurn(turnCtx context.Context, turnCancel context.CancelFunc,
 	if s.activeTurns[sess.SessionID] == st {
 		delete(s.activeTurns, sess.SessionID)
 	}
+	allIdle := len(s.activeTurns) == 0
 	close(st.done)
 	s.turnsMu.Unlock()
+
+	// If a system/manual proxy reload was deferred while turns were running, apply it now that all turns finished.
+	if allIdle && !s.shuttingDown.Load() && s.isProxyReloadPending() {
+		go s.applyProxyReload(false)
+	}
 }
 
 func (s *Server) finishTurnFailed(sessionID, turnID string, err error) {
@@ -1571,12 +1773,14 @@ func (s *Server) handlePatchSessionConfig(w http.ResponseWriter, r *http.Request
 		sess = refreshed
 	}
 
+	cmds := s.acpMgr.CachedAvailableCommands(sessionID)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"session":         sess,
-		"session_id":      sessionID,
-		"config_options":  meta.ConfigOptions,
-		"modes":           meta.Modes,
-		"current_mode_id": meta.CurrentModeID,
+		"session":            sess,
+		"session_id":         sessionID,
+		"config_options":     meta.ConfigOptions,
+		"modes":              meta.Modes,
+		"current_mode_id":    meta.CurrentModeID,
+		"available_commands": cmds,
 	})
 }
 
@@ -1786,6 +1990,35 @@ func (s *Server) resolveSafeAttachmentPath(diskPath string) (realPath string, st
 	}
 
 	cleanDisk := filepath.Clean(diskPath)
+
+	// Walk segments under uploadDir using fsgit.SafeResolvePath when inside uploadDir so
+	// symlinks AND Windows NTFS directory junctions pointing outside uploadDir are always rejected.
+	if isStrictlyWithinDir(cleanUploadDir, cleanDisk) || isStrictlyWithinDir(realUploadDir, cleanDisk) {
+		rel, relErr := filepath.Rel(cleanUploadDir, cleanDisk)
+		if relErr != nil || strings.HasPrefix(rel, "..") {
+			rel, relErr = filepath.Rel(realUploadDir, cleanDisk)
+		}
+		if relErr == nil && !strings.HasPrefix(rel, "..") {
+			resolvedSafe, serr := fsgit.SafeResolvePath(realUploadDir, rel)
+			if serr != nil {
+				if errors.Is(serr, fsgit.ErrPathOutOfBounds) {
+					return "", http.StatusForbidden, CodePathOutOfBounds, "attachment path escapes upload directory"
+				}
+				return "", http.StatusForbidden, CodePathOutOfBounds, "attachment path resolution failed"
+			}
+			if _, statErr := os.Stat(resolvedSafe); statErr != nil {
+				if os.IsNotExist(statErr) {
+					return "", http.StatusNotFound, CodeNotFound, "attachment file has expired or been removed"
+				}
+				return "", http.StatusForbidden, CodePathOutOfBounds, "attachment path cannot be accessed"
+			}
+			if !isStrictlyWithinDir(realUploadDir, resolvedSafe) {
+				return "", http.StatusForbidden, CodePathOutOfBounds, "attachment path escapes upload directory"
+			}
+			return resolvedSafe, 0, "", ""
+		}
+	}
+
 	linfo, lerr := os.Lstat(cleanDisk)
 	if lerr != nil {
 		if os.IsNotExist(lerr) {
@@ -1818,12 +2051,15 @@ func (s *Server) resolveSafeAttachmentPath(diskPath string) (realPath string, st
 func isStrictlyWithinDir(rootDir, targetPath string) bool {
 	root := filepath.Clean(rootDir)
 	target := filepath.Clean(targetPath)
-	if root == "" || target == "" || root == target {
+	if root == "" || target == "" || config.PathsEqual(root, target) {
 		return false
 	}
 	prefix := root
 	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
 		prefix += string(filepath.Separator)
+	}
+	if runtime.GOOS == "windows" {
+		return strings.HasPrefix(strings.ToLower(target), strings.ToLower(prefix))
 	}
 	return strings.HasPrefix(target, prefix)
 }
@@ -1902,7 +2138,7 @@ func (s *Server) handleRespondPermission(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleProjectTree(w http.ResponseWriter, r *http.Request) {
 	pid := r.PathValue("pid")
-	proj, ok := s.cfg.ProjectByID(pid)
+	proj, ok := s.projectByID(pid)
 	if !ok {
 		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("project %q not found", pid))
 		return
@@ -1924,7 +2160,7 @@ func (s *Server) handleProjectTree(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleProjectFile(w http.ResponseWriter, r *http.Request) {
 	pid := r.PathValue("pid")
-	proj, ok := s.cfg.ProjectByID(pid)
+	proj, ok := s.projectByID(pid)
 	if !ok {
 		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("project %q not found", pid))
 		return
@@ -1969,7 +2205,7 @@ func (s *Server) handleProjectFile(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleProjectGitStatus(w http.ResponseWriter, r *http.Request) {
 	pid := r.PathValue("pid")
-	proj, ok := s.cfg.ProjectByID(pid)
+	proj, ok := s.projectByID(pid)
 	if !ok {
 		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("project %q not found", pid))
 		return
@@ -2035,7 +2271,7 @@ func (s *Server) handleProjectGitStatus(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleProjectGitDiff(w http.ResponseWriter, r *http.Request) {
 	pid := r.PathValue("pid")
-	proj, ok := s.cfg.ProjectByID(pid)
+	proj, ok := s.projectByID(pid)
 	if !ok {
 		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("project %q not found", pid))
 		return
@@ -2058,7 +2294,7 @@ func (s *Server) handleProjectGitDiff(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleProjectGitLog(w http.ResponseWriter, r *http.Request) {
 	pid := r.PathValue("pid")
-	proj, ok := s.cfg.ProjectByID(pid)
+	proj, ok := s.projectByID(pid)
 	if !ok {
 		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("project %q not found", pid))
 		return
@@ -2110,7 +2346,7 @@ func (s *Server) handleProjectGitLog(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) writeACPError(w http.ResponseWriter, err error) {
 	if acp.IsAuthRequiredError(err) {
-		writeError(w, http.StatusUnauthorized, CodeAgyAuthRequired, "Antigravity CLI is not authenticated. SSH to the Ubuntu server and run `agy acp --login`.")
+		writeError(w, http.StatusUnauthorized, CodeAgyAuthRequired, "Antigravity CLI is not authenticated. Run `agy acp --login` on the host machine.")
 		return
 	}
 	writeError(w, http.StatusBadGateway, CodeInternalError, err.Error())

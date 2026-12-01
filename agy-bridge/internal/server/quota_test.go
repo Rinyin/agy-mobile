@@ -20,7 +20,70 @@ import (
 	"agy-bridge/internal/store"
 )
 
-func setupQuotaTestServer(t *testing.T, mockAgyScript string, extraEnv []string) (*httptest.Server, *Server, string) {
+// TestHelperMockQuotaAgy runs as a cross-platform mock `agy -p /usage|/credits` subprocess
+// on both Windows and Linux when GO_WANT_MOCK_QUOTA=1.
+func TestHelperMockQuotaAgy(t *testing.T) {
+	if os.Getenv("GO_WANT_MOCK_QUOTA") != "1" {
+		return
+	}
+	mode := os.Getenv("MOCK_QUOTA_MODE")
+	usageLog := os.Getenv("MOCK_QUOTA_USAGE_LOG")
+	creditsLog := os.Getenv("MOCK_QUOTA_CREDITS_LOG")
+	delayFlag := os.Getenv("MOCK_QUOTA_DELAY_FLAG")
+
+	slashCmd := ""
+	for _, arg := range os.Args {
+		if arg == "/usage" || arg == "/credits" {
+			slashCmd = arg
+		}
+	}
+
+	if delayFlag != "" {
+		if _, err := os.Stat(delayFlag); err == nil {
+			time.Sleep(150 * time.Millisecond)
+		}
+	}
+
+	appendLine := func(path string) {
+		if path == "" {
+			return
+		}
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+		if err == nil {
+			_, _ = f.WriteString("1\n")
+			_ = f.Close()
+		}
+	}
+
+	switch mode {
+	case "apikey_exit2":
+		fmt.Fprintln(os.Stderr, "Account quota is not available when using GEMINI_API_KEY. Check AI Studio.")
+		os.Exit(2)
+
+	case "no_credits":
+		if slashCmd == "/usage" {
+			fmt.Println(`{"status":"SUCCESS","command":{"name":"usage","data":{"description":"OK","groups":[{"name":"Gemini Models","description":"Gemini 4","buckets":[{"id":"g-5h","name":"Five Hour","window":"5h","remaining_fraction":0.5,"reset_time":"2026-12-01T23:00:00Z"}]}]}}}`)
+			os.Exit(0)
+		}
+		os.Exit(2)
+
+	default:
+		if slashCmd == "/usage" {
+			appendLine(usageLog)
+			fmt.Println(`{"conversation_id":"","status":"SUCCESS","response":"ok","command":{"name":"usage","data":{"description":"Shared group limits","groups":[{"name":"Gemini Models","description":"Gemini 4 Neon, Gemini 4 Carbon","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","description":"Refreshes in 6 days","window":"weekly","remaining_fraction":0.918590486,"reset_time":"2026-12-08T08:01:17Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","description":"Refreshes in 2 hours","window":"5h","remaining_fraction":1.25,"reset_time":"2026-12-01T23:01:17Z"}]},{"name":"Claude and GPT models","description":"Claude Opus 5.5, Claude Sonnet 5.5","buckets":[{"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":-0.1,"reset_time":"1970-01-01T08:00:00+08:00"},{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}`)
+			os.Exit(0)
+		}
+		if slashCmd == "/credits" {
+			appendLine(creditsLog)
+			fmt.Println(`{"conversation_id":"","status":"SUCCESS","response":"Remaining credits\t42.5\n","command":{"name":"credits","data":{"remaining_credits":42.5}}}`)
+			os.Exit(0)
+		}
+		fmt.Fprintln(os.Stderr, "unknown command")
+		os.Exit(1)
+	}
+}
+
+func setupQuotaTestServer(t *testing.T, mockMode string, extraEnv []string) (*httptest.Server, *Server, string) {
 	t.Helper()
 	tmp := t.TempDir()
 	projDir := filepath.Join(tmp, "repo")
@@ -33,6 +96,8 @@ func setupQuotaTestServer(t *testing.T, mockAgyScript string, extraEnv []string)
 		t.Fatal(err)
 	}
 
+	allExtra := append([]string{"GO_WANT_MOCK_QUOTA=1", "MOCK_QUOTA_MODE=" + mockMode}, extraEnv...)
+
 	cfg := &config.Config{
 		Server: config.ServerConfig{
 			Name:        "quota-test-bridge",
@@ -40,8 +105,8 @@ func setupQuotaTestServer(t *testing.T, mockAgyScript string, extraEnv []string)
 			TokenSHA256: tokHash,
 		},
 		Agy: config.AgyConfig{
-			BinaryPath: mockAgyScript,
-			ExtraEnv:   extraEnv,
+			BinaryPath: os.Args[0],
+			ExtraEnv:   allExtra,
 		},
 		Storage: config.StorageConfig{
 			DataDir:            filepath.Join(tmp, "data"),
@@ -69,6 +134,10 @@ func setupQuotaTestServer(t *testing.T, mockAgyScript string, extraEnv []string)
 			return acp.StartProcessRPC(cmd, opts)
 		},
 	})
+	srv.quota.cmdBuilder = func(ctx context.Context, _ string, args ...string) *exec.Cmd {
+		fullArgs := append([]string{"-test.run=TestHelperMockQuotaAgy", "--"}, args...)
+		return exec.CommandContext(ctx, os.Args[0], fullArgs...)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := srv.StartACP(ctx); err != nil {
@@ -81,15 +150,6 @@ func setupQuotaTestServer(t *testing.T, mockAgyScript string, extraEnv []string)
 		srv.Shutdown()
 	})
 	return ts, srv, rawTok
-}
-
-func writeExecutableMockAgy(t *testing.T, scriptBody string) string {
-	t.Helper()
-	p := filepath.Join(t.TempDir(), "mock-agy.sh")
-	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+scriptBody+"\n"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	return p
 }
 
 func countLines(t *testing.T, path string) int {
@@ -114,36 +174,12 @@ func TestGetQuotaFullMergeNormalizationCacheRefreshAndSingleFlight(t *testing.T)
 	creditsLog := filepath.Join(logDir, "credits.log")
 	delayFlag := filepath.Join(logDir, "delay.flag")
 
-	script := fmt.Sprintf(`
-cmd=""
-for arg in "$@"; do
-  case "$arg" in
-    /usage|/credits) cmd="$arg" ;;
-  esac
-done
-if [ -f %q ]; then
-  sleep 0.15
-fi
-if [ "$cmd" = "/usage" ]; then
-  echo "1" >> %q
-  cat <<'EOF'
-{"conversation_id":"","status":"SUCCESS","response":"ok","command":{"name":"usage","data":{"description":"Shared group limits","groups":[{"name":"Gemini Models","description":"Gemini 4 Neon, Gemini 4 Carbon","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","description":"Refreshes in 6 days","window":"weekly","remaining_fraction":0.918590486,"reset_time":"2026-12-08T08:01:17Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","description":"Refreshes in 2 hours","window":"5h","remaining_fraction":1.25,"reset_time":"2026-12-01T23:01:17Z"}]},{"name":"Claude and GPT models","description":"Claude Opus 5.5, Claude Sonnet 5.5","buckets":[{"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":-0.1,"reset_time":"1970-01-01T08:00:00+08:00"},{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}
-EOF
-  exit 0
-fi
-if [ "$cmd" = "/credits" ]; then
-  echo "1" >> %q
-  cat <<'EOF'
-{"conversation_id":"","status":"SUCCESS","response":"Remaining credits\t42.5\n","command":{"name":"credits","data":{"remaining_credits":42.5}}}
-EOF
-  exit 0
-fi
-echo "unknown command" >&2
-exit 1
-`, delayFlag, usageLog, creditsLog)
-
-	mockBin := writeExecutableMockAgy(t, script)
-	ts, _, token := setupQuotaTestServer(t, mockBin, []string{"MOCK_QUOTA_ENV=1"})
+	ts, _, token := setupQuotaTestServer(t, "full", []string{
+		"MOCK_QUOTA_ENV=1",
+		"MOCK_QUOTA_USAGE_LOG=" + usageLog,
+		"MOCK_QUOTA_CREDITS_LOG=" + creditsLog,
+		"MOCK_QUOTA_DELAY_FLAG=" + delayFlag,
+	})
 
 	// 1. Unauthorized -> 401 UNAUTHORIZED.
 	rUnauth := doReq(t, "GET", ts.URL+"/api/v1/quota", "", nil, "")
@@ -273,11 +309,7 @@ exit 1
 
 func TestGetQuotaExitCode2GracefulUnavailableAndCreditsFallback(t *testing.T) {
 	// Case A: Exit code 2 (e.g., GEMINI_API_KEY mode) -> HTTP 200 with available=false, non-null groups=[].
-	scriptAPIKey := `
-echo "Account quota is not available when using GEMINI_API_KEY. Check AI Studio." >&2
-exit 2
-`
-	tsA, _, tokenA := setupQuotaTestServer(t, writeExecutableMockAgy(t, scriptAPIKey), nil)
+	tsA, _, tokenA := setupQuotaTestServer(t, "apikey_exit2", nil)
 
 	rA := doReq(t, "GET", tsA.URL+"/api/v1/quota", tokenA, nil, "")
 	rawA, _ := io.ReadAll(rA.Body)
@@ -297,22 +329,7 @@ exit 2
 	}
 
 	// Case B: /usage succeeds while /credits fails -> HTTP 200 available=true, credits.available=false.
-	scriptNoCredits := `
-cmd=""
-for arg in "$@"; do
-  case "$arg" in
-    /usage|/credits) cmd="$arg" ;;
-  esac
-done
-if [ "$cmd" = "/usage" ]; then
-  cat <<'EOF'
-{"status":"SUCCESS","command":{"name":"usage","data":{"description":"OK","groups":[{"name":"Gemini Models","description":"Gemini 4","buckets":[{"id":"g-5h","name":"Five Hour","window":"5h","remaining_fraction":0.5,"reset_time":"2026-12-01T23:00:00Z"}]}]}}}
-EOF
-  exit 0
-fi
-exit 2
-`
-	tsB, _, tokenB := setupQuotaTestServer(t, writeExecutableMockAgy(t, scriptNoCredits), nil)
+	tsB, _, tokenB := setupQuotaTestServer(t, "no_credits", nil)
 	rB := doReq(t, "GET", tsB.URL+"/api/v1/quota", tokenB, nil, "")
 	rawB, _ := io.ReadAll(rB.Body)
 	_ = rB.Body.Close()

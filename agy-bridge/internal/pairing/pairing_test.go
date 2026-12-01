@@ -193,3 +193,56 @@ func TestIPRangeHelpersAndLocalFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestIsVirtualBridgeInterface_WindowsAndLinux(t *testing.T) {
+	virtual := []string{
+		"docker0",
+		"br-1234abcd",
+		"veth99a",
+		"Meta",
+		"meta-tun",
+		"Wintun Userspace Tunnel",
+		"VMware Network Adapter VMnet8",
+		"VMware Network Adapter VMnet1",
+		"vEthernet (WSL (Hyper-V firewall))",
+		"Hyper-V Virtual Ethernet Adapter",
+		"Loopback Pseudo-Interface 1",
+		"Local Area Connection* 10",
+		"本地连接* 10",
+		"VirtualBox Host-Only Ethernet Adapter",
+	}
+	for _, name := range virtual {
+		if !isVirtualBridgeInterface(name) {
+			t.Errorf("expected %q to be classified as virtual adapter", name)
+		}
+	}
+
+	physicalOrMesh := []string{
+		"eth0",
+		"ens33",
+		"wlan0",
+		"Ethernet",
+		"Wi-Fi",
+		"以太网",
+		"Tailscale",
+		"Tailscale Tunnel",
+	}
+	for _, name := range physicalOrMesh {
+		if isVirtualBridgeInterface(name) {
+			t.Errorf("expected %q NOT to be classified as virtual adapter", name)
+		}
+	}
+}
+
+func TestDetectListenAddressNeverWildcard(t *testing.T) {
+	orig := tailscaleCmdRunner
+	t.Cleanup(func() { tailscaleCmdRunner = orig })
+
+	tailscaleCmdRunner = func(ctx context.Context) (string, error) {
+		return "100.64.10.20\n", nil
+	}
+	addr, src := DetectListenAddress(context.Background(), 8787)
+	if addr != "100.64.10.20:8787" || src != "tailscale" {
+		t.Fatalf("got (%q, %q), want (100.64.10.20:8787, tailscale)", addr, src)
+	}
+}

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Local cross-build script for agy-bridge (linux/amd64 & linux/arm64).
+# Local cross-build script for agy-bridge (linux/amd64, linux/arm64 & windows/amd64).
 # Produces:
 #   dist/agy-bridge-linux-amd64
 #   dist/agy-bridge-linux-arm64
+#   dist/agy-bridge-windows-amd64.exe
 #   dist/SHA256SUMS
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -75,12 +76,17 @@ if [[ "${RUN_TESTS}" == "true" ]]; then
 fi
 
 build_target() {
-  local arch="$1"
-  local out_file="${OUT_DIR}/agy-bridge-linux-${arch}"
-  echo "Building linux/${arch} -> ${out_file}"
+  local goos="$1"
+  local arch="$2"
+  local ext=""
+  if [[ "${goos}" == "windows" ]]; then
+    ext=".exe"
+  fi
+  local out_file="${OUT_DIR}/agy-bridge-${goos}-${arch}${ext}"
+  echo "Building ${goos}/${arch} -> ${out_file}"
   (
     cd "${BRIDGE_DIR}"
-    CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" \
+    CGO_ENABLED=0 GOOS="${goos}" GOARCH="${arch}" \
       timeout -k 15 300 go build \
       -trimpath \
       -ldflags="-s -w" \
@@ -91,25 +97,32 @@ build_target() {
 }
 
 echo "[2/3] Cross-compiling agy-bridge (CGO_ENABLED=0)..."
-build_target amd64
-build_target arm64
+build_target linux amd64
+build_target linux arm64
+build_target windows amd64
+
+ARTIFACTS=(
+  agy-bridge-linux-amd64
+  agy-bridge-linux-arm64
+  agy-bridge-windows-amd64.exe
+)
 
 echo "[3/3] Generating SHA256SUMS..."
 (
   cd "${OUT_DIR}"
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum agy-bridge-linux-amd64 agy-bridge-linux-arm64 > SHA256SUMS
+    sha256sum "${ARTIFACTS[@]}" > SHA256SUMS
     sha256sum -c SHA256SUMS
   elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 agy-bridge-linux-amd64 agy-bridge-linux-arm64 > SHA256SUMS
+    shasum -a 256 "${ARTIFACTS[@]}" > SHA256SUMS
     shasum -a 256 -c SHA256SUMS
   else
     echo "Warning: neither sha256sum nor shasum found; skipping checksum file." >&2
   fi
 )
 
-ls -lh "${OUT_DIR}/agy-bridge-linux-amd64" "${OUT_DIR}/agy-bridge-linux-arm64"
+ls -lh "${OUT_DIR}/agy-bridge-linux-amd64" "${OUT_DIR}/agy-bridge-linux-arm64" "${OUT_DIR}/agy-bridge-windows-amd64.exe"
 if command -v file >/dev/null 2>&1; then
-  file "${OUT_DIR}/agy-bridge-linux-amd64" "${OUT_DIR}/agy-bridge-linux-arm64"
+  file "${OUT_DIR}/agy-bridge-linux-amd64" "${OUT_DIR}/agy-bridge-linux-arm64" "${OUT_DIR}/agy-bridge-windows-amd64.exe"
 fi
 echo "Done. Artifacts written to ${OUT_DIR}"

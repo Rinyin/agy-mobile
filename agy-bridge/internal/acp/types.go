@@ -213,15 +213,22 @@ type QuotaTier struct {
 	UpgradeURI string `json:"upgrade_uri"`
 }
 
+// AvailableCommand represents a slash command exposed via ACP `available_commands_update`.
+type AvailableCommand struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
 // SessionMeta holds normalized metadata returned by session/new, session/load, session/resume, or config changes.
 type SessionMeta struct {
-	SessionID            string         `json:"session_id"`
-	ConfigOptions        []ConfigOption `json:"config_options"`
-	Modes                []ModeOption   `json:"modes"`
-	CurrentModeID        string         `json:"current_mode_id,omitempty"`
-	CurrentModel         string         `json:"model,omitempty"`
-	CurrentThinkingLevel string         `json:"thinking_level,omitempty"`
-	Tier                 *QuotaTier     `json:"tier,omitempty"`
+	SessionID            string             `json:"session_id"`
+	ConfigOptions        []ConfigOption     `json:"config_options"`
+	Modes                []ModeOption       `json:"modes"`
+	CurrentModeID        string             `json:"current_mode_id,omitempty"`
+	CurrentModel         string             `json:"model,omitempty"`
+	CurrentThinkingLevel string             `json:"thinking_level,omitempty"`
+	Tier                 *QuotaTier         `json:"tier,omitempty"`
+	AvailableCommands    []AvailableCommand `json:"available_commands,omitempty"`
 }
 
 func parseSessionMetaRaw(raw map[string]json.RawMessage) SessionMeta {
@@ -445,14 +452,15 @@ type NormalizedUpdate struct {
 	Payload   map[string]any
 
 	// Side-channel metadata updates for SQLite session state.
-	SessionTitle   string
-	ConfigOptions  []ConfigOption
-	CurrentModeID  string
-	ModelValue     string
-	ThinkingValue  string
-	HasConfigDelta bool
-	Usage          *UsageUpdate
-	ToolRaw        *ToolRawData
+	SessionTitle      string
+	ConfigOptions     []ConfigOption
+	CurrentModeID     string
+	ModelValue        string
+	ThinkingValue     string
+	HasConfigDelta    bool
+	Usage             *UsageUpdate
+	ToolRaw           *ToolRawData
+	AvailableCommands []AvailableCommand
 }
 
 // NormalizeSessionUpdate parses an ACP `session/update` notification payload
@@ -732,9 +740,14 @@ func NormalizeSessionUpdate(paramsRaw json.RawMessage) (*NormalizedUpdate, bool)
 		return res, true
 
 	case "available_commands_update":
-		// Explicitly ignored for chat stream (avoids bloating SQLite/WS).
-		res.Kind = "available_commands_update"
-		res.EmitEvent = false
+		cmds := extractAvailableCommands(upd)
+		res.Kind = "available_commands"
+		res.AvailableCommands = cmds
+		res.EmitEvent = true
+		res.Payload = map[string]any{
+			"kind":     "available_commands",
+			"commands": cmds,
+		}
 		return res, true
 
 	default:
@@ -742,6 +755,37 @@ func NormalizeSessionUpdate(paramsRaw json.RawMessage) (*NormalizedUpdate, bool)
 		res.EmitEvent = false
 		return res, false
 	}
+}
+
+func extractAvailableCommands(upd map[string]json.RawMessage) []AvailableCommand {
+	cmds := make([]AvailableCommand, 0)
+	rawList, ok := firstRaw(upd, "availableCommands", "available_commands", "commands")
+	if !ok {
+		return cmds
+	}
+	var items []map[string]json.RawMessage
+	if err := json.Unmarshal(rawList, &items); err != nil {
+		return cmds
+	}
+	seen := make(map[string]struct{}, len(items))
+	for _, it := range items {
+		name := strings.TrimSpace(extractString(it, "name", "command", "id"))
+		name = strings.TrimPrefix(name, "/")
+		if name == "" {
+			continue
+		}
+		key := strings.ToLower(name)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		desc := strings.TrimSpace(extractString(it, "description", "summary", "hint"))
+		cmds = append(cmds, AvailableCommand{
+			Name:        name,
+			Description: desc,
+		})
+	}
+	return cmds
 }
 
 func normalizeToolStatus(raw string) string {

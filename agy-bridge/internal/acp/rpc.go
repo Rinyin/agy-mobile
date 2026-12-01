@@ -111,6 +111,7 @@ type RPCClient struct {
 type RPCOptions struct {
 	Label     string
 	Logger    *slog.Logger
+	Env       []string
 	OnNotify  NotificationHandler
 	OnRequest RequestHandler
 	OnExit    func(err error)

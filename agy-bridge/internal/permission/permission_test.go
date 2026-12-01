@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,7 +15,20 @@ import (
 	"unicode/utf8"
 )
 
-func setupTestWorkspace(t *testing.T) (projectRoot string, outsideDir string) {
+func jsonStr(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+func fileURI(p string) string {
+	sl := filepath.ToSlash(p)
+	if !strings.HasPrefix(sl, "/") {
+		sl = "/" + sl
+	}
+	return "file://" + sl
+}
+
+func setupTestWorkspace(t *testing.T) (projectRoot string, outsideDir string, symlinksOK bool) {
 	t.Helper()
 	base := t.TempDir()
 	projectRoot = filepath.Join(base, "proj")
@@ -33,6 +48,11 @@ func setupTestWorkspace(t *testing.T) (projectRoot string, outsideDir string) {
 
 	// Symlink inside project pointing outside
 	if err := os.Symlink(filepath.Join(outsideDir, "secret.txt"), filepath.Join(projectRoot, "escape_link.txt")); err != nil {
+		if runtime.GOOS == "windows" {
+			// Fall back to Windows NTFS directory junction (requires no elevation) to verify escape blocking.
+			_ = exec.Command("cmd", "/c", "mklink", "/J", filepath.Join(projectRoot, "link_out_dir"), outsideDir).Run()
+			return projectRoot, outsideDir, false
+		}
 		t.Fatal(err)
 	}
 	// Nested symlink chain escaping project
@@ -47,11 +67,11 @@ func setupTestWorkspace(t *testing.T) (projectRoot string, outsideDir string) {
 		t.Fatal(err)
 	}
 
-	return projectRoot, outsideDir
+	return projectRoot, outsideDir, true
 }
 
 func TestClassifyPayload_LowRiskAndExtraction(t *testing.T) {
-	projectRoot, _ := setupTestWorkspace(t)
+	projectRoot, _, _ := setupTestWorkspace(t)
 
 	t.Run("ACP edit inside project with diff and options", func(t *testing.T) {
 		payload := json.RawMessage(`{
@@ -60,7 +80,7 @@ func TestClassifyPayload_LowRiskAndExtraction(t *testing.T) {
 				"toolCallId": "tc_1",
 				"title": "Edit src/main.go",
 				"kind": "edit",
-				"locations": [{"path": "` + filepath.Join(projectRoot, "src", "main.go") + `", "line": 1}],
+				"locations": [{"path": ` + jsonStr(filepath.Join(projectRoot, "src", "main.go")) + `, "line": 1}],
 				"content": [
 					{
 						"type": "diff",
@@ -129,7 +149,7 @@ func TestClassifyPayload_LowRiskAndExtraction(t *testing.T) {
 	t.Run("read_file inside project via file:// URI", func(t *testing.T) {
 		payload := json.RawMessage(`{
 			"toolName": "read_file",
-			"rawInput": {"uri": "file://` + projectRoot + `/src/main.go"}
+			"rawInput": {"uri": ` + jsonStr(fileURI(filepath.Join(projectRoot, "src", "main.go"))) + `}
 		}`)
 		c := ClassifyPayload(payload, projectRoot)
 		if c.RiskLevel != RiskLow {
@@ -161,7 +181,7 @@ func TestClassifyPayload_LowRiskAndExtraction(t *testing.T) {
 }
 
 func TestClassifyPayload_HighRiskAndFailClosed(t *testing.T) {
-	projectRoot, outsideDir := setupTestWorkspace(t)
+	projectRoot, outsideDir, symlinksOK := setupTestWorkspace(t)
 
 	cases := []struct {
 		name    string
@@ -225,7 +245,7 @@ func TestClassifyPayload_HighRiskAndFailClosed(t *testing.T) {
 		},
 		{
 			name:    "read_file with percent-encoded file:// URI traversal",
-			payload: `{"toolName":"read_file","rawInput":{"file_uri":"file://` + projectRoot + `/%2e%2e/%2e%2e/etc/passwd"}}`,
+			payload: `{"toolName":"read_file","rawInput":{"file_uri":` + jsonStr(fileURI(projectRoot)+`/%2e%2e/%2e%2e/etc/passwd`) + `}}`,
 			root:    projectRoot,
 		},
 		{
@@ -305,27 +325,17 @@ func TestClassifyPayload_HighRiskAndFailClosed(t *testing.T) {
 		},
 		{
 			name:    "sibling prefix confusion /proj2",
-			payload: `{"tool_name":"write_file","raw_input":{"path":"` + filepath.Join(outsideDir, "secret.txt") + `"}}`,
+			payload: `{"tool_name":"write_file","raw_input":{"path":` + jsonStr(filepath.Join(outsideDir, "secret.txt")) + `}}`,
 			root:    projectRoot,
 		},
 		{
-			name:    "direct symlink escaping projectRoot",
-			payload: `{"tool_name":"write_file","raw_input":{"path":"escape_link.txt"}}`,
-			root:    projectRoot,
-		},
-		{
-			name:    "nested symlink escaping projectRoot",
-			payload: `{"tool_name":"write_file","raw_input":{"path":"src/nested_escape.txt"}}`,
-			root:    projectRoot,
-		},
-		{
-			name:    "dangling symlink escaping projectRoot",
-			payload: `{"tool_name":"write_file","raw_input":{"path":"dangling_escape.txt"}}`,
-			root:    projectRoot,
-		},
-		{
-			name:    "symlink-to-outside followed by dotdot bypass attempt",
+			name:    "symlink/junction-to-outside followed by dotdot bypass attempt",
 			payload: `{"tool_name":"write_file","raw_input":{"path":"link_out_dir/../proj/src/main.go"}}`,
+			root:    projectRoot,
+		},
+		{
+			name:    "symlink/junction-to-outside secret read",
+			payload: `{"tool_name":"read_file","raw_input":{"path":"link_out_dir/secret.txt"}}`,
 			root:    projectRoot,
 		},
 		{
@@ -358,6 +368,38 @@ func TestClassifyPayload_HighRiskAndFailClosed(t *testing.T) {
 			payload: `{not-json`,
 			root:    projectRoot,
 		},
+	}
+
+	if symlinksOK {
+		cases = append(cases,
+			struct {
+				name    string
+				payload string
+				root    string
+			}{
+				name:    "direct symlink escaping projectRoot",
+				payload: `{"tool_name":"write_file","raw_input":{"path":"escape_link.txt"}}`,
+				root:    projectRoot,
+			},
+			struct {
+				name    string
+				payload string
+				root    string
+			}{
+				name:    "nested symlink escaping projectRoot",
+				payload: `{"tool_name":"write_file","raw_input":{"path":"src/nested_escape.txt"}}`,
+				root:    projectRoot,
+			},
+			struct {
+				name    string
+				payload string
+				root    string
+			}{
+				name:    "dangling symlink escaping projectRoot",
+				payload: `{"tool_name":"write_file","raw_input":{"path":"dangling_escape.txt"}}`,
+				root:    projectRoot,
+			},
+		)
 	}
 
 	for _, tc := range cases {
@@ -567,7 +609,7 @@ func TestQueue_CancelSessionAndRollback(t *testing.T) {
 }
 
 func TestQueue_RegisterClassifiedAndPrune(t *testing.T) {
-	projectRoot, _ := setupTestWorkspace(t)
+	projectRoot, _, _ := setupTestWorkspace(t)
 	q := NewQueue(nil)
 
 	raw := json.RawMessage(`{
@@ -613,7 +655,7 @@ func TestTruncateBytes_PreservesUTF8Boundaries(t *testing.T) {
 	}
 
 	// Verify patch Move-to destination path is extracted into CommandOrPath.
-	projectRoot, _ := setupTestWorkspace(t)
+	projectRoot, _, _ := setupTestWorkspace(t)
 	c := ClassifyPayload(json.RawMessage(`{"tool_name":"apply_patch","raw_input":{"patch":"*** Update File: src/main.go\n*** Move to: .env\n"}}`), projectRoot)
 	if c.RiskLevel != RiskHigh {
 		t.Fatalf("expected RiskHigh, got %s", c.RiskLevel)
