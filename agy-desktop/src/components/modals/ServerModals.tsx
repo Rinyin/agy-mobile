@@ -1,0 +1,491 @@
+import { useEffect, useRef, useState } from 'react';
+import jsQR from 'jsqr';
+import QRCode from 'qrcode';
+import {
+  Check,
+  Copy,
+  FolderPlus,
+  Plus,
+  QrCode,
+  RotateCw,
+  Shield,
+  Upload,
+  X,
+} from 'lucide-react';
+import * as tauri from '../../api/tauri';
+import { useAppStore } from '../../state/useAppStore';
+import { isForbiddenGeminiPath, normalizeBaseUrl, parsePairingUri } from '../../utils/pairing';
+import type { ProjectSummary } from '../../types/models';
+import { ModalShell, ToggleSwitch } from './EcosystemModal';
+
+const EMPTY_PROJECTS: ProjectSummary[] = [];
+
+export function AddRemoteServerModal() {
+  const setActiveModal = useAppStore((s) => s.setActiveModal);
+  const addRemoteServer = useAppStore((s) => s.addRemoteServer);
+
+  const [pairingUri, setPairingUri] = useState('');
+  const [name, setName] = useState('');
+  const [url, setUrl] = useState('');
+  const [token, setToken] = useState('');
+  const [bypassProxy, setBypassProxy] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const applyPairingText = (raw: string) => {
+    setPairingUri(raw);
+    if (!raw.trim()) {
+      setError(null);
+      return;
+    }
+    const parsed = parsePairingUri(raw);
+    if (parsed.ok) {
+      setName(parsed.value.name);
+      setUrl(parsed.value.baseUrl);
+      setToken(parsed.value.token);
+      setError(null);
+    } else {
+      setError(parsed.error);
+    }
+  };
+
+  const handleQrImageUpload = async (file: File) => {
+    setError(null);
+    try {
+      const bitmap = await createImageBitmap(file);
+      const canvas = document.createElement('canvas');
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Canvas unavailable');
+      ctx.drawImage(bitmap, 0, 0);
+      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const decoded = jsQR(imgData.data, imgData.width, imgData.height);
+      if (!decoded?.data) {
+        setError('Could not detect a valid QR code in the uploaded image.');
+        return;
+      }
+      applyPairingText(decoded.data);
+    } catch (err) {
+      setError(`Failed to read QR image: ${(err as Error).message}`);
+    }
+  };
+
+  const handleSave = async () => {
+    const norm = normalizeBaseUrl(url);
+    if (!norm.ok) {
+      setError(norm.error);
+      return;
+    }
+    if (!token.trim()) {
+      setError('Bearer token is required.');
+      return;
+    }
+    setSubmitting(true);
+    setError(null);
+    try {
+      await addRemoteServer({
+        name: name.trim() || new URL(norm.value).hostname,
+        url: norm.value,
+        token: token.trim(),
+        bypass_proxy: bypassProxy,
+      });
+    } catch (err) {
+      setError((err as Error).message);
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <ModalShell
+      title="Add Remote Machine"
+      subtitle="Connect to any Linux, macOS, or Windows agy-bridge over Tailscale or private LAN"
+      onClose={() => setActiveModal(null)}
+      maxWidth="max-w-lg"
+    >
+      <div className="space-y-4">
+        {/* Quick Pairing URI or QR Image Upload */}
+        <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[12px] font-semibold text-[var(--ink-primary)]">
+              Paste Pairing URI or Upload QR Image
+            </span>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void handleQrImageUpload(f);
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-surface-hover)]"
+            >
+              <Upload className="h-3 w-3" />
+              Upload QR PNG
+            </button>
+          </div>
+          <input
+            value={pairingUri}
+            onChange={(e) => applyPairingText(e.target.value)}
+            placeholder="agybridge://v1/pair?name=ubuntu-gpu&url=http%3A%2F%2F100.64.0.10%3A8787&token=..."
+            className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--ink-primary)] focus:border-[var(--border-focus)] focus:outline-none"
+          />
+        </div>
+
+        {/* Manual Fields */}
+        <div className="space-y-2.5">
+          <label className="block text-[11.5px] font-medium text-[var(--ink-secondary)]">
+            Display Name
+            <input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="ubuntu-dev-01"
+              className="mt-1 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1.5 text-[12.5px] text-[var(--ink-primary)] focus:border-[var(--border-focus)] focus:outline-none"
+            />
+          </label>
+          <label className="block text-[11.5px] font-medium text-[var(--ink-secondary)]">
+            Bridge URL
+            <input
+              value={url}
+              onChange={(e) => setUrl(e.target.value)}
+              placeholder="http://100.64.0.10:8787"
+              className="mt-1 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1.5 font-mono text-[12px] text-[var(--ink-primary)] focus:border-[var(--border-focus)] focus:outline-none"
+            />
+          </label>
+          <label className="block text-[11.5px] font-medium text-[var(--ink-secondary)]">
+            Bearer Token
+            <input
+              type="password"
+              value={token}
+              onChange={(e) => setToken(e.target.value)}
+              placeholder="agyb_..."
+              className="mt-1 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1.5 font-mono text-[12px] text-[var(--ink-primary)] focus:border-[var(--border-focus)] focus:outline-none"
+            />
+          </label>
+
+          <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2">
+            <div>
+              <div className="text-[12px] font-medium text-[var(--ink-primary)]">
+                Bypass Windows System Proxy
+              </div>
+              <div className="text-[11px] text-[var(--ink-muted)]">
+                Recommended for Tailscale / LAN bridges so traffic stays direct
+              </div>
+            </div>
+            <ToggleSwitch checked={bypassProxy} label="Bypass proxy" onChange={setBypassProxy} />
+          </div>
+        </div>
+
+        {error && (
+          <div className="rounded-lg border border-[var(--danger)]/35 bg-[var(--danger-soft)] px-3 py-2 text-[12px] text-[var(--danger)]">
+            {error}
+          </div>
+        )}
+
+        <div className="flex justify-end gap-2 pt-1">
+          <button
+            type="button"
+            onClick={() => setActiveModal(null)}
+            className="rounded-lg px-3 py-1.5 text-[12.5px] text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)]"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={submitting}
+            onClick={() => void handleSave()}
+            className="rounded-lg bg-[var(--ink-primary)] px-4 py-1.5 text-[12.5px] font-medium text-[var(--bg-surface)] hover:opacity-90 disabled:opacity-50"
+          >
+            {submitting ? 'Connecting…' : 'Connect Machine'}
+          </button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+}
+
+export function PairingQrModal() {
+  const servers = useAppStore((s) => s.servers);
+  const setActiveModal = useAppStore((s) => s.setActiveModal);
+  const rotateLocalToken = useAppStore((s) => s.rotateLocalToken);
+
+  const localServer = servers.find((s) => s.isLocal);
+  const uri = localServer?.pairingUri ?? '';
+  const [svgMarkup, setSvgMarkup] = useState('');
+  const [copied, setCopied] = useState(false);
+  const [rotating, setRotating] = useState(false);
+
+  useEffect(() => {
+    if (!uri) {
+      setSvgMarkup('');
+      return;
+    }
+    void QRCode.toString(uri, {
+      type: 'svg',
+      margin: 2,
+      color: { dark: '#1C1B19', light: '#FFFFFF' },
+    })
+      .then(setSvgMarkup)
+      .catch(() => setSvgMarkup(''));
+  }, [uri]);
+
+  const handleCopy = async () => {
+    if (!uri) return;
+    try {
+      await navigator.clipboard.writeText(uri);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleRotate = async () => {
+    setRotating(true);
+    try {
+      await rotateLocalToken();
+    } finally {
+      setRotating(false);
+    }
+  };
+
+  return (
+    <ModalShell
+      title="Mobile Pairing QR"
+      subtitle="Scan with Antigravity Mobile (Android) on the same Tailscale or LAN network"
+      onClose={() => setActiveModal(null)}
+      maxWidth="max-w-md"
+    >
+      <div className="flex flex-col items-center space-y-4 text-center">
+        <div className="flex h-56 w-56 items-center justify-center rounded-2xl border border-[var(--border-subtle)] bg-white p-3 shadow-[var(--shadow-card)]">
+          {svgMarkup ? (
+            <div
+              className="h-full w-full [&>svg]:h-full [&>svg]:w-full"
+              dangerouslySetInnerHTML={{ __html: svgMarkup }}
+            />
+          ) : (
+            <QrCode className="h-12 w-12 text-[#9B968E]" />
+          )}
+        </div>
+
+        <div className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3 text-left text-[11.5px]">
+          <div className="text-[10.5px] uppercase tracking-wider text-[var(--ink-faint)]">
+            Endpoint
+          </div>
+          <div className="mt-0.5 font-mono text-[12px] text-[var(--ink-primary)]">
+            {localServer?.remoteUrl || 'Not available'}
+          </div>
+          <div className="mt-2 text-[10.5px] uppercase tracking-wider text-[var(--ink-faint)]">
+            Pairing URI
+          </div>
+          <div className="mt-0.5 break-all font-mono text-[11px] text-[var(--ink-muted)]">
+            {uri || 'Bridge unavailable'}
+          </div>
+        </div>
+
+        <div className="flex w-full items-center justify-between gap-2">
+          <button
+            type="button"
+            disabled={!uri}
+            onClick={() => void handleCopy()}
+            className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[var(--ink-primary)] py-2 text-[12px] font-medium text-[var(--bg-surface)] hover:opacity-90 disabled:opacity-40"
+          >
+            {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+            {copied ? 'Copied URI' : 'Copy Pairing URI'}
+          </button>
+          <button
+            type="button"
+            disabled={rotating}
+            onClick={() => void handleRotate()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-50"
+          >
+            <RotateCw className={`h-3.5 w-3.5 ${rotating ? 'animate-spin' : ''}`} />
+            Rotate Token
+          </button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+}
+
+export function NewSessionModal() {
+  const servers = useAppStore((s) => s.servers);
+  const activeServerId = useAppStore((s) => s.activeServerId);
+  const projects = useAppStore((s) => s.projectsByServer[s.activeServerId]) ?? EMPTY_PROJECTS;
+  const selectedProjectFilter = useAppStore((s) => s.selectedProjectFilter);
+  const createSession = useAppStore((s) => s.createSession);
+  const setActiveModal = useAppStore((s) => s.setActiveModal);
+
+  const activeServer = servers.find((s) => s.id === activeServerId);
+
+  const [projectId, setProjectId] = useState(
+    selectedProjectFilter === '__all__' || selectedProjectFilter === '__cli__'
+      ? ''
+      : selectedProjectFilter
+  );
+  const [title, setTitle] = useState('');
+  const [sandbox, setSandbox] = useState(false);
+  const [additionalDirs, setAdditionalDirs] = useState<string[]>([]);
+  const [dirInput, setDirInput] = useState('');
+  const [error, setError] = useState<string | null>(null);
+
+  const addDir = (raw: string) => {
+    const clean = raw.trim();
+    if (!clean) return;
+    if (isForbiddenGeminiPath(clean)) {
+      setError('Blocked: .gemini directories cannot be added.');
+      return;
+    }
+    setError(null);
+    if (!additionalDirs.includes(clean)) {
+      setAdditionalDirs((prev) => [...prev, clean]);
+    }
+    setDirInput('');
+  };
+
+  const handlePickExtraDir = async () => {
+    const picked = await tauri.pickFolderDialog('Add Additional Directory');
+    if (picked) addDir(picked);
+  };
+
+  const handleCreate = async () => {
+    await createSession({
+      projectId,
+      sandbox,
+      title: title.trim() || undefined,
+      additionalDirs,
+    });
+  };
+
+  return (
+    <ModalShell
+      title="New Thread"
+      subtitle="Configure workspace, optional sandbox isolation, and multi-directory scope"
+      onClose={() => setActiveModal(null)}
+      maxWidth="max-w-lg"
+    >
+      <div className="space-y-4">
+        <label className="block text-[12px] font-medium text-[var(--ink-secondary)]">
+          Primary Workspace
+          <select
+            value={projectId}
+            onChange={(e) => setProjectId(e.target.value)}
+            className="mt-1 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2 text-[12.5px] text-[var(--ink-primary)] focus:outline-none"
+          >
+            <option value="">CLI (Projectless default workspace)</option>
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name} ({p.path})
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label className="block text-[12px] font-medium text-[var(--ink-secondary)]">
+          Optional Title
+          <input
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="e.g. Refactor auth middleware"
+            className="mt-1 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1.5 text-[12.5px] text-[var(--ink-primary)] focus:border-[var(--border-focus)] focus:outline-none"
+          />
+        </label>
+
+        <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3.5 py-2.5">
+          <div className="flex items-center gap-2.5">
+            <Shield className="h-4 w-4 text-[var(--ok)]" />
+            <div>
+              <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">
+                Sandbox Mode (<code className="font-mono text-[11px]">--sandbox</code>)
+              </div>
+              <div className="text-[11px] text-[var(--ink-muted)]">
+                Runs inside isolated agy sandbox pool
+              </div>
+            </div>
+          </div>
+          <ToggleSwitch checked={sandbox} label="Sandbox mode" onChange={setSandbox} />
+        </div>
+
+        {/* Multi-directory additional_dirs */}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="text-[12px] font-medium text-[var(--ink-secondary)]">
+              Additional Directories (<code className="font-mono text-[11px]">additional_dirs</code>)
+            </span>
+            {activeServer?.isLocal && (
+              <button
+                type="button"
+                onClick={() => void handlePickExtraDir()}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-soft)]"
+              >
+                <FolderPlus className="h-3.5 w-3.5" />
+                Browse…
+              </button>
+            )}
+          </div>
+          <div className="flex gap-1.5">
+            <input
+              value={dirInput}
+              onChange={(e) => setDirInput(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && addDir(dirInput)}
+              placeholder="Add extra repository path…"
+              className="flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1.5 font-mono text-[11.5px] focus:outline-none"
+            />
+            <button
+              type="button"
+              onClick={() => addDir(dirInput)}
+              className="rounded-lg border border-[var(--border-strong)] px-2.5 py-1.5 text-[12px] hover:bg-[var(--bg-surface-hover)]"
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          {additionalDirs.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {additionalDirs.map((d) => (
+                <span
+                  key={d}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]"
+                >
+                  {d}
+                  <button
+                    type="button"
+                    onClick={() => setAdditionalDirs((prev) => prev.filter((x) => x !== d))}
+                    className="text-[var(--ink-faint)] hover:text-[var(--danger)]"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+          {error && <div className="text-[11.5px] text-[var(--danger)]">{error}</div>}
+        </div>
+
+        <div className="flex justify-end gap-2 pt-1">
+          <button
+            type="button"
+            onClick={() => setActiveModal(null)}
+            className="rounded-lg px-3 py-1.5 text-[12.5px] text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)]"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleCreate()}
+            className="rounded-lg bg-[var(--ink-primary)] px-4 py-1.5 text-[12.5px] font-medium text-[var(--bg-surface)] hover:opacity-90"
+          >
+            Create Thread
+          </button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+}

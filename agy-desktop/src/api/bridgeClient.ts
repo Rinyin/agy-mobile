@@ -1,0 +1,698 @@
+import type {
+  AddMcpServerRequest,
+  AgentActivity,
+  AgentListResponse,
+  AttachmentSummary,
+  ConfigOption,
+  EventEnvelope,
+  FileContentResponse,
+  FileTreeResponse,
+  GitDiffResponse,
+  GitLogEntry,
+  GitStatusResponse,
+  McpListResponse,
+  ModeOption,
+  PairingInfo,
+  PairingRotateResponse,
+  PendingPermission,
+  PermissionOption,
+  PluginListResponse,
+  ProjectSummary,
+  PromptMode,
+  ProxyStatus,
+  QueuedPromptItem,
+  QuotaSnapshot,
+  ServerInfo,
+  SessionConfigOptions,
+  SessionSummary,
+  SlashCommandItem,
+  UpdateProxyRequest,
+} from '../types/models';
+import { bridgeHttpRequest, bridgeUploadFile, fileToBase64 } from './tauri';
+
+export class BridgeApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = 'BridgeApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export interface BridgeTarget {
+  id: string;
+  baseUrl: string;
+  token: string;
+  bypassProxy?: boolean;
+}
+
+export interface CreateSessionInput {
+  project_id?: string;
+  sandbox?: boolean;
+  title?: string;
+  additional_dirs?: string[];
+}
+
+export interface CreateSessionResult {
+  session: SessionSummary;
+  session_id: string;
+  config: SessionConfigOptions;
+  available_commands: SlashCommandItem[];
+}
+
+export interface ActivateSessionResult {
+  session: SessionSummary | null;
+  session_id: string;
+  config: SessionConfigOptions;
+  available_commands: SlashCommandItem[];
+}
+
+export interface PromptResult {
+  turn_id: string;
+  queue_id: string;
+  accepted: boolean;
+  queued: boolean;
+  steered?: boolean;
+  position: number;
+}
+
+export interface SessionActivityResult {
+  activity: AgentActivity | null;
+  queued_prompts: QueuedPromptItem[];
+}
+
+function buildUrl(
+  baseUrl: string,
+  segments: string[],
+  query?: Record<string, string | number | boolean | undefined>
+): string {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const path = segments.map((s) => encodeURIComponent(s)).join('/');
+  const url = new URL(`${cleanBase}/${path}`);
+  if (query) {
+    for (const [k, v] of Object.entries(query)) {
+      if (v !== undefined && v !== '') {
+        url.searchParams.set(k, String(v));
+      }
+    }
+  }
+  return url.toString();
+}
+
+export function buildWsUrl(baseUrl: string, afterSeq?: number): string {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const wsBase = cleanBase.startsWith('https://')
+    ? `wss://${cleanBase.slice('https://'.length)}`
+    : cleanBase.startsWith('http://')
+      ? `ws://${cleanBase.slice('http://'.length)}`
+      : cleanBase;
+  const url = new URL(`${wsBase}/api/v1/ws`);
+  if (afterSeq !== undefined && afterSeq > 0) {
+    url.searchParams.set('after_seq', String(afterSeq));
+  }
+  return url.toString();
+}
+
+function parseError(status: number, rawBody: string): BridgeApiError {
+  try {
+    const parsed = JSON.parse(rawBody) as { error?: { code?: string; message?: string } };
+    if (parsed?.error) {
+      return new BridgeApiError(
+        status,
+        parsed.error.code || fallbackCode(status),
+        parsed.error.message || `HTTP ${status}`
+      );
+    }
+  } catch {
+    // plain text fallback
+  }
+  const msg = rawBody.trim().length > 0 && rawBody.trim().length < 280 ? rawBody.trim() : `HTTP ${status}`;
+  return new BridgeApiError(status, fallbackCode(status), msg);
+}
+
+function fallbackCode(status: number): string {
+  if (status === 401 || status === 403) return 'UNAUTHORIZED';
+  if (status === 404) return 'NOT_FOUND';
+  if (status === 409) return 'SESSION_BUSY';
+  return 'INTERNAL_ERROR';
+}
+
+async function requestJson<T>(
+  target: BridgeTarget,
+  method: string,
+  segments: string[],
+  opts?: {
+    query?: Record<string, string | number | boolean | undefined>;
+    body?: unknown;
+  }
+): Promise<T> {
+  const url = buildUrl(target.baseUrl, segments, opts?.query);
+  const resp = await bridgeHttpRequest({
+    method,
+    url,
+    token: target.token,
+    body: opts?.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    content_type: opts?.body !== undefined ? 'application/json; charset=utf-8' : undefined,
+    bypass_proxy: target.bypassProxy ?? true,
+  });
+  if (resp.status < 200 || resp.status >= 300) {
+    throw parseError(resp.status, resp.body);
+  }
+  if (!resp.body || !resp.body.trim()) {
+    return {} as T;
+  }
+  return JSON.parse(resp.body) as T;
+}
+
+// --- Normalization helpers (camelCase / snake_case resilience) ---
+
+export function parseSessionConfigOptions(raw: Record<string, unknown>): SessionConfigOptions {
+  const rawConfigs = (raw.config_options ?? raw.configOptions ?? []) as Record<string, unknown>[];
+  const config_options: ConfigOption[] = Array.isArray(rawConfigs)
+    ? rawConfigs.map((c) => {
+        const rawChoices = (c.options ?? c.values ?? c.choices ?? []) as Record<string, unknown>[];
+        return {
+          id: String(c.id ?? c.config_id ?? c.configId ?? ''),
+          name: String(c.name ?? c.label ?? c.id ?? ''),
+          category: String(c.category ?? ''),
+          current_value: String(c.current_value ?? c.currentValue ?? c.value ?? ''),
+          options: Array.isArray(rawChoices)
+            ? rawChoices.map((o) => ({
+                value: String(o.value ?? o.id ?? ''),
+                label: String(o.label ?? o.name ?? o.value ?? o.id ?? ''),
+                description: String(o.description ?? ''),
+              }))
+            : [],
+        };
+      })
+    : [];
+
+  let modes: ModeOption[] = [];
+  let currentModeId = (raw.current_mode_id ?? raw.currentModeId ?? raw.current_mode ?? null) as
+    | string
+    | null;
+
+  const modesRaw = raw.modes ?? raw.availableModes ?? raw.available_modes;
+  if (Array.isArray(modesRaw)) {
+    modes = modesRaw.map(normalizeModeOption);
+  } else if (modesRaw && typeof modesRaw === 'object') {
+    const obj = modesRaw as Record<string, unknown>;
+    const avail = obj.availableModes ?? obj.available_modes ?? obj.modes;
+    if (Array.isArray(avail)) {
+      modes = avail.map(normalizeModeOption);
+    }
+    if (!currentModeId) {
+      const m = obj.currentModeId ?? obj.current_mode_id;
+      if (typeof m === 'string' && m.trim()) currentModeId = m.trim();
+    }
+  }
+
+  const modeCfg = config_options.find(
+    (c) => c.category.toLowerCase() === 'mode' || c.id.toLowerCase() === 'mode'
+  );
+  if (modes.length === 0 && modeCfg) {
+    modes = modeCfg.options.map((o) => ({
+      id: o.value,
+      name: o.label,
+      description: o.description,
+    }));
+  }
+  if (!currentModeId && modeCfg?.current_value) {
+    currentModeId = modeCfg.current_value;
+  }
+
+  return { config_options, modes, current_mode_id: currentModeId };
+}
+
+function normalizeModeOption(item: unknown): ModeOption {
+  const o = (item ?? {}) as Record<string, unknown>;
+  const id = String(o.id ?? o.mode_id ?? o.modeId ?? '');
+  return {
+    id,
+    name: String(o.name ?? o.label ?? id),
+    description: String(o.description ?? ''),
+  };
+}
+
+export function normalizePermission(
+  raw: Record<string, unknown>,
+  serverId: string,
+  fallbackSessionId = ''
+): PendingPermission {
+  const reqId = String(raw.req_id ?? raw.reqId ?? raw.id ?? '');
+  const sessionId = String(raw.session_id ?? raw.sessionId ?? fallbackSessionId);
+  const toolName = String(raw.tool_name ?? raw.toolName ?? '');
+  const title = String(raw.title ?? '') || toolName || 'Permission Request';
+  const rawRisk = String(raw.risk_level ?? raw.riskLevel ?? 'high').toLowerCase();
+  const risk_level = rawRisk === 'low' ? 'low' : 'high'; // Fail-closed to HIGH
+
+  const rawOpts = Array.isArray(raw.options) ? (raw.options as Record<string, unknown>[]) : [];
+  const options: PermissionOption[] =
+    rawOpts.length > 0
+      ? rawOpts.map((o) => ({
+          option_id: String(o.option_id ?? o.optionId ?? o.id ?? ''),
+          label: String(o.label ?? o.name ?? o.title ?? o.option_id ?? ''),
+          kind: String(o.kind ?? ''),
+        }))
+      : [
+          { option_id: 'allow_once', label: 'Allow Once', kind: 'allow_once' },
+          { option_id: 'reject_once', label: 'Reject', kind: 'reject_once' },
+        ];
+
+  return {
+    req_id: reqId,
+    session_id: sessionId,
+    server_id: serverId,
+    tool_name: toolName,
+    title,
+    summary: String(raw.summary ?? ''),
+    command_or_path: String(raw.command_or_path ?? raw.commandOrPath ?? raw.command ?? raw.path ?? ''),
+    diff_preview:
+      typeof (raw.diff_preview ?? raw.diffPreview) === 'string' &&
+      String(raw.diff_preview ?? raw.diffPreview).trim()
+        ? String(raw.diff_preview ?? raw.diffPreview)
+        : null,
+    risk_level,
+    options,
+    created_at: String(raw.created_at ?? raw.createdAt ?? ''),
+  };
+}
+
+export function normalizeSlashCommands(raw: unknown): SlashCommandItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SlashCommandItem[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const o = entry as Record<string, unknown>;
+    const rawName = String(o.name ?? o.command ?? '').trim();
+    if (!rawName) continue;
+    const name = rawName.startsWith('/') ? rawName.slice(1) : rawName;
+    out.push({
+      name,
+      description: String(o.description ?? o.hint ?? '').trim(),
+      source: 'session',
+    });
+  }
+  return out;
+}
+
+// --- Full agy-bridge v1 REST API Client ---
+
+export const bridgeClient = {
+  async getInfo(target: BridgeTarget): Promise<{ info: ServerInfo; latencyMs: number }> {
+    const start = performance.now();
+    const raw = await requestJson<ServerInfo>(target, 'GET', ['api', 'v1', 'info']);
+    const latencyMs = Math.max(1, Math.round(performance.now() - start));
+    return { info: raw, latencyMs };
+  },
+
+  async getQuota(target: BridgeTarget, refresh = false): Promise<QuotaSnapshot> {
+    return requestJson<QuotaSnapshot>(target, 'GET', ['api', 'v1', 'quota'], {
+      query: refresh ? { refresh: 'true' } : undefined,
+    });
+  },
+
+  // --- System Proxy ---
+  async getSystemProxy(target: BridgeTarget): Promise<ProxyStatus> {
+    return requestJson<ProxyStatus>(target, 'GET', ['api', 'v1', 'system', 'proxy']);
+  },
+
+  async updateSystemProxy(target: BridgeTarget, req: UpdateProxyRequest): Promise<ProxyStatus> {
+    return requestJson<ProxyStatus>(target, 'PUT', ['api', 'v1', 'system', 'proxy'], {
+      body: req,
+    });
+  },
+
+  async reloadSystemProxy(target: BridgeTarget, force = false): Promise<ProxyStatus> {
+    return requestJson<ProxyStatus>(target, 'POST', ['api', 'v1', 'system', 'proxy', 'reload'], {
+      body: { force },
+    });
+  },
+
+  // --- Pairing ---
+  async getPairingInfo(target: BridgeTarget): Promise<PairingInfo> {
+    return requestJson<PairingInfo>(target, 'GET', ['api', 'v1', 'pairing']);
+  },
+
+  async rotatePairingToken(target: BridgeTarget): Promise<PairingRotateResponse> {
+    return requestJson<PairingRotateResponse>(target, 'POST', ['api', 'v1', 'pairing', 'rotate'], {
+      body: {},
+    });
+  },
+
+  // --- Projects / Workspaces ---
+  async listProjects(target: BridgeTarget): Promise<ProjectSummary[]> {
+    const res = await requestJson<{ projects?: ProjectSummary[] } | ProjectSummary[]>(
+      target,
+      'GET',
+      ['api', 'v1', 'projects']
+    );
+    return Array.isArray(res) ? res : (res.projects ?? []);
+  },
+
+  async addProject(
+    target: BridgeTarget,
+    input: { path: string; name?: string; id?: string }
+  ): Promise<ProjectSummary> {
+    const res = await requestJson<{ project: ProjectSummary }>(target, 'POST', ['api', 'v1', 'projects'], {
+      body: input,
+    });
+    return res.project;
+  },
+
+  async deleteProject(target: BridgeTarget, projectId: string): Promise<void> {
+    await requestJson(target, 'DELETE', ['api', 'v1', 'projects', projectId]);
+  },
+
+  // --- Sessions ---
+  async listSessions(
+    target: BridgeTarget,
+    opts?: { projectId?: string; sync?: boolean }
+  ): Promise<SessionSummary[]> {
+    const res = await requestJson<{ sessions?: SessionSummary[] } | SessionSummary[]>(
+      target,
+      'GET',
+      ['api', 'v1', 'sessions'],
+      {
+        query: {
+          project_id: opts?.projectId || undefined,
+          sync: opts?.sync ? 'true' : undefined,
+        },
+      }
+    );
+    return Array.isArray(res) ? res : (res.sessions ?? []);
+  },
+
+  async createSession(
+    target: BridgeTarget,
+    input: CreateSessionInput
+  ): Promise<CreateSessionResult> {
+    const raw = await requestJson<Record<string, unknown>>(target, 'POST', ['api', 'v1', 'sessions'], {
+      body: {
+        project_id: input.project_id ?? '',
+        sandbox: Boolean(input.sandbox),
+        ...(input.title ? { title: input.title } : {}),
+        ...(input.additional_dirs && input.additional_dirs.length > 0
+          ? { additional_dirs: input.additional_dirs }
+          : {}),
+      },
+    });
+    const session = raw.session as SessionSummary;
+    return {
+      session,
+      session_id: String(raw.session_id ?? session?.session_id ?? ''),
+      config: parseSessionConfigOptions(raw),
+      available_commands: normalizeSlashCommands(raw.available_commands),
+    };
+  },
+
+  async activateSession(
+    target: BridgeTarget,
+    sessionId: string,
+    opts?: { parentSessionId?: string; title?: string; role?: string }
+  ): Promise<ActivateSessionResult> {
+    const body: Record<string, string> = {};
+    if (opts?.parentSessionId) body.parent_session_id = opts.parentSessionId;
+    if (opts?.title) body.title = opts.title;
+    if (opts?.role) body.role = opts.role;
+    const raw = await requestJson<Record<string, unknown>>(
+      target,
+      'POST',
+      ['api', 'v1', 'sessions', sessionId, 'activate'],
+      { body }
+    );
+    return {
+      session: (raw.session as SessionSummary | undefined) ?? null,
+      session_id: String(raw.session_id ?? sessionId),
+      config: parseSessionConfigOptions(raw),
+      available_commands: normalizeSlashCommands(raw.available_commands),
+    };
+  },
+
+  async deleteSession(target: BridgeTarget, sessionId: string): Promise<void> {
+    await requestJson(target, 'DELETE', ['api', 'v1', 'sessions', sessionId]);
+  },
+
+  async getSessionEvents(
+    target: BridgeTarget,
+    sessionId: string,
+    afterSeq = 0,
+    limit = 500
+  ): Promise<{ events: EventEnvelope[]; latest_seq: number }> {
+    const raw = await requestJson<{ events?: EventEnvelope[]; latest_seq?: number } | EventEnvelope[]>(
+      target,
+      'GET',
+      ['api', 'v1', 'sessions', sessionId, 'events'],
+      { query: { after_seq: afterSeq, limit } }
+    );
+    if (Array.isArray(raw)) {
+      return {
+        events: raw,
+        latest_seq: raw.reduce((max, e) => Math.max(max, e.seq || 0), afterSeq),
+      };
+    }
+    return {
+      events: raw.events ?? [],
+      latest_seq: raw.latest_seq ?? afterSeq,
+    };
+  },
+
+  async getSessionCommands(target: BridgeTarget, sessionId: string): Promise<SlashCommandItem[]> {
+    const raw = await requestJson<{ commands?: unknown }>(
+      target,
+      'GET',
+      ['api', 'v1', 'sessions', sessionId, 'commands']
+    );
+    return normalizeSlashCommands(raw.commands);
+  },
+
+  async sendPrompt(
+    target: BridgeTarget,
+    sessionId: string,
+    input: { text: string; attachment_ids?: string[]; mode?: PromptMode }
+  ): Promise<PromptResult> {
+    return requestJson<PromptResult>(target, 'POST', ['api', 'v1', 'sessions', sessionId, 'prompt'], {
+      body: {
+        text: input.text,
+        attachment_ids: input.attachment_ids ?? [],
+        mode: input.mode ?? 'auto',
+      },
+    });
+  },
+
+  async cancelQueuedPrompt(target: BridgeTarget, sessionId: string, queueId: string): Promise<void> {
+    await requestJson(target, 'DELETE', ['api', 'v1', 'sessions', sessionId, 'queue', queueId]);
+  },
+
+  async getSessionActivity(target: BridgeTarget, sessionId: string): Promise<SessionActivityResult> {
+    const raw = await requestJson<Partial<SessionActivityResult>>(
+      target,
+      'GET',
+      ['api', 'v1', 'sessions', sessionId, 'activity']
+    );
+    return {
+      activity: raw.activity ?? null,
+      queued_prompts: raw.queued_prompts ?? [],
+    };
+  },
+
+  async cancelTurn(target: BridgeTarget, sessionId: string): Promise<void> {
+    await requestJson(target, 'POST', ['api', 'v1', 'sessions', sessionId, 'cancel'], { body: {} });
+  },
+
+  async patchSessionConfig(
+    target: BridgeTarget,
+    sessionId: string,
+    patch: { model?: string; thinking_level?: string; mode?: string }
+  ): Promise<ActivateSessionResult> {
+    const raw = await requestJson<Record<string, unknown>>(
+      target,
+      'PATCH',
+      ['api', 'v1', 'sessions', sessionId, 'config'],
+      { body: patch }
+    );
+    return {
+      session: (raw.session as SessionSummary | undefined) ?? null,
+      session_id: String(raw.session_id ?? sessionId),
+      config: parseSessionConfigOptions(raw),
+      available_commands: normalizeSlashCommands(raw.available_commands),
+    };
+  },
+
+  async uploadAttachment(
+    target: BridgeTarget,
+    sessionId: string,
+    input: { file?: File; filePath?: string; filename: string; mimeType: string }
+  ): Promise<AttachmentSummary> {
+    const url = buildUrl(target.baseUrl, ['api', 'v1', 'sessions', sessionId, 'attachments']);
+    const base64Data = input.file ? await fileToBase64(input.file) : undefined;
+    const resp = await bridgeUploadFile({
+      url,
+      token: target.token,
+      file_path: input.filePath,
+      file_name: input.filename,
+      mime_type: input.mimeType,
+      base64_data: base64Data,
+      bypass_proxy: target.bypassProxy ?? true,
+    });
+    if (resp.status < 200 || resp.status >= 300) {
+      throw parseError(resp.status, resp.body);
+    }
+    const raw = JSON.parse(resp.body) as Record<string, unknown>;
+    return {
+      attachment_id: String(raw.attachment_id ?? raw.attachmentId ?? raw.id ?? ''),
+      kind: String(raw.kind ?? (input.mimeType.startsWith('image/') ? 'image' : 'file')),
+      filename: String(raw.filename ?? input.filename),
+      mime_type: String(raw.mime_type ?? raw.mimeType ?? input.mimeType),
+      size: Number(raw.size ?? raw.size_bytes ?? raw.sizeBytes ?? input.file?.size ?? 0),
+    };
+  },
+
+  // --- Permissions ---
+  async listPendingPermissions(target: BridgeTarget): Promise<PendingPermission[]> {
+    const raw = await requestJson<{ permissions?: Record<string, unknown>[] } | Record<string, unknown>[]>(
+      target,
+      'GET',
+      ['api', 'v1', 'permissions', 'pending']
+    );
+    const list = Array.isArray(raw) ? raw : (raw.permissions ?? []);
+    return list.map((item) => normalizePermission(item, target.id));
+  },
+
+  async respondPermission(
+    target: BridgeTarget,
+    reqId: string,
+    optionId: string,
+    source = 'desktop'
+  ): Promise<void> {
+    await requestJson(target, 'POST', ['api', 'v1', 'permissions', reqId, 'respond'], {
+      body: { option_id: optionId, source },
+    });
+  },
+
+  // --- Read-only Files & Git ---
+  async getProjectTree(
+    target: BridgeTarget,
+    projectId: string,
+    path = ''
+  ): Promise<FileTreeResponse> {
+    const raw = await requestJson<FileTreeResponse | FileTreeResponse['entries']>(
+      target,
+      'GET',
+      ['api', 'v1', 'projects', projectId, 'tree'],
+      { query: { path } }
+    );
+    if (Array.isArray(raw)) {
+      return { project_id: projectId, path, entries: raw };
+    }
+    return raw;
+  },
+
+  async getProjectFile(
+    target: BridgeTarget,
+    projectId: string,
+    path: string
+  ): Promise<FileContentResponse> {
+    return requestJson<FileContentResponse>(target, 'GET', ['api', 'v1', 'projects', projectId, 'file'], {
+      query: { path },
+    });
+  },
+
+  async getGitStatus(target: BridgeTarget, projectId: string): Promise<GitStatusResponse> {
+    return requestJson<GitStatusResponse>(
+      target,
+      'GET',
+      ['api', 'v1', 'projects', projectId, 'git', 'status']
+    );
+  },
+
+  async getGitDiff(
+    target: BridgeTarget,
+    projectId: string,
+    opts?: { path?: string; staged?: boolean }
+  ): Promise<GitDiffResponse> {
+    const raw = await requestJson<Record<string, unknown>>(
+      target,
+      'GET',
+      ['api', 'v1', 'projects', projectId, 'git', 'diff'],
+      {
+        query: {
+          path: opts?.path ?? '',
+          staged: opts?.staged ? 'true' : 'false',
+        },
+      }
+    );
+    return {
+      path: String(raw.path ?? opts?.path ?? ''),
+      staged: Boolean(raw.staged ?? opts?.staged ?? false),
+      diff: String(raw.diff ?? raw.unified_diff ?? raw.unifiedDiff ?? raw.patch ?? ''),
+    };
+  },
+
+  async getGitLog(target: BridgeTarget, projectId: string, limit = 30): Promise<GitLogEntry[]> {
+    const raw = await requestJson<{ entries?: GitLogEntry[]; commits?: GitLogEntry[] } | GitLogEntry[]>(
+      target,
+      'GET',
+      ['api', 'v1', 'projects', projectId, 'git', 'log'],
+      { query: { limit } }
+    );
+    if (Array.isArray(raw)) return raw;
+    return raw.entries ?? raw.commits ?? [];
+  },
+
+  // --- Official Antigravity Ecosystem (MCP / Plugins / Agents) ---
+  async listMcpServers(target: BridgeTarget): Promise<McpListResponse> {
+    return requestJson<McpListResponse>(target, 'GET', ['api', 'v1', 'ecosystem', 'mcp']);
+  },
+
+  async addMcpServer(target: BridgeTarget, req: AddMcpServerRequest): Promise<void> {
+    await requestJson(target, 'POST', ['api', 'v1', 'ecosystem', 'mcp'], { body: req });
+  },
+
+  async setMcpServerEnabled(
+    target: BridgeTarget,
+    name: string,
+    enabled: boolean
+  ): Promise<void> {
+    await requestJson(
+      target,
+      'POST',
+      ['api', 'v1', 'ecosystem', 'mcp', name, enabled ? 'enable' : 'disable'],
+      { body: {} }
+    );
+  },
+
+  async removeMcpServer(target: BridgeTarget, name: string): Promise<void> {
+    await requestJson(target, 'DELETE', ['api', 'v1', 'ecosystem', 'mcp', name]);
+  },
+
+  async listPlugins(target: BridgeTarget): Promise<PluginListResponse> {
+    return requestJson<PluginListResponse>(target, 'GET', ['api', 'v1', 'ecosystem', 'plugins']);
+  },
+
+  async installPlugin(target: BridgeTarget, targetName: string): Promise<void> {
+    await requestJson(target, 'POST', ['api', 'v1', 'ecosystem', 'plugins', 'install'], {
+      body: { target: targetName },
+    });
+  },
+
+  async setPluginEnabled(target: BridgeTarget, name: string, enabled: boolean): Promise<void> {
+    await requestJson(
+      target,
+      'POST',
+      ['api', 'v1', 'ecosystem', 'plugins', name, enabled ? 'enable' : 'disable'],
+      { body: {} }
+    );
+  },
+
+  async uninstallPlugin(target: BridgeTarget, name: string): Promise<void> {
+    await requestJson(target, 'DELETE', ['api', 'v1', 'ecosystem', 'plugins', name]);
+  },
+
+  async listAgents(target: BridgeTarget): Promise<AgentListResponse> {
+    return requestJson<AgentListResponse>(target, 'GET', ['api', 'v1', 'ecosystem', 'agents']);
+  },
+};

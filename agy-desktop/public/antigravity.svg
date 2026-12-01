@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180" fill="none">
+  <defs>
+    <clipPath id="agy-arch-clip">
+      <path d="M144.248 149.062C151.748 154.688 162.998 150.938 152.685 140.625C121.748 110.625 128.31 28.125 89.8727 28.125C51.4352 28.125 57.9977 110.625 27.0602 140.625C15.8102 151.875 27.9977 154.688 35.4977 149.062C64.5602 129.375 62.6852 94.6875 89.8727 94.6875C117.06 94.6875 115.185 129.375 144.248 149.062Z" />
+    </clipPath>
+    <radialGradient id="agy-green" cx="46" cy="76" r="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#00B95C" stop-opacity="0.95" />
+      <stop offset="55%" stop-color="#00B95C" stop-opacity="0.55" />
+      <stop offset="100%" stop-color="#00B95C" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="agy-red" cx="124" cy="54" r="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FC413D" stop-opacity="0.95" />
+      <stop offset="55%" stop-color="#FC413D" stop-opacity="0.6" />
+      <stop offset="100%" stop-color="#FC413D" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="agy-yellow" cx="74" cy="34" r="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBC04" stop-opacity="1" />
+      <stop offset="50%" stop-color="#FFE432" stop-opacity="0.72" />
+      <stop offset="100%" stop-color="#FFE432" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="agy-blue-lift" cx="90" cy="112" r="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3186FF" stop-opacity="0.94" />
+      <stop offset="55%" stop-color="#3186FF" stop-opacity="0.55" />
+      <stop offset="100%" stop-color="#3186FF" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+  <g clip-path="url(#agy-arch-clip)">
+    <rect width="180" height="180" fill="#3186FF" />
+    <rect width="180" height="180" fill="url(#agy-green)" />
+    <rect width="180" height="180" fill="url(#agy-red)" />
+    <rect width="180" height="180" fill="url(#agy-yellow)" />
+    <rect width="180" height="180" fill="url(#agy-blue-lift)" />
+  </g>
+</svg>
