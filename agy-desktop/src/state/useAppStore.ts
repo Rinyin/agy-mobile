@@ -255,6 +255,37 @@ function getTarget(servers: ManagedServer[], serverId: string): BridgeTarget | n
   };
 }
 
+function resolveActiveProjectId(
+  state: Pick<
+    AppState,
+    'activeServerId' | 'activeSessionId' | 'sessionsByServer' | 'projectsByServer' | 'selectedProjectFilter'
+  >
+): string | undefined {
+  const activeSess = (state.sessionsByServer[state.activeServerId] ?? []).find(
+    (s) => s.session_id === state.activeSessionId
+  );
+  if (activeSess?.project_id) return activeSess.project_id;
+  if (
+    state.selectedProjectFilter &&
+    state.selectedProjectFilter !== '__all__' &&
+    state.selectedProjectFilter !== '__cli__'
+  ) {
+    return state.selectedProjectFilter;
+  }
+  return state.projectsByServer[state.activeServerId]?.[0]?.id;
+}
+
+const EMPTY_RIGHT_PANE_STATE = {
+  gitStatus: null,
+  diffFiles: [] as GitDiffFile[],
+  selectedDiffPath: null as string | null,
+  gitLog: [] as GitLogEntry[],
+  fileTreeByPath: {} as Record<string, FileTreeEntry[]>,
+  workspaceFileIndex: [] as string[],
+  currentTreePath: '',
+  selectedFile: null as FileContentResponse | null,
+};
+
 function syncTrayFromState(state: Pick<AppState, 'sessionsByServer' | 'pendingPermissions'>) {
   let running = 0;
   for (const list of Object.values(state.sessionsByServer)) {
@@ -730,7 +761,13 @@ export const useAppStore = create<AppState>((set, get) => {
                 : srv
             ),
           }));
-          if (normalized === 'disconnected' || normalized === 'reconnecting') {
+          if (normalized === 'connected') {
+            cancelReconnect(server_id);
+          } else if (
+            normalized === 'disconnected' ||
+            normalized === 'reconnecting' ||
+            normalized === 'unreachable'
+          ) {
             scheduleReconnect(server_id, get);
           }
         }),
@@ -886,15 +923,23 @@ export const useAppStore = create<AppState>((set, get) => {
         selectedProjectFilter: '__all__',
         parentBreadcrumb: null,
         stagedAttachments: [],
+        ...EMPTY_RIGHT_PANE_STATE,
       });
-      const sessions = get().sessionsByServer[serverId] ?? [];
-      if (sessions.length > 0) {
-        await get().selectSession(serverId, sessions[0].session_id);
+      const cachedSessions = get().sessionsByServer[serverId] ?? [];
+      if (cachedSessions.length > 0) {
+        await get().selectSession(serverId, cachedSessions[0].session_id);
       } else {
         set({ activeSessionId: null });
       }
       if (!get().demoMode) {
-        void get().refreshServer(serverId);
+        await get().refreshServer(serverId);
+        if (get().activeServerId !== serverId) return;
+        const freshSessions = get().sessionsByServer[serverId] ?? [];
+        if (!get().activeSessionId && freshSessions.length > 0) {
+          await get().selectSession(serverId, freshSessions[0].session_id);
+        } else if (get().rightPaneOpen) {
+          await get().refreshRightPane();
+        }
       }
     },
 
@@ -948,7 +993,13 @@ export const useAppStore = create<AppState>((set, get) => {
         });
       } catch (err) {
         const message = (err as Error).message;
-        const isAuth = message.includes('UNAUTHORIZED') || message.includes('401');
+        const status = (err as { status?: number }).status;
+        const code = (err as { code?: string }).code;
+        const isAuth =
+          status === 401 ||
+          code === 'UNAUTHORIZED' ||
+          message.includes('UNAUTHORIZED') ||
+          message.includes('401');
         set((s) => ({
           servers: s.servers.map((srv) =>
             srv.id === serverId
@@ -960,6 +1011,9 @@ export const useAppStore = create<AppState>((set, get) => {
               : srv
           ),
         }));
+        if (!isAuth) {
+          scheduleReconnect(serverId, get);
+        }
       }
     },
 
@@ -1030,6 +1084,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
     removeRemoteServer: async (serverId) => {
       if (serverId === 'local') return;
+      cancelReconnect(serverId);
       if (!get().demoMode) {
         await tauri.bridgeWsDisconnect(serverId).catch(() => {});
         await tauri.deleteRemoteServer(serverId);
@@ -1090,7 +1145,22 @@ export const useAppStore = create<AppState>((set, get) => {
       });
     },
 
-    setProjectFilter: (filter) => set({ selectedProjectFilter: filter }),
+    setProjectFilter: (filter) => {
+      set({
+        selectedProjectFilter: filter,
+        ...(get().demoMode
+          ? {}
+          : {
+              fileTreeByPath: {},
+              workspaceFileIndex: [],
+              currentTreePath: '',
+              selectedFile: null,
+            }),
+      });
+      if (!get().demoMode && get().rightPaneOpen) {
+        void get().refreshRightPane();
+      }
+    },
 
     openLocalFolder: async () => {
       const picked = await tauri.pickFolderDialog('Open Workspace Folder');
@@ -1236,12 +1306,14 @@ export const useAppStore = create<AppState>((set, get) => {
       if (!target) return;
 
       try {
-        const [activated, evRes, actRes, cmds] = await Promise.all([
-          bridgeClient.activateSession(target, sessionId, {
-            parentSessionId: opts?.asChildOf?.sessionId,
-            title: opts?.title,
-            role: opts?.role,
-          }),
+        // Activate FIRST so newly-drilled child sessions are authorized/created and ACP
+        // `session/load` finishes replaying events into SQLite before GET /events runs.
+        const activated = await bridgeClient.activateSession(target, sessionId, {
+          parentSessionId: opts?.asChildOf?.sessionId,
+          title: opts?.title,
+          role: opts?.role,
+        });
+        const [evRes, actRes, cmds] = await Promise.all([
           bridgeClient.getSessionEvents(target, sessionId, 0, 500),
           bridgeClient.getSessionActivity(target, sessionId).catch(() => ({
             activity: null,
@@ -1301,8 +1373,8 @@ export const useAppStore = create<AppState>((set, get) => {
           },
         }));
 
-        if (get().rightPaneOpen) {
-          void get().refreshRightPane();
+        if (get().rightPaneOpen && get().activeServerId === serverId && get().activeSessionId === sessionId) {
+          await get().refreshRightPane();
         }
       } catch (err) {
         get().pushToast({
@@ -1821,20 +1893,13 @@ export const useAppStore = create<AppState>((set, get) => {
 
     refreshRightPane: async () => {
       if (get().demoMode) return;
-      const { activeServerId, activeSessionId, projectsByServer, sessionsByServer, diffStaged } = get();
+      const { activeServerId, diffStaged } = get();
       const target = getTarget(get().servers, activeServerId);
       if (!target) return;
 
-      const activeSess = (sessionsByServer[activeServerId] ?? []).find(
-        (s) => s.session_id === activeSessionId
-      );
-      const projectId =
-        activeSess?.project_id ||
-        (get().selectedProjectFilter !== '__all__' && get().selectedProjectFilter !== '__cli__'
-          ? get().selectedProjectFilter
-          : projectsByServer[activeServerId]?.[0]?.id);
+      const projectId = resolveActiveProjectId(get());
       if (!projectId) {
-        set({ gitStatus: null, diffFiles: [], gitLog: [], fileTreeByPath: {}, selectedFile: null });
+        set({ ...EMPTY_RIGHT_PANE_STATE });
         return;
       }
 
@@ -1885,12 +1950,8 @@ export const useAppStore = create<AppState>((set, get) => {
     loadTreePath: async (path) => {
       set({ currentTreePath: path });
       if (get().demoMode) return;
-      const { activeServerId, activeSessionId, sessionsByServer, projectsByServer } = get();
-      const target = getTarget(get().servers, activeServerId);
-      const activeSess = (sessionsByServer[activeServerId] ?? []).find(
-        (s) => s.session_id === activeSessionId
-      );
-      const projectId = activeSess?.project_id || projectsByServer[activeServerId]?.[0]?.id;
+      const target = getTarget(get().servers, get().activeServerId);
+      const projectId = resolveActiveProjectId(get());
       if (!target || !projectId) return;
       const res = await bridgeClient.getProjectTree(target, projectId, path);
       set((s) => ({
@@ -1918,12 +1979,8 @@ export const useAppStore = create<AppState>((set, get) => {
         });
         return;
       }
-      const { activeServerId, activeSessionId, sessionsByServer, projectsByServer } = get();
-      const target = getTarget(get().servers, activeServerId);
-      const activeSess = (sessionsByServer[activeServerId] ?? []).find(
-        (s) => s.session_id === activeSessionId
-      );
-      const projectId = activeSess?.project_id || projectsByServer[activeServerId]?.[0]?.id;
+      const target = getTarget(get().servers, get().activeServerId);
+      const projectId = resolveActiveProjectId(get());
       if (!target || !projectId) return;
       const file = await bridgeClient.getProjectFile(target, projectId, path);
       set({ selectedFile: file });
@@ -2239,6 +2296,14 @@ function normalizeWsState(raw: string): ConnectionState {
       return 'unreachable';
     default:
       return 'disconnected';
+  }
+}
+
+function cancelReconnect(serverId: string) {
+  const existing = reconnectTimers.get(serverId);
+  if (existing !== undefined) {
+    clearTimeout(existing);
+    reconnectTimers.delete(serverId);
   }
 }
 
