@@ -73,6 +73,10 @@ type quotaService struct {
 	ttl        time.Duration
 	cmdTimeout time.Duration
 	nowFn      func() time.Time
+	cmdBuilder func(ctx context.Context, name string, args ...string) *exec.Cmd
+
+	envMu    sync.RWMutex
+	proxyEnv []string
 
 	mu       sync.Mutex
 	cached   *QuotaSnapshot
@@ -98,6 +102,27 @@ func newQuotaService(binPath string, extraEnv []string, tierFn func() *acp.Quota
 		cmdTimeout: quotaCmdTimeout,
 		nowFn:      func() time.Time { return time.Now().UTC() },
 	}
+}
+
+// SetProxyEnv updates the resolved environment injected into `agy -p /usage` and `/credits`.
+func (q *quotaService) SetProxyEnv(env []string) {
+	q.envMu.Lock()
+	if env == nil {
+		q.proxyEnv = nil
+	} else {
+		cp := make([]string, len(env))
+		copy(cp, env)
+		q.proxyEnv = cp
+	}
+	q.envMu.Unlock()
+}
+
+// InvalidateCache clears any cached quota snapshot so the next request fetches fresh data.
+func (q *quotaService) InvalidateCache() {
+	q.mu.Lock()
+	q.cached = nil
+	q.cachedAt = time.Time{}
+	q.mu.Unlock()
 }
 
 // Fetch returns a cached QuotaSnapshot (within TTL) or runs a single-flight concurrent
@@ -281,7 +306,11 @@ func (q *quotaService) fetchLive(ctx context.Context) (*QuotaSnapshot, error) {
 }
 
 func (q *quotaService) runAgyPrintCommand(ctx context.Context, slashCmd string) (stdout, stderr []byte, exitCode int, err error) {
-	cmd := exec.CommandContext(
+	builder := q.cmdBuilder
+	if builder == nil {
+		builder = exec.CommandContext
+	}
+	cmd := builder(
 		ctx,
 		q.binPath,
 		"-p", slashCmd,
@@ -290,7 +319,14 @@ func (q *quotaService) runAgyPrintCommand(ctx context.Context, slashCmd string) 
 	)
 	// Explicit nil Stdin attaches /dev/null in Go's os/exec (guaranteed non-interactive).
 	cmd.Stdin = nil
-	if len(q.extraEnv) > 0 {
+	q.envMu.RLock()
+	pEnv := q.proxyEnv
+	q.envMu.RUnlock()
+	if pEnv != nil {
+		envCopy := make([]string, len(pEnv))
+		copy(envCopy, pEnv)
+		cmd.Env = envCopy
+	} else if len(q.extraEnv) > 0 {
 		cmd.Env = append(os.Environ(), q.extraEnv...)
 	}
 

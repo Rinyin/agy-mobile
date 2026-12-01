@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"unicode/utf8"
 )
@@ -613,12 +614,25 @@ func normalizeFileURI(raw string) (string, error) {
 			return "", fmt.Errorf("invalid file URI: %w", err)
 		}
 		if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
-			return "", fmt.Errorf("non-local file URI host %q", u.Host)
+			// Tolerate Windows file://C:/path where C: is parsed as host if only 2 slashes were used.
+			if runtime.GOOS == "windows" && len(u.Host) == 2 && u.Host[1] == ':' {
+				p = u.Host + u.Path
+			} else {
+				return "", fmt.Errorf("non-local file URI host %q", u.Host)
+			}
+		} else {
+			if u.Path == "" {
+				return "", fmt.Errorf("empty file URI path")
+			}
+			p = u.Path
+			// RFC 8089 Windows file:///C:/foo -> strip leading '/' before drive letter.
+			if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+				p = p[1:]
+			}
 		}
-		if u.Path == "" {
-			return "", fmt.Errorf("empty file URI path")
+		if runtime.GOOS == "windows" {
+			p = filepath.FromSlash(p)
 		}
-		p = u.Path
 	}
 	if strings.ContainsRune(p, 0) {
 		return "", fmt.Errorf("path contains NUL byte")
@@ -626,8 +640,21 @@ func normalizeFileURI(raw string) (string, error) {
 	return p, nil
 }
 
+func isPermLinkOrJunction(m os.FileMode) bool {
+	return m&os.ModeSymlink != 0 || (runtime.GOOS == "windows" && m&os.ModeIrregular != 0)
+}
+
+func permPathsEqual(a, b string) bool {
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
 // resolvePathWithinRoot resolves targetPath (relative to resolvedRoot or absolute)
-// while following symlinks safely (including non-existent leaf targets and dangling symlinks).
+// while following symlinks and Windows junctions safely (including non-existent leaf targets and dangling symlinks).
 // Returns (resolvedAbsPath, isStrictlyInsideRoot, err).
 func resolvePathWithinRoot(resolvedRoot, targetPath string) (string, bool, error) {
 	p, err := normalizeFileURI(targetPath)
@@ -636,7 +663,7 @@ func resolvePathWithinRoot(resolvedRoot, targetPath string) (string, bool, error
 	}
 
 	// Expand leading ~ explicitly so ~/.gemini or ~/.ssh never masquerades as a relative path.
-	if p == "~" || strings.HasPrefix(p, "~/") {
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
 		home, err := os.UserHomeDir()
 		if err != nil || home == "" {
 			return "", false, fmt.Errorf("cannot resolve home directory")
@@ -649,11 +676,24 @@ func resolvePathWithinRoot(resolvedRoot, targetPath string) (string, bool, error
 	}
 
 	if filepath.IsAbs(p) {
-		resolved, err := resolveSegmentsAllowNonExistent("/", strings.Split(filepath.ToSlash(p), "/"))
+		start := string(filepath.Separator)
+		rest := filepath.ToSlash(p)
+		if vol := filepath.VolumeName(p); vol != "" {
+			start = vol + string(filepath.Separator)
+			rest = filepath.ToSlash(strings.TrimPrefix(p, vol))
+		}
+		resolved, err := resolveSegmentsAllowNonExistent(start, strings.Split(rest, "/"))
 		if err != nil {
 			return "", false, err
 		}
 		return resolved, isWithinDir(resolvedRoot, resolved), nil
+	}
+
+	// On Windows, paths starting with '/' or '\' (e.g. "/etc/hosts", "\Windows\System32", "\\server\share")
+	// or drive-relative paths ("C:foo") have filepath.IsAbs == false; never treat them as relative to projectRoot!
+	if strings.HasPrefix(p, "/") || strings.HasPrefix(p, `\`) || filepath.VolumeName(p) != "" ||
+		(len(p) >= 2 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':') {
+		return "", false, nil
 	}
 
 	// Walk raw relative segments WITHOUT pre-cleaning '..' so a symlink-to-outside
@@ -666,7 +706,7 @@ func resolvePathWithinRoot(resolvedRoot, targetPath string) (string, bool, error
 			continue
 		}
 		if seg == ".." {
-			if cur == resolvedRoot {
+			if permPathsEqual(cur, resolvedRoot) {
 				return "", false, nil
 			}
 			cur = filepath.Dir(cur)
@@ -684,7 +724,7 @@ func resolvePathWithinRoot(resolvedRoot, targetPath string) (string, bool, error
 			}
 			return "", false, err
 		}
-		if fi.Mode()&os.ModeSymlink != 0 {
+		if isPermLinkOrJunction(fi.Mode()) {
 			hops++
 			if hops > maxSymlinkDepth {
 				return "", false, fmt.Errorf("too many symlinks")
@@ -729,7 +769,7 @@ func resolveSegmentsAllowNonExistent(start string, segs []string) (string, error
 			}
 			return "", err
 		}
-		if fi.Mode()&os.ModeSymlink != 0 {
+		if isPermLinkOrJunction(fi.Mode()) {
 			hops++
 			if hops > maxSymlinkDepth {
 				return "", fmt.Errorf("too many symlinks")
@@ -746,21 +786,18 @@ func resolveSegmentsAllowNonExistent(start string, segs []string) (string, error
 	return evalSymlinksAllowNonExistent(cur)
 }
 
-// evalSymlinksAllowNonExistent resolves symlinks along path, supporting non-existent leaf
+// evalSymlinksAllowNonExistent resolves symlinks and Windows junctions along path, supporting non-existent leaf
 // files (for new file creation) while still resolving any existing ancestor or dangling symlink.
 func evalSymlinksAllowNonExistent(absPath string) (string, error) {
 	cur := filepath.Clean(absPath)
-	if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-		return filepath.Clean(resolved), nil
-	}
 
-	// Walk up until we find an existing path (using Lstat so dangling symlinks are detected!).
+	// Walk up until we find an existing path (using Lstat so dangling symlinks & Windows junctions are detected!).
 	var tail []string
 	hops := 0
 	for {
 		fi, err := os.Lstat(cur)
 		if err == nil {
-			if fi.Mode()&os.ModeSymlink != 0 {
+			if isPermLinkOrJunction(fi.Mode()) {
 				hops++
 				if hops > maxSymlinkDepth {
 					return "", fmt.Errorf("too many symlinks")
@@ -779,9 +816,6 @@ func evalSymlinksAllowNonExistent(absPath string) (string, error) {
 				}
 				cur = filepath.Clean(rebuilt)
 				tail = nil
-				if resolved, e2 := filepath.EvalSymlinks(cur); e2 == nil {
-					return filepath.Clean(resolved), nil
-				}
 				continue
 			}
 
@@ -812,6 +846,21 @@ func evalSymlinksAllowNonExistent(absPath string) (string, error) {
 func isWithinDir(root, target string) bool {
 	root = filepath.Clean(root)
 	target = filepath.Clean(target)
+	if runtime.GOOS == "windows" {
+		if !strings.EqualFold(filepath.VolumeName(root), filepath.VolumeName(target)) {
+			return false
+		}
+		rLow := strings.ToLower(root)
+		tLow := strings.ToLower(target)
+		if tLow == rLow {
+			return true
+		}
+		prefix := rLow
+		if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+			prefix += string(filepath.Separator)
+		}
+		return strings.HasPrefix(tLow, prefix)
+	}
 	if target == root {
 		return true
 	}

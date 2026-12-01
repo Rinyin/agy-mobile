@@ -6,12 +6,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
 
-func setupFSWorkspace(t *testing.T) (root string, outside string) {
+func setupFSWorkspace(t *testing.T) (root string, outside string, symlinksSupported bool) {
 	t.Helper()
 	base := t.TempDir()
 	root = filepath.Join(base, "project")
@@ -32,8 +33,13 @@ func setupFSWorkspace(t *testing.T) (root string, outside string) {
 		t.Fatal(err)
 	}
 
-	// Valid internal symlink
+	// Valid internal symlink (on Windows without Developer Mode, symlink creation may require elevation).
 	if err := os.Symlink(filepath.Join("..", "README.md"), filepath.Join(root, "a", "valid_link.md")); err != nil {
+		if runtime.GOOS == "windows" {
+			// Fallback: create a Windows directory junction (does NOT require elevation!) to still test escape containment.
+			_ = exec.Command("cmd", "/c", "mklink", "/J", filepath.Join(root, "escape_dir"), outside).Run()
+			return root, outside, false
+		}
 		t.Fatal(err)
 	}
 	// Direct symlink escaping outside root
@@ -53,11 +59,11 @@ func setupFSWorkspace(t *testing.T) (root string, outside string) {
 		t.Fatal(err)
 	}
 
-	return root, outside
+	return root, outside, true
 }
 
 func TestSafeResolvePath_TraversalAndNestedSymlinkEscape(t *testing.T) {
-	root, _ := setupFSWorkspace(t)
+	root, _, symlinksSupported := setupFSWorkspace(t)
 	realRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		t.Fatal(err)
@@ -72,9 +78,15 @@ func TestSafeResolvePath_TraversalAndNestedSymlinkEscape(t *testing.T) {
 		{".", realRoot},
 		{"README.md", filepath.Join(realRoot, "README.md")},
 		{"a/inside.txt", filepath.Join(realRoot, "a", "inside.txt")},
+		{`a\inside.txt`, filepath.Join(realRoot, "a", "inside.txt")},
 		{"a/../README.md", filepath.Join(realRoot, "README.md")},
-		{"a/valid_link.md", filepath.Join(realRoot, "README.md")},
 		{"a/deleted_file.go", filepath.Join(realRoot, "a", "deleted_file.go")},
+	}
+	if symlinksSupported {
+		validCases = append(validCases, struct {
+			rel  string
+			want string
+		}{"a/valid_link.md", filepath.Join(realRoot, "README.md")})
 	}
 	for _, tc := range validCases {
 		got, err := SafeResolvePath(root, tc.rel)
@@ -82,25 +94,36 @@ func TestSafeResolvePath_TraversalAndNestedSymlinkEscape(t *testing.T) {
 			t.Errorf("SafeResolvePath(%q) unexpected error: %v", tc.rel, err)
 			continue
 		}
-		if got != tc.want {
+		if !fsPathsEqual(got, tc.want) {
 			t.Errorf("SafeResolvePath(%q) = %q, want %q", tc.rel, got, tc.want)
 		}
 	}
 
-	// Forbidden / escaping paths
+	// Forbidden / escaping paths (including Windows drive-relative, UNC, backslash traversal, and junction escapes).
 	badPaths := []string{
 		"../../etc/passwd",
 		"..",
 		"a/../../etc/passwd",
+		`a\..\..\secret.txt`,
 		"../project_outside/secret.txt",
 		"/etc/passwd",
+		`\Windows\System32\drivers\etc\hosts`,
+		`\\server\share\secret.txt`,
+		`//server/share/secret.txt`,
+		`C:\Windows\System32`,
+		`C:secret.txt`,
+		`d:..\secret.txt`,
 		filepath.Join(root, "README.md"), // absolute path even inside root must be rejected
 		"README.md\x00.txt",
-		"escape_file.txt",
 		"escape_dir/secret.txt",
 		"escape_dir/../project/README.md",
-		"a/b/nested_escape.txt",
-		"dangling_out.txt",
+	}
+	if symlinksSupported {
+		badPaths = append(badPaths,
+			"escape_file.txt",
+			"a/b/nested_escape.txt",
+			"dangling_out.txt",
+		)
 	}
 	for _, bad := range badPaths {
 		got, err := SafeResolvePath(root, bad)
@@ -108,10 +131,23 @@ func TestSafeResolvePath_TraversalAndNestedSymlinkEscape(t *testing.T) {
 			t.Errorf("SafeResolvePath(%q) = (%q, %v), expected ErrPathOutOfBounds", bad, got, err)
 		}
 	}
+
+	if runtime.GOOS == "windows" {
+		// Case-insensitive same-volume containment vs different-volume rejection.
+		if !isWithinRoot(realRoot, strings.ToUpper(filepath.Join(realRoot, "README.md"))) {
+			t.Errorf("expected case-insensitive isWithinRoot to allow same-root uppercase path")
+		}
+		if isWithinRoot(`C:\proj`, `D:\proj\file.txt`) {
+			t.Errorf("expected different Windows drive letter to be rejected")
+		}
+		if isWithinRoot(`C:\proj`, `C:\proj_outside\file.txt`) {
+			t.Errorf("expected sibling prefix collision to be rejected")
+		}
+	}
 }
 
 func TestListTree(t *testing.T) {
-	root, _ := setupFSWorkspace(t)
+	root, _, _ := setupFSWorkspace(t)
 
 	entries, err := ListTree(root, "")
 	if err != nil {
@@ -145,7 +181,7 @@ func TestListTree(t *testing.T) {
 }
 
 func TestReadFile_TextBinaryOversizedAndEscape(t *testing.T) {
-	root, _ := setupFSWorkspace(t)
+	root, _, symlinksSupported := setupFSWorkspace(t)
 
 	// Valid UTF-8 text file
 	fc, err := ReadFile(root, "README.md", 0)
@@ -180,12 +216,17 @@ func TestReadFile_TextBinaryOversizedAndEscape(t *testing.T) {
 		t.Fatalf("expected ErrFileTooLarge, got %v", err)
 	}
 
-	// Traversal & symlink escape
+	// Traversal & symlink/junction escape
 	if _, err := ReadFile(root, "../../etc/passwd", 0); !errors.Is(err, ErrPathOutOfBounds) {
 		t.Fatalf("expected ErrPathOutOfBounds, got %v", err)
 	}
-	if _, err := ReadFile(root, "a/b/nested_escape.txt", 0); !errors.Is(err, ErrPathOutOfBounds) {
-		t.Fatalf("expected ErrPathOutOfBounds for nested symlink, got %v", err)
+	if _, err := ReadFile(root, "escape_dir/secret.txt", 0); !errors.Is(err, ErrPathOutOfBounds) {
+		t.Fatalf("expected ErrPathOutOfBounds for escape_dir, got %v", err)
+	}
+	if symlinksSupported {
+		if _, err := ReadFile(root, "a/b/nested_escape.txt", 0); !errors.Is(err, ErrPathOutOfBounds) {
+			t.Fatalf("expected ErrPathOutOfBounds for nested symlink, got %v", err)
+		}
 	}
 }
 

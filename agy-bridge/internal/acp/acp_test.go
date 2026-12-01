@@ -788,3 +788,76 @@ func TestNormalizeToolCallStatusAliasesOutputInferenceAndIDs(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeAvailableCommandsUpdate(t *testing.T) {
+	raw, _ := json.Marshal(map[string]any{
+		"sessionId": "s-cmd",
+		"update": map[string]any{
+			"sessionUpdate": "available_commands_update",
+			"availableCommands": []map[string]any{
+				{"name": "/compact", "description": "Compact conversation context"},
+				{"name": "plan", "description": "Enter planning mode"},
+				{"name": "COMPACT", "description": "Duplicate should be deduplicated"},
+			},
+		},
+	})
+	norm, ok := NormalizeSessionUpdate(raw)
+	if !ok || !norm.EmitEvent || norm.Kind != "available_commands" {
+		t.Fatalf("expected emitted available_commands update, got %+v ok=%v", norm, ok)
+	}
+	if len(norm.AvailableCommands) != 2 {
+		t.Fatalf("expected 2 deduplicated commands, got %+v", norm.AvailableCommands)
+	}
+	if norm.AvailableCommands[0].Name != "compact" || norm.AvailableCommands[1].Name != "plan" {
+		t.Fatalf("unexpected commands: %+v", norm.AvailableCommands)
+	}
+	if norm.Payload["kind"] != "available_commands" {
+		t.Fatalf("unexpected payload kind: %+v", norm.Payload)
+	}
+}
+
+func TestPoolManagerReloadWithProxyPassesNewEnv(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var (
+		mu         sync.Mutex
+		spawnedEnv [][]string
+	)
+	mgr := NewPoolManager(ManagerOptions{
+		ProxyEnv: []string{"HTTPS_PROXY=http://127.0.0.1:7897"},
+		ProcessFactory: func(poolName string, opts RPCOptions) (*RPCClient, error) {
+			mu.Lock()
+			spawnedEnv = append(spawnedEnv, append([]string(nil), opts.Env...))
+			mu.Unlock()
+			cmd := exec.Command(os.Args[0], "-test.run=TestHelperMockACP")
+			cmd.Env = append(os.Environ(), "GO_WANT_MOCK_ACP=1", "MOCK_ACP_POOL="+poolName)
+			return StartProcessRPC(cmd, opts)
+		},
+	})
+	defer mgr.Close()
+
+	if _, err := mgr.Start(ctx); err != nil {
+		t.Fatalf("initial Start failed: %v", err)
+	}
+
+	if err := mgr.ReloadWithProxy([]string{"HTTPS_PROXY=http://127.0.0.1:10809"}); err != nil {
+		t.Fatalf("ReloadWithProxy failed: %v", err)
+	}
+
+	if _, err := mgr.Start(ctx); err != nil {
+		t.Fatalf("post-reload Start failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(spawnedEnv) != 2 {
+		t.Fatalf("expected 2 spawns across reload, got %d", len(spawnedEnv))
+	}
+	if len(spawnedEnv[0]) != 1 || spawnedEnv[0][0] != "HTTPS_PROXY=http://127.0.0.1:7897" {
+		t.Fatalf("unexpected initial proxy env: %v", spawnedEnv[0])
+	}
+	if len(spawnedEnv[1]) != 1 || spawnedEnv[1][0] != "HTTPS_PROXY=http://127.0.0.1:10809" {
+		t.Fatalf("unexpected reloaded proxy env: %v", spawnedEnv[1])
+	}
+}

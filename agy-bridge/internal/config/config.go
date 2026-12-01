@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -33,6 +34,7 @@ const (
 // Config represents the agy-bridge YAML configuration (DESIGN_SPEC Section 6.4).
 type Config struct {
 	Server   ServerConfig    `yaml:"server"`
+	Proxy    ProxyConfig     `yaml:"proxy,omitempty"`
 	Agy      AgyConfig       `yaml:"agy"`
 	Storage  StorageConfig   `yaml:"storage"`
 	Projects []ProjectConfig `yaml:"projects"`
@@ -41,7 +43,23 @@ type Config struct {
 type ServerConfig struct {
 	Name        string `yaml:"name"`
 	Listen      string `yaml:"listen"`
+	LocalListen string `yaml:"local_listen,omitempty"`
 	TokenSHA256 string `yaml:"token_sha256"`
+}
+
+// ProxyConfig configures outbound proxy behavior injected into official `agy` subprocesses.
+type ProxyConfig struct {
+	Mode          string `yaml:"mode,omitempty"`
+	ManualURL     string `yaml:"manual_url,omitempty"`
+	ManualNoProxy string `yaml:"manual_no_proxy,omitempty"`
+}
+
+// DefaultProxyMode returns "system" on Windows and "env" on non-Windows platforms.
+func DefaultProxyMode() string {
+	if runtime.GOOS == "windows" {
+		return "system"
+	}
+	return "env"
 }
 
 type AgyConfig struct {
@@ -70,10 +88,16 @@ type LoadOptions struct {
 	SkipPermCheck      bool // Only for tests or read-only diagnostic commands when explicitly requested
 }
 
-// DefaultConfigPath returns ~/.config/agy-bridge/config.yaml (respecting XDG_CONFIG_HOME).
+// DefaultConfigPath returns ~/.config/agy-bridge/config.yaml on Unix (respecting XDG_CONFIG_HOME),
+// or %APPDATA%\agy-bridge\config.yaml on Windows (also respecting XDG_CONFIG_HOME if explicitly set).
 func DefaultConfigPath() string {
 	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
 		return filepath.Join(xdg, "agy-bridge", "config.yaml")
+	}
+	if runtime.GOOS == "windows" {
+		if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+			return filepath.Join(appData, "agy-bridge", "config.yaml")
+		}
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
@@ -82,7 +106,8 @@ func DefaultConfigPath() string {
 	return filepath.Join(home, ".config", "agy-bridge", "config.yaml")
 }
 
-// CheckFilePermissions enforces strict 0600 permissions on the configuration file.
+// CheckFilePermissions enforces strict 0600 permissions on Unix, and verifies regular
+// user-scoped readability (skipping POSIX 0600 mode-bit rejection) on Windows.
 func CheckFilePermissions(path string) error {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -90,6 +115,19 @@ func CheckFilePermissions(path string) error {
 	}
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("%w: %s is not a regular file", ErrInvalidConfig, path)
+	}
+	if IsGeminiPath(path) {
+		return fmt.Errorf("%w: config file must never reside under ~/.gemini", ErrForbiddenPath)
+	}
+	if runtime.GOOS == "windows" {
+		// Windows os.Stat reports synthetic 0666 mode bits; verify the current user can open it
+		// cleanly without failing on POSIX mode checks.
+		f, err := os.Open(path)
+		if err != nil {
+			return fmt.Errorf("open config file: %w", err)
+		}
+		_ = f.Close()
+		return nil
 	}
 	perm := info.Mode().Perm()
 	if perm != 0600 {
@@ -151,9 +189,11 @@ func Save(path string, cfg *Config) error {
 		}
 	}()
 
-	if err := tmp.Chmod(0600); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("chmod temp config file: %w", err)
+	if runtime.GOOS != "windows" {
+		if err := tmp.Chmod(0600); err != nil {
+			_ = tmp.Close()
+			return fmt.Errorf("chmod temp config file: %w", err)
+		}
 	}
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
@@ -166,8 +206,10 @@ func Save(path string, cfg *Config) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temp config file: %w", err)
 	}
-	if err := os.Chmod(tmpPath, 0600); err != nil {
-		return fmt.Errorf("enforce 0600 on temp config file: %w", err)
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(tmpPath, 0600); err != nil {
+			return fmt.Errorf("enforce 0600 on temp config file: %w", err)
+		}
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
 		return fmt.Errorf("replace config file: %w", err)
@@ -186,7 +228,15 @@ func (c *Config) ApplyDefaults() error {
 		}
 	}
 	c.Server.Listen = strings.TrimSpace(c.Server.Listen)
+	c.Server.LocalListen = strings.TrimSpace(c.Server.LocalListen)
 	c.Server.TokenSHA256 = strings.ToLower(strings.TrimSpace(c.Server.TokenSHA256))
+
+	c.Proxy.Mode = strings.ToLower(strings.TrimSpace(c.Proxy.Mode))
+	if c.Proxy.Mode == "" {
+		c.Proxy.Mode = DefaultProxyMode()
+	}
+	c.Proxy.ManualURL = strings.TrimSpace(c.Proxy.ManualURL)
+	c.Proxy.ManualNoProxy = strings.TrimSpace(c.Proxy.ManualNoProxy)
 
 	if strings.TrimSpace(c.Agy.BinaryPath) == "" {
 		c.Agy.BinaryPath = "agy"
@@ -241,12 +291,27 @@ func (c *Config) Validate(allowAllInterfaces bool) error {
 	if err := ValidateListenAddress(c.Server.Listen, allowAllInterfaces); err != nil {
 		return err
 	}
+	if strings.TrimSpace(c.Server.LocalListen) != "" {
+		if err := ValidateListenAddress(c.Server.LocalListen, allowAllInterfaces); err != nil {
+			return fmt.Errorf("server.local_listen: %w", err)
+		}
+	}
 
 	if !isValidSHA256Hex(c.Server.TokenSHA256) {
 		return fmt.Errorf("%w: server.token_sha256 must be a 64-character hex SHA-256 digest (generate one with: agy-bridge token)", ErrInvalidConfig)
 	}
 
-	if isGeminiPath(c.Storage.DataDir) || isGeminiPath(c.Storage.UploadDir) || isGeminiPath(c.Agy.DefaultCwd) {
+	switch strings.ToLower(strings.TrimSpace(c.Proxy.Mode)) {
+	case "", "system", "env", "direct":
+	case "manual":
+		if strings.TrimSpace(c.Proxy.ManualURL) == "" {
+			return fmt.Errorf("%w: proxy.manual_url is required when proxy.mode is manual", ErrInvalidConfig)
+		}
+	default:
+		return fmt.Errorf("%w: unsupported proxy.mode %q (expected system|env|manual|direct)", ErrInvalidConfig, c.Proxy.Mode)
+	}
+
+	if IsGeminiPath(c.Storage.DataDir) || IsGeminiPath(c.Storage.UploadDir) || IsGeminiPath(c.Agy.DefaultCwd) {
 		return fmt.Errorf("%w: storage or default_cwd path must never reside under ~/.gemini", ErrForbiddenPath)
 	}
 	if c.Agy.DefaultCwd != "" && !filepath.IsAbs(c.Agy.DefaultCwd) {
@@ -266,7 +331,7 @@ func (c *Config) Validate(allowAllInterfaces bool) error {
 		if p.Path == "" || !filepath.IsAbs(p.Path) {
 			return fmt.Errorf("%w: project %q path must be an absolute path", ErrInvalidConfig, p.ID)
 		}
-		if isGeminiPath(p.Path) {
+		if IsGeminiPath(p.Path) {
 			return fmt.Errorf("%w: project %q cannot point into ~/.gemini", ErrForbiddenPath, p.ID)
 		}
 	}
@@ -354,6 +419,7 @@ func (c *Config) ProjectByID(id string) (*ProjectConfig, bool) {
 }
 
 // ProjectByPath matches a directory path against whitelisted projects, resolving symlinks when possible.
+// On Windows, path comparisons are case-insensitive.
 func (c *Config) ProjectByPath(dirPath string) (*ProjectConfig, bool) {
 	if strings.TrimSpace(dirPath) == "" {
 		return nil, false
@@ -361,7 +427,7 @@ func (c *Config) ProjectByPath(dirPath string) (*ProjectConfig, bool) {
 	target := resolveBestEffort(dirPath)
 	for i := range c.Projects {
 		projPath := resolveBestEffort(c.Projects[i].Path)
-		if projPath == target {
+		if PathsEqual(projPath, target) {
 			p := c.Projects[i]
 			return &p, true
 		}
@@ -403,15 +469,20 @@ func (c *Config) IsDefaultWorkspacePath(dirPath string) bool {
 	if strings.TrimSpace(dirPath) == "" {
 		return false
 	}
-	return resolveBestEffort(dirPath) == resolveBestEffort(c.DefaultWorkspaceDir())
+	return PathsEqual(resolveBestEffort(dirPath), resolveBestEffort(c.DefaultWorkspaceDir()))
 }
 
 // ResolveAgyBinary locates the unmodified official `agy` executable, checking
 // the configured path first, then PATH, then common user/system install locations
-// such as ~/.local/bin/agy (which may be absent from non-login systemd PATH).
+// (including %LOCALAPPDATA%\agy\bin\agy.exe and %USERPROFILE%\.local\bin\agy.exe on Windows,
+// and ~/.local/bin/agy on Unix).
 func ResolveAgyBinary(configured string) (string, error) {
-	if configured != "" && configured != "agy" {
-		expanded := expandPath(configured)
+	trimmed := strings.TrimSpace(configured)
+	isDefaultName := trimmed == "" || trimmed == "agy" ||
+		(runtime.GOOS == "windows" && strings.EqualFold(trimmed, "agy.exe"))
+
+	if !isDefaultName {
+		expanded := expandPath(trimmed)
 		if info, err := os.Stat(expanded); err == nil && !info.IsDir() {
 			return expanded, nil
 		}
@@ -419,6 +490,33 @@ func ResolveAgyBinary(configured string) (string, error) {
 			return lp, nil
 		}
 		return "", fmt.Errorf("configured agy binary not found at %q", expanded)
+	}
+
+	if runtime.GOOS == "windows" {
+		for _, binName := range []string{"agy.exe", "agy"} {
+			if lp, err := exec.LookPath(binName); err == nil {
+				return lp, nil
+			}
+		}
+		candidates := make([]string, 0, 4)
+		if localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localAppData != "" {
+			candidates = append(candidates,
+				filepath.Join(localAppData, "agy", "bin", "agy.exe"),
+				filepath.Join(localAppData, "Programs", "agy", "agy.exe"),
+			)
+		}
+		if userProfile := strings.TrimSpace(os.Getenv("USERPROFILE")); userProfile != "" {
+			candidates = append(candidates, filepath.Join(userProfile, ".local", "bin", "agy.exe"))
+		}
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			candidates = append(candidates, filepath.Join(home, ".local", "bin", "agy.exe"))
+		}
+		for _, cand := range candidates {
+			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+				return cand, nil
+			}
+		}
+		return "", errors.New(`agy binary not found in PATH, %LOCALAPPDATA%\agy\bin\agy.exe, or %USERPROFILE%\.local\bin\agy.exe; set agy.binary_path explicitly`)
 	}
 
 	if lp, err := exec.LookPath("agy"); err == nil {
@@ -447,12 +545,17 @@ func isValidSHA256Hex(s string) bool {
 	return err == nil
 }
 
+// ExpandPath expands leading ~/, ~\, or ~ to the current user's home directory.
+func ExpandPath(p string) string {
+	return expandPath(p)
+}
+
 func expandPath(p string) string {
 	p = strings.TrimSpace(p)
 	if p == "" {
 		return ""
 	}
-	if p == "~" || strings.HasPrefix(p, "~/") {
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
 			if p == "~" {
 				return home
@@ -463,6 +566,51 @@ func expandPath(p string) string {
 	return p
 }
 
+// PathsEqual compares two cleaned paths, case-insensitively on Windows.
+func PathsEqual(a, b string) bool {
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
+func pathWithinRoot(candidate, root string) bool {
+	c := filepath.Clean(candidate)
+	r := filepath.Clean(root)
+	if runtime.GOOS == "windows" {
+		c = normalizeWindowsPathForMatch(c)
+		r = normalizeWindowsPathForMatch(r)
+	}
+	if PathsEqual(c, r) {
+		return true
+	}
+	prefix := r
+	if !strings.HasSuffix(prefix, string(os.PathSeparator)) {
+		prefix += string(os.PathSeparator)
+	}
+	if runtime.GOOS == "windows" {
+		return strings.HasPrefix(strings.ToLower(c), strings.ToLower(prefix))
+	}
+	return strings.HasPrefix(c, prefix)
+}
+
+// normalizeWindowsPathForMatch trims NTFS trailing dots/spaces from each path segment
+// so paths like `C:\Users\me\.gemini.` cannot bypass containment checks on Windows.
+func normalizeWindowsPathForMatch(p string) string {
+	vol := filepath.VolumeName(p)
+	rest := strings.TrimPrefix(p, vol)
+	segs := strings.Split(strings.ReplaceAll(rest, "/", `\`), `\`)
+	for i, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		segs[i] = strings.TrimRight(seg, ". ")
+	}
+	return filepath.Clean(vol + strings.Join(segs, `\`))
+}
+
 func resolveBestEffort(p string) string {
 	cleaned := filepath.Clean(expandPath(p))
 	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
@@ -471,20 +619,103 @@ func resolveBestEffort(p string) string {
 	return cleaned
 }
 
+// IsGeminiPath reports whether p points to or inside ~/.gemini (or %USERPROFILE%\.gemini),
+// including via symlinks or case variations on Windows.
+func IsGeminiPath(p string) bool {
+	return isGeminiPath(p)
+}
+
 func isGeminiPath(p string) bool {
-	cleaned := filepath.Clean(expandPath(p))
-	home, err := os.UserHomeDir()
-	if err == nil && home != "" {
-		geminiRoot := filepath.Join(filepath.Clean(home), ".gemini")
-		if cleaned == geminiRoot || strings.HasPrefix(cleaned, geminiRoot+string(os.PathSeparator)) {
-			return true
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return false
+	}
+	cleaned := filepath.Clean(expandPath(trimmed))
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		cleaned = filepath.Clean(abs)
+	}
+
+	var homes []string
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		homes = append(homes, filepath.Clean(home))
+	}
+	if runtime.GOOS == "windows" {
+		if up := strings.TrimSpace(os.Getenv("USERPROFILE")); up != "" {
+			homes = append(homes, filepath.Clean(up))
 		}
-		if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
-			resolved = filepath.Clean(resolved)
-			if resolved == geminiRoot || strings.HasPrefix(resolved, geminiRoot+string(os.PathSeparator)) {
-				return true
+	}
+
+	candidates := []string{cleaned}
+	if resolved, err := resolvePathFollowJunctions(cleaned); err == nil && resolved != "" {
+		candidates = append(candidates, resolved)
+	}
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		candidates = append(candidates, filepath.Clean(resolved))
+	} else {
+		// Walk up existing ancestors in case p is a non-existent child beneath a symlink/junction into .gemini.
+		cur := cleaned
+		var tail []string
+		for {
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			tail = append(tail, filepath.Base(cur))
+			cur = parent
+			if resAnc, err := resolvePathFollowJunctions(cur); err == nil && resAnc != "" {
+				rebuilt := resAnc
+				for i := len(tail) - 1; i >= 0; i-- {
+					rebuilt = filepath.Join(rebuilt, tail[i])
+				}
+				candidates = append(candidates, filepath.Clean(rebuilt))
+				break
+			}
+		}
+	}
+
+	for _, home := range homes {
+		geminiRoots := []string{filepath.Join(home, ".gemini")}
+		if resHome, err := filepath.EvalSymlinks(home); err == nil {
+			geminiRoots = append(geminiRoots, filepath.Join(filepath.Clean(resHome), ".gemini"))
+		}
+		if resGem, err := filepath.EvalSymlinks(filepath.Join(home, ".gemini")); err == nil {
+			geminiRoots = append(geminiRoots, filepath.Clean(resGem))
+		}
+		for _, cand := range candidates {
+			for _, gRoot := range geminiRoots {
+				if pathWithinRoot(cand, gRoot) {
+					return true
+				}
 			}
 		}
 	}
 	return false
+}
+
+// resolvePathFollowJunctions resolves both POSIX symlinks and Windows NTFS directory junctions
+// (where Go's os.Lstat reports os.ModeIrregular and only os.Readlink dereferences them).
+func resolvePathFollowJunctions(p string) (string, error) {
+	cur := filepath.Clean(p)
+	for hops := 0; hops < 20; hops++ {
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			return "", err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || (runtime.GOOS == "windows" && fi.Mode()&os.ModeIrregular != 0) {
+			target, rerr := os.Readlink(cur)
+			if rerr != nil {
+				return "", rerr
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(cur), target)
+			}
+			cur = filepath.Clean(target)
+			continue
+		}
+		if ev, eerr := filepath.EvalSymlinks(cur); eerr == nil {
+			return filepath.Clean(ev), nil
+		}
+		return cur, nil
+	}
+	return cur, nil
 }

@@ -736,10 +736,15 @@ func setupTestServer(t *testing.T) (*httptest.Server, *Server, string, string) {
 		t.Fatal(err)
 	}
 
-	// Create outside file + malicious symlink inside project pointing outside.
-	outsideSecret := filepath.Join(tmp, "outside.txt")
+	// Create outside file + malicious symlink (or Windows NTFS directory junction) inside project pointing outside.
+	outsideDir := filepath.Join(tmp, "outside_dir")
+	_ = os.MkdirAll(outsideDir, 0755)
+	outsideSecret := filepath.Join(outsideDir, "outside.txt")
 	_ = os.WriteFile(outsideSecret, []byte("secret"), 0600)
-	_ = os.Symlink(outsideSecret, filepath.Join(projDir, "evil_link"))
+	if err := os.Symlink(outsideSecret, filepath.Join(projDir, "evil_link")); err != nil {
+		// On Windows without Developer Mode, create an NTFS directory junction pointing outside instead.
+		_ = exec.Command("cmd", "/c", "mklink", "/J", filepath.Join(projDir, "evil_link_dir"), outsideDir).Run()
+	}
 
 	// Init real git repo in projDir.
 	gitRun := func(args ...string) {
@@ -859,8 +864,14 @@ func TestEndToEndRESTAuthFilesGitPermissionsAndWSReplay(t *testing.T) {
 		t.Fatalf("unexpected info payload: %+v", info)
 	}
 
-	// 3. Path traversal & symlink escape -> 403 PATH_OUT_OF_BOUNDS.
-	for _, badPath := range []string{"../../etc/passwd", "evil_link"} {
+	// 3. Path traversal & symlink/junction escape -> 403 PATH_OUT_OF_BOUNDS.
+	badPaths := []string{"../../etc/passwd"}
+	if _, err := os.Lstat(filepath.Join(projDir, "evil_link")); err == nil {
+		badPaths = append(badPaths, "evil_link")
+	} else {
+		badPaths = append(badPaths, "evil_link_dir/outside.txt")
+	}
+	for _, badPath := range badPaths {
 		r := doReq(t, "GET", ts.URL+"/api/v1/projects/demo/file?path="+badPath, token, nil, "")
 		if r.StatusCode != http.StatusForbidden {
 			t.Fatalf("expected 403 for %s, got %d", badPath, r.StatusCode)
@@ -1741,11 +1752,16 @@ func TestDownloadAttachmentSecurityAndHeaders(t *testing.T) {
 		t.Fatalf("expected 403 PATH_OUT_OF_BOUNDS for direct escape, got %d %+v", rEsc1.StatusCode, errEnv1)
 	}
 
-	// 7. Symlink inside upload_dir pointing outside upload_dir -> 403 PATH_OUT_OF_BOUNDS.
+	// 7. Symlink or Windows NTFS directory junction inside upload_dir pointing outside upload_dir -> 403 PATH_OUT_OF_BOUNDS.
 	symlinkPath := filepath.Join(srv.cfg.Storage.UploadDir, "evil_att_link.txt")
 	_ = os.MkdirAll(srv.cfg.Storage.UploadDir, 0700)
 	if err := os.Symlink(outsideFile, symlinkPath); err != nil {
-		t.Fatal(err)
+		// On Windows without Developer Mode, create an NTFS directory junction inside upload_dir pointing outside.
+		juncDir := filepath.Join(srv.cfg.Storage.UploadDir, "evil_att_junc")
+		if jErr := exec.Command("cmd", "/c", "mklink", "/J", juncDir, filepath.Dir(outsideFile)).Run(); jErr != nil {
+			t.Fatalf("failed to create symlink (%v) or junction (%v)", err, jErr)
+		}
+		symlinkPath = filepath.Join(juncDir, filepath.Base(outsideFile))
 	}
 	_ = srv.store.SaveAttachment(context.Background(), store.Attachment{
 		AttachmentID: "att_escape_symlink",

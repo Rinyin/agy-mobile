@@ -147,8 +147,44 @@ func DetectLocalPrivateIP() (string, error) {
 
 func isVirtualBridgeInterface(name string) bool {
 	n := strings.ToLower(strings.TrimSpace(name))
+	if n == "" {
+		return false
+	}
+	// Never treat Tailscale mesh adapters as virtual container/VM bridges.
+	if strings.Contains(n, "tailscale") {
+		return false
+	}
 	for _, prefix := range []string{"docker", "br-", "veth", "virbr", "cni", "flannel", "kube", "podman"} {
 		if strings.HasPrefix(n, prefix) {
+			return true
+		}
+	}
+	// Windows virtual, TUN, VM, ICS hotspot, and loopback adapters.
+	if n == "meta" || strings.HasPrefix(n, "meta ") || strings.HasPrefix(n, "meta-") || strings.HasPrefix(n, "meta_") {
+		return true
+	}
+	for _, token := range []string{
+		"wintun",
+		"vmware",
+		"vmnet",
+		"hyper-v",
+		"vethernet",
+		"wsl",
+		"loopback",
+		"virtualbox",
+		"vbox",
+		"local area connection*",
+		"本地连接*",
+		"bluetooth",
+		"蓝牙",
+		"teredo",
+		"isatap",
+		"npcap",
+		"sing-box",
+		"clash",
+		"mihomo",
+	} {
+		if strings.Contains(n, token) {
 			return true
 		}
 	}
@@ -166,6 +202,19 @@ func DetectBestIP(ctx context.Context) (ip string, source string, err error) {
 		return "", "", privErr
 	}
 	return privIP, "private", nil
+}
+
+// DetectListenAddress selects a safe private-network host:port for binding (Tailscale CGNAT first,
+// then physical RFC1918 LAN IP, falling back to 127.0.0.1 if no private IP is active).
+// It NEVER returns a wildcard bind address (0.0.0.0 / ::).
+func DetectListenAddress(ctx context.Context, port int) (listenAddr string, source string) {
+	if port <= 0 {
+		port = 8787
+	}
+	if ip, src, err := DetectBestIP(ctx); err == nil && ip != "" {
+		return net.JoinHostPort(ip, fmt.Sprintf("%d", port)), src
+	}
+	return net.JoinHostPort("127.0.0.1", fmt.Sprintf("%d", port)), "loopback"
 }
 
 func isTailscaleCGNAT(ip net.IP) bool {

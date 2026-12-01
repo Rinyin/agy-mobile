@@ -45,6 +45,7 @@ type ProcessFactory func(poolName string, opts RPCOptions) (*RPCClient, error)
 type ManagerOptions struct {
 	BinaryPath       string
 	ExtraEnv         []string
+	ProxyEnv         []string
 	DisableTelemetry bool
 	Logger           *slog.Logger
 
@@ -74,11 +75,15 @@ type PoolManager struct {
 	standard *poolState
 	sandbox  *poolState
 
-	metaMu       sync.RWMutex
-	sessionPools map[string]string       // sessionId -> "standard" | "sandbox"
-	sessionMetas map[string]*SessionMeta // sessionId -> latest configOptions/modes
-	activePool   map[string]bool         // sessionId -> currently loaded/active in pool
-	cachedTier   *QuotaTier              // latest observed _meta.antigravity.tier
+	envMu    sync.RWMutex
+	proxyEnv []string
+
+	metaMu          sync.RWMutex
+	sessionPools    map[string]string             // sessionId -> "standard" | "sandbox"
+	sessionMetas    map[string]*SessionMeta       // sessionId -> latest configOptions/modes
+	sessionCommands map[string][]AvailableCommand // sessionId -> latest available_commands
+	activePool      map[string]bool               // sessionId -> currently loaded/active in pool
+	cachedTier      *QuotaTier                    // latest observed _meta.antigravity.tier
 
 	statusMu   sync.RWMutex
 	agyReady   bool
@@ -93,15 +98,22 @@ func NewPoolManager(opts ManagerOptions) *PoolManager {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	var initProxyEnv []string
+	if opts.ProxyEnv != nil {
+		initProxyEnv = make([]string, len(opts.ProxyEnv))
+		copy(initProxyEnv, opts.ProxyEnv)
+	}
 	return &PoolManager{
-		opts:         opts,
-		logger:       logger,
-		standard:     &poolState{name: PoolStandard},
-		sandbox:      &poolState{name: PoolSandbox},
-		sessionPools: make(map[string]string),
-		sessionMetas: make(map[string]*SessionMeta),
-		activePool:   make(map[string]bool),
-		authStatus:   AuthStatusUnknown,
+		opts:            opts,
+		logger:          logger,
+		standard:        &poolState{name: PoolStandard},
+		sandbox:         &poolState{name: PoolSandbox},
+		proxyEnv:        initProxyEnv,
+		sessionPools:    make(map[string]string),
+		sessionMetas:    make(map[string]*SessionMeta),
+		sessionCommands: make(map[string][]AvailableCommand),
+		activePool:      make(map[string]bool),
+		authStatus:      AuthStatusUnknown,
 	}
 }
 
@@ -129,7 +141,41 @@ func (m *PoolManager) Close() error {
 			}
 		}
 	}
+	m.metaMu.Lock()
+	clear(m.activePool)
+	m.metaMu.Unlock()
 	return firstErr
+}
+
+// SetProxyEnv updates the resolved environment variables passed to newly spawned `agy acp` pools.
+func (m *PoolManager) SetProxyEnv(env []string) {
+	m.envMu.Lock()
+	if env == nil {
+		m.proxyEnv = nil
+	} else {
+		cp := make([]string, len(env))
+		copy(cp, env)
+		m.proxyEnv = cp
+	}
+	m.envMu.Unlock()
+}
+
+func (m *PoolManager) currentProxyEnv() []string {
+	m.envMu.RLock()
+	defer m.envMu.RUnlock()
+	if m.proxyEnv == nil {
+		return nil
+	}
+	cp := make([]string, len(m.proxyEnv))
+	copy(cp, m.proxyEnv)
+	return cp
+}
+
+// ReloadWithProxy updates the child process environment and gracefully closes running ACP pools
+// so fresh `agy acp` workers pick up the updated proxy environment immediately.
+func (m *PoolManager) ReloadWithProxy(env []string) error {
+	m.SetProxyEnv(env)
+	return m.Close()
 }
 
 // RegisterSessionPool records which pool owns a session (e.g., restored from SQLite on boot).
@@ -153,11 +199,38 @@ func (m *PoolManager) SessionPool(sessionID string) string {
 }
 
 // CachedSessionMeta returns a deep copy of the most recently observed SessionMeta
-// (configOptions & modes) for a session.
+// (configOptions, modes, and available commands) for a session.
 func (m *PoolManager) CachedSessionMeta(sessionID string) *SessionMeta {
 	m.metaMu.RLock()
 	defer m.metaMu.RUnlock()
-	return cloneSessionMeta(m.sessionMetas[sessionID])
+	sm := cloneSessionMeta(m.sessionMetas[sessionID])
+	if sm != nil && len(sm.AvailableCommands) == 0 {
+		if cmds := m.sessionCommands[sessionID]; len(cmds) > 0 {
+			sm.AvailableCommands = cloneAvailableCommands(cmds)
+		}
+	}
+	return sm
+}
+
+// CachedAvailableCommands returns a copy of the latest slash commands received via
+// ACP `available_commands_update` for sessionID (always non-nil slice).
+func (m *PoolManager) CachedAvailableCommands(sessionID string) []AvailableCommand {
+	m.metaMu.RLock()
+	defer m.metaMu.RUnlock()
+	cmds := m.sessionCommands[sessionID]
+	if len(cmds) == 0 {
+		return []AvailableCommand{}
+	}
+	return cloneAvailableCommands(cmds)
+}
+
+func cloneAvailableCommands(cmds []AvailableCommand) []AvailableCommand {
+	if cmds == nil {
+		return nil
+	}
+	out := make([]AvailableCommand, len(cmds))
+	copy(out, cmds)
+	return out
 }
 
 // CachedTier returns a copy of the most recently observed subscription tier from
@@ -187,6 +260,7 @@ func cloneSessionMeta(sm *SessionMeta) *SessionMeta {
 		copy(cp.Modes, sm.Modes)
 	}
 	cp.Tier = cloneQuotaTier(sm.Tier)
+	cp.AvailableCommands = cloneAvailableCommands(sm.AvailableCommands)
 	return &cp
 }
 
@@ -240,8 +314,9 @@ func (m *PoolManager) ListSessions(ctx context.Context) ([]SessionListItem, erro
 	return raw.Sessions, nil
 }
 
-// NewSession calls `session/new` on either the standard or sandbox pool.
-func (m *PoolManager) NewSession(ctx context.Context, cwd string, sandbox bool) (*SessionMeta, error) {
+// NewSession calls `session/new` on either the standard or sandbox pool,
+// optionally forwarding validated additionalDirectories when non-empty.
+func (m *PoolManager) NewSession(ctx context.Context, cwd string, sandbox bool, additionalDirs ...string) (*SessionMeta, error) {
 	pool := PoolStandard
 	if sandbox {
 		pool = PoolSandbox
@@ -259,6 +334,9 @@ func (m *PoolManager) NewSession(ctx context.Context, cwd string, sandbox bool) 
 		"cwd":        cwd,
 		"mcpServers": []any{},
 	}
+	if len(additionalDirs) > 0 {
+		params["additionalDirectories"] = additionalDirs
+	}
 	if err := cl.Call(callCtx, "session/new", params, &raw); err != nil {
 		return nil, m.classifyRPCError(err)
 	}
@@ -271,6 +349,9 @@ func (m *PoolManager) NewSession(ctx context.Context, cwd string, sandbox bool) 
 
 	m.metaMu.Lock()
 	m.sessionPools[meta.SessionID] = pool
+	if cmds := m.sessionCommands[meta.SessionID]; len(cmds) > 0 && len(meta.AvailableCommands) == 0 {
+		meta.AvailableCommands = cloneAvailableCommands(cmds)
+	}
 	m.sessionMetas[meta.SessionID] = cloneSessionMeta(&meta)
 	m.activePool[meta.SessionID] = true
 	if meta.Tier != nil {
@@ -348,6 +429,9 @@ func (m *PoolManager) ActivateSession(ctx context.Context, sessionID, cwd, pool 
 
 	m.metaMu.Lock()
 	m.sessionPools[sessionID] = pool
+	if cmds := m.sessionCommands[sessionID]; len(cmds) > 0 && len(meta.AvailableCommands) == 0 {
+		meta.AvailableCommands = cloneAvailableCommands(cmds)
+	}
 	m.sessionMetas[sessionID] = cloneSessionMeta(&meta)
 	m.activePool[sessionID] = true
 	if meta.Tier != nil {
@@ -370,6 +454,7 @@ func (m *PoolManager) CloseSession(ctx context.Context, sessionID string) error 
 	m.metaMu.Lock()
 	delete(m.activePool, sessionID)
 	delete(m.sessionMetas, sessionID)
+	delete(m.sessionCommands, sessionID)
 	delete(m.sessionPools, sessionID)
 	m.metaMu.Unlock()
 
@@ -527,9 +612,15 @@ func (m *PoolManager) SetConfig(ctx context.Context, sessionID, model, thinkingL
 // Probe runs a one-shot `initialize` (+ optional `session/list` auth check) against `agy acp`
 // and cleanly terminates the process. Ideal for `agy-bridge doctor --probe`.
 func Probe(ctx context.Context, binaryPath string, extraEnv []string, disableTelemetry bool, sandbox bool, logger *slog.Logger) (*InitializeResult, string, error) {
+	return ProbeWithProxyEnv(ctx, binaryPath, extraEnv, nil, disableTelemetry, sandbox, logger)
+}
+
+// ProbeWithProxyEnv runs Probe using an explicit resolved child process environment (e.g. from sysproxy).
+func ProbeWithProxyEnv(ctx context.Context, binaryPath string, extraEnv []string, proxyEnv []string, disableTelemetry bool, sandbox bool, logger *slog.Logger) (*InitializeResult, string, error) {
 	mgr := NewPoolManager(ManagerOptions{
 		BinaryPath:       binaryPath,
 		ExtraEnv:         extraEnv,
+		ProxyEnv:         proxyEnv,
 		DisableTelemetry: disableTelemetry,
 		Logger:           logger,
 	})
@@ -577,6 +668,7 @@ func (m *PoolManager) ensurePool(ctx context.Context, pool string) (*RPCClient, 
 	rpcOpts := RPCOptions{
 		Label:  pool,
 		Logger: m.logger,
+		Env:    m.currentProxyEnv(),
 		OnNotify: func(method string, params json.RawMessage) {
 			m.handleNotification(pool, method, params)
 		},
@@ -671,7 +763,11 @@ func (m *PoolManager) spawnOfficialAgy(pool string, opts RPCOptions) (*RPCClient
 	}
 
 	cmd := exec.Command(bin, args...)
-	if len(m.opts.ExtraEnv) > 0 {
+	if opts.Env != nil {
+		envCopy := make([]string, len(opts.Env))
+		copy(envCopy, opts.Env)
+		cmd.Env = envCopy
+	} else if len(m.opts.ExtraEnv) > 0 {
 		cmd.Env = append(os.Environ(), m.opts.ExtraEnv...)
 	}
 	return StartProcessRPC(cmd, opts)
@@ -706,6 +802,16 @@ func (m *PoolManager) handleNotification(pool, method string, params json.RawMes
 		}
 		if norm.CurrentModeID != "" {
 			sm.CurrentModeID = norm.CurrentModeID
+		}
+		m.metaMu.Unlock()
+	}
+
+	if norm.Kind == "available_commands" && norm.SessionID != "" {
+		m.metaMu.Lock()
+		cmdsCopy := cloneAvailableCommands(norm.AvailableCommands)
+		m.sessionCommands[norm.SessionID] = cmdsCopy
+		if sm := m.sessionMetas[norm.SessionID]; sm != nil {
+			sm.AvailableCommands = cloneAvailableCommands(cmdsCopy)
 		}
 		m.metaMu.Unlock()
 	}
