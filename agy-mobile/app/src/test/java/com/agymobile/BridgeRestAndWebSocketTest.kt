@@ -20,6 +20,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import okhttp3.OkHttpClient
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -31,6 +32,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
@@ -269,14 +271,20 @@ class BridgeRestAndWebSocketTest {
     @Test
     fun `WebSocket connects with after_seq and replays on reconnectNow`(): Unit = runBlocking {
         val lastSeq = AtomicLong(15L)
+        val serverSockets = CopyOnWriteArrayList<WebSocket>()
 
         // First WS connection: sends seq=16
         server.enqueue(
             MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
+                    serverSockets.add(webSocket)
                     webSocket.send(
                         """{"seq":16,"ts":"2026-12-01T15:30:00Z","session_id":"s1","type":"session.update","payload":{"kind":"message_chunk","text":"hello"}}"""
                     )
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(code, reason)
                 }
             })
         )
@@ -284,33 +292,38 @@ class BridgeRestAndWebSocketTest {
         server.enqueue(
             MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
+                    serverSockets.add(webSocket)
                     webSocket.send(
                         """{"seq":17,"ts":"2026-12-01T15:30:01Z","session_id":"s1","type":"session.update","payload":{"kind":"message_chunk","text":" world"}}"""
                     )
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(code, reason)
                 }
             })
         )
 
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        try {
-            val wsClient = BridgeWebSocketClient(
-                serverId = "srv1",
-                baseUrl = baseUrl,
-                tokenProvider = { "ws-token" },
-                lastAckedSeqProvider = { lastSeq.get() },
-                scope = scope
-            )
-            val firstEvent = CompletableDeferred<Long>()
-            val secondEvent = CompletableDeferred<Long>()
-
-            val collectJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                wsClient.events.collect { env ->
-                    lastSeq.set(env.seq)
-                    if (env.seq == 16L) firstEvent.complete(env.seq)
-                    if (env.seq == 17L) secondEvent.complete(env.seq)
-                }
+        val testHttpClient = OkHttpClient.Builder().build()
+        val wsClient = BridgeWebSocketClient(
+            serverId = "srv1",
+            baseUrl = baseUrl,
+            tokenProvider = { "ws-token" },
+            lastAckedSeqProvider = { lastSeq.get() },
+            scope = scope,
+            baseHttpClient = testHttpClient
+        )
+        val firstEvent = CompletableDeferred<Long>()
+        val secondEvent = CompletableDeferred<Long>()
+        val collectJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            wsClient.events.collect { env ->
+                lastSeq.set(env.seq)
+                if (env.seq == 16L) firstEvent.complete(env.seq)
+                if (env.seq == 17L) secondEvent.complete(env.seq)
             }
-
+        }
+        try {
             wsClient.start()
             assertEquals(16L, withTimeout(5_000L) { firstEvent.await() })
             val firstReq = server.takeRequest(5, TimeUnit.SECONDS)!!
@@ -321,10 +334,15 @@ class BridgeRestAndWebSocketTest {
             assertEquals(17L, withTimeout(5_000L) { secondEvent.await() })
             val secondReq = server.takeRequest(5, TimeUnit.SECONDS)!!
             assertEquals("/api/v1/ws?after_seq=16", secondReq.path)
-
+        } finally {
             wsClient.stop()
             collectJob.cancel()
-        } finally {
+            serverSockets.forEach { ws ->
+                runCatching { ws.close(1000, "test_done") }
+                runCatching { ws.cancel() }
+            }
+            testHttpClient.connectionPool.evictAll()
+            testHttpClient.dispatcher.executorService.shutdown()
             scope.cancel()
         }
     }

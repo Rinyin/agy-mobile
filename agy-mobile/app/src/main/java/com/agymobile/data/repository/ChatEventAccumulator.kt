@@ -137,8 +137,12 @@ object ChatEventAccumulator {
                             val toolId = body.stringField("tool_call_id", "toolCallId", "id")
                                 ?: env.payload.stringField("tool_call_id", "toolCallId", "id")
                                 ?: "tool_${env.seq}"
-                            val toolName = body.stringField("tool_name", "toolName", "name", "tool", "kind")
-                                ?: env.payload.stringField("tool_name", "toolName", "name")
+                            val toolName = body.stringField("tool_name", "toolName", "name", "tool")
+                                ?: env.payload.stringField("tool_name", "toolName", "name", "tool")
+                                ?: body.stringField("kind")?.takeUnless {
+                                    it.equals(SessionUpdateKind.TOOL_CALL, ignoreCase = true) ||
+                                        it.equals(SessionUpdateKind.TOOL_CALL_UPDATE, ignoreCase = true)
+                                }
                                 ?: ""
                             val title = body.stringField("title")
                                 ?: env.payload.stringField("title")
