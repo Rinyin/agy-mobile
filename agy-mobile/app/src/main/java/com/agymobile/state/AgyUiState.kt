@@ -2,6 +2,8 @@ package com.agymobile.state
 
 import androidx.compose.runtime.Immutable
 import com.agymobile.model.AgentActivity
+import com.agymobile.model.AgentItem
+import com.agymobile.model.AgentListResponse
 import com.agymobile.model.AttachmentPreviewState
 import com.agymobile.model.ChatItem
 import com.agymobile.model.ConnectionState
@@ -11,15 +13,21 @@ import com.agymobile.model.FileTreeEntry
 import com.agymobile.model.GitDiffFile
 import com.agymobile.model.GitLogEntry
 import com.agymobile.model.GitStatusResponse
+import com.agymobile.model.McpListResponse
+import com.agymobile.model.McpServerItem
 import com.agymobile.model.PendingAttachment
 import com.agymobile.model.PendingPermission
+import com.agymobile.model.PluginItem
+import com.agymobile.model.PluginListResponse
 import com.agymobile.model.ProjectSummary
+import com.agymobile.model.ProxyStatus
 import com.agymobile.model.QueuedPromptItem
 import com.agymobile.model.QuotaSnapshot
 import com.agymobile.model.ServerProfile
 import com.agymobile.model.SessionConfigOptions
 import com.agymobile.model.SessionStatus
 import com.agymobile.model.SessionSummary
+import com.agymobile.model.SlashCommandItem
 
 enum class WorkspaceTab {
     CHAT,
@@ -75,6 +83,7 @@ data class AgyUiState(
     val sessions: List<SessionSummary> = emptyList(),
     val activeSessionId: String? = null,
     val activeSessionConfig: SessionConfigOptions = SessionConfigOptions(),
+    val availableCommands: List<SlashCommandItem> = emptyList(),
     val parentSessionBreadcrumb: ParentSessionBreadcrumb? = null,
 
     // Workspace tabs & chat stream
@@ -119,6 +128,34 @@ data class AgyUiState(
     val quotaSnapshot: QuotaSnapshot? = null,
     val isLoadingQuota: Boolean = false,
     val quotaError: String? = null,
+
+    // Remote server platform & proxy status
+    val activeServerPlatform: String = "",
+    val proxyStatus: ProxyStatus? = null,
+    val isLoadingProxy: Boolean = false,
+    val isUpdatingProxy: Boolean = false,
+    val proxyError: String? = null,
+    val proxyUnsupported: Boolean = false,
+
+    // Official Antigravity Ecosystem (MCP / Plugins / Agents)
+    val mcpResponse: McpListResponse? = null,
+    val isLoadingMcp: Boolean = false,
+    val mcpError: String? = null,
+    val mcpUnsupported: Boolean = false,
+    val mutatingMcpNames: Set<String> = emptySet(),
+    val isAddingMcp: Boolean = false,
+
+    val pluginsResponse: PluginListResponse? = null,
+    val isLoadingPlugins: Boolean = false,
+    val pluginsError: String? = null,
+    val pluginsUnsupported: Boolean = false,
+    val mutatingPluginNames: Set<String> = emptySet(),
+    val isInstallingPlugin: Boolean = false,
+
+    val agentsResponse: AgentListResponse? = null,
+    val isLoadingAgents: Boolean = false,
+    val agentsError: String? = null,
+    val agentsUnsupported: Boolean = false,
 
     // Pairing & settings
     val isPairingInProgress: Boolean = false,
@@ -185,6 +222,20 @@ data class AgyUiState(
 
     val hasGlobalActiveTasks: Boolean
         get() = globalRunningCount > 0 || globalPendingPermissionCount > 0
+
+    val mcpServers: List<McpServerItem>
+        get() = mcpResponse?.servers.orEmpty()
+
+    val plugins: List<PluginItem>
+        get() = pluginsResponse?.plugins.orEmpty()
+
+    val agents: List<AgentItem>
+        get() = agentsResponse?.agents.orEmpty()
+
+    val showProxyEntryInDrawer: Boolean
+        get() = activeServer != null && (
+            proxyStatus != null || activeServerPlatform.startsWith("windows", ignoreCase = true)
+            )
 
     companion object {
         const val PROJECT_FILTER_NONE = "__none__"

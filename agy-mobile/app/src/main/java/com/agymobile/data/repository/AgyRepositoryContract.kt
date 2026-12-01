@@ -1,7 +1,9 @@
 package com.agymobile.data.repository
 
 import android.net.Uri
+import com.agymobile.model.AddMcpServerRequest
 import com.agymobile.model.AgentActivity
+import com.agymobile.model.AgentListResponse
 import com.agymobile.model.AttachmentPreviewState
 import com.agymobile.model.AttachmentSummary
 import com.agymobile.model.AttachmentUploadResult
@@ -12,11 +14,14 @@ import com.agymobile.model.FileTreeResponse
 import com.agymobile.model.GitDiffResponse
 import com.agymobile.model.GitLogResponse
 import com.agymobile.model.GitStatusResponse
+import com.agymobile.model.McpListResponse
 import com.agymobile.model.PendingAttachment
 import com.agymobile.model.PendingPermission
+import com.agymobile.model.PluginListResponse
 import com.agymobile.model.ProjectSummary
 import com.agymobile.model.PromptMode
 import com.agymobile.model.PromptResponse
+import com.agymobile.model.ProxyStatus
 import com.agymobile.model.QueuedPromptItem
 import com.agymobile.model.QuotaSnapshot
 import com.agymobile.model.RespondPermissionResponse
@@ -24,6 +29,8 @@ import com.agymobile.model.ServerProfile
 import com.agymobile.model.SessionActivityResponse
 import com.agymobile.model.SessionConfigOptions
 import com.agymobile.model.SessionSummary
+import com.agymobile.model.SlashCommandItem
+import com.agymobile.model.UpdateProxyRequest
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -37,11 +44,14 @@ interface AgyRepositoryContract {
     val allPendingPermissions: StateFlow<List<PendingPermission>>
     val globalRunningCount: StateFlow<Int>
     val hideLowRiskOnLockscreen: StateFlow<Boolean>
+    val proxyStatuses: StateFlow<Map<String, ProxyStatus?>>
+    val serverPlatforms: StateFlow<Map<String, String>>
 
     fun observeProjects(serverId: String): Flow<List<ProjectSummary>>
     fun observeSessions(serverId: String): Flow<List<SessionSummary>>
     fun observeChatItems(serverId: String, sessionId: String): Flow<List<ChatItem>>
     fun observeSessionConfig(serverId: String, sessionId: String): StateFlow<SessionConfigOptions>
+    fun observeSessionCommands(serverId: String, sessionId: String): StateFlow<List<SlashCommandItem>>
     fun observeAgentActivity(serverId: String, sessionId: String): Flow<AgentActivity?>
     fun observeQueuedPrompts(serverId: String, sessionId: String): StateFlow<List<QueuedPromptItem>>
 
@@ -138,6 +148,24 @@ interface AgyRepositoryContract {
     suspend fun fetchGitLog(serverId: String, projectId: String, limit: Int = 30): Result<GitLogResponse>
 
     suspend fun getQuota(serverId: String, refresh: Boolean = false): Result<QuotaSnapshot>
+
+    suspend fun getProxyStatus(serverId: String): Result<ProxyStatus>
+    suspend fun updateProxy(serverId: String, request: UpdateProxyRequest): Result<ProxyStatus>
+    suspend fun reloadProxy(serverId: String, force: Boolean = false): Result<ProxyStatus>
+
+    suspend fun getSessionCommands(serverId: String, sessionId: String): Result<List<SlashCommandItem>>
+
+    suspend fun listMcpServers(serverId: String): Result<McpListResponse>
+    suspend fun addMcpServer(serverId: String, request: AddMcpServerRequest): Result<Unit>
+    suspend fun setMcpServerEnabled(serverId: String, name: String, enabled: Boolean): Result<Unit>
+    suspend fun removeMcpServer(serverId: String, name: String): Result<Unit>
+
+    suspend fun listPlugins(serverId: String): Result<PluginListResponse>
+    suspend fun installPlugin(serverId: String, target: String): Result<Unit>
+    suspend fun setPluginEnabled(serverId: String, name: String, enabled: Boolean): Result<Unit>
+    suspend fun uninstallPlugin(serverId: String, name: String): Result<Unit>
+
+    suspend fun listAgents(serverId: String): Result<AgentListResponse>
 
     fun setHideLowRiskOnLockscreen(hide: Boolean)
 }

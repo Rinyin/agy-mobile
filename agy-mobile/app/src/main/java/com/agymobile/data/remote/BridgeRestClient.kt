@@ -2,6 +2,8 @@ package com.agymobile.data.remote
 
 import com.agymobile.model.ActivateSessionRequest
 import com.agymobile.model.ActivateSessionResponse
+import com.agymobile.model.AddMcpServerRequest
+import com.agymobile.model.AgentListResponse
 import com.agymobile.model.AgyJson
 import com.agymobile.model.ApiErrorCode
 import com.agymobile.model.ApiErrorEnvelope
@@ -17,22 +19,30 @@ import com.agymobile.model.GitDiffResponse
 import com.agymobile.model.GitLogEntry
 import com.agymobile.model.GitLogResponse
 import com.agymobile.model.GitStatusResponse
+import com.agymobile.model.InstallPluginRequest
+import com.agymobile.model.McpListResponse
 import com.agymobile.model.PatchSessionConfigRequest
 import com.agymobile.model.PendingPermission
 import com.agymobile.model.PendingPermissionWire
 import com.agymobile.model.PendingPermissionsResponse
+import com.agymobile.model.PluginListResponse
 import com.agymobile.model.ProjectSummary
 import com.agymobile.model.ProjectsListResponse
 import com.agymobile.model.PromptMode
 import com.agymobile.model.PromptRequest
 import com.agymobile.model.PromptResponse
+import com.agymobile.model.ProxyStatus
 import com.agymobile.model.QuotaSnapshot
+import com.agymobile.model.ReloadProxyRequest
 import com.agymobile.model.RespondPermissionRequest
 import com.agymobile.model.RespondPermissionResponse
 import com.agymobile.model.ServerInfo
 import com.agymobile.model.SessionActivityResponse
+import com.agymobile.model.SessionCommandsResponse
 import com.agymobile.model.SessionSummary
 import com.agymobile.model.SessionsListResponse
+import com.agymobile.model.SlashCommandItem
+import com.agymobile.model.UpdateProxyRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
@@ -75,6 +85,13 @@ class BridgeRestClient(
         .readTimeout(120, TimeUnit.SECONDS)
         .writeTimeout(120, TimeUnit.SECONDS)
         .callTimeout(130, TimeUnit.SECONDS)
+        .build()
+
+    private val ecosystemClient: OkHttpClient = baseClient.newBuilder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .callTimeout(65, TimeUnit.SECONDS)
         .build()
 
     suspend fun getInfo(baseUrl: String, token: String): ServerInfo {
@@ -575,6 +592,229 @@ class BridgeRestClient(
             GitLogResponse(entries = entries)
         } else {
             AgyJson.decodeFromString(GitLogResponse.serializer(), trimmed)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // System Proxy Management (`/api/v1/system/proxy`)
+    // -------------------------------------------------------------------------
+
+    suspend fun getProxyStatus(baseUrl: String, token: String): ProxyStatus {
+        val url = buildUrl(baseUrl, "api", "v1", "system", "proxy")
+        val body = executeJsonRequest(
+            Request.Builder().url(url).get().bearer(token).build()
+        )
+        return ProxyStatus.decodeFlexible(body)
+    }
+
+    suspend fun updateProxy(
+        baseUrl: String,
+        token: String,
+        request: UpdateProxyRequest
+    ): ProxyStatus {
+        val url = buildUrl(baseUrl, "api", "v1", "system", "proxy")
+        val payload = AgyJson.encodeToString(UpdateProxyRequest.serializer(), request)
+        val body = executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .put(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build()
+        )
+        return ProxyStatus.decodeFlexible(body)
+    }
+
+    suspend fun reloadProxy(
+        baseUrl: String,
+        token: String,
+        request: ReloadProxyRequest = ReloadProxyRequest()
+    ): ProxyStatus {
+        val url = buildUrl(baseUrl, "api", "v1", "system", "proxy", "reload")
+        val payload = AgyJson.encodeToString(ReloadProxyRequest.serializer(), request)
+        val body = executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build()
+        )
+        return ProxyStatus.decodeFlexible(body)
+    }
+
+    // -------------------------------------------------------------------------
+    // Session Slash Commands (`/api/v1/sessions/{id}/commands`)
+    // -------------------------------------------------------------------------
+
+    suspend fun getSessionCommands(
+        baseUrl: String,
+        token: String,
+        sessionId: String
+    ): SessionCommandsResponse {
+        val url = buildUrl(baseUrl, "api", "v1", "sessions", sessionId, "commands")
+        val body = executeJsonRequest(
+            Request.Builder().url(url).get().bearer(token).build()
+        )
+        val trimmed = body.trim()
+        return when {
+            trimmed.isEmpty() -> SessionCommandsResponse()
+            trimmed.startsWith("[") -> {
+                val items = AgyJson.decodeFromString(ListSerializer(SlashCommandItem.serializer()), trimmed)
+                SessionCommandsResponse(commands = items)
+            }
+            else -> AgyJson.decodeFromString(SessionCommandsResponse.serializer(), trimmed)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Official Antigravity Ecosystem (`/api/v1/ecosystem/*`)
+    // -------------------------------------------------------------------------
+
+    suspend fun listMcpServers(baseUrl: String, token: String): McpListResponse {
+        val url = buildUrl(baseUrl, "api", "v1", "ecosystem", "mcp")
+        val body = executeJsonRequest(
+            Request.Builder().url(url).get().bearer(token).build(),
+            httpClient = ecosystemClient
+        )
+        return if (body.isBlank()) {
+            McpListResponse()
+        } else {
+            AgyJson.decodeFromString(McpListResponse.serializer(), body)
+        }
+    }
+
+    suspend fun addMcpServer(
+        baseUrl: String,
+        token: String,
+        request: AddMcpServerRequest
+    ) {
+        val url = buildUrl(baseUrl, "api", "v1", "ecosystem", "mcp")
+        val payload = AgyJson.encodeToString(AddMcpServerRequest.serializer(), request)
+        executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build(),
+            httpClient = ecosystemClient
+        )
+    }
+
+    suspend fun setMcpServerEnabled(
+        baseUrl: String,
+        token: String,
+        name: String,
+        enabled: Boolean
+    ) {
+        val cleanName = name.trim()
+        require(cleanName.isNotEmpty()) { "MCP 服务器名称不能为空" }
+        val action = if (enabled) "enable" else "disable"
+        val url = buildUrl(baseUrl, "api", "v1", "ecosystem", "mcp", cleanName, action)
+        executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .post("{}".toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build(),
+            httpClient = ecosystemClient
+        )
+    }
+
+    suspend fun removeMcpServer(
+        baseUrl: String,
+        token: String,
+        name: String
+    ) {
+        val cleanName = name.trim()
+        require(cleanName.isNotEmpty()) { "MCP 服务器名称不能为空" }
+        val url = buildUrl(baseUrl, "api", "v1", "ecosystem", "mcp", cleanName)
+        executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .delete()
+                .bearer(token)
+                .build(),
+            httpClient = ecosystemClient
+        )
+    }
+
+    suspend fun listPlugins(baseUrl: String, token: String): PluginListResponse {
+        val url = buildUrl(baseUrl, "api", "v1", "ecosystem", "plugins")
+        val body = executeJsonRequest(
+            Request.Builder().url(url).get().bearer(token).build(),
+            httpClient = ecosystemClient
+        )
+        return if (body.isBlank()) {
+            PluginListResponse()
+        } else {
+            AgyJson.decodeFromString(PluginListResponse.serializer(), body)
+        }
+    }
+
+    suspend fun installPlugin(
+        baseUrl: String,
+        token: String,
+        request: InstallPluginRequest
+    ) {
+        val url = buildUrl(baseUrl, "api", "v1", "ecosystem", "plugins", "install")
+        val payload = AgyJson.encodeToString(InstallPluginRequest.serializer(), request)
+        executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build(),
+            httpClient = ecosystemClient
+        )
+    }
+
+    suspend fun setPluginEnabled(
+        baseUrl: String,
+        token: String,
+        name: String,
+        enabled: Boolean
+    ) {
+        val cleanName = name.trim()
+        require(cleanName.isNotEmpty()) { "插件名称不能为空" }
+        val action = if (enabled) "enable" else "disable"
+        val url = buildUrl(baseUrl, "api", "v1", "ecosystem", "plugins", cleanName, action)
+        executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .post("{}".toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build(),
+            httpClient = ecosystemClient
+        )
+    }
+
+    suspend fun uninstallPlugin(
+        baseUrl: String,
+        token: String,
+        name: String
+    ) {
+        val cleanName = name.trim()
+        require(cleanName.isNotEmpty()) { "插件名称不能为空" }
+        val url = buildUrl(baseUrl, "api", "v1", "ecosystem", "plugins", cleanName)
+        executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .delete()
+                .bearer(token)
+                .build(),
+            httpClient = ecosystemClient
+        )
+    }
+
+    suspend fun listAgents(baseUrl: String, token: String): AgentListResponse {
+        val url = buildUrl(baseUrl, "api", "v1", "ecosystem", "agents")
+        val body = executeJsonRequest(
+            Request.Builder().url(url).get().bearer(token).build(),
+            httpClient = ecosystemClient
+        )
+        return if (body.isBlank()) {
+            AgentListResponse()
+        } else {
+            AgyJson.decodeFromString(AgentListResponse.serializer(), body)
         }
     }
 

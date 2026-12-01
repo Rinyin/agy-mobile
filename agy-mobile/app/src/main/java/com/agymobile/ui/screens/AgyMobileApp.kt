@@ -62,6 +62,8 @@ import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.DataUsage
+import androidx.compose.material.icons.outlined.Extension
+import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DrawerValue
@@ -123,8 +125,13 @@ import com.agymobile.state.WorkspaceTab
 import com.agymobile.ui.components.AgentSwarmPanelSheet
 import com.agymobile.ui.components.AttachmentPreviewDialog
 import com.agymobile.ui.components.ContextUsageSheet
+import com.agymobile.ui.components.EcosystemSheet
 import com.agymobile.ui.components.PermissionApprovalSheet
+import com.agymobile.ui.components.ProxyStatusInlineCard
+import com.agymobile.ui.components.ProxyStatusSheet
 import com.agymobile.ui.components.QuotaSheet
+import com.agymobile.ui.components.buildEcosystemDrawerSummary
+import com.agymobile.ui.components.buildProxyDrawerSummary
 import com.agymobile.ui.components.buildQuotaDrawerSummary
 import com.agymobile.ui.theme.AgyMobileTheme
 import com.agymobile.ui.theme.AgyTheme
@@ -154,6 +161,8 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
         var showContextUsageSheet by rememberSaveable { mutableStateOf(false) }
         var showAgentActivitySheet by rememberSaveable { mutableStateOf(false) }
         var showQuotaSheet by rememberSaveable { mutableStateOf(false) }
+        var showEcosystemSheet by rememberSaveable { mutableStateOf(false) }
+        var showProxySheet by rememberSaveable { mutableStateOf(false) }
         var showNewSessionDialog by rememberSaveable { mutableStateOf(false) }
         var showSettingsSheet by rememberSaveable { mutableStateOf(false) }
         var serverPendingRemoval by remember { mutableStateOf<ServerProfile?>(null) }
@@ -162,6 +171,16 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
         val openQuotaSheet: () -> Unit = {
             showQuotaSheet = true
             viewModel.loadQuota(forceRefresh = false)
+        }
+
+        val openEcosystemSheet: () -> Unit = {
+            showEcosystemSheet = true
+            viewModel.loadEcosystemAll(force = false)
+        }
+
+        val openProxySheet: () -> Unit = {
+            showProxySheet = true
+            viewModel.loadProxyStatus(force = false)
         }
 
         LaunchedEffect(uiState.snackbarMessage) {
@@ -175,6 +194,8 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
         // System Back returns from DIFF/FILES to CHAT (when no file viewer is open), or from a subagent session to parent
         val canBackToChat = !showPairingScreen &&
             !showQuotaSheet &&
+            !showEcosystemSheet &&
+            !showProxySheet &&
             !drawerState.isOpen &&
             uiState.attachmentPreview == null &&
             uiState.activePermissionSheet == null &&
@@ -187,6 +208,8 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
 
         val canBackToParent = !showPairingScreen &&
             !showQuotaSheet &&
+            !showEcosystemSheet &&
+            !showProxySheet &&
             !drawerState.isOpen &&
             uiState.attachmentPreview == null &&
             uiState.activePermissionSheet == null &&
@@ -241,6 +264,14 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                     onOpenQuota = {
                         scope.launch { drawerState.close() }
                         openQuotaSheet()
+                    },
+                    onOpenEcosystem = {
+                        scope.launch { drawerState.close() }
+                        openEcosystemSheet()
+                    },
+                    onOpenProxy = {
+                        scope.launch { drawerState.close() }
+                        openProxySheet()
                     },
                     onOpenSettings = {
                         scope.launch { drawerState.close() }
@@ -459,6 +490,60 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
             )
         }
 
+        // Official Antigravity Ecosystem BottomSheet (MCP / Plugins / Agents)
+        if (showEcosystemSheet) {
+            EcosystemSheet(
+                mcpResponse = uiState.mcpResponse,
+                isLoadingMcp = uiState.isLoadingMcp,
+                mcpError = uiState.mcpError,
+                mcpUnsupported = uiState.mcpUnsupported,
+                mutatingMcpNames = uiState.mutatingMcpNames,
+                isAddingMcp = uiState.isAddingMcp,
+                pluginsResponse = uiState.pluginsResponse,
+                isLoadingPlugins = uiState.isLoadingPlugins,
+                pluginsError = uiState.pluginsError,
+                pluginsUnsupported = uiState.pluginsUnsupported,
+                mutatingPluginNames = uiState.mutatingPluginNames,
+                isInstallingPlugin = uiState.isInstallingPlugin,
+                agentsResponse = uiState.agentsResponse,
+                isLoadingAgents = uiState.isLoadingAgents,
+                agentsError = uiState.agentsError,
+                agentsUnsupported = uiState.agentsUnsupported,
+                onRefreshMcp = { viewModel.loadMcpServers(force = true) },
+                onAddMcp = { req, onDone -> viewModel.addMcpServer(req, onSuccess = onDone) },
+                onToggleMcp = viewModel::setMcpServerEnabled,
+                onRemoveMcp = viewModel::removeMcpServer,
+                onRefreshPlugins = { viewModel.loadPlugins(force = true) },
+                onInstallPlugin = { target, onDone -> viewModel.installPlugin(target, onSuccess = onDone) },
+                onTogglePlugin = viewModel::setPluginEnabled,
+                onUninstallPlugin = viewModel::uninstallPlugin,
+                onRefreshAgents = { viewModel.loadAgents(force = true) },
+                onDismiss = { showEcosystemSheet = false }
+            )
+        }
+
+        // Remote Server Proxy Status & Controls BottomSheet
+        if (showProxySheet) {
+            ProxyStatusSheet(
+                platform = uiState.activeServerPlatform,
+                status = uiState.proxyStatus,
+                isLoading = uiState.isLoadingProxy,
+                isUpdating = uiState.isUpdatingProxy,
+                error = uiState.proxyError,
+                unsupported = uiState.proxyUnsupported,
+                onRefresh = { viewModel.loadProxyStatus(force = true) },
+                onUpdateProxy = { mode, manualUrl, manualNoProxy ->
+                    viewModel.updateProxy(
+                        mode = mode,
+                        manualUrl = manualUrl,
+                        manualNoProxy = manualNoProxy
+                    )
+                },
+                onReloadProxy = viewModel::reloadProxy,
+                onDismiss = { showProxySheet = false }
+            )
+        }
+
         // In-app Attachment Preview Dialog (full-screen zoomable image / syntax-highlighted text / external open)
         val activeAttachmentPreview = uiState.attachmentPreview
         if (activeAttachmentPreview != null) {
@@ -495,13 +580,18 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
             )
         }
 
-        // Settings & Onboarding Sheet (POST_NOTIFICATIONS, battery optimization, VISIBILITY_PRIVATE)
+        // Settings & Onboarding Sheet (POST_NOTIFICATIONS, battery optimization, VISIBILITY_PRIVATE, remote proxy)
         if (showSettingsSheet) {
             SettingsOnboardingSheet(
                 uiState = uiState,
                 useDynamicColor = useDynamicColor,
                 onToggleDynamicColor = { useDynamicColor = it },
                 onToggleHideLowRiskOnLockscreen = viewModel::setHideLowRiskActionsOnLockscreen,
+                onOpenProxySheet = {
+                    showSettingsSheet = false
+                    openProxySheet()
+                },
+                onReloadProxy = { viewModel.reloadProxy(force = false) },
                 onReconnect = viewModel::reconnectActiveServer,
                 onDismiss = { showSettingsSheet = false }
             )
@@ -841,6 +931,8 @@ private fun AgyDrawerContent(
     onCreateSessionClick: () -> Unit,
     onRequestDeleteSession: (SessionSummary) -> Unit,
     onOpenQuota: () -> Unit,
+    onOpenEcosystem: () -> Unit,
+    onOpenProxy: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     val agyColors = AgyTheme.colors
@@ -1255,8 +1347,121 @@ private fun AgyDrawerContent(
                 }
             }
 
-            // Sticky footer: Account Quota + Settings & Notifications
+            // Sticky footer: Antigravity Ecosystem + Remote Proxy (when proxy-enabled/Windows) + Account Quota + Settings
             if (uiState.activeServer != null) {
+                val ecosystemSummary = buildEcosystemDrawerSummary(
+                    mcpResponse = uiState.mcpResponse,
+                    pluginsResponse = uiState.pluginsResponse,
+                    agentsResponse = uiState.agentsResponse
+                )
+                HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onOpenEcosystem)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Extension,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(1.dp)
+                    ) {
+                        Text(
+                            text = "Antigravity 生态",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = ecosystemSummary ?: "MCP · 插件 · 代理",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.Filled.ChevronRight,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                if (uiState.showProxyEntryInDrawer) {
+                    val proxySummary = buildProxyDrawerSummary(uiState.proxyStatus)
+                    val isReloadPending = uiState.proxyStatus?.reloadPending == true
+                    HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onOpenProxy)
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Language,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                            tint = if (isReloadPending) {
+                                agyColors.warning
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(1.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "服务端代理",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                if (isReloadPending) {
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = agyColors.warningContainer
+                                    ) {
+                                        Text(
+                                            text = "待重载",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = agyColors.onWarningContainer,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            if (!proxySummary.isNullOrBlank()) {
+                                Text(
+                                    text = proxySummary,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        Icon(
+                            imageVector = Icons.Filled.ChevronRight,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
                 val quotaSummary = buildQuotaDrawerSummary(uiState.quotaSnapshot)
                 HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
                 Row(
@@ -1808,6 +2013,8 @@ private fun SettingsOnboardingSheet(
     useDynamicColor: Boolean,
     onToggleDynamicColor: (Boolean) -> Unit,
     onToggleHideLowRiskOnLockscreen: (Boolean) -> Unit,
+    onOpenProxySheet: () -> Unit,
+    onReloadProxy: () -> Unit,
     onReconnect: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -2024,9 +2231,16 @@ private fun SettingsOnboardingSheet(
                 }
             }
 
-            // Active server diagnostics
+            // Active server remote proxy status card & diagnostics
             uiState.activeServer?.let { srv ->
                 HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
+                ProxyStatusInlineCard(
+                    platform = uiState.activeServerPlatform,
+                    status = uiState.proxyStatus,
+                    isUpdating = uiState.isUpdatingProxy,
+                    onOpenSheet = onOpenProxySheet,
+                    onReload = onReloadProxy
+                )
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
                         text = "当前服务器：${srv.name}",
@@ -2036,6 +2250,7 @@ private fun SettingsOnboardingSheet(
                     Text(
                         text = buildList {
                             add(srv.baseUrl)
+                            if (uiState.activeServerPlatform.isNotBlank()) add(uiState.activeServerPlatform)
                             if (srv.bridgeVersion.isNotBlank()) add("Bridge ${srv.bridgeVersion}")
                             if (srv.agyVersion.isNotBlank()) add("agy ${srv.agyVersion}")
                         }.joinToString(" · "),

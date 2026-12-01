@@ -49,6 +49,7 @@ object EventType {
     const val TURN_COMPLETED = "turn.completed"
     const val TURN_FAILED = "turn.failed"
     const val SERVER_STATUS = "server.status"
+    const val PROXY_UPDATED = "proxy.updated"
 }
 
 object SessionUpdateKind {
@@ -62,6 +63,7 @@ object SessionUpdateKind {
     const val CONFIG_UPDATE = "config_update"
     const val USAGE_UPDATE = "usage_update"
     const val AGENT_ACTIVITY_UPDATE = "agent_activity_update"
+    const val AVAILABLE_COMMANDS = "available_commands"
 }
 
 @Immutable

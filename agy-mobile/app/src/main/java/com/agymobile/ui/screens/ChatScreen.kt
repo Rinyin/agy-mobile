@@ -83,7 +83,9 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -98,6 +100,8 @@ import com.agymobile.model.PromptMode
 import com.agymobile.model.QueuedPromptItem
 import com.agymobile.model.SessionConfigOptions
 import com.agymobile.model.SessionSummary
+import com.agymobile.model.SlashCommandItem
+import com.agymobile.model.SlashCommandMatcher
 import com.agymobile.state.AgyUiState
 import com.agymobile.state.WorkspaceTab
 import com.agymobile.ui.components.AgentActivityChip
@@ -109,6 +113,7 @@ import com.agymobile.ui.components.MarkdownRenderer
 import com.agymobile.ui.components.OperationGroupCard
 import com.agymobile.ui.components.PermissionApprovalBanner
 import com.agymobile.ui.components.PlanCard
+import com.agymobile.ui.components.SlashCommandPopover
 import com.agymobile.ui.components.ThoughtCard
 import com.agymobile.ui.components.ToolCallCard
 import com.agymobile.ui.components.UnifiedDiffPreview
@@ -356,11 +361,12 @@ fun ChatScreen(
             )
         }
 
-        // Signature ChatGPT-style floating pill composer (isolated TextField state + floating `+` popover + mid-run interjection)
+        // Signature ChatGPT-style floating pill composer (isolated TextField state + floating `+` popover + `/` slash autocomplete + mid-run interjection)
         ChatComposerBar(
             sessionKey = activeSession?.sessionId.orEmpty(),
             activeSession = activeSession,
             sessionConfig = uiState.activeSessionConfig,
+            availableCommands = uiState.availableCommands,
             plusMenuPage = plusMenuPage,
             onPlusMenuPageChange = { plusMenuPage = it },
             onSelectModel = { onUpdateSessionConfig(it, null, null) },
@@ -991,6 +997,7 @@ private fun ChatComposerBar(
     sessionKey: String,
     activeSession: SessionSummary?,
     sessionConfig: SessionConfigOptions,
+    availableCommands: List<SlashCommandItem>,
     plusMenuPage: ComposerPlusMenuPage?,
     onPlusMenuPageChange: (ComposerPlusMenuPage?) -> Unit,
     onSelectModel: (String) -> Unit,
@@ -1013,8 +1020,20 @@ private fun ChatComposerBar(
     onCancel: () -> Unit
 ) {
     val agyColors = AgyTheme.colors
-    var draftText by rememberSaveable(sessionKey) { mutableStateOf("") }
+    var draftValue by rememberSaveable(sessionKey, stateSaver = TextFieldValue.Saver) {
+        mutableStateOf(TextFieldValue(""))
+    }
+    var slashPopoverDismissedForText by remember(sessionKey) { mutableStateOf<String?>(null) }
     var preferInterrupt by rememberSaveable(sessionKey) { mutableStateOf(false) }
+
+    val draftText = draftValue.text
+    val matchedSlashCommands = remember(availableCommands, draftText, hasSession, slashPopoverDismissedForText) {
+        if (!hasSession || slashPopoverDismissedForText == draftText) {
+            emptyList()
+        } else {
+            SlashCommandMatcher.filter(availableCommands, draftText)
+        }
+    }
 
     val isPlusMenuOpen = plusMenuPage != null
     val plusRotation by animateFloatAsState(
@@ -1026,8 +1045,8 @@ private fun ChatComposerBar(
     // Restore text cleanly if a send failed and ViewModel rolled back `composerText`
     LaunchedEffect(rollbackText) {
         if (rollbackText.isNotBlank()) {
-            if (draftText.isBlank()) {
-                draftText = rollbackText
+            if (draftValue.text.isBlank()) {
+                draftValue = TextFieldValue(rollbackText, TextRange(rollbackText.length))
             }
             onConsumeRollbackText()
         }
@@ -1052,6 +1071,21 @@ private fun ChatComposerBar(
             .padding(start = 14.dp, end = 14.dp, top = 6.dp, bottom = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
+        if (matchedSlashCommands.isNotEmpty()) {
+            SlashCommandPopover(
+                commands = matchedSlashCommands,
+                onSelect = { cmd ->
+                    val inserted = cmd.insertText
+                    draftValue = TextFieldValue(
+                        text = inserted,
+                        selection = TextRange(inserted.length)
+                    )
+                    slashPopoverDismissedForText = null
+                },
+                onDismiss = { slashPopoverDismissedForText = draftText }
+            )
+        }
+
         if (stagedAttachments.isNotEmpty()) {
             Row(
                 modifier = Modifier
@@ -1172,8 +1206,13 @@ private fun ChatComposerBar(
                         )
                     }
                     BasicTextField(
-                        value = draftText,
-                        onValueChange = { draftText = it },
+                        value = draftValue,
+                        onValueChange = { next ->
+                            if (next.text != draftValue.text) {
+                                slashPopoverDismissedForText = null
+                            }
+                            draftValue = next
+                        },
                         enabled = hasSession,
                         maxLines = 5,
                         textStyle = MaterialTheme.typography.bodyLarge.copy(
@@ -1233,8 +1272,9 @@ private fun ChatComposerBar(
                             .size(38.dp)
                             .clip(CircleShape)
                             .clickable(enabled = canSend) {
-                                val textToSend = draftText
-                                draftText = ""
+                                val textToSend = draftValue.text
+                                draftValue = TextFieldValue("")
+                                slashPopoverDismissedForText = null
                                 if (isRunning && preferInterrupt) {
                                     onInterruptAndSend(textToSend)
                                 } else {
