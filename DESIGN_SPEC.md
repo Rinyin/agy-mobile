@@ -542,3 +542,55 @@ projects:
 2. **绝不缓存/转发 Google 凭证**：严禁触碰 `~/.gemini/` 中的认证文件，所有身份认证仅由 `agy acp` 自行处理。
 3. **stdout 纯净原则**：`agy acp` 的 stdout 仅解析合法 JSON 行，偶发非 JSON 杂讯应记录告警日志而非导致管道崩溃；stderr 必须持续异步读取以防管道缓冲写满死锁。
 4. **单会话单写锁**：Bridge 向 `agy acp` stdin 写入 JSON-RPC 帧必须加互斥锁保证每条 JSON 行完整输出，不发生并发交叉写坏帧。
+
+---
+
+## 10. v2 跨平台与 Windows 桌面端架构增补（Addendum）
+
+> **版本**：v2.0（在完全兼容 v1.0 协议与 Android 客户端的前提下扩展）  
+> **新增平台**：Windows 10/11 桌面端（`agy-desktop`，Tauri v2 + React/Vite/Rust） + Windows `agy-bridge`  
+> **详细专题文档**：参见 [docs/WINDOWS_ARCHITECTURE.md](./docs/WINDOWS_ARCHITECTURE.md)
+
+### 10.1 跨平台 `agy-bridge` 演进（Linux + Windows）
+- **平台条件编译与安全边界**：
+  - 信号处理拆分为 `signals_unix.go`（支持 `SIGHUP` 热重载）与 `signals_windows.go`（支持 `SIGINT`/`SIGTERM` 及配置文件轮询重载）。
+  - 路径校验（`internal/config`、`internal/fsgit`）在 Windows 上严格处理盘符大小写、反斜杠、驱动器相对路径、UNC 路径、符号链接/Junction 逃逸，并**大小写不敏感地拦截 `.gemini`（含 NTFS 尾点/空格变体）**。
+  - `ResolveAgyBinary` 兼容 Windows `agy.exe`、`%LOCALAPPDATA%\agy\bin\agy.exe`、`%USERPROFILE%\.local\bin\agy.exe` 与 `PATH`。
+  - `internal/pairing` 过滤常见 Windows 虚拟/TUN/VM 网卡（如 Meta/Wintun/Hyper-V/WSL），优先选出 Tailscale `100.64.0.0/10` 或真实局域网私网 IP。
+- **双监听器架构（Dual Listener）**：
+  - 支持 `server.local_listen`（如 `127.0.0.1:<ephemeral>`，供本机 `agy-desktop` 零代理延迟直连）与 `server.listen`（如 `<tailscale-ip>:8787`，供 Android 手机或其他桌面端通过私网远程控制）。
+- **免 TUN Windows 系统代理自动跟随（`internal/sysproxy`）**：
+  - 支持 `system`（Windows 默认）/ `env`（Linux 默认）/ `manual` / `direct` 四种模式。
+  - Windows 下通过 WinINET 注册表（`HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`）及 WinHTTP PAC/WPAD API（针对 `https://daily-cloudcode-pa.googleapis.com` 解析）自动获取有效代理，向官方 `agy` 子进程注入 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`。
+  - 后台每 3 秒探测代理变更，结合活跃对话计数实行**智能热重载**：无活跃 turn 时立即优雅重启 ACP 进程池；存在活跃 turn 时设置 `reload_pending=true` 并在最后一轮 turn 完成后自动生效（亦可手动强制重载）。
+
+### 10.2 v2 新增 REST / WebSocket 契约（向后兼容 v1）
+
+| 分类 | 方法与路径 | 说明 |
+| :--- | :--- | :--- |
+| **系统代理** | `GET /api/v1/system/proxy` | 返回当前代理模式、生效来源（`wininet_registry` / `winhttp_pac` / `manual` / `env` / `direct`）、代理 URL、`reload_pending` 与 `active_turns`（亦内嵌于 `GET /api/v1/info` 的 `.proxy` 字段） |
+| | `PUT /api/v1/system/proxy` | 动态切换代理模式与手动配置并原子落盘 `config.yaml`，广播 `proxy.updated` WS 事件 |
+| | `POST /api/v1/system/proxy/reload` | 主动刷新系统代理并按需触发 ACP 进程池重载（支持 `force` 参数） |
+| **动态工作区与配对** | `POST /api/v1/projects` / `DELETE /api/v1/projects/{pid}` | 动态注册/移出白名单工作区目录（仅改配置，绝不删除磁盘文件，强拦 `.gemini`） |
+| | `GET /api/v1/pairing` / `POST /api/v1/pairing/rotate` | 读取当前配对 URI 或安全轮换 Bearer Token（更新内存哈希并原子写回配置） |
+| **官方生态 CLI 封装** | `GET/POST /api/v1/ecosystem/mcp`、`POST .../mcp/{name}/enable\|disable`、`DELETE .../mcp/{name}` | 仅通过调用官方 `agy mcp` 子命令管理 MCP Server，绝不直接解析或修改 `~/.gemini` |
+| | `GET /api/v1/ecosystem/plugins`、`POST .../plugins/install`、`POST .../plugins/{name}/enable\|disable`、`DELETE .../plugins/{name}` | 仅通过调用官方 `agy plugin` 子命令管理插件（并对输出脱敏） |
+| | `GET /api/v1/ecosystem/agents` | 通过调用官方 `agy agents` 子命令列出可用 Agent / Subagent |
+| **会话增强** | `GET /api/v1/sessions/{id}/commands` | 返回 ACP `available_commands_update` 缓存的官方 `/` 斜杠命令列表 |
+| | `GET /api/v1/sessions/{id}/queue` / `DELETE .../queue/{queue_id}` | 运行中插队消息（Interjection Queue）查询与取消 |
+| | `GET /api/v1/sessions/{id}/activity` | 返回子 Agent / Swarm 工具活动状态图谱 |
+| | `GET /api/v1/quota` | 调用官方 `agy -p "/usage"` 与 `agy -p "/credits"` 获取账号模型配额与 AI Credits |
+
+### 10.3 Windows 桌面端（`agy-desktop`）核心设计
+- **壳层与通信（Tauri v2 / Rust）**：
+  - `sidecar.rs`：托管打包的 `agy-bridge-x86_64-pc-windows-msvc.exe`，自动生成高熵 `agyb_` Token、配置双监听器、绑定 Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）防止孤儿进程。
+  - `bridge_io.rs`：内置直连（`.no_proxy()`）与代理双 `reqwest::Client` 及 `tokio-tungstenite` WebSocket 通道，确保桌面端访问 `127.0.0.1` 与 Tailscale/私网 Bridge 永不被本机代理劫持。
+  - `vault.rs`：使用 Windows DPAPI（`CryptProtectData` + 应用独立熵 + `CRYPTPROTECT_UI_FORBIDDEN`）加密存储本地与远程服务器 Token。
+  - `pty.rs`：基于 `portable-pty` 的 Windows ConPTY 集成终端，对接前端 `xterm.js`。
+  - `desktop_actions.rs`：支持唤起资源管理器、外部终端、VS Code/Cursor，以及通过 UTF-16LE Base64 `-EncodedCommand` 向 `wt.exe`/PowerShell 显式注入当前系统代理后启动官方 `agy acp --login`。
+- **前端工作台（React 19 + TypeScript + Zustand + Tailwind v4）**：
+  - 顺序激活会话（先 `activateSession` 再拉取事件/活动/命令，确保子会话钻取与历史回放无竞态）、切服重置右栏上下文、断线自动重连（保留 `auth_error` 不死循环）。
+
+### 10.4 Android 客户端（`agy-mobile`）v2 同步
+- 新增 `EcosystemSheet`（MCP / Plugins / Agents 全功能管理）、`SlashCommandPopover`（输入框 `/` 触发实时命令补全）、`ProxyStatusSheet`（查看/切换远端 Bridge 代理模式与重载）。
+- 补齐标准 Gradle Wrapper（`gradlew` / `gradlew.bat` / `gradle-wrapper.jar`），确保 Windows 与 Linux 均可离线/开箱执行单元测试与 APK 构建。

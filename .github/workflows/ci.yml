@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   bridge-test-and-build:
-    name: Bridge Test & Cross-Build (Go)
+    name: Bridge Test & Cross-Build (Linux + Windows)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -37,7 +37,7 @@ jobs:
           timeout -k 15 180 go vet ./...
           timeout -k 15 240 go test -race -timeout 180s -v ./...
 
-      - name: Cross-compile agy-bridge (linux/amd64 & linux/arm64)
+      - name: Cross-compile agy-bridge (linux/amd64, linux/arm64 & windows/amd64)
         run: |
           set -euo pipefail
           chmod +x scripts/build-bridge.sh
@@ -48,9 +48,10 @@ jobs:
           set -euo pipefail
           cd dist
           sha256sum -c SHA256SUMS
-          file agy-bridge-linux-amd64 agy-bridge-linux-arm64
+          file agy-bridge-linux-amd64 agy-bridge-linux-arm64 agy-bridge-windows-amd64.exe
           test -s agy-bridge-linux-amd64
           test -s agy-bridge-linux-arm64
+          test -s agy-bridge-windows-amd64.exe
 
       - name: Upload bridge artifacts
         uses: actions/upload-artifact@v4
@@ -59,7 +60,119 @@ jobs:
           path: |
             dist/agy-bridge-linux-amd64
             dist/agy-bridge-linux-arm64
+            dist/agy-bridge-windows-amd64.exe
             dist/SHA256SUMS
+          if-no-files-found: error
+
+  bridge-windows-test:
+    name: Bridge Windows Native Test (Go)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go 1.23
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache-dependency-path: agy-bridge/go.sum
+
+      - name: Vet & run Windows-native Go tests
+        working-directory: agy-bridge
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -timeout 180s -v ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  desktop-windows-test-and-build:
+    name: Desktop Windows Test & Package (Tauri v2)
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: agy-desktop/package-lock.json
+
+      - name: Set up Go 1.23
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache-dependency-path: agy-bridge/go.sum
+
+      - name: Set up Rust (stable MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "agy-desktop/src-tauri -> target"
+
+      - name: Install desktop frontend dependencies
+        working-directory: agy-desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Go agy-bridge sidecar for Windows
+        working-directory: agy-bridge
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path ..\agy-desktop\src-tauri\binaries | Out-Null
+          $env:CGO_ENABLED = '0'
+          $env:GOOS = 'windows'
+          $env:GOARCH = 'amd64'
+          go build -trimpath -ldflags="-s -w" -o ..\agy-desktop\src-tauri\binaries\agy-bridge-x86_64-pc-windows-msvc.exe ./cmd/agy-bridge
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run desktop frontend tests & production build
+        working-directory: agy-desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run desktop Rust backend tests
+        working-directory: agy-desktop/src-tauri
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows NSIS installer & portable ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\scripts\build-desktop.ps1 -SkipBridgeBuild
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist\*-setup.exe, dist\agy-desktop-windows-amd64-portable.zip, dist\SHA256SUMS-desktop.txt | Format-Table Name, Length -AutoSize
+
+      - name: Upload Windows desktop artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: agy-desktop-windows
+          path: |
+            dist/*-setup.exe
+            dist/agy-desktop-windows-amd64-portable.zip
+            dist/SHA256SUMS-desktop.txt
           if-no-files-found: error
 
   android-test-and-build:

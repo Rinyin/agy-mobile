@@ -31,15 +31,25 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 function Refresh-ProcessPath {
+    $currentParts = @($env:Path -split ";") | Where-Object { $_ -and $_.Trim().Length -gt 0 }
     $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    $combined = @($machinePath, $userPath) | Where-Object { $_ -and $_.Trim().Length -gt 0 }
-    if ($combined.Count -gt 0) {
-        $env:Path = ($combined -join ";")
+    $registryParts = @($machinePath -split ";") + @($userPath -split ";") | Where-Object { $_ -and $_.Trim().Length -gt 0 }
+
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $merged = New-Object System.Collections.Generic.List[string]
+    foreach ($entry in @($currentParts + $registryParts)) {
+        $trimmed = $entry.Trim()
+        if ($trimmed.Length -gt 0 -and $seen.Add($trimmed)) {
+            $merged.Add($trimmed)
+        }
     }
     $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
-    if ((Test-Path $cargoBin) -and ($env:Path -notlike "*$cargoBin*")) {
-        $env:Path = "$cargoBin;$env:Path"
+    if ((Test-Path $cargoBin) -and $seen.Add($cargoBin)) {
+        $merged.Insert(0, $cargoBin)
+    }
+    if ($merged.Count -gt 0) {
+        $env:Path = ($merged -join ";")
     }
     $portableMsvcEnv = Join-Path $env:LOCALAPPDATA "Programs\MSVC\env.ps1"
     if (Test-Path $portableMsvcEnv) {
@@ -271,13 +281,13 @@ Note: Keep `agy-bridge.exe` in the same folder as `Antigravity.exe`.
     }
 }
 
-# Write desktop SHA-256 checksums
+# Write desktop SHA-256 checksums (UTF-8 without BOM, LF endings for sha256sum compatibility)
 $ChecksumFile = Join-Path $OutDir "SHA256SUMS-desktop.txt"
 $HashLines = foreach ($artifact in $BuiltArtifacts) {
     $hash = (Get-FileHash -Path $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
     "$hash  $(Split-Path -Leaf $artifact)"
 }
-Set-Content -Path $ChecksumFile -Value $HashLines -Encoding UTF8
+[System.IO.File]::WriteAllText($ChecksumFile, ($HashLines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
 
 Write-Host "`n=== Build Complete ===" -ForegroundColor Green
 foreach ($artifact in $BuiltArtifacts) {

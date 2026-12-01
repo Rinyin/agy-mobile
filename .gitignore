@@ -4,15 +4,30 @@
 *.aab
 *.sha256
 SHA256SUMS
+SHA256SUMS-*.txt
 
 # Go binaries, tests & coverage
 agy-bridge/agy-bridge
+agy-bridge/agy-bridge.exe
 agy-bridge/agy-bridge-*
 *.test
 *.out
 coverage.txt
 coverage.html
 *.prof
+
+# Node / Desktop frontend & Tauri / Rust build outputs
+node_modules/
+**/node_modules/
+agy-desktop/dist/
+agy-desktop/src-tauri/target/
+agy-desktop/src-tauri/gen/
+agy-desktop/src-tauri/binaries/*.exe
+agy-desktop/src-tauri/binaries/agy-bridge-*
+!agy-desktop/src-tauri/binaries/.gitkeep
+*.tsbuildinfo
+playwright-report/
+test-results/
 
 # SQLite databases & WAL sidecars
 *.db

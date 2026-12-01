@@ -35,7 +35,7 @@ jobs:
           set -euo pipefail
           timeout -k 15 240 go test -race -timeout 180s ./...
 
-      - name: Cross-compile linux/amd64 and linux/arm64 binaries
+      - name: Cross-compile linux/amd64, linux/arm64, and windows/amd64 binaries
         env:
           VERSION: ${{ inputs.release_tag || github.ref_name }}
         run: |
@@ -44,7 +44,7 @@ jobs:
           ./scripts/build-bridge.sh
           cd dist
           sha256sum -c SHA256SUMS
-          file agy-bridge-linux-amd64 agy-bridge-linux-arm64
+          file agy-bridge-linux-amd64 agy-bridge-linux-arm64 agy-bridge-windows-amd64.exe
 
       - name: Upload bridge release binaries
         uses: actions/upload-artifact@v4
@@ -53,6 +53,63 @@ jobs:
           path: |
             dist/agy-bridge-linux-amd64
             dist/agy-bridge-linux-arm64
+            dist/agy-bridge-windows-amd64.exe
+          if-no-files-found: error
+
+  build-desktop-windows:
+    name: Build Windows Desktop Installer & Portable ZIP
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: agy-desktop/package-lock.json
+
+      - name: Set up Go 1.23
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache-dependency-path: agy-bridge/go.sum
+
+      - name: Set up Rust (stable MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "agy-desktop/src-tauri -> target"
+
+      - name: Install desktop frontend dependencies
+        working-directory: agy-desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run tests and package Windows NSIS installer + Portable ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\scripts\build-desktop.ps1 -RunTests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist\*-setup.exe, dist\agy-desktop-windows-amd64-portable.zip | Format-Table Name, Length -AutoSize
+
+      - name: Upload Windows desktop release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-desktop-windows
+          path: |
+            dist/*-setup.exe
+            dist/agy-desktop-windows-amd64-portable.zip
           if-no-files-found: error
 
   build-android:
@@ -154,6 +211,7 @@ jobs:
     needs:
       - build-bridge
       - build-android
+      - build-desktop-windows
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -169,18 +227,38 @@ jobs:
           name: release-android
           path: dist
 
+      - name: Download Windows desktop artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-desktop-windows
+          path: dist
+
       - name: Generate and verify unified SHA256SUMS
         run: |
           set -euo pipefail
           cd dist
-          sha256sum agy-bridge-linux-amd64 agy-bridge-linux-arm64 agy-mobile-*.apk > SHA256SUMS
+          shopt -s nullglob
+          ARTIFACTS=(
+            agy-bridge-linux-amd64
+            agy-bridge-linux-arm64
+            agy-bridge-windows-amd64.exe
+            agy-mobile-*.apk
+            *-setup.exe
+            agy-desktop-windows-amd64-portable.zip
+          )
+          if [[ "${#ARTIFACTS[@]}" -lt 6 ]]; then
+            echo "Error: expected at least 6 release artifacts, found ${#ARTIFACTS[@]}: ${ARTIFACTS[*]}" >&2
+            ls -la
+            exit 1
+          fi
+          sha256sum "${ARTIFACTS[@]}" > SHA256SUMS
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
 
       - name: Upload combined release bundle
         uses: actions/upload-artifact@v4
         with:
-          name: agy-mobile-release-bundle
+          name: agy-release-bundle
           path: dist/*
           if-no-files-found: error
 
@@ -215,13 +293,13 @@ jobs:
             if [[ -n "${EXTRA_NOTES}" ]]; then
               timeout 120 gh release create "${TAG}" dist/* \
                 --repo "${GH_REPO}" \
-                --title "AgyMobile ${TAG}" \
+                --title "Antigravity Suite ${TAG}" \
                 --notes "${EXTRA_NOTES}" \
                 --generate-notes
             else
               timeout 120 gh release create "${TAG}" dist/* \
                 --repo "${GH_REPO}" \
-                --title "AgyMobile ${TAG}" \
+                --title "Antigravity Suite ${TAG}" \
                 --generate-notes
             fi
           fi
