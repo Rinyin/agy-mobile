@@ -378,6 +378,10 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                                     viewModel.loadDiff(path = path, staged = false)
                                 },
                                 onSelectDraftProject = viewModel::selectDraftProject,
+                                onSwitchProjectForNewDraft = { projectId ->
+                                    viewModel.startNewDraft()
+                                    viewModel.selectDraftProject(projectId)
+                                },
                                 onOpenNewSessionDialog = { showNewSessionDialog = true },
                                 onOpenDrawer = { scope.launch { drawerState.open() } },
                                 modifier = Modifier.fillMaxSize()

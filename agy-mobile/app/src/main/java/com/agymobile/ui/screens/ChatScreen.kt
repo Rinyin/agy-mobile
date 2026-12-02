@@ -135,16 +135,22 @@ import com.agymobile.ui.components.AgentActivityChip
 import com.agymobile.ui.components.ChatTimelineEntry
 import com.agymobile.ui.components.ComposerPlusMenuPage
 import com.agymobile.ui.components.ComposerPlusMenuPopup
+import com.agymobile.ui.components.ComposerProjectSelectorPill
 import com.agymobile.ui.components.ContextUsageChip
 import com.agymobile.ui.components.MarkdownRenderer
 import com.agymobile.ui.components.OperationGroupCard
 import com.agymobile.ui.components.PermissionApprovalBanner
 import com.agymobile.ui.components.PlanCard
+import com.agymobile.ui.components.ProjectSelectionAction
+import com.agymobile.ui.components.ProjectSelectorBottomSheet
+import com.agymobile.ui.components.ResolvedProjectTarget
 import com.agymobile.ui.components.SlashCommandPopover
 import com.agymobile.ui.components.ThoughtCard
 import com.agymobile.ui.components.ToolCallCard
 import com.agymobile.ui.components.UnifiedDiffPreview
 import com.agymobile.ui.components.buildChatTimelineEntries
+import com.agymobile.ui.components.resolveProjectSelectionAction
+import com.agymobile.ui.components.resolveProjectSelectorTarget
 import com.agymobile.ui.theme.AgyTheme
 import java.io.File
 import java.util.Locale
@@ -185,6 +191,7 @@ fun ChatScreen(
     onAllowAllInSession: () -> Unit = {},
     onInspectDiffPath: (String) -> Unit,
     onSelectDraftProject: (String?) -> Unit = {},
+    onSwitchProjectForNewDraft: (String?) -> Unit = {},
     onOpenNewSessionDialog: () -> Unit,
     onOpenDrawer: () -> Unit,
     modifier: Modifier = Modifier
@@ -197,7 +204,16 @@ fun ChatScreen(
     val isTurnActive = uiState.isActiveSessionRunning
 
     var plusMenuPage by remember(sessionKey) { mutableStateOf<ComposerPlusMenuPage?>(null) }
+    var showProjectPickerSheet by remember(sessionKey) { mutableStateOf(false) }
     var editingUserMessage by remember(sessionKey) { mutableStateOf<ChatItem.UserMessage?>(null) }
+
+    val projectSelectorTarget = remember(activeSession, uiState.projects, uiState.effectiveDraftProjectId) {
+        resolveProjectSelectorTarget(
+            activeSession = activeSession,
+            projects = uiState.projects,
+            effectiveDraftProjectId = uiState.effectiveDraftProjectId
+        )
+    }
 
     // Memoized timeline grouping consecutive Thought / ToolCall / Plan operations per turn
     val timelineEntries = remember(uiState.chatItems, isTurnActive) {
@@ -443,6 +459,8 @@ fun ChatScreen(
             hasSession = activeSession != null,
             hasServer = uiState.activeServer != null,
             draftProjectName = uiState.effectiveDraftProject?.name,
+            projectSelectorTarget = projectSelectorTarget,
+            onOpenProjectPicker = { showProjectPickerSheet = true },
             onPickImage = {
                 imagePickerLauncher.launch(
                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -467,6 +485,26 @@ fun ChatScreen(
                 }
             },
             onCancel = onCancelTurn
+        )
+    }
+
+    if (showProjectPickerSheet && uiState.activeServer != null) {
+        ProjectSelectorBottomSheet(
+            projects = uiState.projects,
+            currentTarget = projectSelectorTarget,
+            onSelectProjectId = { pickedId ->
+                showProjectPickerSheet = false
+                when (val action = resolveProjectSelectionAction(projectSelectorTarget, pickedId)) {
+                    ProjectSelectionAction.DismissOnly -> Unit
+                    is ProjectSelectionAction.SelectDraftProject -> {
+                        onSelectDraftProject(action.projectId)
+                    }
+                    is ProjectSelectionAction.SwitchActiveSessionToNewDraft -> {
+                        onSwitchProjectForNewDraft(action.projectId)
+                    }
+                }
+            },
+            onDismiss = { showProjectPickerSheet = false }
         )
     }
 
@@ -1510,6 +1548,8 @@ private fun ChatComposerBar(
     hasSession: Boolean,
     hasServer: Boolean,
     draftProjectName: String?,
+    projectSelectorTarget: ResolvedProjectTarget,
+    onOpenProjectPicker: () -> Unit,
     onPickImage: () -> Unit,
     onPickFile: () -> Unit,
     onStageAttachmentUri: (String) -> Unit,
@@ -1672,7 +1712,7 @@ private fun ChatComposerBar(
             .navigationBarsPadding()
             .imePadding()
             .padding(start = 14.dp, end = 14.dp, top = 6.dp, bottom = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         if (matchedSlashCommands.isNotEmpty()) {
             SlashCommandPopover(
@@ -1750,6 +1790,25 @@ private fun ChatComposerBar(
                     icon = Icons.Filled.Bolt,
                     selected = preferInterrupt,
                     onClick = { preferInterrupt = true }
+                )
+            }
+        }
+
+        // Compact monochrome project selector pill anchored directly above the top-left of the input card
+        if (hasServer) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Start,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                ComposerProjectSelectorPill(
+                    target = projectSelectorTarget,
+                    onClick = {
+                        if (isPlusMenuOpen) {
+                            onPlusMenuPageChange(null)
+                        }
+                        onOpenProjectPicker()
+                    }
                 )
             }
         }
