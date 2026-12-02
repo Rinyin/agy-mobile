@@ -59,6 +59,9 @@ interface ServerDao {
     @Query("UPDATE servers SET is_online = :isOnline WHERE id = :serverId")
     suspend fun updateOnlineState(serverId: String, isOnline: Boolean)
 
+    @Query("UPDATE servers SET last_connected_at = :lastConnectedAt WHERE id = :serverId")
+    suspend fun updateLastConnectedAt(serverId: String, lastConnectedAt: Long)
+
     @Query("DELETE FROM servers WHERE id = :serverId")
     suspend fun deleteById(serverId: String)
 }

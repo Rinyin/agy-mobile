@@ -64,6 +64,8 @@ export interface CreateSessionInput {
   sandbox?: boolean;
   title?: string;
   additional_dirs?: string[];
+  model?: string;
+  thinking_level?: string;
 }
 
 export interface CreateSessionResult {
@@ -443,6 +445,8 @@ export const bridgeClient = {
         ...(input.additional_dirs && input.additional_dirs.length > 0
           ? { additional_dirs: input.additional_dirs }
           : {}),
+        ...(input.model?.trim() ? { model: input.model.trim() } : {}),
+        ...(input.thinking_level?.trim() ? { thinking_level: input.thinking_level.trim() } : {}),
       },
     });
     const session = raw.session as SessionSummary;

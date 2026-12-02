@@ -185,6 +185,11 @@ export interface UpdateProxyRequest {
   apply_now?: boolean;
 }
 
+export interface RecentModelConfig {
+  model?: string;
+  thinking_level?: string;
+}
+
 export interface ServerInfo {
   server_name: string;
   bridge_version: string;
@@ -198,6 +203,7 @@ export interface ServerInfo {
   local_listen?: string;
   remote_listen?: string;
   proxy?: ProxyStatus | null;
+  recent_config?: RecentModelConfig | null;
 }
 
 export interface ProjectSummary {

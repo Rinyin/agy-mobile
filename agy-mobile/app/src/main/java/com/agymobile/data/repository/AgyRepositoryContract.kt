@@ -27,6 +27,7 @@ import com.agymobile.model.PromptResponse
 import com.agymobile.model.ProxyStatus
 import com.agymobile.model.QueuedPromptItem
 import com.agymobile.model.QuotaSnapshot
+import com.agymobile.model.RecentSessionConfig
 import com.agymobile.model.RespondPermissionResponse
 import com.agymobile.model.RewindSessionResponse
 import com.agymobile.model.ServerProfile
@@ -52,11 +53,14 @@ interface AgyRepositoryContract {
     val hideLowRiskOnLockscreen: StateFlow<Boolean>
     val proxyStatuses: StateFlow<Map<String, ProxyStatus?>>
     val serverPlatforms: StateFlow<Map<String, String>>
+    val lastConnectedServerId: StateFlow<String?>
+    val recentSessionConfigs: StateFlow<Map<String, RecentSessionConfig>>
 
     fun observeProjects(serverId: String): Flow<List<ProjectSummary>>
     fun observeSessions(serverId: String): Flow<List<SessionSummary>>
     fun observeChatItems(serverId: String, sessionId: String): Flow<List<ChatItem>>
     fun observeSessionConfig(serverId: String, sessionId: String): StateFlow<SessionConfigOptions>
+    fun observeServerDraftConfig(serverId: String): StateFlow<SessionConfigOptions>
     fun observeSessionCommands(serverId: String, sessionId: String): StateFlow<List<SlashCommandItem>>
     fun observeAgentActivity(serverId: String, sessionId: String): Flow<AgentActivity?>
     fun observeQueuedPrompts(serverId: String, sessionId: String): StateFlow<List<QueuedPromptItem>>
@@ -65,6 +69,12 @@ interface AgyRepositoryContract {
     suspend fun connectServer(serverId: String)
     suspend fun reconnectServerNow(serverId: String)
     suspend fun refreshServer(serverId: String)
+    suspend fun markServerConnected(serverId: String, connectedAt: Long = System.currentTimeMillis())
+    fun saveRecentSessionConfig(
+        serverId: String,
+        model: String? = null,
+        thinkingLevel: String? = null
+    )
 
     suspend fun pairServerFromUri(rawUri: String): Result<ServerProfile>
     suspend fun pairServerManual(name: String, baseUrl: String, token: String): Result<ServerProfile>

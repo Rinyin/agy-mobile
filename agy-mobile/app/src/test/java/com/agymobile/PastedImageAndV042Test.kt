@@ -45,6 +45,7 @@ import com.agymobile.model.PromptResponse
 import com.agymobile.model.ProxyStatus
 import com.agymobile.model.QueuedPromptItem
 import com.agymobile.model.QuotaSnapshot
+import com.agymobile.model.RecentSessionConfig
 import com.agymobile.model.RespondPermissionResponse
 import com.agymobile.model.RewindSessionRequest
 import com.agymobile.model.RewindSessionResponse
@@ -1118,6 +1119,8 @@ class PastedImageAndV042Test {
         val hideLowRiskFlow = MutableStateFlow(true)
         val proxyStatusesFlow = MutableStateFlow<Map<String, ProxyStatus?>>(emptyMap())
         val serverPlatformsFlow = MutableStateFlow<Map<String, String>>(emptyMap())
+        val lastConnectedServerIdFlow = MutableStateFlow<String?>(null)
+        val recentSessionConfigsFlow = MutableStateFlow<Map<String, RecentSessionConfig>>(emptyMap())
 
         val projectsByServer = mutableMapOf<String, MutableStateFlow<List<ProjectSummary>>>()
         val sessionsByServer = mutableMapOf<String, MutableStateFlow<List<SessionSummary>>>()
@@ -1143,6 +1146,9 @@ class PastedImageAndV042Test {
         override val hideLowRiskOnLockscreen: StateFlow<Boolean> = hideLowRiskFlow.asStateFlow()
         override val proxyStatuses: StateFlow<Map<String, ProxyStatus?>> = proxyStatusesFlow.asStateFlow()
         override val serverPlatforms: StateFlow<Map<String, String>> = serverPlatformsFlow.asStateFlow()
+        override val lastConnectedServerId: StateFlow<String?> = lastConnectedServerIdFlow.asStateFlow()
+        override val recentSessionConfigs: StateFlow<Map<String, RecentSessionConfig>> =
+            recentSessionConfigsFlow.asStateFlow()
 
         private fun check404(serverId: String) {
             if (serverId in simulate404Servers) {
@@ -1162,6 +1168,9 @@ class PastedImageAndV042Test {
         override fun observeSessionConfig(serverId: String, sessionId: String): StateFlow<SessionConfigOptions> =
             MutableStateFlow(SessionConfigOptions()).asStateFlow()
 
+        override fun observeServerDraftConfig(serverId: String): StateFlow<SessionConfigOptions> =
+            MutableStateFlow(SessionConfigOptions()).asStateFlow()
+
         override fun observeSessionCommands(serverId: String, sessionId: String): StateFlow<List<SlashCommandItem>> =
             MutableStateFlow(emptyList<SlashCommandItem>()).asStateFlow()
 
@@ -1175,6 +1184,10 @@ class PastedImageAndV042Test {
         override suspend fun connectServer(serverId: String) = Unit
         override suspend fun reconnectServerNow(serverId: String) = Unit
         override suspend fun refreshServer(serverId: String) = Unit
+        override suspend fun markServerConnected(serverId: String, connectedAt: Long) {
+            lastConnectedServerIdFlow.value = serverId
+        }
+        override fun saveRecentSessionConfig(serverId: String, model: String?, thinkingLevel: String?) = Unit
         override suspend fun pairServerFromUri(rawUri: String): Result<ServerProfile> =
             Result.failure(UnsupportedOperationException())
 

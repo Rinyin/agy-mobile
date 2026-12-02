@@ -34,12 +34,18 @@ import {
   Zap,
 } from 'lucide-react';
 import * as tauri from '../api/tauri';
-import { PROJECT_FILTER_NONE, sessionKey, useAppStore } from '../state/useAppStore';
+import {
+  PROJECT_FILTER_NONE,
+  applyRecentConfigToTemplate,
+  findModelConfigOption,
+  findThinkingConfigOption,
+  sessionKey,
+  useAppStore,
+} from '../state/useAppStore';
 import type {
   ContextUsage,
   ProjectSummary,
   QueuedPromptItem,
-  SessionConfigOptions,
   SessionMetrics,
   SessionSummary,
   SlashCommandItem,
@@ -110,6 +116,11 @@ export function Composer() {
 
   const key = activeSessionId ? sessionKey(activeServerId, activeSessionId) : '';
   const config = useAppStore((s) => (key ? s.configBySession[key] : undefined)) ?? null;
+  const configTemplate =
+    useAppStore((s) => s.configTemplateByServer[s.activeServerId]) ?? null;
+  const recentModelConfig = useAppStore(
+    (s) => s.lastModelConfigByServer[s.activeServerId]
+  );
   const liveCommands = useAppStore((s) => (key ? s.commandsBySession[key] : undefined)) ?? EMPTY_COMMANDS;
   const contextUsage = useAppStore((s) => (key ? s.contextUsageBySession[key] : undefined)) ?? null;
   const sessionMetrics = useAppStore((s) => (key ? s.metricsBySession[key] : undefined)) ?? null;
@@ -117,6 +128,7 @@ export function Composer() {
   const isParked = useAppStore((s) => (key ? Boolean(s.parkedBySession[key]) : false));
 
   const setDraftSandbox = useAppStore((s) => s.setDraftSandbox);
+  const setDraftModelConfig = useAppStore((s) => s.setDraftModelConfig);
   const addDraftAdditionalDir = useAppStore((s) => s.addDraftAdditionalDir);
   const removeDraftAdditionalDir = useAppStore((s) => s.removeDraftAdditionalDir);
   const stageFiles = useAppStore((s) => s.stageFiles);
@@ -176,6 +188,14 @@ export function Composer() {
       textareaRef.current?.focus();
     }
   }, [composerFocusNonce]);
+
+  // Dismiss open popovers cleanly when switching server or conversation/draft
+  useEffect(() => {
+    setPlusMenuOpen(false);
+    setModeMenuOpen(false);
+    setModelMenuOpen(false);
+    setContextPopoverOpen(false);
+  }, [activeServerId, activeSessionId]);
 
   // Restore text from Rewind / Cancel-to-Draft
   useEffect(() => {
@@ -380,14 +400,16 @@ export function Composer() {
     }
   };
 
-  const modelOption = findConfigOption(config, ['model']);
-  const thinkingOption = findConfigOption(config, [
-    'thought_level',
-    'thinking_level',
-    'thinking',
-    'reasoning_effort',
-  ]);
-  const modes = config?.modes ?? [];
+  const effectiveConfig = useMemo(
+    () =>
+      activeSessionId
+        ? config
+        : applyRecentConfigToTemplate(configTemplate, recentModelConfig),
+    [activeSessionId, config, configTemplate, recentModelConfig]
+  );
+  const modelOption = findModelConfigOption(effectiveConfig);
+  const thinkingOption = findThinkingConfigOption(effectiveConfig);
+  const modes = activeSessionId ? (config?.modes ?? []) : [];
   const isBypassActive =
     Boolean(activeSession?.auto_approve_all) ||
     Boolean(config?.auto_approve_all) ||
@@ -1107,7 +1129,10 @@ export function Composer() {
                     className="flex h-8 max-w-[230px] items-center gap-1.5 rounded-xl px-2.5 text-[13px] transition hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
                   >
                     <span className="truncate font-normal text-[var(--ink-secondary)]">
-                      {activeModelChoice?.label || activeSession?.model || 'Model'}
+                      {activeModelChoice?.label ||
+                        activeSession?.model ||
+                        recentModelConfig?.model ||
+                        'Model'}
                     </span>
                     {activeThinkingChoice && (
                       <span className="shrink-0 text-[var(--ink-faint)]">
@@ -1140,7 +1165,11 @@ export function Composer() {
                                   role="option"
                                   aria-selected={selected}
                                   onClick={() => {
-                                    void patchActiveSessionConfig({ model: opt.value });
+                                    if (activeSessionId) {
+                                      void patchActiveSessionConfig({ model: opt.value });
+                                    } else {
+                                      setDraftModelConfig({ model: opt.value });
+                                    }
                                   }}
                                   className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition ${
                                     selected
@@ -1201,7 +1230,11 @@ export function Composer() {
                                   type="button"
                                   aria-pressed={selected}
                                   onClick={() => {
-                                    void patchActiveSessionConfig({ thinking_level: opt.value });
+                                    if (activeSessionId) {
+                                      void patchActiveSessionConfig({ thinking_level: opt.value });
+                                    } else {
+                                      setDraftModelConfig({ thinking_level: opt.value });
+                                    }
                                   }}
                                   className={`rounded-lg px-2 py-1 text-center text-[12px] font-medium transition ${
                                     selected
@@ -1220,6 +1253,28 @@ export function Composer() {
                   )}
                 </div>
               )}
+
+              {!hasModelOrThinking &&
+                !activeSessionId &&
+                (recentModelConfig?.model || recentModelConfig?.thinking_level) && (
+                  <span
+                    data-testid="draft-recent-model-badge"
+                    title="新对话将默认使用最近使用的模型与思考强度"
+                    className="flex h-8 max-w-[230px] items-center gap-1.5 rounded-xl px-2.5 text-[13px] text-[var(--ink-secondary)]"
+                  >
+                    {recentModelConfig.model && (
+                      <span className="truncate">{recentModelConfig.model}</span>
+                    )}
+                    {recentModelConfig.thinking_level && (
+                      <span className="shrink-0 text-[var(--ink-faint)]">
+                        {formatThinkingShortLabel(
+                          recentModelConfig.thinking_level,
+                          recentModelConfig.thinking_level
+                        )}
+                      </span>
+                    )}
+                  </span>
+                )}
 
               {/* Circular Stop / Send Action Button(s) strictly at far bottom-right */}
               {isRunning && !hasDraftInput ? (
@@ -1276,16 +1331,6 @@ export function Composer() {
         </div>
       </div>
     </div>
-  );
-}
-
-function findConfigOption(config: SessionConfigOptions | null, keys: string[]) {
-  if (!config) return null;
-  const set = new Set(keys.map((k) => k.toLowerCase()));
-  return (
-    config.config_options.find(
-      (c) => set.has(c.category.toLowerCase()) || set.has(c.id.toLowerCase())
-    ) ?? null
   );
 }
 

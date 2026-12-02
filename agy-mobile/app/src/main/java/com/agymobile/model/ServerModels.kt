@@ -47,8 +47,32 @@ data class ServerProfile(
     val agyReady: Boolean = false,
     val activeTaskCount: Int = 0,
     val pendingPermissionCount: Int = 0,
-    val createdAt: Long = 0L
+    val createdAt: Long = 0L,
+    val lastConnectedAt: Long = 0L
 )
+
+/**
+ * Most recently used model and thinking intensity persisted locally per server
+ * and optionally mirrored from `GET /api/v1/info` (`recent_config`).
+ */
+@Immutable
+@Serializable
+data class RecentSessionConfig(
+    @SerialName("model")
+    val model: String = "",
+    @SerialName("thinking_level")
+    @JsonNames("thinkingLevel")
+    val thinkingLevel: String = ""
+) {
+    val normalizedModel: String?
+        get() = model.trim().ifBlank { null }
+
+    val normalizedThinkingLevel: String?
+        get() = thinkingLevel.trim().ifBlank { null }
+
+    val hasAny: Boolean
+        get() = normalizedModel != null || normalizedThinkingLevel != null
+}
 
 /**
  * Response from GET /api/v1/info.
@@ -89,7 +113,10 @@ data class ServerInfo(
     @JsonNames("remoteListen")
     val remoteListen: String = "",
     @SerialName("proxy")
-    val proxy: ProxyStatus? = null
+    val proxy: ProxyStatus? = null,
+    @SerialName("recent_config")
+    @JsonNames("recentConfig")
+    val recentConfig: RecentSessionConfig? = null
 )
 
 /**

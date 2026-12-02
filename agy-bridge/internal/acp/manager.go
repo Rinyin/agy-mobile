@@ -728,6 +728,9 @@ func (m *PoolManager) SetConfig(ctx context.Context, sessionID, model, thinkingL
 			updated := parseSessionMetaRaw(raw)
 			if len(updated.ConfigOptions) > 0 {
 				meta.ConfigOptions = updated.ConfigOptions
+				if updated.FindThinkingOption() == nil {
+					meta.CurrentThinkingLevel = ""
+				}
 			}
 			if len(updated.Modes) > 0 {
 				meta.Modes = updated.Modes

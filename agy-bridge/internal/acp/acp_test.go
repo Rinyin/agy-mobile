@@ -1128,3 +1128,51 @@ func TestNormalizeToolCallPreservesMetaLocationsAndResult(t *testing.T) {
 		t.Fatalf("expected tool_call_update meta/locations/resource text preserved, got %+v", normUpd.ToolRaw)
 	}
 }
+
+func TestFlexibleModelAndThinkingConfigOptionMatching(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		id   string
+		cat  string
+	}{
+		{"thought_level", "thought_level", "thought_level"},
+		{"thinking_level", "thinking_level", ""},
+		{"thinking", "thinking", "thinking"},
+		{"reasoning_effort", "reasoning_effort", "reasoning_effort"},
+		{"thinking_budget", "thinking_budget", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := map[string]json.RawMessage{
+				"sessionId": json.RawMessage(`"sess-1"`),
+				"configOptions": json.RawMessage(fmt.Sprintf(`[
+					{"id":"model","name":"Model","category":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"},{"value":"claude-opus-5-5","name":"Claude Opus 5.5"}]},
+					{"id":%q,"name":"Thinking","category":%q,"currentValue":"medium","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]}
+				]`, tc.id, tc.cat)),
+			}
+			meta := parseSessionMetaRaw(raw)
+			if meta.CurrentModel != "gemini-4-neon" {
+				t.Fatalf("expected model gemini-4-neon, got %q", meta.CurrentModel)
+			}
+			if meta.CurrentThinkingLevel != "medium" {
+				t.Fatalf("expected thinking medium, got %q", meta.CurrentThinkingLevel)
+			}
+			if gotID := meta.ThinkingConfigID(); gotID != tc.id {
+				t.Fatalf("expected ThinkingConfigID %q, got %q", tc.id, gotID)
+			}
+			modelOpt := meta.FindModelOption()
+			if val, ok := MatchConfigOptionValue(modelOpt, "CLAUDE-OPUS-5-5"); !ok || val != "claude-opus-5-5" {
+				t.Fatalf("expected case-insensitive canonical model match, got %q ok=%v", val, ok)
+			}
+			if _, ok := MatchConfigOptionValue(modelOpt, "nonexistent-model"); ok {
+				t.Fatalf("expected nonexistent model not to match")
+			}
+			thinkOpt := meta.FindThinkingOption()
+			if val, ok := MatchConfigOptionValue(thinkOpt, "high"); !ok || val != "high" {
+				t.Fatalf("expected thinking option match 'high', got %q ok=%v", val, ok)
+			}
+			if _, ok := MatchConfigOptionValue(thinkOpt, "xhigh"); ok {
+				t.Fatalf("expected unsupported xhigh not to match")
+			}
+		})
+	}
+}

@@ -3,9 +3,11 @@ import { bridgeClient } from '../api/bridgeClient';
 import * as tauri from '../api/tauri';
 import type { ManagedServer, ProjectSummary, SessionSummary } from '../types/models';
 import {
+  LAST_MODEL_CONFIG_STORAGE_KEY,
   LAST_PROJECT_STORAGE_KEY,
   PROJECT_FILTER_ALL,
   PROJECT_FILTER_NONE,
+  loadLastModelConfigByServer,
   resolveDefaultDraftProjectId,
   useAppStore,
 } from './useAppStore';
@@ -69,8 +71,11 @@ describe('useAppStore Live Bridge Behavior', () => {
       sidebarCollapsed: false,
       selectedProjectFilter: PROJECT_FILTER_ALL,
       lastProjectByServer: {},
+      lastModelConfigByServer: {},
+      configTemplateByServer: {},
       draftProjectId: PROJECT_FILTER_NONE,
       draftProjectManuallySelected: false,
+      draftModelManuallySelected: false,
       draftSandbox: false,
       draftAdditionalDirs: [],
       composerDraftText: '',
@@ -1086,5 +1091,191 @@ describe('useAppStore Live Bridge Behavior', () => {
     expect(createdBranch?.session_id).toBe('sess_fork_1');
     expect(useAppStore.getState().activeSessionId).toBe('sess_fork_1');
     expect(useAppStore.getState().branchesBySession['local::sess_fork_1']).toHaveLength(2);
+  });
+
+  it('persists per-server recent model & thinking intensity and applies model-then-thinking on older bridges with graceful fallback', async () => {
+    const modelAndThinkingConfig = (
+      currentModel: string,
+      currentThinking: string,
+      thinkingChoices: { value: string; label: string; description: string }[]
+    ) => ({
+      config_options: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          current_value: currentModel,
+          options: [
+            { value: 'gemini-4-neon', label: 'Gemini 4 Neon', description: '' },
+            { value: 'claude-opus-5-5', label: 'Claude Opus 5.5', description: '' },
+          ],
+        },
+        ...(thinkingChoices.length > 0
+          ? [
+              {
+                id: 'thought_level',
+                name: 'Thinking Level',
+                category: 'thought_level',
+                current_value: currentThinking,
+                options: thinkingChoices,
+              },
+            ]
+          : []),
+      ],
+      modes: [{ id: 'default', name: 'Default', description: '' }],
+      current_mode_id: 'default',
+    });
+
+    const fullThinking = [
+      { value: 'low', label: 'Low', description: '' },
+      { value: 'medium', label: 'Medium', description: '' },
+      { value: 'high', label: 'High', description: '' },
+      { value: 'xhigh', label: 'Extra', description: '' },
+    ];
+    const opusThinking = [
+      { value: 'low', label: 'Low', description: '' },
+      { value: 'medium', label: 'Medium', description: '' },
+      { value: 'high', label: 'High', description: '' },
+    ];
+
+    // 1. User changes model & thinking on active session -> persisted in localStorage per server.
+    const existingSess = makeSession('sess_1', 'proj_1');
+    useAppStore.setState({
+      activeServerId: 'remote_1',
+      activeSessionId: 'sess_1',
+      sessionsByServer: { remote_1: [existingSess] },
+    });
+
+    const patchSpy = vi
+      .spyOn(bridgeClient, 'patchSessionConfig')
+      .mockResolvedValueOnce({
+        session: { ...existingSess, model: 'claude-opus-5-5', thinking_level: 'low' },
+        session_id: 'sess_1',
+        config: modelAndThinkingConfig('claude-opus-5-5', 'low', opusThinking),
+        available_commands: [],
+      });
+
+    await useAppStore.getState().patchActiveSessionConfig({
+      model: 'claude-opus-5-5',
+      thinking_level: 'low',
+    });
+
+    expect(useAppStore.getState().lastModelConfigByServer['remote_1']).toEqual({
+      model: 'claude-opus-5-5',
+      thinking_level: 'low',
+    });
+    expect(loadLastModelConfigByServer()['remote_1']).toEqual({
+      model: 'claude-opus-5-5',
+      thinking_level: 'low',
+    });
+    expect(window.localStorage.getItem(LAST_MODEL_CONFIG_STORAGE_KEY)).toContain('claude-opus-5-5');
+
+    // 2. Older remote bridge ignores model/thinking on POST /sessions and returns ACP default (gemini-4-neon / high).
+    // Desktop MUST apply model first, inspect refreshed config_options, then apply thinking_level second!
+    patchSpy.mockReset();
+    const createSpy = vi.spyOn(bridgeClient, 'createSession').mockResolvedValueOnce({
+      session: { ...makeSession('sess_old_bridge', 'proj_1'), model: 'gemini-4-neon', thinking_level: 'high' },
+      session_id: 'sess_old_bridge',
+      config: modelAndThinkingConfig('gemini-4-neon', 'high', fullThinking),
+      available_commands: [],
+    });
+    patchSpy
+      .mockResolvedValueOnce({
+        session: { ...makeSession('sess_old_bridge', 'proj_1'), model: 'claude-opus-5-5', thinking_level: 'medium' },
+        session_id: 'sess_old_bridge',
+        config: modelAndThinkingConfig('claude-opus-5-5', 'medium', opusThinking),
+        available_commands: [],
+      })
+      .mockResolvedValueOnce({
+        session: { ...makeSession('sess_old_bridge', 'proj_1'), model: 'claude-opus-5-5', thinking_level: 'low' },
+        session_id: 'sess_old_bridge',
+        config: modelAndThinkingConfig('claude-opus-5-5', 'low', opusThinking),
+        available_commands: [],
+      });
+
+    const created1 = await useAppStore.getState().createSession({ projectId: 'proj_1' });
+    expect(created1?.model).toBe('claude-opus-5-5');
+    expect(created1?.thinking_level).toBe('low');
+    expect(createSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'remote_1' }),
+      expect.objectContaining({
+        project_id: 'proj_1',
+        model: 'claude-opus-5-5',
+        thinking_level: 'low',
+      })
+    );
+    expect(patchSpy).toHaveBeenCalledTimes(2);
+    expect(patchSpy.mock.calls[0][2]).toEqual({ model: 'claude-opus-5-5' });
+    expect(patchSpy.mock.calls[1][2]).toEqual({ thinking_level: 'low' });
+
+    // 3. Updated bridge ALREADY applied recent model & thinking in POST /sessions -> ZERO redundant PATCH calls!
+    patchSpy.mockReset();
+    createSpy.mockResolvedValueOnce({
+      session: { ...makeSession('sess_new_bridge', 'proj_1'), model: 'claude-opus-5-5', thinking_level: 'low' },
+      session_id: 'sess_new_bridge',
+      config: modelAndThinkingConfig('claude-opus-5-5', 'low', opusThinking),
+      available_commands: [],
+    });
+    const created2 = await useAppStore.getState().createSession({ projectId: 'proj_1' });
+    expect(created2?.model).toBe('claude-opus-5-5');
+    expect(created2?.thinking_level).toBe('low');
+    expect(patchSpy).not.toHaveBeenCalled();
+
+    // 4. Unsupported thinking intensity ("xhigh") after switching to claude-opus-5-5 -> gracefully skipped!
+    useAppStore.getState().setDraftModelConfig({ model: 'claude-opus-5-5', thinking_level: 'xhigh' });
+    patchSpy.mockReset();
+    createSpy.mockResolvedValueOnce({
+      session: { ...makeSession('sess_fallback', 'proj_1'), model: 'gemini-4-neon', thinking_level: 'high' },
+      session_id: 'sess_fallback',
+      config: modelAndThinkingConfig('gemini-4-neon', 'high', fullThinking),
+      available_commands: [],
+    });
+    patchSpy.mockResolvedValueOnce({
+      session: { ...makeSession('sess_fallback', 'proj_1'), model: 'claude-opus-5-5', thinking_level: 'medium' },
+      session_id: 'sess_fallback',
+      config: modelAndThinkingConfig('claude-opus-5-5', 'medium', opusThinking),
+      available_commands: [],
+    });
+
+    const created3 = await useAppStore.getState().createSession({ projectId: 'proj_1' });
+    expect(created3?.model).toBe('claude-opus-5-5');
+    expect(created3?.thinking_level).toBe('medium');
+    expect(patchSpy).toHaveBeenCalledTimes(1);
+    expect(patchSpy.mock.calls[0][2]).toEqual({ model: 'claude-opus-5-5' });
+  });
+
+  it('syncs info.recent_config on refreshServer without clobbering manual draft selection', async () => {
+    vi.spyOn(bridgeClient, 'getInfo').mockResolvedValue({
+      info: {
+        server_name: 'This PC',
+        bridge_version: '1.0.0',
+        agy_version: '1.5.21',
+        auth_status: 'authenticated',
+        agy_ready: true,
+        latest_seq: 1,
+        active_task_count: 0,
+        pending_permission_count: 0,
+        recent_config: { model: 'gemini-4-carbon', thinking_level: 'high' },
+      },
+      latencyMs: 3,
+    });
+    vi.spyOn(bridgeClient, 'listSessions').mockResolvedValue([]);
+    vi.spyOn(bridgeClient, 'listPendingPermissions').mockResolvedValue([]);
+    vi.spyOn(bridgeClient, 'listProjects').mockResolvedValue([]);
+    vi.spyOn(bridgeClient, 'getSystemProxy').mockResolvedValue(null as never);
+
+    await useAppStore.getState().refreshServer('local');
+    expect(useAppStore.getState().lastModelConfigByServer['local']).toEqual({
+      model: 'gemini-4-carbon',
+      thinking_level: 'high',
+    });
+
+    // Manual selection in zero-session draft canvas must not be clobbered by a background refreshServer
+    useAppStore.getState().setDraftModelConfig({ model: 'claude-opus-5-5', thinking_level: 'low' });
+    await useAppStore.getState().refreshServer('local');
+    expect(useAppStore.getState().lastModelConfigByServer['local']).toEqual({
+      model: 'claude-opus-5-5',
+      thinking_level: 'low',
+    });
   });
 });

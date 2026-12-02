@@ -472,4 +472,52 @@ describe('Desktop UI Components & Store Transitions', () => {
     expect(screen.queryByTestId('opgroup-spinner')).toBeNull();
     expect(screen.queryByTestId('live-activity-pill')).toBeNull();
   });
+
+  it('reflects and persists most recently used model & thinking intensity in zero-session draft canvas and new conversations', async () => {
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('model-thinking-trigger')).toBeInTheDocument();
+    });
+
+    // 1. Change model & thinking intensity in an existing session
+    fireEvent.click(screen.getByTestId('model-thinking-trigger'));
+    const popover = screen.getByTestId('model-thinking-popover');
+    fireEvent.click(within(popover).getByRole('option', { name: /Gemini 2\.5 Pro/i }));
+    fireEvent.click(within(popover).getByRole('button', { name: /High/i }));
+    await waitFor(() => {
+      expect(useAppStore.getState().lastModelConfigByServer['local']).toEqual({
+        model: 'gemini-2.5-pro',
+        thinking_level: 'high',
+      });
+    });
+
+    // 2. Start a zero-session draft canvas -> Composer reflects the most recently used model & thinking
+    act(() => {
+      useAppStore.getState().startNewDraft();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('draft-canvas')).toBeInTheDocument();
+    });
+    const draftTrigger = screen.getByTestId('model-thinking-trigger');
+    expect(draftTrigger).toHaveTextContent('Gemini 2.5 Pro');
+    expect(draftTrigger).toHaveTextContent('深度');
+
+    // 3. Adjust thinking in draft canvas to Low and send a message -> new session inherits Gemini 2.5 Pro + Low
+    fireEvent.click(draftTrigger);
+    fireEvent.click(within(screen.getByTestId('model-thinking-popover')).getByRole('button', { name: /Low/i }));
+
+    const textarea = screen.getByLabelText('Prompt input');
+    fireEvent.change(textarea, { target: { value: 'Hello from recent model draft' } });
+    fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: false });
+
+    await waitFor(() => {
+      const sid = useAppStore.getState().activeSessionId;
+      expect(sid).toBeTruthy();
+      const created = (useAppStore.getState().sessionsByServer['local'] ?? []).find(
+        (s) => s.session_id === sid
+      );
+      expect(created?.model).toBe('gemini-2.5-pro');
+      expect(created?.thinking_level).toBe('low');
+    });
+  });
 });

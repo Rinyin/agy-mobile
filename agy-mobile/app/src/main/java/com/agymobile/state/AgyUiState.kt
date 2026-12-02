@@ -23,6 +23,7 @@ import com.agymobile.model.ProjectSummary
 import com.agymobile.model.ProxyStatus
 import com.agymobile.model.QueuedPromptItem
 import com.agymobile.model.QuotaSnapshot
+import com.agymobile.model.RecentSessionConfig
 import com.agymobile.model.ServerProfile
 import com.agymobile.model.SessionConfigOptions
 import com.agymobile.model.SessionMetrics
@@ -99,6 +100,7 @@ data class AgyUiState(
     val sessions: List<SessionSummary> = emptyList(),
     val activeSessionId: String? = null,
     val activeSessionConfig: SessionConfigOptions = SessionConfigOptions(),
+    val recentSessionConfig: RecentSessionConfig? = null,
     val availableCommands: List<SlashCommandItem> = emptyList(),
     val parentSessionBreadcrumb: ParentSessionBreadcrumb? = null,
     val sessionBranches: List<SessionSummary> = emptyList(),

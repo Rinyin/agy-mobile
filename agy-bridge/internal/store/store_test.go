@@ -495,3 +495,98 @@ func TestResetStaleRunningSessionsReconcilesSwarmActivity(t *testing.T) {
 		}
 	}
 }
+
+func TestRecentModelConfigPersistenceAndLegacyUpgrade(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy-bridge.db")
+
+	// 1. Seed a legacy SQLite DB without the bridge_preferences table to verify safe migration.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	_, err = rawDB.Exec(`
+CREATE TABLE sessions (
+    session_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    pool TEXT NOT NULL DEFAULT 'standard',
+    title TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'idle',
+    model TEXT DEFAULT '',
+    thinking_level TEXT DEFAULT '',
+    mode TEXT DEFAULT '',
+    created_at DATETIME NOT NULL,
+    updated_at DATETIME NOT NULL
+);
+INSERT INTO sessions (session_id, project_id, cwd, title, created_at, updated_at)
+VALUES ('legacy-1', 'p1', '/tmp/p1', 'Existing', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+`)
+	if err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy schema: %v", err)
+	}
+	_ = rawDB.Close()
+
+	// 2. Open with Store — must preserve existing rows and create bridge_preferences idempotently.
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open legacy db: %v", err)
+	}
+	sess, err := st.GetSession(ctx, "legacy-1")
+	if err != nil || sess.Title != "Existing" {
+		_ = st.Close()
+		t.Fatalf("expected legacy session preserved, got %+v err=%v", sess, err)
+	}
+
+	got, err := st.GetRecentModelConfig(ctx)
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("GetRecentModelConfig initial: %v", err)
+	}
+	if got.Model != "" || got.ThinkingLevel != "" {
+		_ = st.Close()
+		t.Fatalf("expected empty initial recent config, got %+v", got)
+	}
+
+	// 3. Save model only, then thinking only (must preserve model).
+	if err := st.SaveRecentModelConfig(ctx, "claude-opus-5-5", ""); err != nil {
+		_ = st.Close()
+		t.Fatalf("SaveRecentModelConfig model: %v", err)
+	}
+	got, err = st.GetRecentModelConfig(ctx)
+	if err != nil || got.Model != "claude-opus-5-5" || got.ThinkingLevel != "" {
+		_ = st.Close()
+		t.Fatalf("unexpected after model save: %+v err=%v", got, err)
+	}
+
+	if err := st.SaveRecentModelConfig(ctx, "", "low"); err != nil {
+		_ = st.Close()
+		t.Fatalf("SaveRecentModelConfig thinking: %v", err)
+	}
+	_ = st.Close()
+
+	// 4. Re-open DB and confirm persistence across daemon restarts.
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Re-open db: %v", err)
+	}
+	defer st2.Close()
+
+	got2, err := st2.GetRecentModelConfig(ctx)
+	if err != nil {
+		t.Fatalf("GetRecentModelConfig after reopen: %v", err)
+	}
+	if got2.Model != "claude-opus-5-5" || got2.ThinkingLevel != "low" {
+		t.Fatalf("expected claude-opus-5-5 / low after reopen, got %+v", got2)
+	}
+
+	// Updating model leaves thinking_level intact.
+	if err := st2.SaveRecentModelConfig(ctx, "gemini-4-neon", ""); err != nil {
+		t.Fatalf("SaveRecentModelConfig model update: %v", err)
+	}
+	got3, err := st2.GetRecentModelConfig(ctx)
+	if err != nil || got3.Model != "gemini-4-neon" || got3.ThinkingLevel != "low" {
+		t.Fatalf("expected gemini-4-neon / low, got %+v err=%v", got3, err)
+	}
+}

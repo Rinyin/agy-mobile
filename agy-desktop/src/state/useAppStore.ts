@@ -15,6 +15,7 @@ import type {
   AppPreferencesPatch,
   BtwCardState,
   ChatItem,
+  ConfigOption,
   ConnectionState,
   ContextUsage,
   EventEnvelope,
@@ -36,6 +37,7 @@ import type {
   ProxyStatus,
   QueuedPromptItem,
   QuotaSnapshot,
+  RecentModelConfig,
   ResolvedTheme,
   RightPaneTab,
   SaveRemoteServerInput,
@@ -77,6 +79,125 @@ import { StreamBatcher } from './streamBatcher';
 export const PROJECT_FILTER_ALL = '__all__';
 export const PROJECT_FILTER_NONE = '__none__';
 export const LAST_PROJECT_STORAGE_KEY = 'agy-desktop-last-project-v1';
+export const LAST_MODEL_CONFIG_STORAGE_KEY = 'agy-desktop-last-model-config-v1';
+
+export const MODEL_CONFIG_KEYS = ['model'] as const;
+export const THINKING_CONFIG_KEYS = [
+  'thought_level',
+  'thinking_level',
+  'thinking',
+  'reasoning_effort',
+  'thinking_budget',
+] as const;
+
+export function findConfigOptionByKeys(
+  config: SessionConfigOptions | null | undefined,
+  keys: readonly string[]
+): ConfigOption | null {
+  if (!config || !Array.isArray(config.config_options)) return null;
+  const set = new Set(keys.map((k) => k.toLowerCase()));
+  return (
+    config.config_options.find(
+      (c) => set.has((c.category || '').toLowerCase()) || set.has((c.id || '').toLowerCase())
+    ) ?? null
+  );
+}
+
+export function findModelConfigOption(
+  config: SessionConfigOptions | null | undefined
+): ConfigOption | null {
+  return findConfigOptionByKeys(config, MODEL_CONFIG_KEYS);
+}
+
+export function findThinkingConfigOption(
+  config: SessionConfigOptions | null | undefined
+): ConfigOption | null {
+  return findConfigOptionByKeys(config, THINKING_CONFIG_KEYS);
+}
+
+export function matchConfigOptionValue(
+  opt: ConfigOption | null | undefined,
+  desired: string | undefined | null
+): string | null {
+  if (!opt || !Array.isArray(opt.options)) return null;
+  const want = (desired ?? '').trim();
+  if (!want) return null;
+  const exact = opt.options.find((o) => o.value === want);
+  if (exact) return exact.value;
+  const wantLow = want.toLowerCase();
+  const ci = opt.options.find((o) => o.value.trim().toLowerCase() === wantLow);
+  return ci ? ci.value : null;
+}
+
+export function applyRecentConfigToTemplate(
+  template: SessionConfigOptions | null | undefined,
+  recent: RecentModelConfig | undefined
+): SessionConfigOptions | null {
+  if (!template) return null;
+  const nextOptions = template.config_options.map((opt) => {
+    const idLow = (opt.id || '').toLowerCase();
+    const catLow = (opt.category || '').toLowerCase();
+    if (
+      recent?.model &&
+      (MODEL_CONFIG_KEYS as readonly string[]).some((k) => k === idLow || k === catLow)
+    ) {
+      const matched = matchConfigOptionValue(opt, recent.model);
+      if (matched) {
+        return { ...opt, current_value: matched };
+      }
+    }
+    if (
+      recent?.thinking_level &&
+      (THINKING_CONFIG_KEYS as readonly string[]).some((k) => k === idLow || k === catLow)
+    ) {
+      const matched = matchConfigOptionValue(opt, recent.thinking_level);
+      if (matched) {
+        return { ...opt, current_value: matched };
+      }
+    }
+    return opt;
+  });
+  return {
+    ...template,
+    config_options: nextOptions,
+  };
+}
+
+export function loadLastModelConfigByServer(): Record<string, RecentModelConfig> {
+  if (typeof window === 'undefined' || !window.localStorage) return {};
+  try {
+    const raw = window.localStorage.getItem(LAST_MODEL_CONFIG_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, RecentModelConfig> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!k.trim() || !v || typeof v !== 'object' || Array.isArray(v)) continue;
+      const obj = v as Record<string, unknown>;
+      const model = typeof obj.model === 'string' ? obj.model.trim() : '';
+      const thinkingLevel =
+        typeof obj.thinking_level === 'string' ? obj.thinking_level.trim() : '';
+      if (model || thinkingLevel) {
+        out[k] = {
+          ...(model ? { model } : {}),
+          ...(thinkingLevel ? { thinking_level: thinkingLevel } : {}),
+        };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveLastModelConfigByServer(map: Record<string, RecentModelConfig>): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(LAST_MODEL_CONFIG_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota / privacy errors
+  }
+}
 
 export function sessionKey(serverId: string, sessionId: string): string {
   return `${serverId}::${sessionId}`;
@@ -228,10 +349,13 @@ export interface AppState {
   sessionSearchQuery: string;
   parentBreadcrumb: ParentSessionBreadcrumb | null;
 
-  // Zero-session draft canvas state & persisted last conversation project
+  // Zero-session draft canvas state & persisted last conversation project / model config
   lastProjectByServer: Record<string, string>;
+  lastModelConfigByServer: Record<string, RecentModelConfig>;
+  configTemplateByServer: Record<string, SessionConfigOptions>;
   draftProjectId: string; // '__none__' | projectId
   draftProjectManuallySelected: boolean;
+  draftModelManuallySelected: boolean;
   draftSandbox: boolean;
   draftAdditionalDirs: string[];
   composerFocusNonce: number;
@@ -322,6 +446,7 @@ export interface AppState {
   // Draft canvas & session actions
   startNewDraft: (opts?: { projectId?: string; focusComposer?: boolean }) => void;
   setDraftProjectId: (projectId: string) => void;
+  setDraftModelConfig: (patch: RecentModelConfig) => void;
   setDraftSandbox: (sandbox: boolean) => void;
   addDraftAdditionalDir: (dirPath: string) => boolean;
   removeDraftAdditionalDir: (dirPath: string) => void;
@@ -462,6 +587,30 @@ export const useAppStore = create<AppState>((set, get) => {
     const next = { ...prev, [serverId]: nextVal };
     saveLastProjectByServer(next);
     return next;
+  };
+
+  const persistLastModelConfig = (
+    serverId: string,
+    patch: RecentModelConfig,
+    baseMap?: Record<string, RecentModelConfig>
+  ) => {
+    const model = patch.model?.trim() || '';
+    const thinkingLevel = patch.thinking_level?.trim() || '';
+    const prevMap = baseMap ?? get().lastModelConfigByServer;
+    if (!model && !thinkingLevel) return prevMap;
+    const prevEntry = prevMap[serverId] ?? {};
+    const nextModel = model || prevEntry.model;
+    const nextThinking = thinkingLevel || prevEntry.thinking_level;
+    if (nextModel === prevEntry.model && nextThinking === prevEntry.thinking_level) {
+      return prevMap;
+    }
+    const nextEntry: RecentModelConfig = {
+      ...(nextModel ? { model: nextModel } : {}),
+      ...(nextThinking ? { thinking_level: nextThinking } : {}),
+    };
+    const nextMap = { ...prevMap, [serverId]: nextEntry };
+    saveLastModelConfigByServer(nextMap);
+    return nextMap;
   };
 
   const processWsBatch = (batch: { serverId: string; envelope: EventEnvelope }[]) => {
@@ -812,6 +961,8 @@ export const useAppStore = create<AppState>((set, get) => {
     if (touchedSessionKeys.size > 0) {
       const nextItems = { ...state.chatItemsBySession };
       const nextConfigs = { ...state.configBySession };
+      let nextTemplates = state.configTemplateByServer;
+      let templatesChanged = false;
       const nextCommands = { ...state.commandsBySession };
       const nextUsage = { ...state.contextUsageBySession };
       const nextMetrics = { ...(patch.metricsBySession ?? state.metricsBySession) };
@@ -853,7 +1004,16 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         const snap = acc.snapshot(remainingOpts, isIdle);
         nextItems[key] = snap.items;
-        if (snap.latestConfig) nextConfigs[key] = snap.latestConfig;
+        if (snap.latestConfig) {
+          nextConfigs[key] = snap.latestConfig;
+          if (snap.latestConfig.config_options.length > 0 && srvId) {
+            if (!templatesChanged) {
+              nextTemplates = { ...nextTemplates };
+              templatesChanged = true;
+            }
+            nextTemplates[srvId] = snap.latestConfig;
+          }
+        }
         if (snap.latestCommands) nextCommands[key] = snap.latestCommands;
         if (snap.latestContextUsage) nextUsage[key] = snap.latestContextUsage;
         if (snap.latestSessionMetrics) nextMetrics[key] = snap.latestSessionMetrics;
@@ -871,6 +1031,9 @@ export const useAppStore = create<AppState>((set, get) => {
 
       patch.chatItemsBySession = nextItems;
       patch.configBySession = nextConfigs;
+      if (templatesChanged) {
+        patch.configTemplateByServer = nextTemplates;
+      }
       patch.commandsBySession = nextCommands;
       patch.contextUsageBySession = nextUsage;
       patch.metricsBySession = nextMetrics;
@@ -946,8 +1109,11 @@ export const useAppStore = create<AppState>((set, get) => {
     parentBreadcrumb: null,
 
     lastProjectByServer: loadLastProjectByServer(),
+    lastModelConfigByServer: loadLastModelConfigByServer(),
+    configTemplateByServer: {},
     draftProjectId: PROJECT_FILTER_NONE,
     draftProjectManuallySelected: false,
+    draftModelManuallySelected: false,
     draftSandbox: false,
     draftAdditionalDirs: [],
     composerFocusNonce: 0,
@@ -1003,6 +1169,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
       const demo = tauri.isDemoMode();
       const persistedLastProject = loadLastProjectByServer();
+      const persistedLastModelConfig = loadLastModelConfigByServer();
       const prefs = await tauri.getAppPreferences();
       const urlTheme =
         typeof window !== 'undefined'
@@ -1021,6 +1188,7 @@ export const useAppStore = create<AppState>((set, get) => {
         preferences: { ...prefs, theme: effectiveMode },
         resolvedTheme: resolved,
         lastProjectByServer: persistedLastProject,
+        lastModelConfigByServer: persistedLastModelConfig,
       });
 
       // Listen for system color-scheme changes
@@ -1082,6 +1250,11 @@ export const useAppStore = create<AppState>((set, get) => {
           persistedLastProject
         );
 
+        const demoTemplates: Record<string, SessionConfigOptions> = {};
+        for (const srv of DEMO_SERVERS) {
+          demoTemplates[srv.id] = DEMO_CONFIG_OPTIONS;
+        }
+
         set({
           windowsProxy: winProxy,
           servers: DEMO_SERVERS,
@@ -1092,10 +1265,12 @@ export const useAppStore = create<AppState>((set, get) => {
           activeSessionId: openDraft ? null : 'sess_proxy_01',
           draftProjectId: defaultDraftProject,
           draftProjectManuallySelected: false,
+          draftModelManuallySelected: false,
           draftSandbox: false,
           draftAdditionalDirs: [],
           chatItemsBySession,
           configBySession,
+          configTemplateByServer: demoTemplates,
           commandsBySession,
           contextUsageBySession,
           metricsBySession,
@@ -1371,6 +1546,7 @@ export const useAppStore = create<AppState>((set, get) => {
         stagedAttachments: [],
         draftProjectId: nextDraftProject,
         draftProjectManuallySelected: false,
+        draftModelManuallySelected: false,
         draftSandbox: false,
         draftAdditionalDirs: [],
         ...EMPTY_RIGHT_PANE_STATE,
@@ -1427,6 +1603,19 @@ export const useAppStore = create<AppState>((set, get) => {
             s.activeServerId === serverId &&
             !s.activeSessionId &&
             !s.draftProjectManuallySelected;
+          const shouldSyncRecentConfig =
+            !(s.activeServerId === serverId && !s.activeSessionId && s.draftModelManuallySelected) &&
+            Boolean(info.recent_config?.model || info.recent_config?.thinking_level);
+          const nextLastModelConfig = shouldSyncRecentConfig
+            ? persistLastModelConfig(
+                serverId,
+                {
+                  model: info.recent_config?.model,
+                  thinking_level: info.recent_config?.thinking_level,
+                },
+                s.lastModelConfigByServer
+              )
+            : s.lastModelConfigByServer;
           const nextMetrics = { ...s.metricsBySession };
           for (const sess of sessions) {
             if (sess.metrics) {
@@ -1451,6 +1640,9 @@ export const useAppStore = create<AppState>((set, get) => {
             projectsByServer: { ...s.projectsByServer, [serverId]: projects },
             sessionsByServer: { ...s.sessionsByServer, [serverId]: sessions },
             metricsBySession: nextMetrics,
+            ...(nextLastModelConfig !== s.lastModelConfigByServer
+              ? { lastModelConfigByServer: nextLastModelConfig }
+              : {}),
             pendingPermissions: [
               ...s.pendingPermissions.filter((p) => p.server_id !== serverId),
               ...perms,
@@ -1874,6 +2066,7 @@ export const useAppStore = create<AppState>((set, get) => {
         stagedAttachments: [],
         draftProjectId: nextDraftProject,
         draftProjectManuallySelected: opts?.projectId !== undefined,
+        draftModelManuallySelected: false,
         draftSandbox: false,
         draftAdditionalDirs: [],
         composerFocusNonce: opts?.focusComposer === false ? s.composerFocusNonce : s.composerFocusNonce + 1,
@@ -1909,6 +2102,15 @@ export const useAppStore = create<AppState>((set, get) => {
       if (!get().demoMode && get().rightPaneOpen) {
         void get().refreshRightPane();
       }
+    },
+
+    setDraftModelConfig: (patch) => {
+      const serverId = get().activeServerId;
+      const nextMap = persistLastModelConfig(serverId, patch);
+      set({
+        lastModelConfigByServer: nextMap,
+        draftModelManuallySelected: true,
+      });
     },
 
     setDraftSandbox: (sandbox) => set({ draftSandbox: sandbox }),
@@ -2067,6 +2269,7 @@ export const useAppStore = create<AppState>((set, get) => {
             }
           : null;
 
+        const resolvedConfig = snap.latestConfig ?? activated.config;
         set((s) => ({
           lastProjectByServer: nextLast,
           ...(!opts?.asChildOf && normalizedSess
@@ -2075,6 +2278,7 @@ export const useAppStore = create<AppState>((set, get) => {
                 draftProjectManuallySelected: false,
               }
             : {}),
+          draftModelManuallySelected: false,
           sessionsByServer: normalizedSess
             ? {
                 ...s.sessionsByServer,
@@ -2088,8 +2292,16 @@ export const useAppStore = create<AppState>((set, get) => {
           chatItemsBySession: { ...s.chatItemsBySession, [key]: snap.items },
           configBySession: {
             ...s.configBySession,
-            [key]: snap.latestConfig ?? activated.config,
+            [key]: resolvedConfig,
           },
+          ...(resolvedConfig.config_options.length > 0
+            ? {
+                configTemplateByServer: {
+                  ...s.configTemplateByServer,
+                  [serverId]: resolvedConfig,
+                },
+              }
+            : {}),
           commandsBySession: {
             ...s.commandsBySession,
             [key]: resolvedCmds,
@@ -2153,6 +2365,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
 
       const normalizedProjectId = normalizeProjectTarget(projectId);
+      const recentModelConfig = get().lastModelConfigByServer[serverId];
 
       if (get().demoMode) {
         const sid = `sess_${Date.now().toString(36)}`;
@@ -2160,6 +2373,11 @@ export const useAppStore = create<AppState>((set, get) => {
           ? (get().projectsByServer[serverId] ?? []).find((p) => p.id === normalizedProjectId)
           : undefined;
         const now = new Date().toISOString();
+        const baseTemplate = get().configTemplateByServer[serverId] ?? DEMO_CONFIG_OPTIONS;
+        const resolvedDemoConfig =
+          applyRecentConfigToTemplate(baseTemplate, recentModelConfig) ?? baseTemplate;
+        const resolvedModel = findModelConfigOption(resolvedDemoConfig)?.current_value ?? '';
+        const resolvedThinking = findThinkingConfigOption(resolvedDemoConfig)?.current_value ?? '';
         const newSess: SessionSummary = {
           session_id: sid,
           project_id: proj?.id ?? '',
@@ -2167,9 +2385,9 @@ export const useAppStore = create<AppState>((set, get) => {
           pool: sandbox ? 'sandbox' : 'standard',
           title: title?.trim() || 'New Thread',
           status: 'idle',
-          model: 'claude-sonnet-4-5',
-          thinking_level: 'medium',
-          mode: 'default',
+          model: resolvedModel,
+          thinking_level: resolvedThinking,
+          mode: resolvedDemoConfig.current_mode_id || 'default',
           subagent_count: 0,
           running_subagent_count: 0,
           has_swarm: false,
@@ -2184,6 +2402,7 @@ export const useAppStore = create<AppState>((set, get) => {
           lastProjectByServer: nextLast,
           draftProjectId: toDraftProjectValue(newSess.project_id),
           draftProjectManuallySelected: false,
+          draftModelManuallySelected: false,
           draftSandbox: false,
           draftAdditionalDirs: [],
           sessionsByServer: {
@@ -2194,7 +2413,8 @@ export const useAppStore = create<AppState>((set, get) => {
           parentBreadcrumb: null,
           activeModal: null,
           chatItemsBySession: { ...s.chatItemsBySession, [key]: [] },
-          configBySession: { ...s.configBySession, [key]: DEMO_CONFIG_OPTIONS },
+          configBySession: { ...s.configBySession, [key]: resolvedDemoConfig },
+          configTemplateByServer: { ...s.configTemplateByServer, [serverId]: resolvedDemoConfig },
           commandsBySession: { ...s.commandsBySession, [key]: DEMO_SLASH_COMMANDS },
         }));
         return newSess;
@@ -2208,28 +2428,89 @@ export const useAppStore = create<AppState>((set, get) => {
           sandbox,
           title,
           additional_dirs: additionalDirs,
+          model: recentModelConfig?.model,
+          thinking_level: recentModelConfig?.thinking_level,
         });
+
+        let finalSession = res.session;
+        let finalConfig = res.config;
+        let finalCommands = res.available_commands;
+
+        // Compatibility fallback for older remote agy-bridge instances that do not auto-apply
+        // recent model/thinking defaults on POST /api/v1/sessions: apply model first (only if
+        // valid in returned config_options and different from current_value), inspect refreshed
+        // config_options, then apply thinking intensity if valid and different.
+        if (recentModelConfig?.model) {
+          const modelOpt = findModelConfigOption(finalConfig);
+          const matchedModel = matchConfigOptionValue(modelOpt, recentModelConfig.model);
+          if (matchedModel && modelOpt && matchedModel !== modelOpt.current_value) {
+            try {
+              const patched = await bridgeClient.patchSessionConfig(target, res.session_id, {
+                model: matchedModel,
+              });
+              finalConfig = patched.config;
+              if (patched.session) finalSession = patched.session;
+              if (patched.available_commands.length > 0) {
+                finalCommands = patched.available_commands;
+              }
+            } catch {
+              // Keep bridge/ACP default cleanly; never fail session creation
+            }
+          }
+        }
+
+        if (recentModelConfig?.thinking_level) {
+          const thinkingOpt = findThinkingConfigOption(finalConfig);
+          const matchedThinking = matchConfigOptionValue(
+            thinkingOpt,
+            recentModelConfig.thinking_level
+          );
+          if (matchedThinking && thinkingOpt && matchedThinking !== thinkingOpt.current_value) {
+            try {
+              const patched = await bridgeClient.patchSessionConfig(target, res.session_id, {
+                thinking_level: matchedThinking,
+              });
+              finalConfig = patched.config;
+              if (patched.session) finalSession = patched.session;
+              if (patched.available_commands.length > 0) {
+                finalCommands = patched.available_commands;
+              }
+            } catch {
+              // Keep bridge/ACP default cleanly; never fail session creation
+            }
+          }
+        }
+
         const key = sessionKey(serverId, res.session_id);
-        const nextLast = persistLastProject(serverId, res.session?.project_id ?? normalizedProjectId);
+        const nextLast = persistLastProject(serverId, finalSession?.project_id ?? normalizedProjectId);
         set((s) => ({
           lastProjectByServer: nextLast,
-          draftProjectId: toDraftProjectValue(res.session?.project_id ?? normalizedProjectId),
+          draftProjectId: toDraftProjectValue(finalSession?.project_id ?? normalizedProjectId),
           draftProjectManuallySelected: false,
+          draftModelManuallySelected: false,
           draftSandbox: false,
           draftAdditionalDirs: [],
           sessionsByServer: {
             ...s.sessionsByServer,
-            [serverId]: [res.session, ...(s.sessionsByServer[serverId] ?? [])],
+            [serverId]: [finalSession, ...(s.sessionsByServer[serverId] ?? [])],
           },
           activeSessionId: res.session_id,
           parentBreadcrumb: null,
           activeModal: null,
           chatItemsBySession: { ...s.chatItemsBySession, [key]: [] },
-          configBySession: { ...s.configBySession, [key]: res.config },
-          commandsBySession: { ...s.commandsBySession, [key]: res.available_commands },
+          configBySession: { ...s.configBySession, [key]: finalConfig },
+          ...(finalConfig.config_options.length > 0
+            ? {
+                configTemplateByServer: {
+                  ...s.configTemplateByServer,
+                  [serverId]: finalConfig,
+                },
+              }
+            : {}),
+          commandsBySession: { ...s.commandsBySession, [key]: finalCommands },
         }));
         if (get().rightPaneOpen) void get().refreshRightPane();
-        return res.session;
+        return finalSession;
       } catch (err) {
         get().pushToast({
           kind: 'error',
@@ -2309,27 +2590,45 @@ export const useAppStore = create<AppState>((set, get) => {
       if (demoMode) {
         const current = get().configBySession[key] ?? DEMO_CONFIG_OPTIONS;
         const nextConfigs = current.config_options.map((c) => {
-          if (patch.model && (c.category === 'model' || c.id === 'model')) {
+          const idLow = (c.id || '').toLowerCase();
+          const catLow = (c.category || '').toLowerCase();
+          if (
+            patch.model &&
+            (MODEL_CONFIG_KEYS as readonly string[]).some((k) => k === idLow || k === catLow)
+          ) {
             return { ...c, current_value: patch.model };
           }
           if (
             patch.thinking_level &&
-            (c.category === 'thought_level' || c.id === 'thought_level' || c.id === 'thinking_level')
+            (THINKING_CONFIG_KEYS as readonly string[]).some((k) => k === idLow || k === catLow)
           ) {
             return { ...c, current_value: patch.thinking_level };
           }
           return c;
         });
+        const nextSessionConfig: SessionConfigOptions = {
+          ...current,
+          config_options: nextConfigs,
+          current_mode_id: patch.mode ?? current.current_mode_id,
+          auto_approve_all:
+            resolvedAutoApprove !== undefined ? resolvedAutoApprove : current.auto_approve_all,
+        };
+        const nextLastModelConfig =
+          patch.model || patch.thinking_level
+            ? persistLastModelConfig(activeServerId, {
+                model: patch.model,
+                thinking_level: patch.thinking_level,
+              })
+            : get().lastModelConfigByServer;
         set((s) => ({
+          lastModelConfigByServer: nextLastModelConfig,
           configBySession: {
             ...s.configBySession,
-            [key]: {
-              ...current,
-              config_options: nextConfigs,
-              current_mode_id: patch.mode ?? current.current_mode_id,
-              auto_approve_all:
-                resolvedAutoApprove !== undefined ? resolvedAutoApprove : current.auto_approve_all,
-            },
+            [key]: nextSessionConfig,
+          },
+          configTemplateByServer: {
+            ...s.configTemplateByServer,
+            [activeServerId]: nextSessionConfig,
           },
           sessionsByServer: {
             ...s.sessionsByServer,
@@ -2367,8 +2666,34 @@ export const useAppStore = create<AppState>((set, get) => {
         const res = await bridgeClient.patchSessionConfig(target, activeSessionId, patch);
         const finalAutoApprove =
           res.session?.auto_approve_all ?? res.config.auto_approve_all ?? resolvedAutoApprove;
+        const persistedModel = patch.model
+          ? findModelConfigOption(res.config)?.current_value ||
+            res.session?.model ||
+            patch.model
+          : undefined;
+        const persistedThinking = patch.thinking_level
+          ? findThinkingConfigOption(res.config)?.current_value ||
+            res.session?.thinking_level ||
+            patch.thinking_level
+          : undefined;
+        const nextLastModelConfig =
+          persistedModel || persistedThinking
+            ? persistLastModelConfig(activeServerId, {
+                model: persistedModel,
+                thinking_level: persistedThinking,
+              })
+            : get().lastModelConfigByServer;
         set((s) => ({
+          lastModelConfigByServer: nextLastModelConfig,
           configBySession: { ...s.configBySession, [key]: res.config },
+          ...(res.config.config_options.length > 0
+            ? {
+                configTemplateByServer: {
+                  ...s.configTemplateByServer,
+                  [activeServerId]: res.config,
+                },
+              }
+            : {}),
           sessionsByServer: res.session
             ? {
                 ...s.sessionsByServer,

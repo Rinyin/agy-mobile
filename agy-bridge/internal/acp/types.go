@@ -277,14 +277,12 @@ func parseSessionMetaRaw(raw map[string]json.RawMessage) SessionMeta {
 
 	// Extract current model / thinking level / mode from configOptions (preferred) or models fallback.
 	for _, opt := range meta.ConfigOptions {
-		idLow := strings.ToLower(opt.ID)
-		catLow := strings.ToLower(opt.Category)
 		switch {
-		case idLow == "model" || catLow == "model":
+		case IsModelConfigOption(opt):
 			meta.CurrentModel = opt.CurrentValue
-		case idLow == "thought_level" || catLow == "thought_level" || idLow == "thinking_level" || catLow == "thinking_level":
+		case IsThinkingConfigOption(opt):
 			meta.CurrentThinkingLevel = opt.CurrentValue
-		case idLow == "mode" || catLow == "mode":
+		case strings.EqualFold(opt.ID, "mode") || strings.EqualFold(opt.Category, "mode"):
 			if opt.CurrentValue != "" {
 				meta.CurrentModeID = opt.CurrentValue
 			}
@@ -340,25 +338,90 @@ func parseQuotaTierRaw(raw map[string]json.RawMessage) *QuotaTier {
 	return tier
 }
 
+// IsModelConfigOption reports whether opt represents the ACP model selector.
+func IsModelConfigOption(opt ConfigOption) bool {
+	return strings.EqualFold(strings.TrimSpace(opt.Category), "model") ||
+		strings.EqualFold(strings.TrimSpace(opt.ID), "model")
+}
+
+// IsThinkingConfigOption reports whether opt represents the ACP thinking-intensity selector.
+// Official `agy acp` emits category/id "thought_level"; known aliases are matched flexibly
+// for forward compatibility.
+func IsThinkingConfigOption(opt ConfigOption) bool {
+	return isThinkingConfigKey(opt.Category) || isThinkingConfigKey(opt.ID)
+}
+
+func isThinkingConfigKey(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "thought_level", "thinking_level", "thinking", "reasoning_effort", "thinking_budget":
+		return true
+	default:
+		return false
+	}
+}
+
+// FindModelOption returns a pointer to the model ConfigOption in SessionMeta, if present.
+func (m *SessionMeta) FindModelOption() *ConfigOption {
+	if m == nil {
+		return nil
+	}
+	for i := range m.ConfigOptions {
+		if IsModelConfigOption(m.ConfigOptions[i]) {
+			return &m.ConfigOptions[i]
+		}
+	}
+	return nil
+}
+
+// FindThinkingOption returns a pointer to the thinking-intensity ConfigOption in SessionMeta, if present.
+func (m *SessionMeta) FindThinkingOption() *ConfigOption {
+	if m == nil {
+		return nil
+	}
+	for i := range m.ConfigOptions {
+		if IsThinkingConfigOption(m.ConfigOptions[i]) {
+			return &m.ConfigOptions[i]
+		}
+	}
+	return nil
+}
+
+// MatchConfigOptionValue checks whether desired matches one of the choices offered by opt,
+// returning the exact canonical choice value emitted by `agy acp`.
+func MatchConfigOptionValue(opt *ConfigOption, desired string) (string, bool) {
+	if opt == nil {
+		return "", false
+	}
+	want := strings.TrimSpace(desired)
+	if want == "" {
+		return "", false
+	}
+	for _, ch := range opt.Options {
+		if ch.Value == want {
+			return ch.Value, true
+		}
+	}
+	for _, ch := range opt.Options {
+		if strings.EqualFold(strings.TrimSpace(ch.Value), want) {
+			return ch.Value, true
+		}
+	}
+	return "", false
+}
+
 // ThinkingConfigID returns the actual ACP configId for thinking level in this session
 // (ACP v1.5.14 uses "thought_level").
 func (m *SessionMeta) ThinkingConfigID() string {
-	for _, opt := range m.ConfigOptions {
-		idLow := strings.ToLower(opt.ID)
-		catLow := strings.ToLower(opt.Category)
-		if idLow == "thought_level" || catLow == "thought_level" || idLow == "thinking_level" || catLow == "thinking_level" {
-			return opt.ID
-		}
+	if opt := m.FindThinkingOption(); opt != nil && strings.TrimSpace(opt.ID) != "" {
+		return opt.ID
 	}
 	return "thought_level"
 }
 
 // ModelConfigID returns the actual ACP configId for model in this session.
 func (m *SessionMeta) ModelConfigID() string {
-	for _, opt := range m.ConfigOptions {
-		if strings.EqualFold(opt.ID, "model") || strings.EqualFold(opt.Category, "model") {
-			return opt.ID
-		}
+	if opt := m.FindModelOption(); opt != nil && strings.TrimSpace(opt.ID) != "" {
+		return opt.ID
 	}
 	return "model"
 }
@@ -661,14 +724,12 @@ func NormalizeSessionUpdate(paramsRaw json.RawMessage) (*NormalizedUpdate, bool)
 		}
 		meta := SessionMeta{ConfigOptions: opts}
 		for _, opt := range opts {
-			idLow := strings.ToLower(opt.ID)
-			catLow := strings.ToLower(opt.Category)
 			switch {
-			case idLow == "model" || catLow == "model":
+			case IsModelConfigOption(opt):
 				res.ModelValue = opt.CurrentValue
-			case idLow == "thought_level" || catLow == "thought_level" || idLow == "thinking_level" || catLow == "thinking_level":
+			case IsThinkingConfigOption(opt):
 				res.ThinkingValue = opt.CurrentValue
-			case idLow == "mode" || catLow == "mode":
+			case strings.EqualFold(opt.ID, "mode") || strings.EqualFold(opt.Category, "mode"):
 				res.CurrentModeID = opt.CurrentValue
 			}
 		}

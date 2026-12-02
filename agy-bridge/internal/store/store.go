@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -37,7 +38,17 @@ const (
 	PermStatusPending   = "pending"
 	PermStatusResolved  = "resolved"
 	PermStatusCancelled = "cancelled"
+
+	prefRecentModel         = "recent_model"
+	prefRecentThinkingLevel = "recent_thinking_level"
 )
+
+// RecentModelConfig holds the most recently used model and thinking intensity
+// persisted by the bridge to pre-configure newly created sessions.
+type RecentModelConfig struct {
+	Model         string `json:"model,omitempty"`
+	ThinkingLevel string `json:"thinking_level,omitempty"`
+}
 
 // ContextUsage represents a session's context window occupancy and latest turn token breakdown.
 type ContextUsage struct {
@@ -278,6 +289,12 @@ CREATE TABLE IF NOT EXISTS attachments (
 );
 CREATE INDEX IF NOT EXISTS idx_attachments_session ON attachments(session_id);
 CREATE INDEX IF NOT EXISTS idx_attachments_created_at ON attachments(created_at);
+
+CREATE TABLE IF NOT EXISTS bridge_preferences (
+    key             TEXT PRIMARY KEY,
+    value           TEXT NOT NULL DEFAULT '',
+    updated_at      DATETIME NOT NULL
+);
 `
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("init schema: %w", err)
@@ -1427,6 +1444,73 @@ func scanAttachment(r rowScanner) (Attachment, error) {
 	}
 	att.CreatedAt = parseTime(createdStr)
 	return att, nil
+}
+
+// GetRecentModelConfig returns the persisted most recently used model and thinking intensity.
+func (s *Store) GetRecentModelConfig(ctx context.Context) (RecentModelConfig, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT key, value FROM bridge_preferences WHERE key IN (?, ?);`,
+		prefRecentModel, prefRecentThinkingLevel,
+	)
+	if err != nil {
+		return RecentModelConfig{}, fmt.Errorf("get recent model config: %w", err)
+	}
+	defer rows.Close()
+
+	var cfg RecentModelConfig
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return RecentModelConfig{}, fmt.Errorf("scan recent model config: %w", err)
+		}
+		v = strings.TrimSpace(v)
+		switch k {
+		case prefRecentModel:
+			cfg.Model = v
+		case prefRecentThinkingLevel:
+			cfg.ThinkingLevel = v
+		}
+	}
+	return cfg, rows.Err()
+}
+
+// SaveRecentModelConfig persists non-empty model and/or thinking_level preferences.
+// Passing an empty string for either field leaves its stored value unchanged.
+func (s *Store) SaveRecentModelConfig(ctx context.Context, model, thinkingLevel string) error {
+	model = strings.TrimSpace(model)
+	thinkingLevel = strings.TrimSpace(thinkingLevel)
+	if model == "" && thinkingLevel == "" {
+		return nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin save recent model config tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	const q = `
+INSERT INTO bridge_preferences (key, value, updated_at)
+VALUES (?, ?, ?)
+ON CONFLICT(key) DO UPDATE SET
+    value      = excluded.value,
+    updated_at = excluded.updated_at;`
+
+	if model != "" {
+		if _, err := tx.ExecContext(ctx, q, prefRecentModel, model, now); err != nil {
+			return fmt.Errorf("save recent model: %w", err)
+		}
+	}
+	if thinkingLevel != "" {
+		if _, err := tx.ExecContext(ctx, q, prefRecentThinkingLevel, thinkingLevel, now); err != nil {
+			return fmt.Errorf("save recent thinking_level: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit save recent model config tx: %w", err)
+	}
+	return nil
 }
 
 func parseTime(s string) time.Time {

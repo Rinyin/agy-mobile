@@ -56,6 +56,7 @@ import com.agymobile.model.PromptResponse
 import com.agymobile.model.ProxyStatus
 import com.agymobile.model.QueuedPromptItem
 import com.agymobile.model.QuotaSnapshot
+import com.agymobile.model.RecentSessionConfig
 import com.agymobile.model.ReloadProxyRequest
 import com.agymobile.model.RespondPermissionResponse
 import com.agymobile.model.RewindSessionRequest
@@ -136,6 +137,8 @@ class AgyRepository(
     private val wsClients = ConcurrentHashMap<String, BridgeWebSocketClient>()
     private val wsJobs = ConcurrentHashMap<String, Job>()
     private val sessionConfigs = ConcurrentHashMap<String, MutableStateFlow<SessionConfigOptions>>()
+    private val serverConfigTemplates = ConcurrentHashMap<String, SessionConfigOptions>()
+    private val serverDraftConfigs = ConcurrentHashMap<String, MutableStateFlow<SessionConfigOptions>>()
     private val sessionCommands = ConcurrentHashMap<String, MutableStateFlow<List<SlashCommandItem>>>()
     private val sessionStreams = ConcurrentHashMap<String, SessionStreamController>()
     private val notifiedPermissionIds = ConcurrentHashMap.newKeySet<String>()
@@ -163,6 +166,15 @@ class AgyRepository(
 
     private val _serverPlatforms = MutableStateFlow<Map<String, String>>(emptyMap())
     override val serverPlatforms: StateFlow<Map<String, String>> = _serverPlatforms.asStateFlow()
+
+    private val _lastConnectedServerId = MutableStateFlow(
+        appPrefs.getString(KEY_LAST_CONNECTED_SERVER_ID, null)?.trim()?.ifBlank { null }
+    )
+    override val lastConnectedServerId: StateFlow<String?> = _lastConnectedServerId.asStateFlow()
+
+    private val _recentSessionConfigs = MutableStateFlow(loadAllRecentSessionConfigsFromPrefs())
+    override val recentSessionConfigs: StateFlow<Map<String, RecentSessionConfig>> =
+        _recentSessionConfigs.asStateFlow()
 
     private val networkMonitor = NetworkMonitor(
         context = appContext,
@@ -214,6 +226,13 @@ class AgyRepository(
     override fun observeSessionConfig(serverId: String, sessionId: String): StateFlow<SessionConfigOptions> =
         configFlowFor(serverId, sessionId).asStateFlow()
 
+    override fun observeServerDraftConfig(serverId: String): StateFlow<SessionConfigOptions> =
+        serverDraftConfigs.computeIfAbsent(serverId) {
+            val template = serverConfigTemplates[serverId] ?: SessionConfigOptions()
+            val pref = _recentSessionConfigs.value[serverId]
+            MutableStateFlow(RecentSessionConfigHelper.buildDraftConfig(template, pref))
+        }.asStateFlow()
+
     override fun observeSessionCommands(serverId: String, sessionId: String): StateFlow<List<SlashCommandItem>> =
         commandsFlowFor(serverId, sessionId).asStateFlow()
 
@@ -242,6 +261,101 @@ class AgyRepository(
         sessionStreams.computeIfAbsent(sessionKey(serverId, sessionId)) {
             SessionStreamController(serverId = serverId, sessionId = sessionId)
         }
+
+    private fun loadAllRecentSessionConfigsFromPrefs(): Map<String, RecentSessionConfig> {
+        val all = appPrefs.all.orEmpty()
+        if (all.isEmpty()) return emptyMap()
+        val serverIds = linkedSetOf<String>()
+        for (key in all.keys) {
+            when {
+                key.startsWith(KEY_RECENT_MODEL_PREFIX) -> {
+                    val id = key.removePrefix(KEY_RECENT_MODEL_PREFIX).trim()
+                    if (id.isNotEmpty()) serverIds.add(id)
+                }
+                key.startsWith(KEY_RECENT_THINKING_PREFIX) -> {
+                    val id = key.removePrefix(KEY_RECENT_THINKING_PREFIX).trim()
+                    if (id.isNotEmpty()) serverIds.add(id)
+                }
+            }
+        }
+        return buildMap {
+            for (srvId in serverIds) {
+                val model = appPrefs.getString("$KEY_RECENT_MODEL_PREFIX$srvId", null)?.trim().orEmpty()
+                val thinking = appPrefs.getString("$KEY_RECENT_THINKING_PREFIX$srvId", null)?.trim().orEmpty()
+                val pref = RecentSessionConfig(model = model, thinkingLevel = thinking)
+                if (pref.hasAny) {
+                    put(srvId, pref)
+                }
+            }
+        }
+    }
+
+    private fun refreshDraftConfigFlow(serverId: String) {
+        val flow = serverDraftConfigs[serverId] ?: return
+        val template = serverConfigTemplates[serverId] ?: SessionConfigOptions()
+        val pref = _recentSessionConfigs.value[serverId]
+        flow.value = RecentSessionConfigHelper.buildDraftConfig(template, pref)
+    }
+
+    private fun recordServerConfigTemplate(serverId: String, cfg: SessionConfigOptions) {
+        if (cfg.configOptions.isEmpty() && cfg.modes.isEmpty() && cfg.currentModeId == null) return
+        serverConfigTemplates[serverId] = cfg
+        refreshDraftConfigFlow(serverId)
+    }
+
+    private fun setLastConnectedServerId(serverId: String?) {
+        val clean = serverId?.trim()?.ifBlank { null }
+        _lastConnectedServerId.value = clean
+        appPrefs.edit().apply {
+            if (clean == null) {
+                remove(KEY_LAST_CONNECTED_SERVER_ID)
+            } else {
+                putString(KEY_LAST_CONNECTED_SERVER_ID, clean)
+            }
+        }.apply()
+    }
+
+    override suspend fun markServerConnected(serverId: String, connectedAt: Long) {
+        val clean = serverId.trim()
+        if (clean.isEmpty()) return
+        setLastConnectedServerId(clean)
+        serverDao.updateLastConnectedAt(clean, connectedAt)
+    }
+
+    override fun saveRecentSessionConfig(
+        serverId: String,
+        model: String?,
+        thinkingLevel: String?
+    ) {
+        val cleanServerId = serverId.trim()
+        if (cleanServerId.isEmpty()) return
+        val cleanModel = model?.trim()?.ifBlank { null }
+        val cleanThinking = thinkingLevel?.trim()?.ifBlank { null }
+        if (cleanModel == null && cleanThinking == null) return
+
+        val updated = RecentSessionConfigHelper.mergePreference(
+            existing = _recentSessionConfigs.value[cleanServerId],
+            model = cleanModel,
+            thinkingLevel = cleanThinking
+        )
+        if (!updated.hasAny) return
+        _recentSessionConfigs.update { it + (cleanServerId to updated) }
+        appPrefs.edit().apply {
+            updated.normalizedModel?.let { putString("$KEY_RECENT_MODEL_PREFIX$cleanServerId", it) }
+            updated.normalizedThinkingLevel?.let { putString("$KEY_RECENT_THINKING_PREFIX$cleanServerId", it) }
+        }.apply()
+        refreshDraftConfigFlow(cleanServerId)
+    }
+
+    private fun clearRecentSessionConfig(serverId: String) {
+        _recentSessionConfigs.update { it - serverId }
+        serverConfigTemplates.remove(serverId)
+        serverDraftConfigs.remove(serverId)
+        appPrefs.edit()
+            .remove("$KEY_RECENT_MODEL_PREFIX$serverId")
+            .remove("$KEY_RECENT_THINKING_PREFIX$serverId")
+            .apply()
+    }
 
     // -------------------------------------------------------------------------
     // Per-Session Incremental O(1) Timeline + Throttled UI + Batched Room Writer
@@ -290,6 +404,7 @@ class AgyRepository(
                     snap.latestConfig?.let { cfg ->
                         if (cfg.configOptions.isNotEmpty() || cfg.modes.isNotEmpty() || cfg.currentModeId != null) {
                             cfgFlow.value = cfg
+                            recordServerConfigTemplate(serverId, cfg)
                         }
                     }
                     snap.latestAvailableCommands?.let { cmds ->
@@ -606,6 +721,13 @@ class AgyRepository(
                 if (info.proxy != null) {
                     _proxyStatuses.update { it + (serverId to info.proxy) }
                 }
+                info.recentConfig?.takeIf { it.hasAny }?.let { serverRecent ->
+                    saveRecentSessionConfig(
+                        serverId = serverId,
+                        model = serverRecent.normalizedModel,
+                        thinkingLevel = serverRecent.normalizedThinkingLevel
+                    )
+                }
                 updateAuthBannerFromStatus(serverId, info.authStatus)
             }
             .onFailure { handleAuthErrorIfNeeded(serverId, it) }
@@ -683,14 +805,23 @@ class AgyRepository(
             agyReady = info.agyReady,
             activeTaskCount = info.activeTaskCount,
             pendingPermissionCount = info.pendingPermissionCount,
-            createdAt = existing?.createdAt ?: now
+            createdAt = existing?.createdAt ?: now,
+            lastConnectedAt = now
         )
         serverDao.upsert(entity)
+        setLastConnectedServerId(serverId)
         if (info.platform.isNotBlank()) {
             _serverPlatforms.update { it + (serverId to info.platform) }
         }
         if (info.proxy != null) {
             _proxyStatuses.update { it + (serverId to info.proxy) }
+        }
+        info.recentConfig?.takeIf { it.hasAny }?.let { serverRecent ->
+            saveRecentSessionConfig(
+                serverId = serverId,
+                model = serverRecent.normalizedModel,
+                thinkingLevel = serverRecent.normalizedThinkingLevel
+            )
         }
         updateAuthBannerFromStatus(serverId, info.authStatus)
 
@@ -724,6 +855,10 @@ class AgyRepository(
         _authBanners.update { it - serverId }
         _proxyStatuses.update { it - serverId }
         _serverPlatforms.update { it - serverId }
+        if (_lastConnectedServerId.value == serverId) {
+            setLastConnectedServerId(null)
+        }
+        clearRecentSessionConfig(serverId)
     }
 
     private suspend fun disconnectServer(serverId: String) {
@@ -765,20 +900,41 @@ class AgyRepository(
         )
         val sid = resp.resolvedSessionId()
         require(sid.isNotBlank()) { "服务端未返回有效 session_id" }
-        val cfg = resp.toSessionConfigOptions()
+        val initialCfg = resp.toSessionConfigOptions()
+        val applied = RecentSessionConfigHelper.applyRecentConfigToNewSession(
+            initialConfig = initialCfg,
+            initialSummary = resp.session,
+            preference = _recentSessionConfigs.value[serverId],
+            applyPatch = { desiredModel, desiredThinking ->
+                runCatching {
+                    val patchResp = restClient.patchSessionConfig(
+                        baseUrl = server.baseUrl,
+                        token = token,
+                        sessionId = sid,
+                        request = PatchSessionConfigRequest(
+                            model = desiredModel,
+                            thinkingLevel = desiredThinking
+                        )
+                    )
+                    patchResp.toSessionConfigOptions() to patchResp.session
+                }
+            }
+        )
+        val cfg = applied.config
         configFlowFor(serverId, sid).value = cfg
+        recordServerConfigTemplate(serverId, cfg)
         if (resp.availableCommands.isNotEmpty()) {
             commandsFlowFor(serverId, sid).value = resp.availableCommands
         }
 
-        val summary = resp.session ?: SessionSummary(
+        val summary = applied.summary ?: SessionSummary(
             sessionId = sid,
             projectId = effectiveProjectId,
             pool = if (sandbox) "sandbox" else "standard",
             title = title.orEmpty(),
             status = "idle",
             model = cfg.modelOption?.currentValue.orEmpty(),
-            thinkingLevel = cfg.thinkingOption?.currentValue.orEmpty(),
+            thinkingLevel = RecentSessionConfigHelper.resolveThinkingOption(cfg)?.currentValue.orEmpty(),
             mode = cfg.resolvedCurrentModeId.orEmpty(),
             createdAt = Instant.now().toString(),
             updatedAt = Instant.now().toString()
@@ -795,6 +951,7 @@ class AgyRepository(
         val resp = restClient.activateSession(server.baseUrl, token, sessionId)
         val cfg = resp.toSessionConfigOptions()
         configFlowFor(serverId, sessionId).value = cfg
+        recordServerConfigTemplate(serverId, cfg)
         if (resp.availableCommands.isNotEmpty()) {
             commandsFlowFor(serverId, sessionId).value = resp.availableCommands
         }
@@ -824,6 +981,7 @@ class AgyRepository(
         )
         val cfg = resp.toSessionConfigOptions()
         configFlowFor(serverId, childSessionId).value = cfg
+        recordServerConfigTemplate(serverId, cfg)
         if (resp.availableCommands.isNotEmpty()) {
             commandsFlowFor(serverId, childSessionId).value = resp.availableCommands
         }
@@ -974,13 +1132,29 @@ class AgyRepository(
         val cfg = resp.toSessionConfigOptions()
         if (cfg.configOptions.isNotEmpty() || cfg.modes.isNotEmpty() || cfg.currentModeId != null) {
             configFlowFor(serverId, sessionId).value = cfg
+            recordServerConfigTemplate(serverId, cfg)
+        }
+        val requestedModel = model?.trim()?.ifBlank { null }
+        val requestedThinking = thinkingLevel?.trim()?.ifBlank { null }
+        if (requestedModel != null || requestedThinking != null) {
+            val persistedModel = requestedModel?.let {
+                cfg.modelOption?.currentValue?.trim()?.ifBlank { null } ?: it
+            }
+            val persistedThinking = requestedThinking?.let {
+                RecentSessionConfigHelper.resolveThinkingOption(cfg)?.currentValue?.trim()?.ifBlank { null } ?: it
+            }
+            saveRecentSessionConfig(
+                serverId = serverId,
+                model = persistedModel,
+                thinkingLevel = persistedThinking
+            )
         }
         val ts = Instant.now().toString()
         sessionDao.updateConfig(
             serverId = serverId,
             sessionId = sessionId,
             model = model ?: cfg.modelOption?.currentValue.orEmpty(),
-            thinkingLevel = thinkingLevel ?: cfg.thinkingOption?.currentValue.orEmpty(),
+            thinkingLevel = thinkingLevel ?: RecentSessionConfigHelper.resolveThinkingOption(cfg)?.currentValue.orEmpty(),
             mode = mode ?: cfg.resolvedCurrentModeId.orEmpty(),
             updatedAt = ts
         )
@@ -2056,11 +2230,12 @@ class AgyRepository(
                     (merged.configOptions.isNotEmpty() || merged.modes.isNotEmpty() || merged.currentModeId != null)
                 ) {
                     flow.value = merged
+                    recordServerConfigTemplate(serverId, merged)
                     sessionDao.updateConfig(
                         serverId = serverId,
                         sessionId = envelope.sessionId,
                         model = merged.modelOption?.currentValue.orEmpty(),
-                        thinkingLevel = merged.thinkingOption?.currentValue.orEmpty(),
+                        thinkingLevel = RecentSessionConfigHelper.resolveThinkingOption(merged)?.currentValue.orEmpty(),
                         mode = merged.resolvedCurrentModeId.orEmpty(),
                         updatedAt = ts
                     )
@@ -2349,6 +2524,9 @@ class AgyRepository(
     companion object {
         private const val PREFS_NAME = "agy_mobile_settings"
         private const val KEY_HIDE_LOW_RISK_LOCKSCREEN = "hide_low_risk_lockscreen"
+        private const val KEY_LAST_CONNECTED_SERVER_ID = "last_connected_server_id"
+        private const val KEY_RECENT_MODEL_PREFIX = "recent_model_"
+        private const val KEY_RECENT_THINKING_PREFIX = "recent_thinking_"
         private const val ATTACHMENT_PREVIEW_CACHE_DIR = "attachment_previews"
         private const val MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
         internal const val STREAM_UI_THROTTLE_MS = 40L

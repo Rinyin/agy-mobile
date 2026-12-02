@@ -1053,8 +1053,9 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	activeTasks, _ := s.store.CountActiveSessions(ctx)
 	agyReady, authStatus, agyVersion := s.acpMgr.Status()
+	recentCfg, _ := s.store.GetRecentModelConfig(ctx)
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"server_name":              s.serverName(),
 		"bridge_version":           BridgeVersion,
 		"agy_version":              agyVersion,
@@ -1067,7 +1068,11 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 		"local_listen":             s.getLocalListenAddr(),
 		"remote_listen":            s.getRemoteListenAddr(),
 		"proxy":                    s.currentProxyStatus(),
-	})
+	}
+	if recentCfg.Model != "" || recentCfg.ThinkingLevel != "" {
+		resp["recent_config"] = recentCfg
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) autoDiscoverWorkspaces() bool {
@@ -1442,6 +1447,8 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		Sandbox        bool     `json:"sandbox"`
 		Title          string   `json:"title"`
 		AdditionalDirs []string `json:"additional_dirs"`
+		Model          string   `json:"model"`
+		ThinkingLevel  string   `json:"thinking_level"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 		writeError(w, http.StatusBadRequest, CodeBadRequest, "invalid JSON request body")
@@ -1483,6 +1490,26 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Default newly created sessions to the most recently used model and thinking intensity
+	// (or explicit client draft selections), strictly via official ACP `session/set_config_option`.
+	recentCfg, _ := s.store.GetRecentModelConfig(ctx)
+	reqModel := strings.TrimSpace(req.Model)
+	reqThinking := strings.TrimSpace(req.ThinkingLevel)
+	desiredModel := firstNonEmptyString(reqModel, recentCfg.Model)
+	desiredThinking := firstNonEmptyString(reqThinking, recentCfg.ThinkingLevel)
+	meta = s.applyPreferredSessionConfig(ctx, meta.SessionID, meta, desiredModel, desiredThinking)
+
+	var saveExplicitModel, saveExplicitThinking string
+	if reqModel != "" && strings.EqualFold(strings.TrimSpace(meta.CurrentModel), reqModel) {
+		saveExplicitModel = meta.CurrentModel
+	}
+	if reqThinking != "" && strings.EqualFold(strings.TrimSpace(meta.CurrentThinkingLevel), reqThinking) {
+		saveExplicitThinking = meta.CurrentThinkingLevel
+	}
+	if saveExplicitModel != "" || saveExplicitThinking != "" {
+		_ = s.store.SaveRecentModelConfig(ctx, saveExplicitModel, saveExplicitThinking)
+	}
+
 	pool := store.PoolStandard
 	if req.Sandbox {
 		pool = store.PoolSandbox
@@ -1515,6 +1542,60 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		"current_mode_id":    meta.CurrentModeID,
 		"available_commands": cmds,
 	})
+}
+
+// applyPreferredSessionConfig applies preferred model and thinking intensity onto a fresh ACP session
+// using only option IDs/values returned by official `agy acp`:
+//  1. Apply model first (only if offered in configOptions and different from currentValue),
+//     updating meta from the response since valid thinking levels can depend on the selected model.
+//  2. Inspect the refreshed configOptions and apply thinking intensity only if offered and different.
+// Unsupported/deprecated values or RPC errors are gracefully skipped so session creation never fails.
+func (s *Server) applyPreferredSessionConfig(
+	ctx context.Context,
+	acpSessionID string,
+	meta *acp.SessionMeta,
+	desiredModel string,
+	desiredThinking string,
+) *acp.SessionMeta {
+	if meta == nil {
+		return nil
+	}
+	desiredModel = strings.TrimSpace(desiredModel)
+	desiredThinking = strings.TrimSpace(desiredThinking)
+
+	if desiredModel != "" {
+		if modelOpt := meta.FindModelOption(); modelOpt != nil {
+			if canonical, ok := acp.MatchConfigOptionValue(modelOpt, desiredModel); ok && canonical != modelOpt.CurrentValue {
+				if updated, err := s.acpMgr.SetConfig(ctx, acpSessionID, canonical, "", ""); err != nil {
+					s.logger.Warn("apply preferred model on new session failed; keeping ACP default",
+						"session_id", acpSessionID,
+						"model", canonical,
+						"err", err,
+					)
+				} else if updated != nil {
+					meta = updated
+				}
+			}
+		}
+	}
+
+	if desiredThinking != "" {
+		if thinkingOpt := meta.FindThinkingOption(); thinkingOpt != nil {
+			if canonical, ok := acp.MatchConfigOptionValue(thinkingOpt, desiredThinking); ok && canonical != thinkingOpt.CurrentValue {
+				if updated, err := s.acpMgr.SetConfig(ctx, acpSessionID, "", canonical, ""); err != nil {
+					s.logger.Warn("apply preferred thinking_level on new session failed; keeping ACP default",
+						"session_id", acpSessionID,
+						"thinking_level", canonical,
+						"err", err,
+					)
+				} else if updated != nil {
+					meta = updated
+				}
+			}
+		}
+	}
+
+	return meta
 }
 
 func (s *Server) handleActivateSession(w http.ResponseWriter, r *http.Request) {
@@ -2828,6 +2909,20 @@ func (s *Server) handlePatchSessionConfig(w http.ResponseWriter, r *http.Request
 	}
 
 	_ = s.store.UpdateSessionConfig(ctx, sessionID, meta.CurrentModel, meta.CurrentThinkingLevel, meta.CurrentModeID)
+
+	// Persist recently used model and/or thinking intensity for future new sessions.
+	var recentModelToSave, recentThinkingToSave string
+	if modelReq != "" {
+		recentModelToSave = firstNonEmptyString(meta.CurrentModel, modelReq)
+	}
+	if thinkingReq != "" {
+		recentThinkingToSave = firstNonEmptyString(meta.CurrentThinkingLevel, thinkingReq)
+	}
+	if recentModelToSave != "" || recentThinkingToSave != "" {
+		if err := s.store.SaveRecentModelConfig(ctx, recentModelToSave, recentThinkingToSave); err != nil {
+			s.logger.Warn("persist recent model config failed", "session_id", sessionID, "err", err)
+		}
+	}
 
 	if refreshed, err := s.store.GetSession(ctx, sessionID); err == nil {
 		sess = refreshed

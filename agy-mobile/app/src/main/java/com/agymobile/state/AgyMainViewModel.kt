@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.agymobile.data.repository.AgyRepositoryContract
 import com.agymobile.data.repository.ChatEventAccumulator
+import com.agymobile.data.repository.RecentSessionConfigHelper
 import com.agymobile.model.AddMcpServerRequest
 import com.agymobile.model.AttachmentPreviewState
 import com.agymobile.model.AttachmentSummary
@@ -17,6 +18,7 @@ import com.agymobile.model.PendingAttachment
 import com.agymobile.model.PendingPermission
 import com.agymobile.model.PromptMode
 import com.agymobile.model.QueuedPromptItem
+import com.agymobile.model.SessionConfigOptions
 import com.agymobile.model.SessionStatus
 import com.agymobile.model.SlashCommandMatcher
 import com.agymobile.model.UpdateProxyRequest
@@ -75,22 +77,29 @@ class AgyMainViewModel(
                 val currentActive = _uiState.value.activeServerId
                 val nextActive = when {
                     currentActive != null && servers.any { it.id == currentActive } -> currentActive
-                    servers.isNotEmpty() -> servers.first().id
-                    else -> null
+                    else -> RecentSessionConfigHelper.resolveInitialServerId(
+                        servers = servers,
+                        preferredServerId = repository.lastConnectedServerId.value
+                    )
                 }
+                val nextConnState = nextActive?.let { repository.connectionStates.value[it] }
+                    ?: ConnectionState.DISCONNECTED
                 _uiState.update { state ->
                     state.copy(
                         servers = servers,
                         activeServerId = nextActive,
-                        connectionState = nextActive?.let { repository.connectionStates.value[it] }
-                            ?: ConnectionState.DISCONNECTED,
+                        connectionState = nextConnState,
                         authBannerMessage = nextActive?.let { repository.authBanners.value[it] },
                         activeServerPlatform = nextActive?.let { repository.serverPlatforms.value[it] }.orEmpty(),
-                        proxyStatus = nextActive?.let { repository.proxyStatuses.value[it] }
+                        proxyStatus = nextActive?.let { repository.proxyStatuses.value[it] },
+                        recentSessionConfig = nextActive?.let { repository.recentSessionConfigs.value[it] }
                     )
                 }
                 if (nextActive != null && nextActive != currentActive) {
                     bindActiveServer(nextActive)
+                    if (nextConnState == ConnectionState.CONNECTED) {
+                        repository.markServerConnected(nextActive)
+                    }
                 } else if (nextActive == null) {
                     clearServerBindings()
                 }
@@ -100,10 +109,22 @@ class AgyMainViewModel(
         viewModelScope.launch {
             repository.connectionStates.collectLatest { map ->
                 val srvId = _uiState.value.activeServerId
+                val prevState = _uiState.value.connectionState
+                val nextState = srvId?.let { id -> map[id] } ?: ConnectionState.DISCONNECTED
                 _uiState.update {
-                    it.copy(
-                        connectionState = srvId?.let { id -> map[id] } ?: ConnectionState.DISCONNECTED
-                    )
+                    it.copy(connectionState = nextState)
+                }
+                if (srvId != null && nextState == ConnectionState.CONNECTED && prevState != ConnectionState.CONNECTED) {
+                    repository.markServerConnected(srvId)
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            repository.recentSessionConfigs.collectLatest { map ->
+                val srvId = _uiState.value.activeServerId
+                _uiState.update {
+                    it.copy(recentSessionConfig = srvId?.let { id -> map[id] })
                 }
             }
         }
@@ -185,6 +206,8 @@ class AgyMainViewModel(
         agentsJob = null
         _uiState.update {
             it.copy(
+                activeSessionConfig = repository.observeServerDraftConfig(serverId).value,
+                recentSessionConfig = repository.recentSessionConfigs.value[serverId],
                 availableCommands = emptyList(),
                 quotaSnapshot = null,
                 isLoadingQuota = false,
@@ -269,7 +292,6 @@ class AgyMainViewModel(
                     bindActiveSession(serverId, nextSession)
                 } else if (nextSession == null) {
                     chatJob?.cancel()
-                    configJob?.cancel()
                     commandsJob?.cancel()
                     activityJob?.cancel()
                     queueJob?.cancel()
@@ -281,6 +303,7 @@ class AgyMainViewModel(
                             queuedPrompts = emptyList()
                         )
                     }
+                    bindDraftConfig(serverId)
                 }
             }
         }
@@ -288,6 +311,22 @@ class AgyMainViewModel(
         viewModelScope.launch {
             repository.connectServer(serverId)
             repository.refreshServer(serverId)
+        }
+    }
+
+    private fun bindDraftConfig(serverId: String) {
+        configJob?.cancel()
+        val draftFlow = repository.observeServerDraftConfig(serverId)
+        _uiState.update {
+            it.copy(
+                activeSessionConfig = draftFlow.value,
+                recentSessionConfig = repository.recentSessionConfigs.value[serverId]
+            )
+        }
+        configJob = viewModelScope.launch {
+            draftFlow.collectLatest { cfg ->
+                _uiState.update { it.copy(activeSessionConfig = cfg) }
+            }
         }
     }
 
@@ -327,6 +366,8 @@ class AgyMainViewModel(
                 selectedProjectId = null,
                 sessions = emptyList(),
                 activeSessionId = null,
+                activeSessionConfig = SessionConfigOptions(),
+                recentSessionConfig = null,
                 availableCommands = emptyList(),
                 parentSessionBreadcrumb = null,
                 sessionBranches = emptyList(),
@@ -500,8 +541,11 @@ class AgyMainViewModel(
         _uiState.update {
             it.copy(
                 activeServerId = serverId,
+                connectionState = repository.connectionStates.value[serverId] ?: ConnectionState.DISCONNECTED,
                 selectedProjectId = null,
                 activeSessionId = null,
+                activeSessionConfig = repository.observeServerDraftConfig(serverId).value,
+                recentSessionConfig = repository.recentSessionConfigs.value[serverId],
                 availableCommands = emptyList(),
                 parentSessionBreadcrumb = null,
                 sessionBranches = emptyList(),
@@ -550,6 +594,9 @@ class AgyMainViewModel(
             )
         }
         bindActiveServer(serverId)
+        viewModelScope.launch {
+            repository.markServerConnected(serverId)
+        }
     }
 
     fun pairFromUri(rawUri: String) {
@@ -559,11 +606,14 @@ class AgyMainViewModel(
             }
             repository.pairServerFromUri(rawUri)
                 .onSuccess { profile ->
+                    repository.markServerConnected(profile.id)
                     _uiState.update {
                         it.copy(
                             isPairingInProgress = false,
                             pairingSuccessServerName = profile.name,
                             activeServerId = profile.id,
+                            activeSessionConfig = repository.observeServerDraftConfig(profile.id).value,
+                            recentSessionConfig = repository.recentSessionConfigs.value[profile.id],
                             snackbarMessage = "已配对服务器：${profile.name}"
                         )
                     }
@@ -587,11 +637,14 @@ class AgyMainViewModel(
             }
             repository.pairServerManual(name = name, baseUrl = baseUrl, token = token)
                 .onSuccess { profile ->
+                    repository.markServerConnected(profile.id)
                     _uiState.update {
                         it.copy(
                             isPairingInProgress = false,
                             pairingSuccessServerName = profile.name,
                             activeServerId = profile.id,
+                            activeSessionConfig = repository.observeServerDraftConfig(profile.id).value,
+                            recentSessionConfig = repository.recentSessionConfigs.value[profile.id],
                             snackbarMessage = "已添加服务器：${profile.name}"
                         )
                     }
@@ -704,6 +757,7 @@ class AgyMainViewModel(
                 openedFile = null
             )
         }
+        _uiState.value.activeServerId?.let { bindDraftConfig(it) }
     }
 
     fun selectSession(sessionId: String) {
@@ -797,6 +851,9 @@ class AgyMainViewModel(
         }
         if (serverChanged) {
             bindActiveServer(breadcrumb.serverId)
+            viewModelScope.launch {
+                repository.markServerConnected(breadcrumb.serverId)
+            }
         }
         bindActiveSession(breadcrumb.serverId, breadcrumb.sessionId)
     }
@@ -824,6 +881,9 @@ class AgyMainViewModel(
             bindActiveServer(targetServerId)
         }
         bindActiveSession(targetServerId, sessionId)
+        viewModelScope.launch {
+            repository.markServerConnected(targetServerId)
+        }
     }
 
     fun createSession(projectId: String? = null, sandbox: Boolean = false, title: String = "") {
@@ -892,7 +952,19 @@ class AgyMainViewModel(
         autoApproveAll: Boolean? = null
     ) {
         val serverId = _uiState.value.activeServerId ?: return
-        val sessionId = _uiState.value.activeSessionId ?: return
+        val sessionId = _uiState.value.activeSessionId
+        val requestedModel = model?.trim()?.ifBlank { null }
+        val requestedThinking = thinkingLevel?.trim()?.ifBlank { null }
+        if (sessionId == null) {
+            if (requestedModel != null || requestedThinking != null) {
+                repository.saveRecentSessionConfig(
+                    serverId = serverId,
+                    model = requestedModel,
+                    thinkingLevel = requestedThinking
+                )
+            }
+            return
+        }
         val resolvedAutoApprove = autoApproveAll ?: when (mode?.trim()?.lowercase()) {
             "bypass", "allow-all", "auto_approve_all" -> true
             null, "" -> null
@@ -906,7 +978,21 @@ class AgyMainViewModel(
                 thinkingLevel = thinkingLevel,
                 mode = mode,
                 autoApproveAll = resolvedAutoApprove
-            ).onSuccess {
+            ).onSuccess { updatedCfg ->
+                if (requestedModel != null || requestedThinking != null) {
+                    val persistedModel = requestedModel?.let {
+                        updatedCfg.modelOption?.currentValue?.trim()?.ifBlank { null } ?: it
+                    }
+                    val persistedThinking = requestedThinking?.let {
+                        RecentSessionConfigHelper.resolveThinkingOption(updatedCfg)
+                            ?.currentValue?.trim()?.ifBlank { null } ?: it
+                    }
+                    repository.saveRecentSessionConfig(
+                        serverId = serverId,
+                        model = persistedModel,
+                        thinkingLevel = persistedThinking
+                    )
+                }
                 if (resolvedAutoApprove == true) {
                     _uiState.update { state ->
                         state.copy(
@@ -1771,6 +1857,10 @@ class AgyMainViewModel(
     fun openPermissionSheet(permission: PendingPermission) {
         if (_uiState.value.activeServerId != permission.serverId) {
             selectServer(permission.serverId)
+        } else {
+            viewModelScope.launch {
+                repository.markServerConnected(permission.serverId)
+            }
         }
         if (permission.sessionId.isNotBlank() && _uiState.value.activeSessionId != permission.sessionId) {
             _uiState.update { it.copy(activeSessionId = permission.sessionId, selectedTab = WorkspaceTab.CHAT) }
@@ -1788,6 +1878,7 @@ class AgyMainViewModel(
         viewModelScope.launch {
             if (!serverId.isNullOrBlank()) {
                 selectServer(serverId)
+                repository.markServerConnected(serverId)
                 repository.refreshServer(serverId)
             } else {
                 _uiState.value.activeServerId?.let { repository.refreshServer(it) }

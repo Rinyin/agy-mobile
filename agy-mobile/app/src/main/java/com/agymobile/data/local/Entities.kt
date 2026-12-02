@@ -44,7 +44,9 @@ data class ServerEntity(
     @ColumnInfo(name = "pending_permission_count")
     val pendingPermissionCount: Int = 0,
     @ColumnInfo(name = "created_at")
-    val createdAt: Long = 0L
+    val createdAt: Long = 0L,
+    @ColumnInfo(name = "last_connected_at", defaultValue = "0")
+    val lastConnectedAt: Long = 0L
 ) {
     fun toDomain(): ServerProfile = ServerProfile(
         id = id,
@@ -59,7 +61,8 @@ data class ServerEntity(
         agyReady = agyReady,
         activeTaskCount = activeTaskCount,
         pendingPermissionCount = pendingPermissionCount,
-        createdAt = createdAt
+        createdAt = createdAt,
+        lastConnectedAt = lastConnectedAt
     )
 
     companion object {
@@ -76,7 +79,8 @@ data class ServerEntity(
             agyReady = profile.agyReady,
             activeTaskCount = profile.activeTaskCount,
             pendingPermissionCount = profile.pendingPermissionCount,
-            createdAt = profile.createdAt
+            createdAt = profile.createdAt,
+            lastConnectedAt = profile.lastConnectedAt
         )
     }
 }
