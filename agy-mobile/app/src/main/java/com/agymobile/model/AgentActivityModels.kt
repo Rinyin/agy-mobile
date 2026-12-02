@@ -95,7 +95,7 @@ data class SwarmMember(
     @JsonNames("lastPostTime")
     val lastPostTime: String = "",
     @SerialName("conversation_id")
-    @JsonNames("conversationId")
+    @JsonNames("conversationId", "session_id", "sessionId")
     val conversationId: String = ""
 ) {
     val isWorking: Boolean

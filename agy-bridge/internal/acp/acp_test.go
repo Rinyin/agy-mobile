@@ -1074,3 +1074,57 @@ func TestBuildOfficialAgyCommandCreatesAndSetsDefaultCwd(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeToolCallPreservesMetaLocationsAndResult(t *testing.T) {
+	rawCall, _ := json.Marshal(map[string]any{
+		"sessionId": "parent-sess",
+		"update": map[string]any{
+			"sessionUpdate": "tool_call",
+			"toolCallId":    "tc-loc-1",
+			"name":          "read_file",
+			"title":         "File /C:/Users/demo/.gemini/antigravity/brain/125bd3f1-9bba-45b0-993a-c83f44d072bb/desktop-light.png",
+			"status":        "completed",
+			"locations": []map[string]any{
+				{"path": "/C:/Users/demo/.gemini/antigravity/brain/125bd3f1-9bba-45b0-993a-c83f44d072bb/desktop-light.png"},
+			},
+			"_meta": map[string]any{
+				"antigravity": map[string]any{"worker_session_id": "125bd3f1-9bba-45b0-993a-c83f44d072bb"},
+			},
+			"result": map[string]any{"ok": true},
+		},
+	})
+	norm, ok := NormalizeSessionUpdate(rawCall)
+	if !ok || norm.ToolRaw == nil {
+		t.Fatalf("expected normalized tool_call with ToolRaw, got %+v ok=%v", norm, ok)
+	}
+	if len(norm.ToolRaw.Locations) != 1 || !strings.Contains(norm.ToolRaw.Locations[0], "125bd3f1-9bba-45b0-993a-c83f44d072bb") {
+		t.Fatalf("expected Locations preserved, got %+v", norm.ToolRaw.Locations)
+	}
+	if !strings.Contains(string(norm.ToolRaw.Meta), "worker_session_id") {
+		t.Fatalf("expected _meta preserved, got %s", string(norm.ToolRaw.Meta))
+	}
+	if !strings.Contains(string(norm.ToolRaw.RawOutput), `"ok":true`) {
+		t.Fatalf("expected result alias preserved in RawOutput, got %s", string(norm.ToolRaw.RawOutput))
+	}
+
+	rawUpd, _ := json.Marshal(map[string]any{
+		"sessionId": "parent-sess",
+		"update": map[string]any{
+			"sessionUpdate": "tool_call_update",
+			"toolCallId":    "tc-upd-1",
+			"status":        "completed",
+			"locations":     []string{"/C:/brain/a9be2ca0-55cb-4f49-b3c2-11950e2d12c0/verifier.png"},
+			"_meta":         map[string]any{"conversation_id": "a9be2ca0-55cb-4f49-b3c2-11950e2d12c0"},
+			"content": []map[string]any{
+				{"type": "resource", "resource": map[string]any{"uri": "conversation://a9be2ca0-55cb-4f49-b3c2-11950e2d12c0", "text": "conversation_id: a9be2ca0-55cb-4f49-b3c2-11950e2d12c0"}},
+			},
+		},
+	})
+	normUpd, ok := NormalizeSessionUpdate(rawUpd)
+	if !ok || normUpd.ToolRaw == nil {
+		t.Fatalf("expected normalized tool_call_update with ToolRaw, got %+v ok=%v", normUpd, ok)
+	}
+	if len(normUpd.ToolRaw.Locations) != 1 || !strings.Contains(string(normUpd.ToolRaw.Meta), "a9be2ca0") || !strings.Contains(normUpd.ToolRaw.ContentText, "a9be2ca0") {
+		t.Fatalf("expected tool_call_update meta/locations/resource text preserved, got %+v", normUpd.ToolRaw)
+	}
+}

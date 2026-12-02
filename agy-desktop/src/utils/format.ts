@@ -1,4 +1,16 @@
 import type { ChatItem, ContextUsage, SessionSummary } from '../types/models';
+export {
+  accumulateSessionMetrics,
+  calculateCacheStats,
+  calculateTps,
+  computeTurnMetricsFromUsage,
+  estimateStreamingTps,
+  formatDurationMs,
+  formatPercent1,
+  formatTps,
+  parseSessionMetrics,
+  parseTurnMetrics,
+} from './metrics';
 
 export const EFFECTIVE_MAX_CONTEXT_WINDOW_TOKENS = 512 * 1024; // 524,288
 

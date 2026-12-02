@@ -18,6 +18,7 @@ import com.agymobile.model.PendingPermission
 import com.agymobile.model.PromptMode
 import com.agymobile.model.QueuedPromptItem
 import com.agymobile.model.SessionStatus
+import com.agymobile.model.SlashCommandMatcher
 import com.agymobile.model.UpdateProxyRequest
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -55,6 +56,8 @@ class AgyMainViewModel(
     private var mcpJob: Job? = null
     private var pluginsJob: Job? = null
     private var agentsJob: Job? = null
+    private var branchesJob: Job? = null
+    private var btwJob: Job? = null
     private val inFlightThumbnailIds = mutableSetOf<String>()
     private val failedThumbnailIds = mutableSetOf<String>()
     private var inExplicitDraftMode = false
@@ -207,7 +210,11 @@ class AgyMainViewModel(
                 agentsResponse = null,
                 isLoadingAgents = false,
                 agentsError = null,
-                agentsUnsupported = false
+                agentsUnsupported = false,
+                globalAutoApproveAll = false,
+                isLoadingSystemPermissions = false,
+                isUpdatingSystemPermissions = false,
+                systemPermissionsUnsupported = false
             )
         }
 
@@ -308,6 +315,10 @@ class AgyMainViewModel(
         pluginsJob = null
         agentsJob?.cancel()
         agentsJob = null
+        branchesJob?.cancel()
+        branchesJob = null
+        btwJob?.cancel()
+        btwJob = null
         inFlightThumbnailIds.clear()
         failedThumbnailIds.clear()
         _uiState.update {
@@ -318,6 +329,11 @@ class AgyMainViewModel(
                 activeSessionId = null,
                 availableCommands = emptyList(),
                 parentSessionBreadcrumb = null,
+                sessionBranches = emptyList(),
+                rootBranchSessionId = "",
+                isLoadingBranches = false,
+                isMutatingSessionBranch = false,
+                btwCard = null,
                 chatItems = emptyList(),
                 queuedPrompts = emptyList(),
                 attachmentPreview = null,
@@ -352,7 +368,11 @@ class AgyMainViewModel(
                 agentsResponse = null,
                 isLoadingAgents = false,
                 agentsError = null,
-                agentsUnsupported = false
+                agentsUnsupported = false,
+                globalAutoApproveAll = false,
+                isLoadingSystemPermissions = false,
+                isUpdatingSystemPermissions = false,
+                systemPermissionsUnsupported = false
             )
         }
     }
@@ -370,11 +390,23 @@ class AgyMainViewModel(
         previewJob?.cancel()
         previewJob = null
         sessionSyncJob?.cancel()
+        branchesJob?.cancel()
+        branchesJob = null
+        btwJob?.cancel()
+        btwJob = null
         if (!skipActivate) {
             subagentOpenJob?.cancel()
             subagentOpenJob = null
         }
-        _uiState.update { it.copy(attachmentPreview = null, availableCommands = emptyList()) }
+        _uiState.update {
+            it.copy(
+                attachmentPreview = null,
+                availableCommands = emptyList(),
+                sessionBranches = emptyList(),
+                rootBranchSessionId = "",
+                btwCard = null
+            )
+        }
 
         chatJob = viewModelScope.launch {
             repository.observeChatItems(serverId, sessionId).collectLatest { items ->
@@ -431,6 +463,8 @@ class AgyMainViewModel(
             if (!isActive) return@launch
             repository.refreshSessionActivity(serverId, sessionId)
             if (!isActive) return@launch
+            loadSessionBranchesInternal(serverId, sessionId)
+            if (!isActive) return@launch
             _uiState.update { it.copy(isLoadingHistory = false) }
         }
     }
@@ -458,6 +492,10 @@ class AgyMainViewModel(
         pluginsJob = null
         agentsJob?.cancel()
         agentsJob = null
+        branchesJob?.cancel()
+        branchesJob = null
+        btwJob?.cancel()
+        btwJob = null
         failedThumbnailIds.clear()
         _uiState.update {
             it.copy(
@@ -466,6 +504,11 @@ class AgyMainViewModel(
                 activeSessionId = null,
                 availableCommands = emptyList(),
                 parentSessionBreadcrumb = null,
+                sessionBranches = emptyList(),
+                rootBranchSessionId = "",
+                isLoadingBranches = false,
+                isMutatingSessionBranch = false,
+                btwCard = null,
                 chatItems = emptyList(),
                 attachmentPreview = null,
                 diffFiles = emptyList(),
@@ -499,7 +542,11 @@ class AgyMainViewModel(
                 agentsResponse = null,
                 isLoadingAgents = false,
                 agentsError = null,
-                agentsUnsupported = false
+                agentsUnsupported = false,
+                globalAutoApproveAll = false,
+                isLoadingSystemPermissions = false,
+                isUpdatingSystemPermissions = false,
+                systemPermissionsUnsupported = false
             )
         }
         bindActiveServer(serverId)
@@ -636,10 +683,17 @@ class AgyMainViewModel(
         sessionSyncJob = null
         subagentOpenJob?.cancel()
         subagentOpenJob = null
+        branchesJob?.cancel()
+        branchesJob = null
+        btwJob?.cancel()
+        btwJob = null
         _uiState.update {
             it.copy(
                 activeSessionId = null,
                 parentSessionBreadcrumb = null,
+                sessionBranches = emptyList(),
+                rootBranchSessionId = "",
+                btwCard = null,
                 selectedTab = WorkspaceTab.CHAT,
                 draftProjectId = null,
                 chatItems = emptyList(),
@@ -834,20 +888,134 @@ class AgyMainViewModel(
     fun updateSessionConfig(
         model: String? = null,
         thinkingLevel: String? = null,
-        mode: String? = null
+        mode: String? = null,
+        autoApproveAll: Boolean? = null
     ) {
         val serverId = _uiState.value.activeServerId ?: return
         val sessionId = _uiState.value.activeSessionId ?: return
+        val resolvedAutoApprove = autoApproveAll ?: when (mode?.trim()?.lowercase()) {
+            "bypass", "allow-all", "auto_approve_all" -> true
+            null, "" -> null
+            else -> false
+        }
         viewModelScope.launch {
             repository.updateSessionConfig(
                 serverId = serverId,
                 sessionId = sessionId,
                 model = model,
                 thinkingLevel = thinkingLevel,
-                mode = mode
-            ).onFailure { err ->
+                mode = mode,
+                autoApproveAll = resolvedAutoApprove
+            ).onSuccess {
+                if (resolvedAutoApprove == true) {
+                    _uiState.update { state ->
+                        state.copy(
+                            activePermissionSheet = state.activePermissionSheet?.takeUnless {
+                                it.sessionId == sessionId
+                            },
+                            snackbarMessage = "已开启本会话全部允许"
+                        )
+                    }
+                } else if (resolvedAutoApprove == false && mode != null) {
+                    _uiState.update { it.copy(snackbarMessage = "已切换执行模式") }
+                }
+            }.onFailure { err ->
                 _uiState.update { it.copy(snackbarMessage = "切换参数失败：${err.message}") }
             }
+        }
+    }
+
+    /**
+     * Enables `auto_approve_all = true` ("bypass") for [sessionId] (or the active session),
+     * immediately flushing any queued pending permission prompts for that session.
+     */
+    fun enableSessionAutoApproveAll(sessionId: String? = null) {
+        val state = _uiState.value
+        val serverId = state.activeServerId ?: return
+        val targetSessionId = sessionId?.takeIf { it.isNotBlank() } ?: state.activeSessionId ?: return
+        viewModelScope.launch {
+            repository.updateSessionConfig(
+                serverId = serverId,
+                sessionId = targetSessionId,
+                model = null,
+                thinkingLevel = null,
+                mode = "bypass",
+                autoApproveAll = true
+            ).onSuccess {
+                _uiState.update { current ->
+                    current.copy(
+                        activePermissionSheet = current.activePermissionSheet?.takeUnless {
+                            it.sessionId == targetSessionId
+                        },
+                        snackbarMessage = "已开启本会话全部允许"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(snackbarMessage = "开启全部允许失败：${err.message}") }
+            }
+        }
+    }
+
+    fun loadSystemPermissions() {
+        val serverId = _uiState.value.activeServerId ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingSystemPermissions = true) }
+            repository.getSystemPermissions(serverId)
+                .onSuccess { status ->
+                    _uiState.update {
+                        it.copy(
+                            globalAutoApproveAll = status.autoApproveAll,
+                            isLoadingSystemPermissions = false,
+                            systemPermissionsUnsupported = false
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    val isNotFound = err is BridgeApiException && err.httpStatus == 404
+                    _uiState.update {
+                        it.copy(
+                            isLoadingSystemPermissions = false,
+                            systemPermissionsUnsupported = isNotFound
+                        )
+                    }
+                }
+        }
+    }
+
+    fun setGlobalAutoApproveAll(enabled: Boolean) {
+        val serverId = _uiState.value.activeServerId ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isUpdatingSystemPermissions = true) }
+            repository.updateSystemPermissions(serverId, enabled)
+                .onSuccess { status ->
+                    _uiState.update { state ->
+                        state.copy(
+                            globalAutoApproveAll = status.autoApproveAll,
+                            isUpdatingSystemPermissions = false,
+                            systemPermissionsUnsupported = false,
+                            activePermissionSheet = if (status.autoApproveAll) null else state.activePermissionSheet,
+                            snackbarMessage = if (status.autoApproveAll) {
+                                "已开启全局全部允许所有审批"
+                            } else {
+                                "已关闭全局全部允许"
+                            }
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    val isNotFound = err is BridgeApiException && err.httpStatus == 404
+                    _uiState.update {
+                        it.copy(
+                            isUpdatingSystemPermissions = false,
+                            systemPermissionsUnsupported = isNotFound,
+                            snackbarMessage = if (isNotFound) {
+                                "当前 Bridge 版本暂不支持全局全部允许，请升级 agy-bridge"
+                            } else {
+                                "更新全局审批策略失败：${err.message}"
+                            }
+                        )
+                    }
+                }
         }
     }
 
@@ -1053,6 +1221,23 @@ class AgyMainViewModel(
         val serverId = state.activeServerId ?: return
         val cleanText = text.trim()
         val attachments = state.stagedAttachments
+
+        // Intercept `/btw <question>` cleanly as an isolated side-question without interrupting
+        // any active turn or polluting the main conversation timeline!
+        if (attachments.isEmpty()) {
+            val btwQuestion = SlashCommandMatcher.parseBtwQuestion(cleanText)
+            if (btwQuestion != null) {
+                if (btwQuestion.isBlank()) {
+                    _uiState.update {
+                        it.copy(snackbarMessage = "请输入侧边提问内容，例如：/btw 这段代码做什么？")
+                    }
+                } else {
+                    askSessionBtw(btwQuestion)
+                }
+                return
+            }
+        }
+
         if (cleanText.isBlank() && attachments.isEmpty()) return
 
         viewModelScope.launch {
@@ -1238,6 +1423,31 @@ class AgyMainViewModel(
     }
 
     /**
+     * Immediately dispatches a queued prompt via `POST /api/v1/sessions/{id}/queue/{queue_id}/send`,
+     * gracefully falling back to cancel + interrupt send on older bridges returning 404.
+     */
+    fun sendQueuedPromptNow(queueId: String) {
+        val state = _uiState.value
+        val serverId = state.activeServerId ?: return
+        val sessionId = state.activeSessionId ?: return
+        val queuedItem = state.queuedPrompts.firstOrNull { it.queueId == queueId }
+        viewModelScope.launch {
+            repository.sendQueuedPromptNow(serverId, sessionId, queueId)
+                .onSuccess {
+                    _uiState.update { it.copy(snackbarMessage = "已立即发送排队指令") }
+                }
+                .onFailure { err ->
+                    val isNotFound = err is BridgeApiException && err.httpStatus == 404
+                    if (isNotFound && queuedItem != null) {
+                        interruptAndSendQueuedPrompt(queuedItem)
+                    } else {
+                        _uiState.update { it.copy(snackbarMessage = "立即发送失败：${err.message}") }
+                    }
+                }
+        }
+    }
+
+    /**
      * Promotes a queued interjection immediately: cancels it from queue and dispatches via `mode = "interrupt"`.
      */
     fun interruptAndSendQueuedPrompt(item: QueuedPromptItem) {
@@ -1289,14 +1499,231 @@ class AgyMainViewModel(
         }
     }
 
-    fun cancelActiveTurn() {
+    fun cancelActiveTurn(restoreDraftIfEmpty: Boolean = false) {
         val serverId = _uiState.value.activeServerId ?: return
         val sessionId = _uiState.value.activeSessionId ?: return
         viewModelScope.launch {
             repository.cancelTurn(serverId, sessionId)
+                .onSuccess { resp ->
+                    if (restoreDraftIfEmpty && resp.lastUserMessage.isNotBlank()) {
+                        _uiState.update { state ->
+                            state.copy(
+                                composerText = state.composerText.ifBlank { resp.lastUserMessage },
+                                snackbarMessage = "已停止并撤回上一条输入"
+                            )
+                        }
+                    }
+                }
                 .onFailure { err ->
                     _uiState.update { it.copy(snackbarMessage = "中断生成失败：${err.message}") }
                 }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 2: Message Rewind / Edit, Conversation Branching & `/btw` Side-Question
+    // -------------------------------------------------------------------------
+
+    /**
+     * Rewinds the active session strictly before [targetSeq].
+     * - When [editText] is null/blank: restores the rewound message text into `composerText`.
+     * - When [editText] is non-blank: immediately re-submits [editText] on the rewound context.
+     */
+    fun rewindSession(targetSeq: Long, editText: String? = null) {
+        val serverId = _uiState.value.activeServerId ?: return
+        val sessionId = _uiState.value.activeSessionId ?: return
+        if (targetSeq <= 0L) return
+        val cleanEdit = editText?.trim()?.ifBlank { null }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isMutatingSessionBranch = true) }
+            repository.rewindSession(
+                serverId = serverId,
+                sessionId = sessionId,
+                targetSeq = targetSeq,
+                editText = cleanEdit
+            ).onSuccess { resp ->
+                _uiState.update { state ->
+                    val restored = if (cleanEdit == null && resp.restoredText.isNotBlank()) {
+                        resp.restoredText
+                    } else {
+                        state.composerText
+                    }
+                    state.copy(
+                        isMutatingSessionBranch = false,
+                        composerText = restored,
+                        snackbarMessage = if (cleanEdit != null) {
+                            "已修改并重新发送"
+                        } else {
+                            "已回退到该消息并恢复到输入框"
+                        }
+                    )
+                }
+            }.onFailure { err ->
+                val isNotFound = err is BridgeApiException && err.httpStatus == 404
+                _uiState.update {
+                    it.copy(
+                        isMutatingSessionBranch = false,
+                        snackbarMessage = if (isNotFound) {
+                            "当前 Bridge 版本暂不支持消息回退，请升级 agy-bridge"
+                        } else {
+                            "消息回退失败：${err.message}"
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Forks the active session up to [upToSeq] (inclusive; null = full session) into a new branch
+     * session and immediately switches into it.
+     */
+    fun forkSession(
+        upToSeq: Long? = null,
+        title: String? = null,
+        branchLabel: String? = null
+    ) {
+        val serverId = _uiState.value.activeServerId ?: return
+        val sessionId = _uiState.value.activeSessionId ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isMutatingSessionBranch = true) }
+            repository.forkSession(
+                serverId = serverId,
+                sessionId = sessionId,
+                upToSeq = upToSeq,
+                title = title,
+                branchLabel = branchLabel
+            ).onSuccess { resp ->
+                inExplicitDraftMode = false
+                val forked = resp.session
+                _uiState.update { state ->
+                    state.copy(
+                        isMutatingSessionBranch = false,
+                        activeSessionId = forked.sessionId,
+                        parentSessionBreadcrumb = null,
+                        selectedTab = WorkspaceTab.CHAT,
+                        openedFile = null,
+                        snackbarMessage = "已创建分支：${forked.displayTitle}"
+                    )
+                }
+                bindActiveSession(serverId, forked.sessionId)
+            }.onFailure { err ->
+                val isNotFound = err is BridgeApiException && err.httpStatus == 404
+                _uiState.update {
+                    it.copy(
+                        isMutatingSessionBranch = false,
+                        snackbarMessage = if (isNotFound) {
+                            "当前 Bridge 版本暂不支持会话分支，请升级 agy-bridge"
+                        } else {
+                            "创建分支失败：${err.message}"
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    fun refreshSessionBranches() {
+        val serverId = _uiState.value.activeServerId ?: return
+        val sessionId = _uiState.value.activeSessionId ?: return
+        branchesJob?.cancel()
+        branchesJob = viewModelScope.launch {
+            loadSessionBranchesInternal(serverId, sessionId)
+        }
+    }
+
+    private suspend fun loadSessionBranchesInternal(serverId: String, sessionId: String) {
+        _uiState.update { it.copy(isLoadingBranches = true) }
+        repository.listSessionBranches(serverId, sessionId)
+            .onSuccess { resp ->
+                if (_uiState.value.activeServerId == serverId && _uiState.value.activeSessionId == sessionId) {
+                    _uiState.update {
+                        it.copy(
+                            sessionBranches = resp.branches,
+                            rootBranchSessionId = resp.rootSessionId,
+                            isLoadingBranches = false
+                        )
+                    }
+                }
+            }
+            .onFailure {
+                if (_uiState.value.activeServerId == serverId && _uiState.value.activeSessionId == sessionId) {
+                    _uiState.update { it.copy(isLoadingBranches = false) }
+                }
+            }
+    }
+
+    /**
+     * Runs an ephemeral `/btw` side-question against the active session without interrupting
+     * an ongoing turn or mutating the session's persisted timeline.
+     */
+    fun askSessionBtw(question: String) {
+        val cleanQuestion = question.trim()
+        if (cleanQuestion.isBlank()) return
+        val state = _uiState.value
+        val serverId = state.activeServerId ?: return
+        val sessionId = state.activeSessionId
+        if (sessionId.isNullOrBlank()) {
+            _uiState.update { it.copy(snackbarMessage = "请先在已有会话中使用 /btw 侧边提问") }
+            return
+        }
+        btwJob?.cancel()
+        _uiState.update {
+            it.copy(
+                btwCard = BtwCardState(
+                    question = cleanQuestion,
+                    isLoading = true
+                )
+            )
+        }
+        btwJob = viewModelScope.launch {
+            repository.askSessionBtw(serverId, sessionId, cleanQuestion)
+                .onSuccess { resp ->
+                    if (!isActive) return@launch
+                    _uiState.update { current ->
+                        current.copy(
+                            btwCard = BtwCardState(
+                                question = resp.question.ifBlank { cleanQuestion },
+                                answer = resp.answer.ifBlank { "（无回复内容）" },
+                                isLoading = false,
+                                durationMs = resp.durationMs
+                            )
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    if (!isActive) return@launch
+                    val isNotFound = err is BridgeApiException && err.httpStatus == 404
+                    val msg = if (isNotFound) {
+                        "当前 Bridge 版本暂不支持 /btw 侧边提问，请升级 agy-bridge"
+                    } else {
+                        err.message ?: "侧边提问失败"
+                    }
+                    _uiState.update { current ->
+                        current.copy(
+                            btwCard = BtwCardState(
+                                question = cleanQuestion,
+                                isLoading = false,
+                                error = msg
+                            )
+                        )
+                    }
+                }
+        }
+    }
+
+    fun dismissBtwCard() {
+        btwJob?.cancel()
+        btwJob = null
+        _uiState.update { it.copy(btwCard = null) }
+    }
+
+    fun promoteBtwToMainChat() {
+        val card = _uiState.value.btwCard ?: return
+        val question = card.question.trim()
+        dismissBtwCard()
+        if (question.isNotBlank()) {
+            sendPrompt(text = question, mode = PromptMode.AUTO)
         }
     }
 
@@ -2030,6 +2457,13 @@ class AgyMainViewModel(
 
     fun setHideLowRiskActionsOnLockscreen(hide: Boolean) {
         repository.setHideLowRiskOnLockscreen(hide)
+    }
+
+    fun showSnackbarMessage(message: String) {
+        val clean = message.trim()
+        if (clean.isNotBlank()) {
+            _uiState.update { it.copy(snackbarMessage = clean) }
+        }
     }
 
     fun consumeSnackbar() {

@@ -18,7 +18,7 @@ const (
 )
 
 var (
-	reConversationID = regexp.MustCompile(`(?i)(?:conversation[_\s-]?id|subagent[_\s-]?id)\s*[:=]\s*["']?([a-zA-Z0-9_-]{6,})["']?`)
+	reConversationID = regexp.MustCompile(`(?i)(?:conversation[_\s-]?id|session[_\s-]?id|subagent[_\s-]?id|worker[_\s-]?session[_\s-]?id|child[_\s-]?session[_\s-]?id)\s*["']?\s*[:=]\s*["']?([a-zA-Z0-9_-]{6,})["']?`)
 	reSeqNumber      = regexp.MustCompile(`(?i)(?:"seq"\s*:\s*|#|\bseq\s*[:=]\s*)(\d+)`)
 )
 
@@ -26,6 +26,10 @@ var (
 // Strictly ToS-compliant: reads ONLY the supplied ToolEvent fields (never touches disk or ~/.gemini/).
 // Returns changed=true whenever act was mutated in a meaningful way.
 func ApplyToolEvent(act *AgentActivity, ev ToolEvent, now time.Time) bool {
+	return applyToolEventWithBriefs(act, ev, now, nil)
+}
+
+func applyToolEventWithBriefs(act *AgentActivity, ev ToolEvent, now time.Time, memberBriefs map[string]string) bool {
 	if act == nil {
 		return false
 	}
@@ -39,28 +43,36 @@ func ApplyToolEvent(act *AgentActivity, ev ToolEvent, now time.Time) bool {
 
 	inMap := parseInputMap(ev.RawInput)
 	outMap, outText := parseOutputMapAndText(ev.RawOutput, ev.ContentText)
+	metaMap := parseInputMap(ev.Meta)
 
 	tool := resolveCanonicalTool(ev.ToolName, ev.Title, inMap, outMap, act, ev.ToolCallID)
 	if tool == "" {
+		// Non-swarm tools (e.g. read_file on a worker's brain artifact path in official ACP replay)
+		// may still carry worker conversation UUIDs in Locations/Title/RawInput/Meta.
+		if act.Swarm != nil && correlateToolEventBrainRefs(act.Swarm, ev, inMap, outMap, metaMap, outText, memberBriefs) {
+			act.Swarm.UpdatedAt = ts
+			act.UpdatedAt = ts
+			return true
+		}
 		return false
 	}
 
 	var changed bool
 	switch tool {
 	case "invoke_subagent":
-		changed = applyInvokeSubagent(act, ev, inMap, outMap, outText, ts)
+		changed = applyInvokeSubagent(act, ev, inMap, outMap, metaMap, outText, ts)
 	case "manage_subagents":
 		changed = applyManageSubagents(act, ev, inMap, outMap, outText, ts)
 	case "send_message":
 		changed = applySendMessage(act, ev, inMap, outMap, outText, ts)
 	case "swarm":
-		changed = applySwarm(act, ev, inMap, outMap, outText, ts)
+		changed = applySwarm(act, ev, inMap, outMap, metaMap, outText, ts, memberBriefs)
 	case "post_message":
-		changed = applyPostMessage(act, ev, inMap, outMap, outText, ts)
+		changed = applyPostMessage(act, ev, inMap, outMap, outText, ts, memberBriefs)
 	case "read_board":
-		changed = applyReadBoard(act, ev, inMap, outMap, outText, ts)
+		changed = applyReadBoard(act, ev, inMap, outMap, outText, ts, memberBriefs)
 	case "swarm_wait":
-		changed = applySwarmWait(act, ev, inMap, outMap, outText, ts)
+		changed = applySwarmWait(act, ev, inMap, outMap, outText, ts, memberBriefs)
 	case "write_plan":
 		changed = applyWritePlan(act, ev, inMap, outText, ts)
 	default:
@@ -131,6 +143,7 @@ type Tracker struct {
 	mu      sync.Mutex
 	act     *AgentActivity
 	pending map[string]cachedToolCall
+	briefs  map[string]string // lower(memberName) -> captured brief text for artifact correlation
 }
 
 type cachedToolCall struct {
@@ -144,6 +157,7 @@ func NewTracker(initial *AgentActivity) *Tracker {
 	return &Tracker{
 		act:     Clone(initial),
 		pending: make(map[string]cachedToolCall),
+		briefs:  make(map[string]string),
 	}
 }
 
@@ -185,7 +199,49 @@ func (t *Tracker) Apply(ev ToolEvent, now time.Time) bool {
 		}
 	}
 
-	return ApplyToolEvent(t.act, ev, now)
+	return applyToolEventWithBriefs(t.act, ev, now, t.briefs)
+}
+
+// CorrelateWithSessionList backfills missing Swarm member ConversationIDs using ONLY
+// official ACP session/list entries (worktree cwd or unique title matches).
+func (t *Tracker) CorrelateWithSessionList(parentSessionID, parentCwd string, items []SessionRef, now time.Time) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if CorrelateWithSessionList(t.act, parentSessionID, parentCwd, items) {
+		if now.IsZero() {
+			now = time.Now().UTC()
+		} else {
+			now = now.UTC()
+		}
+		ts := now.Format(time.RFC3339)
+		if t.act.Swarm != nil {
+			t.act.Swarm.UpdatedAt = ts
+		}
+		t.act.UpdatedAt = ts
+		return true
+	}
+	return false
+}
+
+// BackfillFromToolSummary backfills Swarm member ConversationIDs from persisted SQLite
+// tool event summaries under the Tracker mutex.
+func (t *Tracker) BackfillFromToolSummary(parentSessionID, title, inputSummary, output string, now time.Time) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if BackfillFromToolSummary(t.act, parentSessionID, title, inputSummary, output) {
+		if now.IsZero() {
+			now = time.Now().UTC()
+		} else {
+			now = now.UTC()
+		}
+		ts := now.Format(time.RFC3339)
+		if t.act.Swarm != nil {
+			t.act.Swarm.UpdatedAt = ts
+		}
+		t.act.UpdatedAt = ts
+		return true
+	}
+	return false
 }
 
 // Activity returns a deep-copied snapshot safe for JSON serialization or broadcasting.
@@ -316,7 +372,7 @@ func isSwarmPlanPath(p string) bool {
 
 // --- Subagent handlers ---
 
-func applyInvokeSubagent(act *AgentActivity, ev ToolEvent, inMap, outMap map[string]any, outText, ts string) bool {
+func applyInvokeSubagent(act *AgentActivity, ev ToolEvent, inMap, outMap, metaMap map[string]any, outText, ts string) bool {
 	toolCallID := strings.TrimSpace(ev.ToolCallID)
 	role := firstNonEmpty(
 		getString(inMap, "role", "Role", "name", "Name", "subagent_name", "subagentName", "agent_name", "agentName", "description", "Description"),
@@ -334,10 +390,12 @@ func applyInvokeSubagent(act *AgentActivity, ev ToolEvent, inMap, outMap map[str
 		getString(inMap, "prompt", "Prompt", "task", "Task", "instruction", "Instruction", "message", "Message", "brief", "Brief"),
 	), maxPromptRunes)
 
-	convID := firstNonEmpty(
-		getString(outMap, "conversation_id", "conversationId", "ConversationID", "subagent_id", "subagentId", "agent_id", "agentId", "id"),
-		extractRegexGroup(reConversationID, outText),
-	)
+	convID := extractConversationID(ev.ParentSessionID, outMap, metaMap, outText, string(ev.RawOutput), string(ev.Meta))
+	if convID == "" {
+		if idFallback := getString(outMap, "id"); idFallback != "" && !strings.EqualFold(idFallback, ev.ParentSessionID) {
+			convID = idFallback
+		}
+	}
 	lastUpdate := truncateRunes(firstNonEmpty(
 		getString(outMap, "summary", "last_update", "lastUpdate", "message", "result", "output", "error"),
 		strings.TrimSpace(outText),
@@ -554,7 +612,7 @@ func ensureSwarm(act *AgentActivity, ts string) *SwarmState {
 	return act.Swarm
 }
 
-func applySwarm(act *AgentActivity, ev ToolEvent, inMap, outMap map[string]any, outText, ts string) bool {
+func applySwarm(act *AgentActivity, ev ToolEvent, inMap, outMap, metaMap map[string]any, outText, ts string, memberBriefs map[string]string) bool {
 	action := strings.ToLower(strings.TrimSpace(firstNonEmpty(
 		getString(inMap, "action", "Action"),
 		getString(outMap, "action"),
@@ -588,10 +646,10 @@ func applySwarm(act *AgentActivity, ev ToolEvent, inMap, outMap map[string]any, 
 		}
 
 	case "add":
-		changed = applySwarmAdd(sw, ev, inMap, outMap, outText, ts)
+		changed = applySwarmAdd(sw, ev, inMap, outMap, metaMap, outText, ts, memberBriefs)
 
 	case "status":
-		changed = applySwarmStatus(sw, outMap, ts)
+		changed = applySwarmStatus(sw, outMap, metaMap, ev.ParentSessionID, ts)
 
 	case "model":
 		name := firstNonEmpty(
@@ -632,7 +690,11 @@ func applySwarm(act *AgentActivity, ev ToolEvent, inMap, outMap map[string]any, 
 	return changed
 }
 
-func applySwarmAdd(sw *SwarmState, ev ToolEvent, inMap, outMap map[string]any, outText, ts string) bool {
+func applySwarmAdd(sw *SwarmState, ev ToolEvent, inMap, outMap, metaMap map[string]any, outText, ts string, memberBriefs map[string]string) bool {
+	// Ignore failed swarm{action:"add"} calls (e.g. failed worktree share retry) so we don't record ghost members.
+	if normalizeToolCallStatus(ev.Status) == "failed" {
+		return false
+	}
 	changed := false
 	baseName := strings.TrimSpace(firstNonEmpty(
 		getString(inMap, "name"),
@@ -644,13 +706,18 @@ func applySwarmAdd(sw *SwarmState, ev ToolEvent, inMap, outMap map[string]any, o
 	)
 	brief := strings.TrimSpace(getString(inMap, "brief"))
 	role := getString(inMap, "role")
-	convID := firstNonEmpty(
-		getString(outMap, "conversation_id", "conversationId"),
-		extractRegexGroup(reConversationID, outText),
-	)
+	convID := extractConversationID(ev.ParentSessionID, outMap, metaMap, outText, string(ev.RawOutput), string(ev.Meta))
+	workspace := getString(outMap, "workspace", "cwd", "worktree")
 	state := normalizeSwarmMemberState(getString(outMap, "state", "status"))
 	if state == "" {
 		state = "working"
+	}
+
+	recordBrief := func(name, b string) {
+		if memberBriefs == nil || strings.TrimSpace(name) == "" || strings.TrimSpace(b) == "" {
+			return
+		}
+		memberBriefs[strings.ToLower(strings.TrimSpace(name))] = b
 	}
 
 	// Handle output containing multiple added members (e.g. n > 1 or tasks sharding).
@@ -659,18 +726,24 @@ func applySwarmAdd(sw *SwarmState, ev ToolEvent, inMap, outMap map[string]any, o
 			switch tv := item.(type) {
 			case string:
 				if strings.TrimSpace(tv) != "" {
-					if upsertSwarmMember(sw, SwarmMember{Name: strings.TrimSpace(tv), Role: role, Model: model, State: state}) {
+					wName := strings.TrimSpace(tv)
+					recordBrief(wName, brief)
+					if upsertSwarmMember(sw, SwarmMember{Name: wName, Role: role, Model: model, State: state, Workspace: workspace}) {
 						changed = true
 					}
 				}
 			case map[string]any:
-				m := parseSwarmMemberMap(tv)
+				m := parseSwarmMemberMap(tv, ev.ParentSessionID)
 				if m.Model == "" {
 					m.Model = model
 				}
 				if m.State == "" {
 					m.State = state
 				}
+				if m.Workspace == "" {
+					m.Workspace = workspace
+				}
+				recordBrief(m.Name, brief)
 				if m.Name != "" && upsertSwarmMember(sw, m) {
 					changed = true
 				}
@@ -684,6 +757,7 @@ func applySwarmAdd(sw *SwarmState, ev ToolEvent, inMap, outMap map[string]any, o
 			for i, tItem := range tasksSlice {
 				workerName := fmt.Sprintf("%s-%d", baseName, i+1)
 				taskStr, _ := tItem.(string)
+				recordBrief(workerName, brief+" "+taskStr)
 				if upsertSwarmMember(sw, SwarmMember{
 					Name:  workerName,
 					Role:  role,
@@ -697,6 +771,7 @@ func applySwarmAdd(sw *SwarmState, ev ToolEvent, inMap, outMap map[string]any, o
 		} else if nVal > 1 {
 			for i := 1; i <= nVal && i <= 64; i++ {
 				workerName := fmt.Sprintf("%s-%d", baseName, i)
+				recordBrief(workerName, brief)
 				if upsertSwarmMember(sw, SwarmMember{
 					Name:  workerName,
 					Role:  role,
@@ -707,12 +782,14 @@ func applySwarmAdd(sw *SwarmState, ev ToolEvent, inMap, outMap map[string]any, o
 				}
 			}
 		} else {
+			recordBrief(baseName, brief)
 			if upsertSwarmMember(sw, SwarmMember{
 				Name:           baseName,
 				Role:           role,
 				Model:          model,
 				State:          state,
 				ConversationID: convID,
+				Workspace:      workspace,
 			}) {
 				changed = true
 			}
@@ -765,45 +842,52 @@ func applySwarmAdd(sw *SwarmState, ev ToolEvent, inMap, outMap map[string]any, o
 	return changed
 }
 
-func applySwarmStatus(sw *SwarmState, outMap map[string]any, ts string) bool {
-	if outMap == nil {
+func applySwarmStatus(sw *SwarmState, outMap, metaMap map[string]any, parentSessionID, ts string) bool {
+	if outMap == nil && metaMap == nil {
 		return false
 	}
 	changed := false
 
-	if title := getString(outMap, "title", "Title"); title != "" && sw.Title != title {
-		sw.Title = title
-		changed = true
-	}
-	if head := getInt(outMap, "head", "board_head", "boardHead"); head > sw.BoardHead {
-		sw.BoardHead = head
-		changed = true
-	}
+	if outMap != nil {
+		if title := getString(outMap, "title", "Title"); title != "" && sw.Title != title {
+			sw.Title = title
+			changed = true
+		}
+		if head := getInt(outMap, "head", "board_head", "boardHead"); head > sw.BoardHead {
+			sw.BoardHead = head
+			changed = true
+		}
 
-	if rawMembers, ok := getSlice(outMap, "members", "roster"); ok {
-		for _, item := range rawMembers {
-			mm, ok := item.(map[string]any)
-			if !ok {
-				continue
+		if rawMembers, ok := getSlice(outMap, "members", "roster"); ok {
+			for _, item := range rawMembers {
+				mm, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				m := parseSwarmMemberMap(mm, parentSessionID)
+				if m.Name == "" {
+					continue
+				}
+				if upsertSwarmMember(sw, m) {
+					changed = true
+				}
+				if m.LastPostSeq > sw.BoardHead {
+					sw.BoardHead = m.LastPostSeq
+					changed = true
+				}
 			}
-			m := parseSwarmMemberMap(mm)
-			if m.Name == "" {
-				continue
-			}
-			if upsertSwarmMember(sw, m) {
-				changed = true
-			}
-			if m.LastPostSeq > sw.BoardHead {
-				sw.BoardHead = m.LastPostSeq
-				changed = true
+			if len(sw.Members) > 0 {
+				active := anyWorkingMember(sw.Members)
+				if sw.Active != active {
+					sw.Active = active
+					changed = true
+				}
 			}
 		}
-		if len(sw.Members) > 0 {
-			active := anyWorkingMember(sw.Members)
-			if sw.Active != active {
-				sw.Active = active
-				changed = true
-			}
+	}
+	if metaMap != nil {
+		if correlateMetaMembers(sw, metaMap, parentSessionID) {
+			changed = true
 		}
 	}
 	if changed {
@@ -812,7 +896,7 @@ func applySwarmStatus(sw *SwarmState, outMap map[string]any, ts string) bool {
 	return changed
 }
 
-func applyPostMessage(act *AgentActivity, ev ToolEvent, inMap, outMap map[string]any, outText, ts string) bool {
+func applyPostMessage(act *AgentActivity, ev ToolEvent, inMap, outMap map[string]any, outText, ts string, memberBriefs map[string]string) bool {
 	text := strings.TrimSpace(firstNonEmpty(
 		getString(inMap, "text", "Text", "message", "Message"),
 		getString(outMap, "text", "Text"),
@@ -847,19 +931,23 @@ func applyPostMessage(act *AgentActivity, ev ToolEvent, inMap, outMap map[string
 	}
 
 	sw := ensureSwarm(act, ts)
-	changed := upsertBoardMessage(sw, SwarmBoardMessage{
+	msg := SwarmBoardMessage{
 		Seq:   seq,
 		Agent: agent,
 		Text:  truncateRunes(text, maxMessageRunes),
 		Time:  msgTime,
 		Kind:  kind,
-	})
+	}
+	changed := upsertBoardMessage(sw, msg)
 	prevLastSeq := memberLastPostSeq(sw, agent)
 	if seq > sw.BoardHead {
 		sw.BoardHead = seq
 		changed = true
 	}
 	if updateMemberLastPost(sw, agent, seq, msgTime) {
+		changed = true
+	}
+	if correlateBoardMessageForID(sw, msg, ev.ParentSessionID, memberBriefs) {
 		changed = true
 	}
 	if isSwarmCompletionMessage(text) {
@@ -877,7 +965,7 @@ func applyPostMessage(act *AgentActivity, ev ToolEvent, inMap, outMap map[string
 	return changed
 }
 
-func applyReadBoard(act *AgentActivity, _ ToolEvent, inMap map[string]any, outMap map[string]any, _ string, ts string) bool {
+func applyReadBoard(act *AgentActivity, ev ToolEvent, inMap map[string]any, outMap map[string]any, _ string, ts string, memberBriefs map[string]string) bool {
 	if outMap == nil {
 		// During session/load replay, agy acp may omit rawOutput on read_board;
 		// still advance BoardHead if rawInput.since proves a higher seq existed.
@@ -903,7 +991,7 @@ func applyReadBoard(act *AgentActivity, _ ToolEvent, inMap map[string]any, outMa
 	changed := false
 
 	if hasMembers {
-		if applySwarmStatus(sw, outMap, ts) {
+		if applySwarmStatus(sw, outMap, nil, ev.ParentSessionID, ts) {
 			changed = true
 		}
 	}
@@ -955,6 +1043,9 @@ func applyReadBoard(act *AgentActivity, _ ToolEvent, inMap map[string]any, outMa
 			if msg.Agent != "" && updateMemberLastPost(sw, msg.Agent, msg.Seq, msg.Time) {
 				changed = true
 			}
+			if correlateBoardMessageForID(sw, msg, ev.ParentSessionID, memberBriefs) {
+				changed = true
+			}
 			if !strings.EqualFold(msg.Kind, "brief") && msg.Agent != "" && hasMemberDoneMarker(msg.Text) && msg.Seq >= prevLastSeq {
 				if transitionMemberWorkingToWaiting(sw, msg.Agent) {
 					changed = true
@@ -978,11 +1069,11 @@ func applyReadBoard(act *AgentActivity, _ ToolEvent, inMap map[string]any, outMa
 	return changed
 }
 
-func applySwarmWait(act *AgentActivity, _ ToolEvent, inMap, outMap map[string]any, _ string, ts string) bool {
+func applySwarmWait(act *AgentActivity, ev ToolEvent, inMap, outMap map[string]any, _ string, ts string, memberBriefs map[string]string) bool {
 	// If swarm_wait output carries messages or head (wakeup payload), ingest them just like read_board.
 	if outMap != nil {
 		if _, hasMsgs := getSlice(outMap, "messages"); hasMsgs {
-			return applyReadBoard(act, ToolEvent{}, inMap, outMap, "", ts)
+			return applyReadBoard(act, ev, inMap, outMap, "", ts, memberBriefs)
 		}
 		if head := getInt(outMap, "head", "board_head", "boardHead"); head > 0 {
 			sw := ensureSwarm(act, ts)
@@ -1119,7 +1210,7 @@ func applyWritePlan(act *AgentActivity, _ ToolEvent, inMap map[string]any, outTe
 
 // --- Helpers ---
 
-func parseSwarmMemberMap(mm map[string]any) SwarmMember {
+func parseSwarmMemberMap(mm map[string]any, parentSessionID string) SwarmMember {
 	name := getString(mm, "name", "Name", "agent", "id")
 	role := getString(mm, "role", "Role")
 	model := firstNonEmpty(
@@ -1137,7 +1228,8 @@ func parseSwarmMemberMap(mm map[string]any) SwarmMember {
 			lastPostTime = getString(lp, "time", "Time")
 		}
 	}
-	convID := getString(mm, "conversation_id", "conversationId", "ConversationID")
+	convID := extractConversationID(parentSessionID, mm, nil)
+	workspace := getString(mm, "workspace", "Workspace", "cwd", "worktree")
 	return SwarmMember{
 		Name:           name,
 		Role:           role,
@@ -1147,6 +1239,7 @@ func parseSwarmMemberMap(mm map[string]any) SwarmMember {
 		LastPostSeq:    lastPostSeq,
 		LastPostTime:   lastPostTime,
 		ConversationID: convID,
+		Workspace:      workspace,
 	}
 }
 
@@ -1178,6 +1271,9 @@ func upsertSwarmMember(sw *SwarmState, incoming SwarmMember) bool {
 			}
 			if incoming.ConversationID != "" {
 				cur.ConversationID = incoming.ConversationID
+			}
+			if incoming.Workspace != "" {
+				cur.Workspace = incoming.Workspace
 			}
 			return *cur != before
 		}

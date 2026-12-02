@@ -70,6 +70,7 @@ fun PermissionApprovalBanner(
     respondingIds: Set<String>,
     onOpenSheet: (PendingPermission) -> Unit,
     onQuickRespond: (reqId: String, optionId: String) -> Unit,
+    onAllowAllInSession: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val perm = permissions.firstOrNull() ?: return
@@ -155,17 +156,40 @@ fun PermissionApprovalBanner(
             }
 
             if (isHighRisk) {
-                Button(
-                    onClick = { onOpenSheet(perm) },
-                    enabled = !isResponding,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.error,
-                        contentColor = MaterialTheme.colorScheme.onError
-                    ),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.fillMaxWidth()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("审阅完整命令 / Diff 后确认")
+                    Button(
+                        onClick = { onOpenSheet(perm) },
+                        enabled = !isResponding,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            text = "审阅并确认",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (onAllowAllInSession != null) {
+                        OutlinedButton(
+                            onClick = onAllowAllInSession,
+                            enabled = !isResponding,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f))
+                        ) {
+                            Text(
+                                text = "本会话全部允许",
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                maxLines = 1
+                            )
+                        }
+                    }
                 }
             } else {
                 val allowOpt = perm.findAllowOnceOption()
@@ -220,6 +244,7 @@ fun PermissionApprovalSheet(
     isResponding: Boolean,
     serverName: String?,
     onRespond: (reqId: String, optionId: String) -> Unit,
+    onAllowAllInSession: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -403,6 +428,28 @@ fun PermissionApprovalSheet(
                         isResponding = isResponding,
                         onClick = { onRespond(permission.reqId, option.optionId) }
                     )
+                }
+
+                if (onAllowAllInSession != null) {
+                    OutlinedButton(
+                        onClick = onAllowAllInSession,
+                        enabled = !isResponding,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.VerifiedUser,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSurface
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "本会话全部允许",
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
                 }
             }
 

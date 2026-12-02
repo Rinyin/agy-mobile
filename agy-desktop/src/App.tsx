@@ -21,6 +21,7 @@ import { useAppStore } from './state/useAppStore';
 export function App() {
   const initialize = useAppStore((s) => s.initialize);
   const activeModal = useAppStore((s) => s.activeModal);
+  const sidebarCollapsed = useAppStore((s) => s.sidebarCollapsed);
   const rightPaneOpen = useAppStore((s) => s.rightPaneOpen);
   const terminalOpen = useAppStore((s) => s.terminalOpen);
   const setSidebarWidth = useAppStore((s) => s.setSidebarWidth);
@@ -61,17 +62,23 @@ export function App() {
   }, []);
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--ink-primary)]">
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-shell)] text-[var(--ink-primary)]">
       <Titlebar />
 
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="flex min-h-0 flex-1 overflow-hidden pr-2 pb-2">
         <Sidebar />
-        <ResizeHandle
-          direction="horizontal"
-          onDelta={(d) => setSidebarWidth(useAppStore.getState().sidebarWidth + d)}
-        />
+        {!sidebarCollapsed && (
+          <ResizeHandle
+            direction="horizontal"
+            onDelta={(d) => setSidebarWidth(useAppStore.getState().sidebarWidth + d)}
+          />
+        )}
 
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        {/* Codex-style Floating Rounded Main Workspace Sheet */}
+        <div
+          data-testid="workspace-sheet"
+          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl bg-[var(--bg-canvas)] shadow-[var(--shadow-shell-sheet)]"
+        >
           <ChatCanvas />
           {terminalOpen && (
             <>

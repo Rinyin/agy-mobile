@@ -9,12 +9,18 @@ import com.agymobile.model.ApiErrorCode
 import com.agymobile.model.ApiErrorEnvelope
 import com.agymobile.model.AttachmentUploadResult
 import com.agymobile.model.BridgeApiException
+import com.agymobile.model.BtwRequest
+import com.agymobile.model.BtwResponse
+import com.agymobile.model.CancelSessionRequest
+import com.agymobile.model.CancelSessionResponse
 import com.agymobile.model.CreateSessionRequest
 import com.agymobile.model.CreateSessionResponse
 import com.agymobile.model.EventEnvelope
 import com.agymobile.model.EventsListResponse
 import com.agymobile.model.FileContentResponse
 import com.agymobile.model.FileTreeResponse
+import com.agymobile.model.ForkSessionRequest
+import com.agymobile.model.ForkSessionResponse
 import com.agymobile.model.GitDiffResponse
 import com.agymobile.model.GitLogEntry
 import com.agymobile.model.GitLogResponse
@@ -36,12 +42,16 @@ import com.agymobile.model.QuotaSnapshot
 import com.agymobile.model.ReloadProxyRequest
 import com.agymobile.model.RespondPermissionRequest
 import com.agymobile.model.RespondPermissionResponse
+import com.agymobile.model.RewindSessionRequest
+import com.agymobile.model.RewindSessionResponse
 import com.agymobile.model.ServerInfo
 import com.agymobile.model.SessionActivityResponse
+import com.agymobile.model.SessionBranchesResponse
 import com.agymobile.model.SessionCommandsResponse
 import com.agymobile.model.SessionSummary
 import com.agymobile.model.SessionsListResponse
 import com.agymobile.model.SlashCommandItem
+import com.agymobile.model.SystemPermissionsStatus
 import com.agymobile.model.UpdateProxyRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -306,6 +316,27 @@ class BridgeRestClient(
         )
     }
 
+    suspend fun sendQueuedPromptNow(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+        queueId: String
+    ): PromptResponse {
+        val url = buildUrl(baseUrl, "api", "v1", "sessions", sessionId, "queue", queueId, "send")
+        val body = executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .post("{}".toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build()
+        )
+        return if (body.isBlank()) {
+            PromptResponse(accepted = true)
+        } else {
+            AgyJson.decodeFromString(PromptResponse.serializer(), body)
+        }
+    }
+
     suspend fun getSessionActivity(
         baseUrl: String,
         token: String,
@@ -325,16 +356,106 @@ class BridgeRestClient(
     suspend fun cancelTurn(
         baseUrl: String,
         token: String,
-        sessionId: String
-    ) {
+        sessionId: String,
+        request: CancelSessionRequest? = null
+    ): CancelSessionResponse {
         val url = buildUrl(baseUrl, "api", "v1", "sessions", sessionId, "cancel")
-        executeJsonRequest(
+        val payload = if (request != null) {
+            AgyJson.encodeToString(CancelSessionRequest.serializer(), request)
+        } else {
+            "{}"
+        }
+        val body = executeJsonRequest(
             Request.Builder()
                 .url(url)
-                .post("{}".toRequestBody(JSON_MEDIA_TYPE))
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
                 .bearer(token)
                 .build()
         )
+        return if (body.isBlank()) {
+            CancelSessionResponse(cancelled = true)
+        } else {
+            runCatching {
+                AgyJson.decodeFromString(CancelSessionResponse.serializer(), body)
+            }.getOrDefault(CancelSessionResponse(cancelled = true))
+        }
+    }
+
+    suspend fun rewindSession(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+        request: RewindSessionRequest
+    ): RewindSessionResponse {
+        val url = buildUrl(baseUrl, "api", "v1", "sessions", sessionId, "rewind")
+        val payload = AgyJson.encodeToString(RewindSessionRequest.serializer(), request)
+        val body = executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build(),
+            httpClient = ecosystemClient
+        )
+        return if (body.isBlank()) {
+            RewindSessionResponse(rewoundToSeq = request.targetSeq)
+        } else {
+            AgyJson.decodeFromString(RewindSessionResponse.serializer(), body)
+        }
+    }
+
+    suspend fun forkSession(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+        request: ForkSessionRequest = ForkSessionRequest()
+    ): ForkSessionResponse {
+        val url = buildUrl(baseUrl, "api", "v1", "sessions", sessionId, "fork")
+        val payload = AgyJson.encodeToString(ForkSessionRequest.serializer(), request)
+        val body = executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build(),
+            httpClient = ecosystemClient
+        )
+        return AgyJson.decodeFromString(ForkSessionResponse.serializer(), body)
+    }
+
+    suspend fun listSessionBranches(
+        baseUrl: String,
+        token: String,
+        sessionId: String
+    ): SessionBranchesResponse {
+        val url = buildUrl(baseUrl, "api", "v1", "sessions", sessionId, "branches")
+        val body = executeJsonRequest(
+            Request.Builder().url(url).get().bearer(token).build()
+        )
+        return if (body.isBlank()) {
+            SessionBranchesResponse(rootSessionId = sessionId, currentSessionId = sessionId)
+        } else {
+            AgyJson.decodeFromString(SessionBranchesResponse.serializer(), body)
+        }
+    }
+
+    suspend fun askSessionBtw(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+        question: String
+    ): BtwResponse {
+        val url = buildUrl(baseUrl, "api", "v1", "sessions", sessionId, "btw")
+        val payload = AgyJson.encodeToString(BtwRequest.serializer(), BtwRequest(question = question))
+        val body = executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build(),
+            httpClient = uploadClient
+        )
+        return AgyJson.decodeFromString(BtwResponse.serializer(), body)
     }
 
     suspend fun patchSessionConfig(
@@ -651,6 +772,46 @@ class BridgeRestClient(
                 .build()
         )
         return ProxyStatus.decodeFlexible(body)
+    }
+
+    // -------------------------------------------------------------------------
+    // System Permissions (`/api/v1/system/permissions`)
+    // -------------------------------------------------------------------------
+
+    suspend fun getSystemPermissions(baseUrl: String, token: String): SystemPermissionsStatus {
+        val url = buildUrl(baseUrl, "api", "v1", "system", "permissions")
+        val body = executeJsonRequest(
+            Request.Builder().url(url).get().bearer(token).build()
+        )
+        return if (body.isBlank()) {
+            SystemPermissionsStatus()
+        } else {
+            AgyJson.decodeFromString(SystemPermissionsStatus.serializer(), body)
+        }
+    }
+
+    suspend fun updateSystemPermissions(
+        baseUrl: String,
+        token: String,
+        autoApproveAll: Boolean
+    ): SystemPermissionsStatus {
+        val url = buildUrl(baseUrl, "api", "v1", "system", "permissions")
+        val payload = AgyJson.encodeToString(
+            SystemPermissionsStatus.serializer(),
+            SystemPermissionsStatus(autoApproveAll = autoApproveAll)
+        )
+        val body = executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .put(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build()
+        )
+        return if (body.isBlank()) {
+            SystemPermissionsStatus(autoApproveAll = autoApproveAll)
+        } else {
+            AgyJson.decodeFromString(SystemPermissionsStatus.serializer(), body)
+        }
     }
 
     // -------------------------------------------------------------------------

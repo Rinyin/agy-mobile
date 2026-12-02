@@ -140,6 +140,24 @@ export interface FileDialogFilter {
   extensions: string[];
 }
 
+export interface ClipboardAttachment {
+  file_name: string;
+  mime_type: string;
+  base64_data: string;
+  file_path?: string | null;
+}
+
+export interface PatchSessionConfigRequest {
+  model?: string;
+  thinking_level?: string;
+  mode?: string;
+  auto_approve_all?: boolean;
+}
+
+export interface SystemPermissionsStatus {
+  auto_approve_all: boolean;
+}
+
 // --- agy-bridge v1 REST & WS Models ---
 
 export interface ProxyStatus {
@@ -203,6 +221,43 @@ export interface ContextUsage {
   thought_tokens: number;
   total_tokens: number;
   updated_at: string;
+}
+
+export interface TurnMetrics {
+  duration_ms: number;
+  ttft_ms: number;
+  generation_ms: number;
+  input_tokens: number;
+  output_tokens: number;
+  thought_tokens: number;
+  cached_read_tokens: number;
+  cached_write_tokens: number;
+  uncached_input_tokens: number;
+  total_tokens: number;
+  tps: number;
+  generation_tps: number;
+  cache_hit_percent: number;
+  cache_saved_tokens: number;
+}
+
+export interface SessionMetrics {
+  turn_count: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_thought_tokens: number;
+  total_cached_read_tokens: number;
+  total_cached_write_tokens: number;
+  total_uncached_input_tokens: number;
+  total_tokens: number;
+  total_duration_ms: number;
+  total_generation_ms: number;
+  last_tps: number;
+  last_generation_tps: number;
+  avg_tps: number;
+  avg_generation_tps: number;
+  last_ttft_ms: number;
+  last_cache_hit_percent: number;
+  cache_hit_percent: number;
 }
 
 export interface SubagentInfo {
@@ -272,7 +327,13 @@ export interface SessionSummary {
   model: string;
   thinking_level: string;
   mode: string;
+  auto_approve_all?: boolean;
+  parent_session_id?: string;
+  branch_from_seq?: number;
+  branch_label?: string;
+  parked_waiting_subagents?: boolean;
   context_usage?: ContextUsage | null;
+  metrics?: SessionMetrics | null;
   subagent_count: number;
   running_subagent_count: number;
   has_swarm: boolean;
@@ -281,6 +342,67 @@ export interface SessionSummary {
   agent_activity?: AgentActivity | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface CancelTurnRequest {
+  clear_queue?: boolean;
+  dispatch_queued?: boolean;
+}
+
+export interface CancelTurnResponse {
+  cancelled?: boolean;
+  last_user_message?: string;
+  dispatched_queue_id?: string;
+  dispatched_queued?: boolean;
+  queued_prompts?: QueuedPromptItem[];
+}
+
+export interface RewindSessionRequest {
+  target_seq: number;
+  edit_text?: string;
+  attachment_ids?: string[];
+}
+
+export interface RewindSessionResponse {
+  session?: SessionSummary | null;
+  rewound_to_seq: number;
+  restored_text: string;
+  turn_id?: string;
+}
+
+export interface ForkSessionRequest {
+  up_to_seq?: number;
+  title?: string;
+  branch_label?: string;
+  initial_prompt?: string;
+}
+
+export interface ForkSessionResponse {
+  session: SessionSummary;
+  branch_from_seq: number;
+}
+
+export interface SessionBranchesResponse {
+  root_session_id: string;
+  current_session_id: string;
+  branches: SessionSummary[];
+}
+
+export interface BtwResponse {
+  question: string;
+  answer: string;
+  duration_ms?: number;
+  usage?: ContextUsage | null;
+}
+
+export interface BtwCardState {
+  id: string;
+  sessionId: string;
+  question: string;
+  answer: string;
+  status: 'loading' | 'done' | 'error';
+  durationMs?: number;
+  error?: string;
 }
 
 export interface ConfigOptionChoice {
@@ -307,6 +429,7 @@ export interface SessionConfigOptions {
   config_options: ConfigOption[];
   modes: ModeOption[];
   current_mode_id: string | null;
+  auto_approve_all?: boolean;
 }
 
 export interface SlashCommandItem {
@@ -380,6 +503,8 @@ export type ChatItem =
       timestamp: string;
       text: string;
       isStreaming: boolean;
+      streamStartedAtMs?: number;
+      turnMetrics?: TurnMetrics | null;
     }
   | {
       kind: 'thought_block';
@@ -445,6 +570,7 @@ export type ChatTimelineEntry =
       groupId: string;
       items: ChatItem[];
       isActive: boolean;
+      isParked?: boolean;
     };
 
 export interface PermissionOption {

@@ -15,12 +15,15 @@ import com.agymobile.model.AttachmentPreviewState
 import com.agymobile.model.AttachmentSummary
 import com.agymobile.model.AttachmentUploadResult
 import com.agymobile.model.BridgeApiException
+import com.agymobile.model.BtwResponse
+import com.agymobile.model.CancelSessionResponse
 import com.agymobile.model.ChatItem
 import com.agymobile.model.ConnectionState
 import com.agymobile.model.EventEnvelope
 import com.agymobile.model.EventType
 import com.agymobile.model.FileContentResponse
 import com.agymobile.model.FileTreeResponse
+import com.agymobile.model.ForkSessionResponse
 import com.agymobile.model.GitDiffResponse
 import com.agymobile.model.GitLogResponse
 import com.agymobile.model.GitStatusResponse
@@ -39,14 +42,17 @@ import com.agymobile.model.QueuedPromptItem
 import com.agymobile.model.QuotaSnapshot
 import com.agymobile.model.ReloadProxyRequest
 import com.agymobile.model.RespondPermissionResponse
+import com.agymobile.model.RewindSessionResponse
 import com.agymobile.model.ServerInfo
 import com.agymobile.model.ServerProfile
 import com.agymobile.model.SessionActivityResponse
+import com.agymobile.model.SessionBranchesResponse
 import com.agymobile.model.SessionConfigOptions
 import com.agymobile.model.SessionSummary
 import com.agymobile.model.SessionUpdateKind
 import com.agymobile.model.SlashCommandItem
 import com.agymobile.model.SlashCommandMatcher
+import com.agymobile.model.SystemPermissionsStatus
 import com.agymobile.model.UpdateProxyRequest
 import com.agymobile.state.AgyMainViewModel
 import com.agymobile.ui.components.buildEcosystemDrawerSummary
@@ -809,7 +815,8 @@ class EcosystemProxyAndCommandsTest {
             sessionId: String,
             model: String?,
             thinkingLevel: String?,
-            mode: String?
+            mode: String?,
+            autoApproveAll: Boolean?
         ): Result<SessionConfigOptions> = Result.success(SessionConfigOptions())
 
         override suspend fun resolveAttachmentMetadata(uriString: String): Result<PendingAttachment> =
@@ -851,7 +858,33 @@ class EcosystemProxyAndCommandsTest {
         }
 
         override suspend fun cancelQueuedPrompt(serverId: String, sessionId: String, queueId: String): Result<Unit> = Result.success(Unit)
-        override suspend fun cancelTurn(serverId: String, sessionId: String): Result<Unit> = Result.success(Unit)
+        override suspend fun sendQueuedPromptNow(serverId: String, sessionId: String, queueId: String): Result<PromptResponse> =
+            Result.success(PromptResponse())
+        override suspend fun cancelTurn(
+            serverId: String,
+            sessionId: String,
+            clearQueue: Boolean?,
+            dispatchQueued: Boolean?
+        ): Result<CancelSessionResponse> = Result.success(CancelSessionResponse())
+        override suspend fun rewindSession(
+            serverId: String,
+            sessionId: String,
+            targetSeq: Long,
+            editText: String?,
+            attachmentIds: List<String>
+        ): Result<RewindSessionResponse> = Result.success(RewindSessionResponse(rewoundToSeq = targetSeq))
+        override suspend fun forkSession(
+            serverId: String,
+            sessionId: String,
+            upToSeq: Long?,
+            title: String?,
+            branchLabel: String?,
+            initialPrompt: String?
+        ): Result<ForkSessionResponse> = Result.failure(UnsupportedOperationException())
+        override suspend fun listSessionBranches(serverId: String, sessionId: String): Result<SessionBranchesResponse> =
+            Result.success(SessionBranchesResponse(rootSessionId = sessionId, currentSessionId = sessionId))
+        override suspend fun askSessionBtw(serverId: String, sessionId: String, question: String): Result<BtwResponse> =
+            Result.success(BtwResponse(question = question, answer = "ok"))
         override suspend fun respondPermission(
             serverId: String,
             reqId: String,
@@ -906,6 +939,19 @@ class EcosystemProxyAndCommandsTest {
             val reloaded = current.copy(reloadPending = false, activeTurns = 0)
             proxyStatusesFlow.value = proxyStatusesFlow.value + (serverId to reloaded)
             reloaded
+        }
+
+        override suspend fun getSystemPermissions(serverId: String): Result<SystemPermissionsStatus> = runCatching {
+            check404(serverId)
+            SystemPermissionsStatus(autoApproveAll = false)
+        }
+
+        override suspend fun updateSystemPermissions(
+            serverId: String,
+            autoApproveAll: Boolean
+        ): Result<SystemPermissionsStatus> = runCatching {
+            check404(serverId)
+            SystemPermissionsStatus(autoApproveAll = autoApproveAll)
         }
 
         override suspend fun getSessionCommands(serverId: String, sessionId: String): Result<List<SlashCommandItem>> = runCatching {

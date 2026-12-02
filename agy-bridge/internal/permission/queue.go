@@ -287,6 +287,66 @@ func (q *Queue) Cancel(reqID, reason string) (Decision, bool, error) {
 	return dec, false, hookErr
 }
 
+// SelectAutoAllowOptionID picks the best official ACP allow option from opts
+// (allow_always -> allow_once -> first allow-like option). Returns "" if opts is non-empty
+// and contains no safe allow option.
+func SelectAutoAllowOptionID(opts []Option) string {
+	if len(opts) == 0 {
+		return "allow_once"
+	}
+	isRejectLike := func(s string) bool {
+		low := strings.ToLower(strings.TrimSpace(s))
+		return strings.Contains(low, "reject") || strings.Contains(low, "deny") || strings.Contains(low, "cancel") || strings.Contains(low, "abort")
+	}
+	for _, o := range opts {
+		if strings.EqualFold(strings.TrimSpace(o.Kind), "allow_always") || strings.EqualFold(strings.TrimSpace(o.OptionID), "allow_always") {
+			if strings.TrimSpace(o.OptionID) != "" {
+				return strings.TrimSpace(o.OptionID)
+			}
+		}
+	}
+	for _, o := range opts {
+		if strings.EqualFold(strings.TrimSpace(o.Kind), "allow_once") || strings.EqualFold(strings.TrimSpace(o.OptionID), "allow_once") {
+			if strings.TrimSpace(o.OptionID) != "" {
+				return strings.TrimSpace(o.OptionID)
+			}
+		}
+	}
+	for _, o := range opts {
+		id := strings.TrimSpace(o.OptionID)
+		kind := strings.ToLower(strings.TrimSpace(o.Kind))
+		idLow := strings.ToLower(id)
+		if id == "" || isRejectLike(kind) || isRejectLike(idLow) {
+			continue
+		}
+		if strings.HasPrefix(kind, "allow") || strings.Contains(kind, "allow") || strings.HasPrefix(idLow, "allow") || strings.Contains(idLow, "allow") {
+			return id
+		}
+	}
+	return ""
+}
+
+// AutoApproveMatching resolves every pending request satisfying match using the best
+// official ACP allow option (allow_always -> allow_once -> first allow-kind option).
+func (q *Queue) AutoApproveMatching(match func(*Request) bool, source string) []Decision {
+	if strings.TrimSpace(source) == "" {
+		source = "auto_approve_all"
+	}
+	pending := q.listPendingMatching(match)
+	decisions := make([]Decision, 0, len(pending))
+	for _, req := range pending {
+		optID := SelectAutoAllowOptionID(req.Options)
+		if optID == "" {
+			continue
+		}
+		dec, alreadyResolved, err := q.Respond(req.ReqID, optID, source)
+		if err == nil && !alreadyResolved {
+			decisions = append(decisions, dec)
+		}
+	}
+	return decisions
+}
+
 // CancelSession cancels all pending permission requests belonging to sessionID,
 // unblocking every waiter with StatusCancelled, and returns the cancelled decisions.
 func (q *Queue) CancelSession(sessionID string) []Decision {

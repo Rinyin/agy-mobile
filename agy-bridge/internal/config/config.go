@@ -71,6 +71,7 @@ type AgyConfig struct {
 	AppDataDir             string   `yaml:"app_data_dir,omitempty"`
 	ExtraAppDataDirs       []string `yaml:"extra_app_data_dirs,omitempty"`
 	AutoDiscoverWorkspaces bool     `yaml:"auto_discover_workspaces,omitempty"`
+	AutoApproveAll         bool     `yaml:"auto_approve_all,omitempty"`
 	ExtraEnv               []string `yaml:"extra_env"`
 	DisableTelemetry       bool     `yaml:"disable_telemetry"`
 }

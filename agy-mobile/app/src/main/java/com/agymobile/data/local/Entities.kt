@@ -10,6 +10,7 @@ import com.agymobile.model.ContextUsage
 import com.agymobile.model.EventEnvelope
 import com.agymobile.model.ProjectSummary
 import com.agymobile.model.ServerProfile
+import com.agymobile.model.SessionMetrics
 import com.agymobile.model.SessionStatus
 import com.agymobile.model.SessionSummary
 import kotlinx.serialization.json.JsonObject
@@ -139,8 +140,12 @@ data class SessionEntity(
     @ColumnInfo(name = "thinking_level")
     val thinkingLevel: String = "",
     val mode: String = "",
+    @ColumnInfo(name = "auto_approve_all", defaultValue = "0")
+    val autoApproveAll: Boolean = false,
     @ColumnInfo(name = "context_usage_json", defaultValue = "''")
     val contextUsageJson: String = "",
+    @ColumnInfo(name = "metrics_json", defaultValue = "''")
+    val metricsJson: String = "",
     @ColumnInfo(name = "agent_activity_json", defaultValue = "''")
     val agentActivityJson: String = "",
     @ColumnInfo(name = "subagent_count", defaultValue = "0")
@@ -153,6 +158,12 @@ data class SessionEntity(
     val swarmWorkingCount: Int = 0,
     @ColumnInfo(name = "swarm_member_count", defaultValue = "0")
     val swarmMemberCount: Int = 0,
+    @ColumnInfo(name = "parent_session_id", defaultValue = "''")
+    val parentSessionId: String = "",
+    @ColumnInfo(name = "branch_from_seq", defaultValue = "0")
+    val branchFromSeq: Long = 0L,
+    @ColumnInfo(name = "branch_label", defaultValue = "''")
+    val branchLabel: String = "",
     @ColumnInfo(name = "created_at")
     val createdAt: String = "",
     @ColumnInfo(name = "updated_at")
@@ -172,7 +183,9 @@ data class SessionEntity(
             model = model,
             thinkingLevel = thinkingLevel,
             mode = mode,
+            autoApproveAll = autoApproveAll,
             contextUsage = decodeContextUsage(contextUsageJson),
+            metrics = decodeSessionMetrics(metricsJson),
             subagentCount = decodedActivity?.subagents?.size ?: subagentCount,
             runningSubagentCount = if (parsedStatus.isActive) {
                 decodedActivity?.runningSubagentCount ?: runningSubagentCount
@@ -187,6 +200,9 @@ data class SessionEntity(
             },
             swarmMemberCount = decodedActivity?.swarm?.activeMemberCount ?: swarmMemberCount,
             agentActivity = decodedActivity,
+            parentSessionId = parentSessionId,
+            branchFromSeq = branchFromSeq,
+            branchLabel = branchLabel,
             createdAt = createdAt,
             updatedAt = updatedAt
         )
@@ -203,6 +219,18 @@ data class SessionEntity(
         fun encodeContextUsage(usage: ContextUsage?): String {
             if (usage == null) return ""
             return AgyJson.encodeToString(ContextUsage.serializer(), usage)
+        }
+
+        fun decodeSessionMetrics(raw: String): SessionMetrics? {
+            if (raw.isBlank()) return null
+            return runCatching {
+                AgyJson.decodeFromString(SessionMetrics.serializer(), raw)
+            }.getOrNull()
+        }
+
+        fun encodeSessionMetrics(metrics: SessionMetrics?): String {
+            if (metrics == null) return ""
+            return AgyJson.encodeToString(SessionMetrics.serializer(), metrics)
         }
 
         fun decodeAgentActivity(raw: String): AgentActivity? {
@@ -231,7 +259,9 @@ data class SessionEntity(
                 model = session.model,
                 thinkingLevel = session.thinkingLevel,
                 mode = session.mode,
+                autoApproveAll = session.autoApproveAll,
                 contextUsageJson = encodeContextUsage(session.contextUsage),
+                metricsJson = encodeSessionMetrics(session.metrics),
                 agentActivityJson = encodeAgentActivity(act),
                 subagentCount = act?.subagents?.size ?: session.subagentCount,
                 runningSubagentCount = if (parsedStatus.isActive) {
@@ -246,6 +276,9 @@ data class SessionEntity(
                     0
                 },
                 swarmMemberCount = act?.swarm?.activeMemberCount ?: session.swarmMemberCount,
+                parentSessionId = session.parentSessionId,
+                branchFromSeq = session.branchFromSeq,
+                branchLabel = session.branchLabel,
                 createdAt = session.createdAt,
                 updatedAt = session.updatedAt
             )

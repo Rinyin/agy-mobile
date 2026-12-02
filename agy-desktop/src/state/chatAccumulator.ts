@@ -7,11 +7,20 @@ import type {
   EventEnvelope,
   PlanStep,
   SessionConfigOptions,
+  SessionMetrics,
+  SessionStatus,
   SlashCommandItem,
   ToolCallStatus,
+  TurnMetrics,
 } from '../types/models';
 import { normalizeSlashCommands, parseSessionConfigOptions } from '../api/bridgeClient';
 import { mergeContextUsage, normalizeContextUsage } from '../utils/format';
+import {
+  accumulateSessionMetrics,
+  computeTurnMetricsFromUsage,
+  parseSessionMetrics,
+  parseTurnMetrics,
+} from '../utils/metrics';
 
 export interface OptimisticUserMessage {
   localId: string;
@@ -22,13 +31,38 @@ export interface OptimisticUserMessage {
   timestamp: string;
 }
 
+export interface AccumulatedSessionStatus {
+  status: SessionStatus;
+  parkedWaitingSubagents: boolean;
+}
+
 export interface AccumulatedSessionTimeline {
   items: ChatItem[];
   latestConfig: SessionConfigOptions | null;
   latestTitle: string | null;
   latestContextUsage: ContextUsage | null;
+  latestSessionMetrics: SessionMetrics | null;
   latestAgentActivity: AgentActivity | null;
   latestCommands: SlashCommandItem[] | null;
+  latestSessionStatus: AccumulatedSessionStatus | null;
+}
+
+function normalizeSessionStatusValue(raw?: string | null): SessionStatus | null {
+  const s = (raw ?? '').trim().toLowerCase();
+  if (s === 'idle' || s === 'running' || s === 'waiting_permission' || s === 'error') {
+    return s;
+  }
+  return null;
+}
+
+function isSwarmWaitTool(toolName: string, title: string): boolean {
+  return /\bswarm_wait\b/i.test(`${toolName} ${title}`);
+}
+
+function parseTimestampMs(iso: string | undefined | null): number | null {
+  if (!iso || iso.startsWith('0001-')) return null;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
 export function normalizeToolCallStatus(raw?: string | null): ToolCallStatus | '' {
@@ -350,13 +384,17 @@ export class IncrementalChatAccumulator {
   private toolIndexById = new Map<string, number>();
   private unsettledToolIndices = new Set<number>();
   private currentTurnPlanIndex: number | null = null;
+  private currentTurnStartedAtMs: number | null = null;
+  private currentTurnFirstChunkAtMs: number | null = null;
   private initialConfigSnapshot: SessionConfigOptions | null;
 
   latestConfig: SessionConfigOptions | null;
   latestTitle: string | null = null;
   latestContextUsage: ContextUsage | null = null;
+  latestSessionMetrics: SessionMetrics | null = null;
   latestAgentActivity: AgentActivity | null = null;
   latestCommands: SlashCommandItem[] | null = null;
+  latestSessionStatus: AccumulatedSessionStatus | null = null;
 
   constructor(initialConfig: SessionConfigOptions | null = null) {
     this.initialConfigSnapshot = initialConfig;
@@ -365,6 +403,13 @@ export class IncrementalChatAccumulator {
 
   currentMaxSeq(): number {
     return this.maxSeq;
+  }
+
+  getOrderedEvents(): EventEnvelope[] {
+    return [
+      ...Array.from(this.rawBySeq.values()).sort((a, b) => a.seq - b.seq),
+      ...this.zeroSeqEvents,
+    ];
   }
 
   reset(events: EventEnvelope[], initialConfig: SessionConfigOptions | null = this.initialConfigSnapshot) {
@@ -457,8 +502,10 @@ export class IncrementalChatAccumulator {
       latestConfig: this.latestConfig,
       latestTitle: this.latestTitle,
       latestContextUsage: this.latestContextUsage,
+      latestSessionMetrics: this.latestSessionMetrics,
       latestAgentActivity: this.latestAgentActivity,
       latestCommands: this.latestCommands,
+      latestSessionStatus: this.latestSessionStatus,
     };
   }
 
@@ -478,11 +525,15 @@ export class IncrementalChatAccumulator {
     this.toolIndexById.clear();
     this.unsettledToolIndices.clear();
     this.currentTurnPlanIndex = null;
+    this.currentTurnStartedAtMs = null;
+    this.currentTurnFirstChunkAtMs = null;
     this.latestConfig = this.initialConfigSnapshot;
     this.latestTitle = null;
     this.latestContextUsage = null;
+    this.latestSessionMetrics = null;
     this.latestAgentActivity = null;
     this.latestCommands = null;
+    this.latestSessionStatus = null;
 
     const ordered = Array.from(this.rawBySeq.values()).sort((a, b) => a.seq - b.seq);
     for (const ev of ordered) {
@@ -521,6 +572,9 @@ export class IncrementalChatAccumulator {
         this.finalizeStreamingItems();
         this.settleNonTerminalToolCalls('completed');
         this.currentTurnPlanIndex = null;
+        this.currentTurnStartedAtMs = parseTimestampMs(env.ts) ?? Date.now();
+        this.currentTurnFirstChunkAtMs = null;
+        this.latestSessionStatus = { status: 'running', parkedWaitingSubagents: false };
         const turnId = strField(payload, 'turn_id', 'turnId') ?? '';
         const { text, attachments } = extractUserMessage(payload);
         if (text.trim() || attachments.length > 0) {
@@ -586,6 +640,13 @@ export class IncrementalChatAccumulator {
           case 'agent_message_chunk': {
             const delta = extractChunkText(body) ?? extractChunkText(payload) ?? '';
             if (!delta) break;
+            if (this.latestSessionStatus?.parkedWaitingSubagents) {
+              this.latestSessionStatus = { status: 'running', parkedWaitingSubagents: false };
+            }
+            const chunkTs = parseTimestampMs(env.ts) ?? Date.now();
+            if (this.currentTurnFirstChunkAtMs === null) {
+              this.currentTurnFirstChunkAtMs = chunkTs;
+            }
             const last = this.items[this.items.length - 1];
             if (last && last.kind === 'agent_message' && last.isStreaming) {
               this.items[this.items.length - 1] = { ...last, text: last.text + delta };
@@ -599,6 +660,7 @@ export class IncrementalChatAccumulator {
                 timestamp: env.ts,
                 text: delta,
                 isStreaming: true,
+                streamStartedAtMs: chunkTs,
               });
             }
             break;
@@ -608,6 +670,12 @@ export class IncrementalChatAccumulator {
           case 'agent_thought_chunk': {
             const delta = extractChunkText(body) ?? extractChunkText(payload) ?? '';
             if (!delta) break;
+            if (this.latestSessionStatus?.parkedWaitingSubagents) {
+              this.latestSessionStatus = { status: 'running', parkedWaitingSubagents: false };
+            }
+            if (this.currentTurnFirstChunkAtMs === null) {
+              this.currentTurnFirstChunkAtMs = parseTimestampMs(env.ts) ?? Date.now();
+            }
             const last = this.items[this.items.length - 1];
             if (last && last.kind === 'thought_block' && last.isStreaming) {
               this.items[this.items.length - 1] = { ...last, text: last.text + delta };
@@ -657,9 +725,14 @@ export class IncrementalChatAccumulator {
             const rawStatus = strField(body, 'status') ?? strField(payload, 'status') ?? '';
             const normalizedIncoming = normalizeToolCallStatus(rawStatus);
             const meaningful = hasMeaningfulToolOutput(output);
+            const isSwarmWait = isSwarmWaitTool(toolName, title);
+            const swarmWaitParked =
+              isSwarmWait && (/waiting for a message/i.test(output) || normalizedIncoming === 'completed');
 
             let resolvedIncoming: ToolCallStatus | '' = '';
-            if (normalizedIncoming && isTerminalToolStatus(normalizedIncoming)) {
+            if (swarmWaitParked) {
+              resolvedIncoming = 'completed';
+            } else if (normalizedIncoming && isTerminalToolStatus(normalizedIncoming)) {
               resolvedIncoming = normalizedIncoming;
             } else if (rawKind === 'tool_call_update' && meaningful) {
               resolvedIncoming = 'completed';
@@ -669,6 +742,14 @@ export class IncrementalChatAccumulator {
               resolvedIncoming = normalizedIncoming;
             } else if (rawKind === 'tool_call') {
               resolvedIncoming = 'running';
+            }
+
+            if (swarmWaitParked) {
+              this.finalizeStreamingItems();
+              this.settleNonTerminalToolCalls('completed');
+              this.latestSessionStatus = { status: 'idle', parkedWaitingSubagents: true };
+            } else if (!isSwarmWait && this.latestSessionStatus?.parkedWaitingSubagents) {
+              this.latestSessionStatus = { status: 'running', parkedWaitingSubagents: false };
             }
 
             const diffPreview =
@@ -800,6 +881,25 @@ export class IncrementalChatAccumulator {
             break;
           }
 
+          case 'session_status': {
+            const parsedStatus =
+              normalizeSessionStatusValue(strField(body, 'status')) ??
+              normalizeSessionStatusValue(strField(payload, 'status'));
+            const parked = Boolean(
+              body.parked_waiting_subagents ??
+                payload.parked_waiting_subagents ??
+                body.parkedWaitingSubagents ??
+                payload.parkedWaitingSubagents
+            );
+            const nextStatus: SessionStatus = parsedStatus ?? (parked ? 'idle' : 'running');
+            this.latestSessionStatus = { status: nextStatus, parkedWaitingSubagents: parked };
+            if (nextStatus === 'idle' || parked) {
+              this.finalizeStreamingItems();
+              this.settleNonTerminalToolCalls('completed');
+            }
+            break;
+          }
+
           case 'available_commands':
           case 'available_commands_update': {
             const cmds = normalizeSlashCommands(
@@ -819,10 +919,71 @@ export class IncrementalChatAccumulator {
         const stopReason = strField(payload, 'stop_reason', 'stopReason') ?? '';
         const isCancelled = stopReason.toLowerCase() === 'cancelled' || stopReason.toLowerCase() === 'canceled';
         this.settleNonTerminalToolCalls(isCancelled ? 'cancelled' : 'completed');
+        this.latestSessionStatus = { status: 'idle', parkedWaitingSubagents: false };
         const usage = extractContextUsage(payload, env.ts);
         if (usage) {
           this.latestContextUsage = mergeContextUsage(this.latestContextUsage, usage);
         }
+
+        // Parse authoritative turn_metrics & session_metrics (#61), falling back gracefully
+        // to usage-derived cache/TPS calculation on older bridges.
+        let turnMetrics: TurnMetrics | null = parseTurnMetrics(
+          payload.turn_metrics ?? payload.turnMetrics
+        );
+        if (!turnMetrics && usage) {
+          const completedTs = parseTimestampMs(env.ts);
+          const durationMs =
+            completedTs && this.currentTurnStartedAtMs && completedTs > this.currentTurnStartedAtMs
+              ? completedTs - this.currentTurnStartedAtMs
+              : 0;
+          const ttftMs =
+            this.currentTurnFirstChunkAtMs &&
+            this.currentTurnStartedAtMs &&
+            this.currentTurnFirstChunkAtMs >= this.currentTurnStartedAtMs
+              ? this.currentTurnFirstChunkAtMs - this.currentTurnStartedAtMs
+              : 0;
+          const generationMs =
+            completedTs &&
+            this.currentTurnFirstChunkAtMs &&
+            completedTs > this.currentTurnFirstChunkAtMs
+              ? completedTs - this.currentTurnFirstChunkAtMs
+              : durationMs > ttftMs
+                ? durationMs - ttftMs
+                : 0;
+          turnMetrics = computeTurnMetricsFromUsage(usage, {
+            duration_ms: durationMs,
+            ttft_ms: ttftMs,
+            generation_ms: generationMs,
+          });
+        }
+
+        if (turnMetrics) {
+          // Attach per-turn metrics to the turn's final agent_message
+          for (let i = this.items.length - 1; i >= 0; i--) {
+            const it = this.items[i];
+            if (it.kind === 'user_message') break;
+            if (it.kind === 'agent_message') {
+              this.items[i] = { ...it, turnMetrics };
+              break;
+            }
+          }
+        }
+
+        const parsedSessionMetrics = parseSessionMetrics(
+          payload.session_metrics ?? payload.sessionMetrics
+        );
+        if (parsedSessionMetrics) {
+          this.latestSessionMetrics = parsedSessionMetrics;
+        } else if (turnMetrics) {
+          this.latestSessionMetrics = accumulateSessionMetrics(
+            this.latestSessionMetrics,
+            turnMetrics
+          );
+        }
+
+        this.currentTurnStartedAtMs = null;
+        this.currentTurnFirstChunkAtMs = null;
+
         if (isCancelled) {
           this.items.push({
             kind: 'system_notice',
@@ -845,6 +1006,10 @@ export class IncrementalChatAccumulator {
           errorCode.toLowerCase() === 'canceled' ||
           message.toLowerCase().includes('cancel');
         this.settleNonTerminalToolCalls(isCancelled ? 'cancelled' : 'failed');
+        this.latestSessionStatus = {
+          status: isCancelled ? 'idle' : 'error',
+          parkedWaitingSubagents: false,
+        };
         this.items.push({
           kind: 'error_notice',
           id: `err_${env.seq}`,
@@ -874,13 +1039,20 @@ function isOperationItem(item: ChatItem): boolean {
   return item.kind === 'thought_block' || item.kind === 'tool_call' || item.kind === 'plan_card';
 }
 
+function groupHasSwarmWait(items: ChatItem[]): boolean {
+  return items.some(
+    (it) => it.kind === 'tool_call' && isSwarmWaitTool(it.toolName, it.title)
+  );
+}
+
 /**
  * Pure O(N) transform folding consecutive operation items (thinking + tool calls + plan)
  * into calm collapsible Operation Groups (Codex/OpenCode/Antigravity parity).
  */
 export function buildChatTimelineEntries(
   items: ChatItem[],
-  isSessionActive: boolean
+  isSessionActive: boolean,
+  isSessionParked = false
 ): ChatTimelineEntry[] {
   if (items.length === 0) return [];
   const result: ChatTimelineEntry[] = [];
@@ -901,8 +1073,14 @@ export function buildChatTimelineEntries(
     const groupItems = items.slice(start, i);
     const isTrailing = i === items.length;
     const isActiveGroup = isSessionActive && isTrailing;
+    const isParkedGroup =
+      !isSessionActive && isTrailing && (isSessionParked || groupHasSwarmWait(groupItems));
 
-    if (groupItems.length >= 2 || (!isActiveGroup && groupItems[0].kind === 'plan_card')) {
+    if (
+      groupItems.length >= 2 ||
+      (!isActiveGroup && groupItems[0].kind === 'plan_card') ||
+      isParkedGroup
+    ) {
       const groupId = `opgroup_${groupItems[0].id}`;
       result.push({
         type: 'operation_group',
@@ -910,6 +1088,7 @@ export function buildChatTimelineEntries(
         groupId,
         items: groupItems,
         isActive: isActiveGroup,
+        ...(isParkedGroup ? { isParked: true } : {}),
       });
     } else {
       result.push({ type: 'single', stableKey: groupItems[0].id, item: groupItems[0] });
@@ -921,7 +1100,8 @@ export function buildChatTimelineEntries(
 export function formatOperationSummary(
   items: ChatItem[],
   isActive: boolean,
-  hasFailure: boolean
+  hasFailure: boolean,
+  isParked = false
 ): string {
   if (items.length === 1 && items[0].kind === 'plan_card') {
     const total = items[0].steps.length;
@@ -949,9 +1129,11 @@ export function formatOperationSummary(
 
   const prefix = isActive
     ? `Working through ${items.length} steps`
-    : hasFailure
-      ? `Ran ${items.length} steps · with errors`
-      : `Explored ${items.length} steps`;
+    : isParked
+      ? `等待子代理响应 · ${items.length} steps`
+      : hasFailure
+        ? `Ran ${items.length} steps · with errors`
+        : `Explored ${items.length} steps`;
 
   return parts.length > 0 ? `${prefix} (${parts.join(' · ')})` : prefix;
 }

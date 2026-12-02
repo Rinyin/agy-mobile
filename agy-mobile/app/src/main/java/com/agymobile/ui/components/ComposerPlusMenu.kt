@@ -132,10 +132,15 @@ fun ComposerPlusMenuPopup(
     val currentThinkingLabel = thinkingOpt?.options?.firstOrNull { it.value == currentThinkingValue }?.label
         ?: currentThinkingValue
 
-    val currentModeId = sessionConfig.resolvedCurrentModeId
+    val isAutoApproveAll = activeSession?.autoApproveAll == true
+    val rawModeId = sessionConfig.resolvedCurrentModeId
         ?: activeSession?.mode?.ifBlank { null }
-    val currentModeLabel = modeOptions.firstOrNull { it.id == currentModeId }?.name
-        ?: currentModeId
+    val currentModeId = if (isAutoApproveAll) "bypass" else rawModeId
+    val currentModeLabel = if (isAutoApproveAll) {
+        "全部允许"
+    } else {
+        modeOptions.firstOrNull { it.id == currentModeId }?.name ?: currentModeId
+    }
 
     Popup(
         alignment = Alignment.BottomStart,
@@ -268,13 +273,25 @@ fun ComposerPlusMenuPopup(
 
                     ComposerPlusMenuPage.MODE -> {
                         val modeChoices = remember(modeOptions) {
-                            modeOptions.map {
-                                ConfigOptionChoice(
-                                    value = it.id,
-                                    label = it.name,
-                                    description = it.description
-                                )
-                            }
+                            val bypassChoice = ConfigOptionChoice(
+                                value = "bypass",
+                                label = "全部允许 (Bypass)",
+                                description = "自动放行所有文件编辑与终端命令，不再逐条弹窗审批"
+                            )
+                            val serverChoices = modeOptions
+                                .filterNot {
+                                    it.id.equals("bypass", ignoreCase = true) ||
+                                        it.id.equals("allow-all", ignoreCase = true) ||
+                                        it.id.equals("auto_approve_all", ignoreCase = true)
+                                }
+                                .map {
+                                    ConfigOptionChoice(
+                                        value = it.id,
+                                        label = it.name,
+                                        description = it.description
+                                    )
+                                }
+                            listOf(bypassChoice) + serverChoices
                         }
                         PlusMenuOptionSubPage(
                             title = "执行模式",

@@ -219,4 +219,182 @@ describe('IncrementalChatAccumulator & Operation Grouping', () => {
     expect(timeline.latestCommands).toHaveLength(2);
     expect(timeline.latestCommands?.[0].name).toBe('compact');
   });
+
+  it('attaches turn_metrics to final agent_message and captures session_metrics on turn.completed', () => {
+    const timeline = accumulateChatEvents([
+      {
+        seq: 1,
+        ts: '2026-12-01T10:00:00.000Z',
+        session_id: 's1',
+        type: 'turn.started',
+        payload: { turn_id: 't1', user_message: 'Measure TPS' },
+      },
+      {
+        seq: 2,
+        ts: '2026-12-01T10:00:00.420Z',
+        session_id: 's1',
+        type: 'session.update',
+        payload: { kind: 'agent_message_chunk', text: 'Here is the result.' },
+      },
+      {
+        seq: 3,
+        ts: '2026-12-01T10:00:02.450Z',
+        session_id: 's1',
+        type: 'turn.completed',
+        payload: {
+          turn_id: 't1',
+          stop_reason: 'end_turn',
+          turn_metrics: {
+            duration_ms: 2450,
+            ttft_ms: 420,
+            generation_ms: 2030,
+            input_tokens: 11250,
+            output_tokens: 320,
+            thought_tokens: 90,
+            cached_read_tokens: 9200,
+            cached_write_tokens: 1100,
+            uncached_input_tokens: 2050,
+            total_tokens: 11570,
+            tps: 130.61,
+            generation_tps: 157.64,
+            cache_hit_percent: 81.8,
+            cache_saved_tokens: 9200,
+          },
+          session_metrics: {
+            turn_count: 2,
+            total_input_tokens: 22500,
+            total_output_tokens: 640,
+            total_thought_tokens: 180,
+            total_cached_read_tokens: 18400,
+            total_cached_write_tokens: 2200,
+            total_uncached_input_tokens: 4100,
+            total_tokens: 23140,
+            total_duration_ms: 4900,
+            total_generation_ms: 4060,
+            last_tps: 130.61,
+            last_generation_tps: 157.64,
+            avg_tps: 130.61,
+            avg_generation_tps: 157.64,
+            last_ttft_ms: 420,
+            last_cache_hit_percent: 81.8,
+            cache_hit_percent: 81.8,
+          },
+        },
+      },
+    ]);
+
+    const agentMsg = timeline.items.find((i) => i.kind === 'agent_message');
+    expect(agentMsg?.kind).toBe('agent_message');
+    if (agentMsg?.kind === 'agent_message') {
+      expect(agentMsg.streamStartedAtMs).toBe(Date.parse('2026-12-01T10:00:00.420Z'));
+      expect(agentMsg.turnMetrics?.generation_tps).toBe(157.64);
+      expect(agentMsg.turnMetrics?.cache_hit_percent).toBe(81.8);
+    }
+    expect(timeline.latestSessionMetrics?.turn_count).toBe(2);
+    expect(timeline.latestSessionMetrics?.avg_generation_tps).toBe(157.64);
+  });
+
+  it('fallback-computes turnMetrics & latestSessionMetrics from usage when older bridge omits turn_metrics', () => {
+    const timeline = accumulateChatEvents([
+      {
+        seq: 1,
+        ts: '2026-12-01T10:00:00.000Z',
+        session_id: 's1',
+        type: 'turn.started',
+        payload: { turn_id: 't1', user_message: 'Legacy bridge test' },
+      },
+      {
+        seq: 2,
+        ts: '2026-12-01T10:00:00.500Z',
+        session_id: 's1',
+        type: 'session.update',
+        payload: { kind: 'message_chunk', text: 'Legacy response' },
+      },
+      {
+        seq: 3,
+        ts: '2026-12-01T10:00:02.500Z',
+        session_id: 's1',
+        type: 'turn.completed',
+        payload: {
+          turn_id: 't1',
+          stop_reason: 'end_turn',
+          usage: {
+            input_tokens: 10000,
+            output_tokens: 200,
+            cached_read_tokens: 8000,
+            total_tokens: 10200,
+          },
+        },
+      },
+    ]);
+
+    const agentMsg = timeline.items.find((i) => i.kind === 'agent_message');
+    if (agentMsg?.kind === 'agent_message') {
+      expect(agentMsg.turnMetrics?.duration_ms).toBe(2500);
+      expect(agentMsg.turnMetrics?.ttft_ms).toBe(500);
+      expect(agentMsg.turnMetrics?.generation_tps).toBe(100);
+      expect(agentMsg.turnMetrics?.cache_hit_percent).toBe(80);
+    }
+    expect(timeline.latestSessionMetrics?.turn_count).toBe(1);
+    expect(timeline.latestSessionMetrics?.cache_hit_percent).toBe(80);
+  });
+
+  it('settles dangling tool calls cleanly on session_status parked_waiting_subagents and resumes on next chunk', () => {
+    const acc = new IncrementalChatAccumulator();
+    acc.append({
+      seq: 1,
+      ts: '2026-12-01T10:00:00Z',
+      session_id: 's_coord',
+      type: 'turn.started',
+      payload: { turn_id: 't1', user_message: 'Run swarm' },
+    });
+    acc.append({
+      seq: 2,
+      ts: '2026-12-01T10:00:01Z',
+      session_id: 's_coord',
+      type: 'session.update',
+      payload: { kind: 'tool_call', tool_call_id: 'tc_wait', tool_name: 'swarm_wait', title: 'Wait for workers' },
+    });
+    acc.append({
+      seq: 3,
+      ts: '2026-12-01T10:00:02Z',
+      session_id: 's_coord',
+      type: 'session.update',
+      payload: {
+        kind: 'session_status',
+        status: 'idle',
+        parked_waiting_subagents: true,
+      },
+    });
+
+    const parkedSnap = acc.snapshot([], true);
+    expect(parkedSnap.latestSessionStatus).toEqual({
+      status: 'idle',
+      parkedWaitingSubagents: true,
+    });
+    const waitTool = parkedSnap.items.find((it) => it.kind === 'tool_call');
+    expect(waitTool?.kind === 'tool_call' && waitTool.status).toBe('completed');
+
+    const entries = buildChatTimelineEntries(parkedSnap.items, false, true);
+    const group = entries.find((e) => e.type === 'operation_group');
+    expect(group?.type).toBe('operation_group');
+    if (group?.type === 'operation_group') {
+      expect(group.isActive).toBe(false);
+      expect(group.isParked).toBe(true);
+      expect(formatOperationSummary(group.items, false, false, true)).toContain('等待子代理响应');
+    }
+
+    // When coordinator wakes up with a new message chunk, parked clears back to running
+    acc.append({
+      seq: 4,
+      ts: '2026-12-01T10:01:00Z',
+      session_id: 's_coord',
+      type: 'session.update',
+      payload: { kind: 'agent_message_chunk', text: 'Workers completed!' },
+    });
+    expect(acc.latestSessionStatus).toEqual({
+      status: 'running',
+      parkedWaitingSubagents: false,
+    });
+  });
 });

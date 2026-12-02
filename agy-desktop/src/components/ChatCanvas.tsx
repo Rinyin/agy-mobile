@@ -2,8 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowLeft,
-  FolderOpen,
-  GitBranch,
+  Clock,
+  Folder,
   KeyRound,
   MessageSquare,
   RefreshCw,
@@ -13,6 +13,7 @@ import {
 import { buildChatTimelineEntries } from '../state/chatAccumulator';
 import { PROJECT_FILTER_NONE, sessionKey, useAppStore } from '../state/useAppStore';
 import type { ChatItem, ProjectSummary, SessionSummary } from '../types/models';
+import { BranchSwitcher } from './BranchSwitcher';
 import { BrandMark } from './BrandMark';
 import { Composer } from './Composer';
 import { PermissionBar } from './PermissionBar';
@@ -35,13 +36,17 @@ export function ChatCanvas() {
 
   const key = activeSessionId ? sessionKey(activeServerId, activeSessionId) : '';
   const items = useAppStore((s) => (key ? s.chatItemsBySession[key] : undefined)) ?? EMPTY_CHAT_ITEMS;
+  const parkedFromStore = useAppStore((s) => (key ? Boolean(s.parkedBySession[key]) : false));
 
   const returnToParentSession = useAppStore((s) => s.returnToParentSession);
   const launchAgyLoginFlow = useAppStore((s) => s.launchAgyLoginFlow);
   const reloadProxy = useAppStore((s) => s.reloadProxy);
   const respondPermission = useAppStore((s) => s.respondPermission);
+  const allowAllInSession = useAppStore((s) => s.allowAllInSession);
   const setRightPaneTab = useAppStore((s) => s.setRightPaneTab);
   const setPreviewAttachment = useAppStore((s) => s.setPreviewAttachment);
+  const rewindSession = useAppStore((s) => s.rewindSession);
+  const forkSession = useAppStore((s) => s.forkSession);
 
   const activeServer = useMemo(
     () => servers.find((s) => s.id === activeServerId) ?? null,
@@ -61,12 +66,16 @@ export function ChatCanvas() {
     return projects.find((p) => p.id === draftProjectId) ?? null;
   }, [draftProjectId, projects]);
 
+  const isSessionParked = Boolean(
+    activeSession?.parked_waiting_subagents || parkedFromStore
+  );
   const isSessionActive =
-    activeSession?.status === 'running' || activeSession?.status === 'waiting_permission';
+    !isSessionParked &&
+    (activeSession?.status === 'running' || activeSession?.status === 'waiting_permission');
 
   const entries = useMemo(
-    () => buildChatTimelineEntries(items, isSessionActive),
-    [items, isSessionActive]
+    () => buildChatTimelineEntries(items, isSessionActive, isSessionParked),
+    [items, isSessionActive, isSessionParked]
   );
 
   const activeSessionPerms = useMemo(
@@ -103,31 +112,39 @@ export function ChatCanvas() {
   const needsAuth = activeServer?.info?.auth_status === 'unauthenticated';
   const proxyPendingReload = Boolean(activeServer?.proxyStatus?.reload_pending);
 
-  const serverLabel = activeServer?.isLocal ? 'This PC' : activeServer?.name || 'This PC';
-
   return (
     <main className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]">
-      {/* Subtle Thread / Draft Header */}
-      {activeSession || parentBreadcrumb ? (
-        <div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-5">
+      {/* Subtle Thread Header (only shown in active session or breadcrumb; empty draft canvas stays pure Codex airy!) */}
+      {(activeSession || parentBreadcrumb) && (
+        <div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)]/80 px-5">
           <div className="flex min-w-0 items-center gap-2">
             {parentBreadcrumb && (
               <button
                 type="button"
                 onClick={() => void returnToParentSession()}
-                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
+                className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-0.5 text-[11.5px] font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
               >
                 <ArrowLeft className="h-3 w-3" />
                 <span>Return to {parentBreadcrumb.title || 'Parent'}</span>
               </button>
             )}
-            <h1 className="m-0 truncate text-[13.5px] font-semibold text-[var(--ink-primary)]">
-              {activeSession?.title || `Thread ${(activeSessionId ?? '').slice(0, 8)}`}
+            <h1 className="m-0 truncate text-[13.5px] font-medium text-[var(--ink-primary)]">
+              {activeSession?.title || `对话 ${(activeSessionId ?? '').slice(0, 8)}`}
             </h1>
+            <BranchSwitcher placement="down" />
+            {isSessionParked && (
+              <span
+                data-testid="parked-subagents-badge"
+                className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--bg-surface-subtle)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--ink-muted)]"
+              >
+                <Clock className="h-3 w-3" />
+                <span>等待子代理响应</span>
+              </span>
+            )}
             {activeSession?.pool === 'sandbox' && (
               <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--ok-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--ok)]">
                 <Shield className="h-3 w-3" />
-                Sandbox
+                <span>Sandbox</span>
               </span>
             )}
           </div>
@@ -140,58 +157,17 @@ export function ChatCanvas() {
                 className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--accent-ink)] transition hover:brightness-95"
               >
                 <Users className="h-3 w-3" />
-                <span>
-                  Swarm · {activeSession.swarm_member_count || 1} agents
-                </span>
+                <span>Swarm · {activeSession.swarm_member_count || 1}</span>
               </button>
             )}
             <span
               title={activeProject?.path || activeSession?.cwd || 'No Project'}
-              className="hidden max-w-[260px] items-center gap-1 truncate font-mono text-[11px] text-[var(--ink-faint)] lg:inline-flex"
+              className="hidden max-w-[240px] items-center gap-1 truncate font-mono text-[11px] text-[var(--ink-faint)] lg:inline-flex"
             >
               {activeSession?.project_id ? (
                 <>
-                  <FolderOpen className="h-3 w-3 shrink-0" />
-                  <span className="truncate">{activeProject?.path || activeSession.cwd}</span>
-                </>
-              ) : (
-                <>
-                  <MessageSquare className="h-3 w-3 shrink-0" />
-                  <span>No Project</span>
-                </>
-              )}
-            </span>
-          </div>
-        </div>
-      ) : (
-        <div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-5">
-          <div className="flex min-w-0 items-center gap-2">
-            <h1 className="m-0 truncate text-[13.5px] font-semibold text-[var(--ink-primary)]">
-              New Conversation
-            </h1>
-            <span className="inline-flex shrink-0 items-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--ink-muted)]">
-              Draft
-            </span>
-            {draftSandbox && (
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--ok-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--ok)]">
-                <Shield className="h-3 w-3" />
-                Sandbox
-              </span>
-            )}
-          </div>
-
-          <div className="flex shrink-0 items-center gap-2 text-[11.5px] text-[var(--ink-muted)]">
-            <span className="hidden text-[11px] text-[var(--ink-faint)] sm:inline">
-              {serverLabel}
-            </span>
-            <span
-              title={draftProject?.path || 'No Project — general conversation'}
-              className="hidden max-w-[260px] items-center gap-1 truncate font-mono text-[11px] text-[var(--ink-faint)] md:inline-flex"
-            >
-              {draftProject ? (
-                <>
-                  <FolderOpen className="h-3 w-3 shrink-0 text-[var(--accent)]" />
-                  <span className="truncate">{draftProject.path}</span>
+                  <Folder className="h-3 w-3 shrink-0" />
+                  <span className="truncate">{activeProject?.name || activeSession.cwd}</span>
                 </>
               ) : (
                 <>
@@ -206,40 +182,40 @@ export function ChatCanvas() {
 
       {/* Official Auth Banner (-32000 / unauthenticated) */}
       {needsAuth && (
-        <div className="flex items-center justify-between gap-3 border-b border-[var(--warn)]/30 bg-[var(--warn-soft)] px-5 py-2 text-[12.5px]">
+        <div className="flex items-center justify-between gap-3 border-b border-[var(--warn)]/25 bg-[var(--warn-soft)] px-5 py-2 text-[12.5px]">
           <div className="flex items-center gap-2 text-[var(--ink-primary)]">
             <KeyRound className="h-4 w-4 shrink-0 text-[var(--warn)]" />
             <span>
-              <strong>Antigravity sign-in required.</strong> Authenticate using the official{' '}
-              <code className="rounded bg-[var(--bg-surface)] px-1 font-mono text-[11.5px]">
+              <strong>需要登录 Antigravity。</strong>请使用官方{' '}
+              <code className="rounded-md bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[11.5px]">
                 agy acp --login
               </code>{' '}
-              command.
+              完成认证。
             </span>
           </div>
           <button
             type="button"
             onClick={() => void launchAgyLoginFlow()}
-            className="shrink-0 rounded-lg bg-[var(--ink-primary)] px-3 py-1 text-[12px] font-medium text-[var(--bg-surface)] transition hover:opacity-90"
+            className="shrink-0 rounded-full bg-[var(--ink-primary)] px-3.5 py-1 text-[12px] font-medium text-[var(--bg-surface)] transition hover:opacity-90"
           >
-            Launch Official agy acp --login
+            启动官方登录
           </button>
         </div>
       )}
 
       {/* Proxy Reload Pending Banner */}
       {proxyPendingReload && (
-        <div className="flex items-center justify-between gap-3 border-b border-[var(--accent)]/25 bg-[var(--accent-soft)] px-5 py-2 text-[12px]">
+        <div className="flex items-center justify-between gap-3 border-b border-[var(--accent)]/20 bg-[var(--accent-soft)] px-5 py-2 text-[12px]">
           <span className="text-[var(--ink-primary)]">
-            Windows System Proxy changed — pending reload for active ACP session pool.
+            系统代理已变化，待重载活跃 ACP 会话池。
           </span>
           <button
             type="button"
             onClick={() => void reloadProxy(true)}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] ring-1 ring-[var(--border-subtle)] transition hover:bg-[var(--bg-surface-hover)]"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--bg-surface)] px-3 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] ring-1 ring-[var(--border-subtle)] transition hover:bg-[var(--bg-surface-hover)]"
           >
             <RefreshCw className="h-3 w-3" />
-            Reload Now
+            <span>立即重载</span>
           </button>
         </div>
       )}
@@ -248,80 +224,56 @@ export function ChatCanvas() {
       <div
         ref={scrollRef}
         onScroll={handleScroll}
-        className="relative min-h-0 flex-1 overflow-y-auto px-5 py-4"
+        className="relative min-h-0 flex-1 overflow-y-auto px-6 py-4"
       >
         {!activeSession ? (
+          /* Codex-Style Ultra-Calm Empty Draft Canvas */
           <div
             data-testid="draft-canvas"
-            className="mx-auto flex h-full max-w-[540px] flex-col items-center justify-center text-center"
+            className="mx-auto flex h-full max-w-[600px] flex-col items-center justify-center pb-10 text-center"
           >
-            <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--bg-surface)] shadow-[var(--shadow-composer)] ring-1 ring-[var(--border-subtle)]">
-              <BrandMark size={30} />
+            <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--bg-surface-subtle)] text-[var(--ink-muted)] ring-1 ring-[var(--border-subtle)]">
+              <BrandMark size={26} />
             </div>
-            <h2 className="m-0 text-[20px] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]">
-              What would you like to work on?
-            </h2>
-            <p className="mt-1.5 mb-0 text-[13px] text-[var(--ink-muted)]">
-              Start typing below and press <kbd className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)] ring-1 ring-[var(--border-subtle)]">Enter</kbd> to launch a conversation on{' '}
-              <span className="font-medium text-[var(--ink-secondary)]">{serverLabel}</span>.
-            </p>
 
-            {/* Active Workspace Target Summary Card */}
-            <div className="mt-5 inline-flex max-w-full items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2 text-[12px] shadow-[var(--shadow-card)]">
+            <h2 className="m-0 text-[22px] font-medium tracking-[-0.02em] text-[var(--ink-primary)]">
               {draftProject ? (
                 <>
-                  <FolderOpen className="h-4 w-4 shrink-0 text-[var(--accent)]" strokeWidth={1.75} />
-                  <span className="truncate font-medium text-[var(--ink-primary)]">
+                  我们应该在{' '}
+                  <span
+                    title={draftProject.path}
+                    className="border-b border-dashed border-[var(--border-strong)] pb-0.5"
+                  >
                     {draftProject.name}
-                  </span>
-                  {draftProject.git_branch && (
-                    <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--ink-muted)]">
-                      <GitBranch className="h-2.5 w-2.5" />
-                      {draftProject.git_branch}
-                    </span>
-                  )}
-                  <span className="hidden max-w-[200px] truncate font-mono text-[11px] text-[var(--ink-faint)] sm:inline">
-                    {draftProject.path}
-                  </span>
+                  </span>{' '}
+                  中做些什么？
                 </>
               ) : (
-                <>
-                  <MessageSquare className="h-4 w-4 shrink-0 text-[var(--ink-muted)]" strokeWidth={1.75} />
-                  <span className="font-medium text-[var(--ink-primary)]">No Project</span>
-                  <span className="text-[11.5px] text-[var(--ink-faint)]">
-                    General conversation · switch workspace below anytime
-                  </span>
-                </>
+                '我们今天想做些什么？'
               )}
-            </div>
+            </h2>
 
-            <div className="mt-4 flex flex-wrap items-center justify-center gap-x-4 gap-y-1 text-[11.5px] text-[var(--ink-faint)]">
-              <span>
-                <code className="rounded bg-[var(--bg-surface-subtle)] px-1 font-mono text-[11px] text-[var(--ink-secondary)]">/</code>{' '}
-                slash commands
-              </span>
-              <span>
-                <code className="rounded bg-[var(--bg-surface-subtle)] px-1 font-mono text-[11px] text-[var(--ink-secondary)]">@</code>{' '}
-                workspace files
-              </span>
-              <span>Paste or drop images &amp; files</span>
-            </div>
+            {draftSandbox && (
+              <div className="mt-3 inline-flex items-center gap-1.5 rounded-full bg-[var(--ok-soft)] px-2.5 py-0.5 text-[11.5px] font-medium text-[var(--ok)]">
+                <Shield className="h-3 w-3" />
+                <span>Sandbox 隔离模式已开启</span>
+              </div>
+            )}
           </div>
         ) : entries.length === 0 ? (
-          <div className="mx-auto flex h-full max-w-[520px] flex-col items-center justify-center text-center">
-            <BrandMark size={28} className="mb-3 opacity-85" />
-            <h2 className="m-0 text-[16px] font-semibold text-[var(--ink-primary)]">
-              {activeSession.title || 'New Thread'}
+          <div className="mx-auto flex h-full max-w-[520px] flex-col items-center justify-center pb-10 text-center">
+            <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--bg-surface-subtle)] ring-1 ring-[var(--border-subtle)]">
+              <BrandMark size={24} />
+            </div>
+            <h2 className="m-0 text-[18px] font-medium text-[var(--ink-primary)]">
+              {activeSession.title || '新对话'}
             </h2>
-            <p className="mt-1 text-[12.5px] text-[var(--ink-muted)]">
-              Use <code className="rounded bg-[var(--bg-surface-hover)] px-1 font-mono">/plan</code>,{' '}
-              <code className="rounded bg-[var(--bg-surface-hover)] px-1 font-mono">/swarm</code>, or{' '}
-              <code className="rounded bg-[var(--bg-surface-hover)] px-1 font-mono">@file</code> below
-              to collaborate with official <code className="font-mono">agy</code>.
+            <p className="mt-1.5 text-[13px] text-[var(--ink-muted)]">
+              输入内容直接开始，或使用 <code className="rounded-md bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono text-[11.5px]">/btw</code> 随时侧边提问。
             </p>
           </div>
         ) : (
-          <div className="mx-auto max-w-[780px] space-y-1 pb-4">
+          <div className="mx-auto max-w-[740px] space-y-1.5 pb-4">
             {entries.map((entry) => (
               <TimelineEntryView
                 key={entry.stableKey}
@@ -334,6 +286,9 @@ export function ChatCanvas() {
                     size: att.size,
                   })
                 }
+                onRewind={(seq) => void rewindSession(seq)}
+                onEditAndResend={(seq, nextText) => void rewindSession(seq, nextText)}
+                onFork={(seq) => void forkSession({ upToSeq: seq })}
               />
             ))}
           </div>
@@ -342,21 +297,25 @@ export function ChatCanvas() {
 
       {/* Floating Jump-to-bottom pill */}
       {!autoScroll && activeSession && entries.length > 0 && (
-        <div className="pointer-events-none absolute bottom-[152px] left-1/2 z-20 -translate-x-1/2">
+        <div className="pointer-events-none absolute bottom-[164px] left-1/2 z-20 -translate-x-1/2">
           <button
             type="button"
             onClick={scrollToBottom}
-            className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-popover)] transition hover:bg-[var(--bg-surface-hover)]"
+            className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-[var(--border-card)] bg-[var(--bg-surface)] px-3 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-popover)] transition hover:bg-[var(--bg-surface-hover)]"
           >
             <ArrowDown className="h-3.5 w-3.5" />
-            <span>Jump to bottom</span>
+            <span>回到底部</span>
           </button>
         </div>
       )}
 
-      {/* Sticky Permission Approval Bar + Floating Composer */}
-      <div className="shrink-0 px-4">
-        <PermissionBar permissions={activeSessionPerms} onRespond={respondPermission} />
+      {/* Sticky Permission Approval Bar + 2-Layer Codex Composer */}
+      <div className="shrink-0 px-5">
+        <PermissionBar
+          permissions={activeSessionPerms}
+          onRespond={respondPermission}
+          onAllowAllInSession={(perm) => allowAllInSession(perm.server_id, perm.session_id)}
+        />
       </div>
       <Composer />
     </main>

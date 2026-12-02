@@ -90,6 +90,12 @@ func (q *promptQueue) ClearSession(sessionID string) []*queuedPromptEntry {
 	return list
 }
 
+func (q *promptQueue) Len(sessionID string) int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.bySession[sessionID])
+}
+
 func (q *promptQueue) List(sessionID string) []QueuedPromptSummary {
 	q.mu.Lock()
 	defer q.mu.Unlock()

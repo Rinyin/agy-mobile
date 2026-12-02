@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -223,7 +224,14 @@ fun AgentSwarmPanelSheet(
             if (isSessionRunning && swarm.workingCount > 0) {
                 add("${swarm.workingCount} 工作中")
             }
-            add("${swarm.activeMemberCount} 成员")
+            val displayMemberCount = if (swarm.activeMemberCount > 0) {
+                swarm.activeMemberCount
+            } else {
+                swarm.members.size
+            }
+            if (displayMemberCount > 0) {
+                add("$displayMemberCount 成员")
+            }
             if (swarm.boardHead > 0) add("#${swarm.boardHead}")
         }
         if (subagents.isNotEmpty()) {
@@ -469,20 +477,21 @@ private fun AgentOverviewTab(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            items(
+            itemsIndexed(
                 items = swarm.members,
-                key = { m -> "member_${m.name}" },
-                contentType = { "swarm_member" }
-            ) { member ->
+                key = { idx, m -> "member_${m.name.ifBlank { idx.toString() }}_${m.conversationId.trim()}" },
+                contentType = { _, _ -> "swarm_member" }
+            ) { _, member ->
+                val cleanConversationId = member.conversationId.trim()
                 val isCurrentSession = !activeSessionId.isNullOrBlank() &&
-                    member.conversationId == activeSessionId
+                    cleanConversationId == activeSessionId.trim()
                 val displayName = member.name.ifBlank { member.role.ifBlank { "Swarm 成员" } }
                 val role = member.role.ifBlank { member.name }
                 SwarmMemberCard(
                     member = member,
                     isCurrentSession = isCurrentSession,
-                    onOpenSession = if (member.conversationId.isNotBlank() && !isCurrentSession) {
-                        { onOpenSubagentSession(member.conversationId, displayName, role) }
+                    onOpenSession = if (cleanConversationId.isNotBlank() && !isCurrentSession) {
+                        { onOpenSubagentSession(cleanConversationId, displayName, role) }
                     } else {
                         null
                     }
@@ -576,6 +585,7 @@ private fun SwarmMemberCard(
     val (dotColor, stateLabel) = when (normalized) {
         "working" -> agyColors.running to "工作中"
         "waiting" -> agyColors.online to "等待中"
+        "completed", "done", "success" -> agyColors.online to "已完成"
         "stopped" -> agyColors.warning to "已停止"
         "killed" -> agyColors.offline to "已结束"
         else -> agyColors.offline to member.state.ifBlank { "未知" }

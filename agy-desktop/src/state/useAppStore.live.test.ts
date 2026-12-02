@@ -66,12 +66,15 @@ describe('useAppStore Live Bridge Behavior', () => {
       ],
       activeServerId: 'local',
       activeSessionId: null,
+      sidebarCollapsed: false,
       selectedProjectFilter: PROJECT_FILTER_ALL,
       lastProjectByServer: {},
       draftProjectId: PROJECT_FILTER_NONE,
       draftProjectManuallySelected: false,
       draftSandbox: false,
       draftAdditionalDirs: [],
+      composerDraftText: '',
+      composerDraftNonce: 0,
       stagedAttachments: [],
       isSendingPrompt: false,
       projectsByServer: {},
@@ -80,9 +83,14 @@ describe('useAppStore Live Bridge Behavior', () => {
       configBySession: {},
       commandsBySession: {},
       contextUsageBySession: {},
+      metricsBySession: {},
       activityBySession: {},
       queuedPromptsBySession: {},
+      branchesBySession: {},
+      parkedBySession: {},
+      btwCard: null,
       pendingPermissions: [],
+      globalAutoApproveByServer: {},
       gitStatus: null,
       diffFiles: [],
       selectedDiffPath: null,
@@ -645,5 +653,438 @@ describe('useAppStore Live Bridge Behavior', () => {
     await vi.waitFor(() => {
       expect(useAppStore.getState().projectsByServer['local']).toHaveLength(2);
     });
+  });
+
+  it('prefers authoritative /activity over stale event replay in selectSession and refreshes activity for projectless sessions in refreshRightPane', async () => {
+    const staleSwarm = {
+      subagents: [],
+      swarm: {
+        active: true,
+        title: 'Old Swarm',
+        goal_title: '',
+        goal_line: '',
+        members: [
+          {
+            name: 'worker-a',
+            role: 'worker',
+            model: 'gemini-2.5-pro',
+            state: 'working',
+            task: 'stale task',
+            last_post_seq: 1,
+            last_post_time: '5m ago',
+            conversation_id: '', // stale missing ID from old event replay
+          },
+        ],
+        threads: [],
+        messages: [],
+        board_head: 1,
+        updated_at: '2026-12-01T10:00:00Z',
+      },
+      updated_at: '2026-12-01T10:00:00Z',
+    };
+
+    const authoritativeSwarm = {
+      subagents: [],
+      swarm: {
+        active: false,
+        title: 'Settled Swarm',
+        goal_title: '',
+        goal_line: '',
+        members: [
+          {
+            name: 'worker-a',
+            role: 'worker',
+            model: 'gemini-2.5-pro',
+            state: 'killed',
+            task: 'finished task',
+            last_post_seq: 9,
+            last_post_time: '1m ago',
+            conversation_id: 'conv_worker_a_hist',
+          },
+        ],
+        threads: [],
+        messages: [],
+        board_head: 9,
+        updated_at: '2026-12-01T10:05:00Z',
+      },
+      updated_at: '2026-12-01T10:05:00Z',
+    };
+
+    const projectlessSession = makeSession('sess_noproj_swarm', '');
+    vi.spyOn(bridgeClient, 'activateSession').mockResolvedValue({
+      session: projectlessSession,
+      session_id: projectlessSession.session_id,
+      config: { config_options: [], modes: [], current_mode_id: 'default' },
+      available_commands: [],
+    });
+    vi.spyOn(bridgeClient, 'getSessionEvents').mockResolvedValue({
+      events: [
+        {
+          seq: 1,
+          ts: '2026-12-01T10:00:00Z',
+          session_id: projectlessSession.session_id,
+          type: 'session.update',
+          payload: { kind: 'agent_activity_update', activity: staleSwarm },
+        },
+      ],
+      latest_seq: 1,
+    });
+    const actSpy = vi
+      .spyOn(bridgeClient, 'getSessionActivity')
+      .mockResolvedValueOnce({ activity: authoritativeSwarm, queued_prompts: [] })
+      .mockResolvedValueOnce({
+        activity: {
+          ...authoritativeSwarm,
+          swarm: { ...authoritativeSwarm.swarm, title: 'Refreshed Projectless Swarm' },
+        },
+        queued_prompts: [],
+      });
+    vi.spyOn(bridgeClient, 'getSessionCommands').mockResolvedValue([]);
+
+    await useAppStore.getState().selectSession('local', projectlessSession.session_id);
+
+    const key = `local::${projectlessSession.session_id}`;
+    expect(useAppStore.getState().activityBySession[key]?.swarm?.title).toBe('Settled Swarm');
+    expect(
+      useAppStore.getState().activityBySession[key]?.swarm?.members[0].conversation_id
+    ).toBe('conv_worker_a_hist');
+
+    // Now verify refreshRightPane STILL refreshes /activity when projectId is empty!
+    useAppStore.setState({ projectsByServer: { local: [] }, rightPaneOpen: true });
+    await useAppStore.getState().refreshRightPane();
+    expect(actSpy).toHaveBeenCalledTimes(2);
+    expect(useAppStore.getState().activityBySession[key]?.swarm?.title).toBe(
+      'Refreshed Projectless Swarm'
+    );
+  });
+
+  it('infers image kind & MIME from extension in stageFiles and supports Allow-All session & global toggles', async () => {
+    const createUrlSpy = vi.fn().mockReturnValue('blob:mock-preview-1');
+    const revokeUrlSpy = vi.fn();
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = createUrlSpy;
+    URL.revokeObjectURL = revokeUrlSpy;
+
+    try {
+      // 1. Draft mode staging with empty file.type -> infers image/png + thumbnail previewUrl
+      const typelessPng = new File([new Uint8Array([1, 2, 3, 4])], 'clip.png', { type: '' });
+      await useAppStore.getState().stageFiles([typelessPng]);
+      const staged = useAppStore.getState().stagedAttachments;
+      expect(staged).toHaveLength(1);
+      expect(staged[0].kind).toBe('image');
+      expect(staged[0].mimeType).toBe('image/png');
+      expect(staged[0].previewUrl).toBe('blob:mock-preview-1');
+      expect(staged[0].uploadState).toBe('staged');
+
+      useAppStore.getState().removeStagedAttachment(staged[0].localId);
+      expect(revokeUrlSpy).toHaveBeenCalledWith('blob:mock-preview-1');
+
+      // 2. Allow All in Session & Global Auto-Approve clear pending permissions
+      const sess = makeSession('sess_perm_1', 'proj_1');
+      useAppStore.setState({
+        sessionsByServer: { local: [sess] },
+        activeSessionId: 'sess_perm_1',
+        pendingPermissions: [
+          {
+            req_id: 'p1',
+            session_id: 'sess_perm_1',
+            server_id: 'local',
+            tool_name: 'run_command',
+            title: 'Run build',
+            summary: 'Run build',
+            command_or_path: 'npm run build',
+            diff_preview: null,
+            risk_level: 'high',
+            options: [{ option_id: 'allow_once', label: 'Allow', kind: 'allow_once' }],
+            created_at: '',
+          },
+        ],
+      });
+
+      const patchSpy = vi.spyOn(bridgeClient, 'patchSessionConfig').mockResolvedValue({
+        session: { ...sess, mode: 'bypass', auto_approve_all: true },
+        session_id: 'sess_perm_1',
+        config: { config_options: [], modes: [], current_mode_id: 'bypass', auto_approve_all: true },
+        available_commands: [],
+      });
+
+      await useAppStore.getState().allowAllInSession('local', 'sess_perm_1');
+      expect(patchSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'local' }),
+        'sess_perm_1',
+        { mode: 'bypass', auto_approve_all: true }
+      );
+      expect(useAppStore.getState().pendingPermissions).toHaveLength(0);
+      expect(useAppStore.getState().sessionsByServer['local'][0].auto_approve_all).toBe(true);
+
+      const sysPermSpy = vi
+        .spyOn(bridgeClient, 'setSystemPermissions')
+        .mockResolvedValue({ auto_approve_all: true });
+      await useAppStore.getState().setGlobalAutoApproveAll(true);
+      expect(sysPermSpy).toHaveBeenCalledWith(expect.objectContaining({ id: 'local' }), {
+        auto_approve_all: true,
+      });
+      expect(useAppStore.getState().globalAutoApproveByServer['local']).toBe(true);
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+    }
+  });
+
+  it('defaults mid-run steering to mode=auto, dispatches queued prompt immediately, and handles cancel-to-draft', async () => {
+    const runningSess: SessionSummary = { ...makeSession('sess_steer_1', 'proj_1'), status: 'running' };
+    useAppStore.setState({
+      sessionsByServer: { local: [runningSess] },
+      activeSessionId: 'sess_steer_1',
+      queuedPromptsBySession: {
+        'local::sess_steer_1': [
+          {
+            queue_id: 'q_stuck',
+            session_id: 'sess_steer_1',
+            text: 'Immediate follow-up',
+            attachments: [],
+            position: 1,
+            created_at: '2026-12-01T10:00:00Z',
+          },
+        ],
+      },
+    });
+
+    const sendSpy = vi.spyOn(bridgeClient, 'sendPrompt').mockResolvedValue({
+      turn_id: 't_steer',
+      queue_id: '',
+      accepted: true,
+      queued: false,
+      steered: true,
+      position: 0,
+    });
+    await useAppStore.getState().sendPrompt('Steer right now!');
+    expect(sendSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'local' }),
+      'sess_steer_1',
+      expect.objectContaining({ text: 'Steer right now!', mode: 'auto' })
+    );
+
+    const sendNowSpy = vi.spyOn(bridgeClient, 'sendQueuedPromptNow').mockResolvedValue({
+      turn_id: 't_now',
+      queue_id: '',
+      accepted: true,
+      queued: false,
+      position: 0,
+    });
+    await useAppStore.getState().sendQueuedPromptNow('q_stuck');
+    expect(sendNowSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'local' }),
+      'sess_steer_1',
+      'q_stuck'
+    );
+    expect(useAppStore.getState().queuedPromptsBySession['local::sess_steer_1']).toEqual([]);
+
+    const cancelSpy = vi.spyOn(bridgeClient, 'cancelTurn').mockResolvedValue({
+      cancelled: true,
+      last_user_message: 'Restore me into composer',
+    });
+    await useAppStore.getState().cancelActiveTurn({ restoreToDraft: true });
+    expect(cancelSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'local' }),
+      'sess_steer_1',
+      { clear_queue: false, dispatch_queued: true }
+    );
+    expect(useAppStore.getState().composerDraftText).toBe('Restore me into composer');
+  });
+
+  it('supports live Stage 2 Rewind, Fork + Branches, /btw side-question, and WS session_status parked + session.rewound', async () => {
+    let wsEventHandler: ((p: tauri.BridgeWsEventPayload) => void) | undefined;
+    vi.spyOn(tauri, 'onBridgeWsEvent').mockImplementation(async (cb) => {
+      wsEventHandler = cb;
+      return () => {};
+    });
+    vi.spyOn(tauri, 'onBridgeWsState').mockResolvedValue(() => {});
+    vi.spyOn(tauri, 'onWindowsProxyChanged').mockResolvedValue(() => {});
+    vi.spyOn(tauri, 'onTrayOpenPairing').mockResolvedValue(() => {});
+    vi.spyOn(tauri, 'getAppPreferences').mockResolvedValue({
+      close_to_tray: true,
+      launch_at_login: false,
+      theme: 'light',
+    });
+    vi.spyOn(tauri, 'getLocalBridgeInfo').mockResolvedValue({
+      status: 'running',
+      local_url: 'http://127.0.0.1:18787',
+      remote_url: 'http://100.64.18.42:8787',
+      token: 'tok_local',
+      server_name: 'PC',
+      pairing_uri: '',
+    });
+    vi.spyOn(tauri, 'listRemoteServers').mockResolvedValue([]);
+    vi.spyOn(tauri, 'getWindowsProxyStatus').mockResolvedValue({
+      enabled: false,
+      server: '',
+      override_list: '',
+      auto_config_url: '',
+      resolved_http: '',
+      resolved_https: '',
+      resolved_no_proxy: '',
+      source: 'direct',
+    });
+
+    const mainSess: SessionSummary = { ...makeSession('sess_main', 'proj_1'), status: 'running' };
+    vi.spyOn(bridgeClient, 'getInfo').mockResolvedValue({
+      info: {
+        server_name: 'PC',
+        bridge_version: '1.2.0',
+        agy_version: '1.5.21',
+        auth_status: 'authenticated',
+        agy_ready: true,
+        latest_seq: 5,
+        active_task_count: 1,
+        pending_permission_count: 0,
+      },
+      latencyMs: 2,
+    });
+    vi.spyOn(bridgeClient, 'listSessions').mockResolvedValue([mainSess]);
+    vi.spyOn(bridgeClient, 'listProjects').mockResolvedValue([]);
+    vi.spyOn(bridgeClient, 'listPendingPermissions').mockResolvedValue([]);
+    vi.spyOn(bridgeClient, 'getSystemProxy').mockResolvedValue(null as never);
+    vi.spyOn(bridgeClient, 'activateSession').mockResolvedValue({
+      session: mainSess,
+      session_id: 'sess_main',
+      config: { config_options: [], modes: [], current_mode_id: 'default' },
+      available_commands: [],
+    });
+    const eventsSpy = vi.spyOn(bridgeClient, 'getSessionEvents').mockResolvedValue({
+      events: [
+        {
+          seq: 1,
+          ts: '2026-12-01T10:00:00Z',
+          session_id: 'sess_main',
+          type: 'turn.started',
+          payload: { turn_id: 't1', user_message: 'Original prompt' },
+        },
+        {
+          seq: 2,
+          ts: '2026-12-01T10:00:01Z',
+          session_id: 'sess_main',
+          type: 'session.update',
+          payload: { kind: 'tool_call', tool_call_id: 'tc_wait', tool_name: 'swarm_wait', title: 'swarm_wait' },
+        },
+      ],
+      latest_seq: 2,
+    });
+    vi.spyOn(bridgeClient, 'getSessionActivity').mockResolvedValue({ activity: null, queued_prompts: [] });
+    vi.spyOn(bridgeClient, 'getSessionCommands').mockResolvedValue([]);
+    const branchesSpy = vi.spyOn(bridgeClient, 'listSessionBranches').mockResolvedValue({
+      root_session_id: 'sess_main',
+      current_session_id: 'sess_main',
+      branches: [mainSess],
+    });
+
+    window.history.replaceState({}, '', '/');
+    await useAppStore.getState().initialize();
+
+    // 1. /btw intercepts cleanly even while session is running (does not call sendPrompt)
+    const sendPromptSpy = vi.spyOn(bridgeClient, 'sendPrompt');
+    const btwSpy = vi.spyOn(bridgeClient, 'askSessionBtw').mockResolvedValue({
+      question: 'Which port?',
+      answer: 'Port `18787` on loopback.',
+      duration_ms: 310,
+    });
+    const okBtw = await useAppStore.getState().sendPrompt('/btw Which port?');
+    expect(okBtw).toBe(true);
+    expect(sendPromptSpy).not.toHaveBeenCalled();
+    expect(btwSpy).toHaveBeenCalledWith(expect.objectContaining({ id: 'local' }), 'sess_main', 'Which port?');
+    await vi.waitFor(() => {
+      expect(useAppStore.getState().btwCard?.status).toBe('done');
+    });
+    expect(useAppStore.getState().btwCard?.answer).toContain('18787');
+
+    // 2. WS session.update { kind: 'session_status', status: 'idle', parked_waiting_subagents: true }
+    // settles session to idle, clears dangling tool spinner, and sets tray running_count = 0
+    const traySpy = vi.spyOn(tauri, 'updateTrayBadge');
+    wsEventHandler?.({
+      server_id: 'local',
+      data: JSON.stringify({
+        seq: 3,
+        ts: '2026-12-01T10:00:02Z',
+        session_id: 'sess_main',
+        type: 'session.update',
+        payload: {
+          kind: 'session_status',
+          status: 'idle',
+          parked_waiting_subagents: true,
+        },
+      }),
+    });
+    await vi.waitFor(() => {
+      expect(useAppStore.getState().parkedBySession['local::sess_main']).toBe(true);
+    });
+    expect(useAppStore.getState().sessionsByServer['local'][0].status).toBe('idle');
+    const settledTool = (useAppStore.getState().chatItemsBySession['local::sess_main'] ?? []).find(
+      (i) => i.kind === 'tool_call'
+    );
+    expect(settledTool?.kind === 'tool_call' && settledTool.status).toBe('completed');
+    expect(traySpy).toHaveBeenLastCalledWith({ running_count: 0, pending_permissions: 0 });
+
+    // 3. Rewind session -> calls POST /rewind, reloads events, restores text into composer
+    const rewindSpy = vi.spyOn(bridgeClient, 'rewindSession').mockResolvedValue({
+      session: { ...mainSess, status: 'idle' },
+      rewound_to_seq: 1,
+      restored_text: 'Original prompt',
+    });
+    eventsSpy.mockResolvedValueOnce({ events: [], latest_seq: 0 });
+    const rewound = await useAppStore.getState().rewindSession(1);
+    expect(rewound).toBe(true);
+    expect(rewindSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'local' }),
+      'sess_main',
+      { target_seq: 1 }
+    );
+    expect(useAppStore.getState().composerDraftText).toBe('Original prompt');
+
+    // 4. WS session.rewound triggers reloadSessionEvents
+    const callsBeforeWsRewind = eventsSpy.mock.calls.length;
+    eventsSpy.mockResolvedValueOnce({ events: [], latest_seq: 0 });
+    wsEventHandler?.({
+      server_id: 'local',
+      data: JSON.stringify({
+        seq: 4,
+        ts: '2026-12-01T10:00:05Z',
+        session_id: 'sess_main',
+        type: 'session.rewound',
+        payload: { target_seq: 1, restored_text: 'Original prompt' },
+      }),
+    });
+    await vi.waitFor(() => {
+      expect(eventsSpy.mock.calls.length).toBeGreaterThan(callsBeforeWsRewind);
+    });
+
+    // 5. Fork session -> calls POST /fork, selects forked branch, and populates branchesBySession
+    const forkedSess: SessionSummary = {
+      ...makeSession('sess_fork_1', 'proj_1'),
+      parent_session_id: 'sess_main',
+      branch_from_seq: 1,
+      branch_label: 'Alt approach',
+    };
+    const forkSpy = vi.spyOn(bridgeClient, 'forkSession').mockResolvedValue({
+      session: forkedSess,
+      branch_from_seq: 1,
+    });
+    branchesSpy.mockResolvedValue({
+      root_session_id: 'sess_main',
+      current_session_id: 'sess_fork_1',
+      branches: [mainSess, forkedSess],
+    });
+    const createdBranch = await useAppStore.getState().forkSession({
+      upToSeq: 1,
+      branchLabel: 'Alt approach',
+    });
+    expect(forkSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'local' }),
+      'sess_main',
+      { up_to_seq: 1, branch_label: 'Alt approach' }
+    );
+    expect(createdBranch?.session_id).toBe('sess_fork_1');
+    expect(useAppStore.getState().activeSessionId).toBe('sess_fork_1');
+    expect(useAppStore.getState().branchesBySession['local::sess_fork_1']).toHaveLength(2);
   });
 });

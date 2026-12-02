@@ -13,6 +13,7 @@ import type {
   AgentItem,
   AppPreferences,
   AppPreferencesPatch,
+  BtwCardState,
   ChatItem,
   ConnectionState,
   ContextUsage,
@@ -27,6 +28,7 @@ import type {
   McpServerItem,
   ModalKind,
   ParentSessionBreadcrumb,
+  PatchSessionConfigRequest,
   PendingPermission,
   PluginItem,
   ProjectSummary,
@@ -38,6 +40,7 @@ import type {
   RightPaneTab,
   SaveRemoteServerInput,
   SessionConfigOptions,
+  SessionMetrics,
   SessionSummary,
   SlashCommandItem,
   StagedAttachment,
@@ -46,6 +49,7 @@ import type {
   UpdateProxyRequest,
   WindowsProxyStatus,
 } from '../types/models';
+import { inferImageMimeFromName, isImageFile } from '../utils/clipboardPaste';
 import { parseUnifiedDiff } from '../utils/diffParser';
 import { isForbiddenGeminiPath } from '../utils/pairing';
 import { IncrementalChatAccumulator, type OptimisticUserMessage } from './chatAccumulator';
@@ -204,6 +208,7 @@ export interface AppState {
 
   // Layout & navigation
   sidebarWidth: number;
+  sidebarCollapsed: boolean;
   rightPaneOpen: boolean;
   rightPaneWidth: number;
   rightPaneTab: RightPaneTab;
@@ -230,15 +235,22 @@ export interface AppState {
   draftSandbox: boolean;
   draftAdditionalDirs: string[];
   composerFocusNonce: number;
+  composerDraftText: string;
+  composerDraftNonce: number;
 
   // Active session & cached timelines
   chatItemsBySession: Record<string, ChatItem[]>;
   configBySession: Record<string, SessionConfigOptions>;
   commandsBySession: Record<string, SlashCommandItem[]>;
   contextUsageBySession: Record<string, ContextUsage>;
+  metricsBySession: Record<string, SessionMetrics>;
   activityBySession: Record<string, AgentActivity>;
   queuedPromptsBySession: Record<string, QueuedPromptItem[]>;
+  branchesBySession: Record<string, SessionSummary[]>;
+  parkedBySession: Record<string, boolean>;
+  btwCard: BtwCardState | null;
   pendingPermissions: PendingPermission[];
+  globalAutoApproveByServer: Record<string, boolean>;
 
   // Composer state (per-session staged attachments)
   stagedAttachments: StagedAttachment[];
@@ -280,6 +292,7 @@ export interface AppState {
   setTheme: (mode: ThemeMode) => Promise<void>;
   updatePreferences: (patch: AppPreferencesPatch) => Promise<void>;
   setSidebarWidth: (w: number) => void;
+  setSidebarCollapsed: (collapsed: boolean) => void;
   setRightPaneOpen: (open: boolean) => void;
   setRightPaneWidth: (w: number) => void;
   setRightPaneTab: (tab: RightPaneTab) => void;
@@ -290,6 +303,7 @@ export interface AppState {
   setPreviewAttachment: (att: AppState['previewAttachment']) => void;
   pushToast: (toast: Omit<ToastNotice, 'id'>) => void;
   dismissToast: (id: string) => void;
+  injectComposerDraft: (text: string) => void;
 
   // Server & workspace actions
   selectServer: (serverId: string) => Promise<void>;
@@ -317,15 +331,31 @@ export interface AppState {
   createSession: (opts: { projectId?: string; sandbox?: boolean; title?: string; additionalDirs?: string[] }) => Promise<SessionSummary | null>;
   renameSessionLocal: (serverId: string, sessionId: string, title: string) => void;
   deleteSession: (serverId: string, sessionId: string) => Promise<void>;
-  patchActiveSessionConfig: (patch: { model?: string; thinking_level?: string; mode?: string }) => Promise<void>;
+  patchActiveSessionConfig: (patch: PatchSessionConfigRequest) => Promise<void>;
 
-  // Prompt, attachments, permissions
+  // Prompt, attachments, permissions, Stage 2 (Rewind / Branch / BTW)
   stageFiles: (files: File[]) => Promise<void>;
   removeStagedAttachment: (localId: string) => void;
   sendPrompt: (text: string, mode?: PromptMode) => Promise<boolean>;
-  cancelActiveTurn: () => Promise<void>;
+  cancelActiveTurn: (opts?: { clearQueue?: boolean; restoreToDraft?: boolean }) => Promise<void>;
   cancelQueuedPrompt: (queueId: string) => Promise<void>;
+  sendQueuedPromptNow: (queueId: string) => Promise<void>;
+  rewindSession: (targetSeq: number, editText?: string) => Promise<boolean>;
+  forkSession: (opts?: {
+    upToSeq?: number;
+    title?: string;
+    branchLabel?: string;
+    initialPrompt?: string;
+  }) => Promise<SessionSummary | null>;
+  refreshSessionBranches: (serverId?: string, sessionId?: string) => Promise<void>;
+  reloadSessionEvents: (serverId: string, sessionId: string) => Promise<void>;
+  askBtw: (question: string) => Promise<void>;
+  dismissBtwCard: () => void;
+  sendBtwToMain: () => Promise<void>;
   respondPermission: (perm: PendingPermission, optionId: string) => Promise<void>;
+  allowAllInSession: (serverId: string, sessionId: string) => Promise<void>;
+  refreshSystemPermissions: (serverId?: string) => Promise<void>;
+  setGlobalAutoApproveAll: (enabled: boolean) => Promise<void>;
 
   // Right pane actions
   refreshRightPane: () => Promise<void>;
@@ -404,7 +434,10 @@ function syncTrayFromState(state: Pick<AppState, 'sessionsByServer' | 'pendingPe
   let running = 0;
   for (const list of Object.values(state.sessionsByServer)) {
     for (const s of list) {
-      if (s.status === 'running' || s.status === 'waiting_permission') {
+      if (
+        !s.parked_waiting_subagents &&
+        (s.status === 'running' || s.status === 'waiting_permission')
+      ) {
         running += 1;
       }
     }
@@ -435,13 +468,18 @@ export const useAppStore = create<AppState>((set, get) => {
     const state = get();
     let servers = state.servers;
     let sessionsByServer = state.sessionsByServer;
+    let metricsBySession = state.metricsBySession;
+    let parkedBySession = state.parkedBySession;
     let pendingPermissions = state.pendingPermissions;
     let queuedPromptsBySession = state.queuedPromptsBySession;
     const touchedSessionKeys = new Set<string>();
+    const rewoundSessionKeys = new Set<string>();
     const newServerInfoPatches = new Map<string, Partial<ManagedServer>>();
     const serversReadyTransition = new Set<string>();
     const serversMissingProjects = new Set<string>();
     let sessionsChanged = false;
+    let metricsChanged = false;
+    let parkedChanged = false;
     let permsChanged = false;
     let queueChanged = false;
 
@@ -465,6 +503,29 @@ export const useAppStore = create<AppState>((set, get) => {
         if (snapSessions) {
           sessionsByServer = { ...sessionsByServer, [serverId]: snapSessions };
           sessionsChanged = true;
+          for (const s of snapSessions) {
+            const sk = sessionKey(serverId, s.session_id);
+            if (s.metrics) {
+              if (metricsBySession === state.metricsBySession) {
+                metricsBySession = { ...metricsBySession };
+              }
+              metricsBySession[sk] = s.metrics;
+              metricsChanged = true;
+            }
+            if (s.parked_waiting_subagents !== undefined) {
+              if (parkedBySession === state.parkedBySession) {
+                parkedBySession = { ...parkedBySession };
+              }
+              parkedBySession[sk] = Boolean(s.parked_waiting_subagents);
+              parkedChanged = true;
+            }
+            if (
+              (s.status === 'idle' || s.status === 'error' || s.parked_waiting_subagents) &&
+              accumulators.has(sk)
+            ) {
+              touchedSessionKeys.add(sk);
+            }
+          }
           const knownProjectIds = new Set((state.projectsByServer[serverId] ?? []).map((p) => p.id));
           if (snapSessions.some((s) => s.project_id && !knownProjectIds.has(s.project_id))) {
             serversMissingProjects.add(serverId);
@@ -630,21 +691,90 @@ export const useAppStore = create<AppState>((set, get) => {
         continue;
       }
 
+      if (envelope.type === 'session.rewound') {
+        rewoundSessionKeys.add(key);
+        sessionsByServer = updateSessionStatusInMap(sessionsByServer, serverId, sid, 'idle', false);
+        sessionsChanged = true;
+        if (parkedBySession[key]) {
+          if (parkedBySession === state.parkedBySession) parkedBySession = { ...parkedBySession };
+          parkedBySession[key] = false;
+          parkedChanged = true;
+        }
+        if (queuedPromptsBySession[key]?.length) {
+          queuedPromptsBySession = { ...queuedPromptsBySession, [key]: [] };
+          queueChanged = true;
+        }
+        continue;
+      }
+
       if (envelope.type === 'turn.started') {
-        sessionsByServer = updateSessionStatusInMap(sessionsByServer, serverId, sid, 'running');
+        sessionsByServer = updateSessionStatusInMap(sessionsByServer, serverId, sid, 'running', false);
         sessionsChanged = true;
+        if (parkedBySession[key]) {
+          if (parkedBySession === state.parkedBySession) parkedBySession = { ...parkedBySession };
+          parkedBySession[key] = false;
+          parkedChanged = true;
+        }
       } else if (envelope.type === 'turn.completed') {
-        sessionsByServer = updateSessionStatusInMap(sessionsByServer, serverId, sid, 'idle');
+        sessionsByServer = updateSessionStatusInMap(sessionsByServer, serverId, sid, 'idle', false);
         sessionsChanged = true;
+        if (parkedBySession[key]) {
+          if (parkedBySession === state.parkedBySession) parkedBySession = { ...parkedBySession };
+          parkedBySession[key] = false;
+          parkedChanged = true;
+        }
       } else if (envelope.type === 'turn.failed') {
         const errCode = String(payload.error_code ?? '');
         sessionsByServer = updateSessionStatusInMap(
           sessionsByServer,
           serverId,
           sid,
-          errCode === 'CANCELLED' ? 'idle' : 'error'
+          errCode === 'CANCELLED' ? 'idle' : 'error',
+          false
         );
         sessionsChanged = true;
+        if (parkedBySession[key]) {
+          if (parkedBySession === state.parkedBySession) parkedBySession = { ...parkedBySession };
+          parkedBySession[key] = false;
+          parkedChanged = true;
+        }
+      } else if (envelope.type === 'session.update') {
+        const body = (payload.update && typeof payload.update === 'object'
+          ? payload.update
+          : payload) as Record<string, unknown>;
+        const kind = String(
+          payload.kind ?? payload.sessionUpdate ?? body.kind ?? body.sessionUpdate ?? ''
+        ).toLowerCase();
+        if (kind === 'session_status') {
+          const rawStatus = String(body.status ?? payload.status ?? '').toLowerCase();
+          const parked = Boolean(
+            body.parked_waiting_subagents ??
+              payload.parked_waiting_subagents ??
+              body.parkedWaitingSubagents ??
+              payload.parkedWaitingSubagents
+          );
+          const nextStatus: SessionSummary['status'] =
+            rawStatus === 'running' ||
+            rawStatus === 'waiting_permission' ||
+            rawStatus === 'error' ||
+            rawStatus === 'idle'
+              ? rawStatus
+              : parked
+                ? 'idle'
+                : 'running';
+          sessionsByServer = updateSessionStatusInMap(
+            sessionsByServer,
+            serverId,
+            sid,
+            nextStatus,
+            parked
+          );
+          sessionsChanged = true;
+          if (parkedBySession === state.parkedBySession) parkedBySession = { ...parkedBySession };
+          parkedBySession[key] = parked;
+          parkedChanged = true;
+          touchedSessionKeys.add(key);
+        }
       }
 
       const acc = getOrCreateAccumulator(key, state.configBySession[key] ?? null);
@@ -666,6 +796,12 @@ export const useAppStore = create<AppState>((set, get) => {
     if (sessionsChanged) {
       patch.sessionsByServer = sessionsByServer;
     }
+    if (metricsChanged) {
+      patch.metricsBySession = metricsBySession;
+    }
+    if (parkedChanged) {
+      patch.parkedBySession = parkedBySession;
+    }
     if (permsChanged) {
       patch.pendingPermissions = pendingPermissions;
     }
@@ -678,15 +814,38 @@ export const useAppStore = create<AppState>((set, get) => {
       const nextConfigs = { ...state.configBySession };
       const nextCommands = { ...state.commandsBySession };
       const nextUsage = { ...state.contextUsageBySession };
+      const nextMetrics = { ...(patch.metricsBySession ?? state.metricsBySession) };
       const nextActivity = { ...state.activityBySession };
+      const nextParked = { ...(patch.parkedBySession ?? state.parkedBySession) };
       let nextSessions = patch.sessionsByServer ?? state.sessionsByServer;
 
       for (const key of touchedSessionKeys) {
         const acc = accumulators.get(key);
         if (!acc) continue;
         const [srvId, sid] = key.split('::');
-        const sess = (nextSessions[srvId] ?? []).find((s) => s.session_id === sid);
-        const isIdle = sess ? sess.status === 'idle' || sess.status === 'error' : false;
+        let sess = (nextSessions[srvId] ?? []).find((s) => s.session_id === sid);
+        const accStatus = acc.latestSessionStatus;
+        if (accStatus && sess) {
+          if (
+            sess.status !== accStatus.status ||
+            Boolean(sess.parked_waiting_subagents) !== accStatus.parkedWaitingSubagents
+          ) {
+            nextSessions = updateSessionStatusInMap(
+              nextSessions,
+              srvId,
+              sid,
+              accStatus.status,
+              accStatus.parkedWaitingSubagents
+            );
+            patch.sessionsByServer = nextSessions;
+            sessionsChanged = true;
+            sess = (nextSessions[srvId] ?? []).find((s) => s.session_id === sid);
+          }
+          nextParked[key] = accStatus.parkedWaitingSubagents;
+        }
+        const isIdle = sess
+          ? sess.status === 'idle' || sess.status === 'error' || Boolean(sess.parked_waiting_subagents)
+          : Boolean(nextParked[key]);
         const opts = optimisticBySession.get(key) ?? [];
         const remainingOpts = opts.filter((o) => !acc.isConfirmedByServer(o));
         if (remainingOpts.length !== opts.length) {
@@ -697,6 +856,7 @@ export const useAppStore = create<AppState>((set, get) => {
         if (snap.latestConfig) nextConfigs[key] = snap.latestConfig;
         if (snap.latestCommands) nextCommands[key] = snap.latestCommands;
         if (snap.latestContextUsage) nextUsage[key] = snap.latestContextUsage;
+        if (snap.latestSessionMetrics) nextMetrics[key] = snap.latestSessionMetrics;
         if (snap.latestAgentActivity) nextActivity[key] = snap.latestAgentActivity;
         if (snap.latestTitle && sess && sess.title !== snap.latestTitle) {
           nextSessions = {
@@ -713,7 +873,9 @@ export const useAppStore = create<AppState>((set, get) => {
       patch.configBySession = nextConfigs;
       patch.commandsBySession = nextCommands;
       patch.contextUsageBySession = nextUsage;
+      patch.metricsBySession = nextMetrics;
       patch.activityBySession = nextActivity;
+      patch.parkedBySession = nextParked;
     }
 
     if (Object.keys(patch).length > 0) {
@@ -739,6 +901,13 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     }
 
+    for (const rk of rewoundSessionKeys) {
+      const [srvId, sid] = rk.split('::');
+      if (srvId && sid) {
+        void get().reloadSessionEvents(srvId, sid);
+      }
+    }
+
     for (const srvId of serversReadyTransition) {
       void get().syncServerProjectsAndSessions(srvId, { forceSync: true });
     }
@@ -757,6 +926,7 @@ export const useAppStore = create<AppState>((set, get) => {
     windowsProxy: null,
 
     sidebarWidth: 268,
+    sidebarCollapsed: false,
     rightPaneOpen: true,
     rightPaneWidth: 360,
     rightPaneTab: 'diff',
@@ -781,14 +951,21 @@ export const useAppStore = create<AppState>((set, get) => {
     draftSandbox: false,
     draftAdditionalDirs: [],
     composerFocusNonce: 0,
+    composerDraftText: '',
+    composerDraftNonce: 0,
 
     chatItemsBySession: {},
     configBySession: {},
     commandsBySession: {},
     contextUsageBySession: {},
+    metricsBySession: {},
     activityBySession: {},
     queuedPromptsBySession: {},
+    branchesBySession: {},
+    parkedBySession: {},
+    btwCard: null,
     pendingPermissions: [],
+    globalAutoApproveByServer: {},
 
     stagedAttachments: [],
     isSendingPrompt: false,
@@ -865,6 +1042,7 @@ export const useAppStore = create<AppState>((set, get) => {
         const configBySession: Record<string, SessionConfigOptions> = {};
         const commandsBySession: Record<string, SlashCommandItem[]> = {};
         const contextUsageBySession: Record<string, ContextUsage> = {};
+        const metricsBySession: Record<string, SessionMetrics> = {};
         const activityBySession: Record<string, AgentActivity> = {};
 
         for (const [k, events] of Object.entries(DEMO_EVENTS_BY_SESSION)) {
@@ -874,12 +1052,14 @@ export const useAppStore = create<AppState>((set, get) => {
           chatItemsBySession[k] = snap.items;
           configBySession[k] = DEMO_CONFIG_OPTIONS;
           commandsBySession[k] = DEMO_SLASH_COMMANDS;
+          if (snap.latestSessionMetrics) metricsBySession[k] = snap.latestSessionMetrics;
         }
 
         for (const [srvId, sessions] of Object.entries(DEMO_SESSIONS_BY_SERVER)) {
           for (const s of sessions) {
             const k = sessionKey(srvId, s.session_id);
             if (s.context_usage) contextUsageBySession[k] = s.context_usage;
+            if (s.metrics) metricsBySession[k] = s.metrics;
             if (s.agent_activity) activityBySession[k] = s.agent_activity;
             if (!configBySession[k]) configBySession[k] = DEMO_CONFIG_OPTIONS;
             if (!commandsBySession[k]) commandsBySession[k] = DEMO_SLASH_COMMANDS;
@@ -918,6 +1098,7 @@ export const useAppStore = create<AppState>((set, get) => {
           configBySession,
           commandsBySession,
           contextUsageBySession,
+          metricsBySession,
           activityBySession,
           queuedPromptsBySession: DEMO_QUEUED_PROMPTS,
           pendingPermissions: DEMO_PENDING_PERMISSIONS,
@@ -1105,6 +1286,7 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     setSidebarWidth: (w) => set({ sidebarWidth: Math.min(420, Math.max(210, w)) }),
+    setSidebarCollapsed: (collapsed) => set({ sidebarCollapsed: collapsed }),
     setRightPaneOpen: (open) => {
       set({ rightPaneOpen: open });
       if (open) void get().refreshRightPane();
@@ -1120,7 +1302,10 @@ export const useAppStore = create<AppState>((set, get) => {
       set({ activeModal: modal, missionControlOpen: false });
       if (modal === 'quota') void get().refreshQuota(false);
       if (modal === 'ecosystem') void get().refreshEcosystem();
-      if (modal === 'settings') void get().refreshProxyStatus();
+      if (modal === 'settings') {
+        void get().refreshProxyStatus();
+        void get().refreshSystemPermissions();
+      }
       if (modal === 'pairing-qr' && !get().demoMode) {
         const localTarget = getTarget(get().servers, 'local');
         if (localTarget) {
@@ -1162,6 +1347,13 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
+
+    injectComposerDraft: (text) =>
+      set((s) => ({
+        composerDraftText: text,
+        composerDraftNonce: s.composerDraftNonce + 1,
+        composerFocusNonce: s.composerFocusNonce + 1,
+      })),
 
     selectServer: async (serverId) => {
       const cachedProjects = get().projectsByServer[serverId] ?? [];
@@ -1235,6 +1427,12 @@ export const useAppStore = create<AppState>((set, get) => {
             s.activeServerId === serverId &&
             !s.activeSessionId &&
             !s.draftProjectManuallySelected;
+          const nextMetrics = { ...s.metricsBySession };
+          for (const sess of sessions) {
+            if (sess.metrics) {
+              nextMetrics[sessionKey(serverId, sess.session_id)] = sess.metrics;
+            }
+          }
           return {
             servers: s.servers.map((srv) =>
               srv.id === serverId
@@ -1252,6 +1450,7 @@ export const useAppStore = create<AppState>((set, get) => {
             ),
             projectsByServer: { ...s.projectsByServer, [serverId]: projects },
             sessionsByServer: { ...s.sessionsByServer, [serverId]: sessions },
+            metricsBySession: nextMetrics,
             pendingPermissions: [
               ...s.pendingPermissions.filter((p) => p.server_id !== serverId),
               ...perms,
@@ -1322,9 +1521,16 @@ export const useAppStore = create<AppState>((set, get) => {
             s.activeServerId === serverId &&
             !s.activeSessionId &&
             !s.draftProjectManuallySelected;
+          const nextMetrics = { ...s.metricsBySession };
+          for (const sess of sessions) {
+            if (sess.metrics) {
+              nextMetrics[sessionKey(serverId, sess.session_id)] = sess.metrics;
+            }
+          }
           return {
             sessionsByServer: { ...s.sessionsByServer, [serverId]: sessions },
             projectsByServer: { ...s.projectsByServer, [serverId]: projects },
+            metricsBySession: nextMetrics,
             ...(shouldResolveDraft
               ? {
                   draftProjectId: resolveDefaultDraftProjectId(
@@ -1803,6 +2009,7 @@ export const useAppStore = create<AppState>((set, get) => {
             commandsBySession: { ...s.commandsBySession, [key]: DEMO_SLASH_COMMANDS },
           }));
         }
+        void get().refreshSessionBranches(serverId, sessionId);
         return;
       }
 
@@ -1831,7 +2038,13 @@ export const useAppStore = create<AppState>((set, get) => {
         const sess =
           activated.session ??
           (get().sessionsByServer[serverId] ?? []).find((s) => s.session_id === sessionId);
-        const isIdle = sess ? sess.status === 'idle' || sess.status === 'error' : true;
+        const accStatus = acc.latestSessionStatus;
+        const isParked = Boolean(
+          sess?.parked_waiting_subagents || accStatus?.parkedWaitingSubagents
+        );
+        const effectiveStatus = accStatus?.status ?? sess?.status ?? 'idle';
+        const isIdle =
+          effectiveStatus === 'idle' || effectiveStatus === 'error' || isParked;
         const snap = acc.snapshot([], isIdle);
 
         const resolvedCmds =
@@ -1846,20 +2059,32 @@ export const useAppStore = create<AppState>((set, get) => {
             ? persistLastProject(serverId, sess.project_id)
             : get().lastProjectByServer;
 
+        const normalizedSess = sess
+          ? {
+              ...sess,
+              status: isParked ? ('idle' as const) : effectiveStatus,
+              parked_waiting_subagents: isParked,
+            }
+          : null;
+
         set((s) => ({
           lastProjectByServer: nextLast,
-          ...(!opts?.asChildOf && sess
+          ...(!opts?.asChildOf && normalizedSess
             ? {
-                draftProjectId: toDraftProjectValue(sess.project_id),
+                draftProjectId: toDraftProjectValue(normalizedSess.project_id),
                 draftProjectManuallySelected: false,
               }
             : {}),
-          sessionsByServer: sess
+          sessionsByServer: normalizedSess
             ? {
                 ...s.sessionsByServer,
-                [serverId]: upsertSession(s.sessionsByServer[serverId] ?? [], sess),
+                [serverId]: upsertSession(s.sessionsByServer[serverId] ?? [], normalizedSess),
               }
             : s.sessionsByServer,
+          parkedBySession: {
+            ...s.parkedBySession,
+            [key]: isParked,
+          },
           chatItemsBySession: { ...s.chatItemsBySession, [key]: snap.items },
           configBySession: {
             ...s.configBySession,
@@ -1870,17 +2095,24 @@ export const useAppStore = create<AppState>((set, get) => {
             [key]: resolvedCmds,
           },
           contextUsageBySession:
-            snap.latestContextUsage ?? sess?.context_usage
+            snap.latestContextUsage ?? normalizedSess?.context_usage
               ? {
                   ...s.contextUsageBySession,
-                  [key]: (snap.latestContextUsage ?? sess?.context_usage)!,
+                  [key]: (snap.latestContextUsage ?? normalizedSess?.context_usage)!,
                 }
               : s.contextUsageBySession,
+          metricsBySession:
+            snap.latestSessionMetrics ?? normalizedSess?.metrics
+              ? {
+                  ...s.metricsBySession,
+                  [key]: (snap.latestSessionMetrics ?? normalizedSess?.metrics)!,
+                }
+              : s.metricsBySession,
           activityBySession:
-            snap.latestAgentActivity ?? actRes.activity
+            actRes.activity ?? snap.latestAgentActivity ?? normalizedSess?.agent_activity
               ? {
                   ...s.activityBySession,
-                  [key]: (snap.latestAgentActivity ?? actRes.activity)!,
+                  [key]: (actRes.activity ?? snap.latestAgentActivity ?? normalizedSess?.agent_activity)!,
                 }
               : s.activityBySession,
           queuedPromptsBySession: {
@@ -1888,6 +2120,8 @@ export const useAppStore = create<AppState>((set, get) => {
             [key]: actRes.queued_prompts,
           },
         }));
+
+        void get().refreshSessionBranches(serverId, sessionId);
 
         if (get().rightPaneOpen && get().activeServerId === serverId && get().activeSessionId === sessionId) {
           await get().refreshRightPane();
@@ -2063,6 +2297,15 @@ export const useAppStore = create<AppState>((set, get) => {
       if (!activeSessionId) return;
       const key = sessionKey(activeServerId, activeSessionId);
 
+      const resolvedAutoApprove =
+        patch.auto_approve_all !== undefined
+          ? patch.auto_approve_all
+          : patch.mode === 'bypass' || patch.mode === 'allow-all' || patch.mode === 'auto_approve_all'
+            ? true
+            : patch.mode !== undefined
+              ? false
+              : undefined;
+
       if (demoMode) {
         const current = get().configBySession[key] ?? DEMO_CONFIG_OPTIONS;
         const nextConfigs = current.config_options.map((c) => {
@@ -2084,6 +2327,8 @@ export const useAppStore = create<AppState>((set, get) => {
               ...current,
               config_options: nextConfigs,
               current_mode_id: patch.mode ?? current.current_mode_id,
+              auto_approve_all:
+                resolvedAutoApprove !== undefined ? resolvedAutoApprove : current.auto_approve_all,
             },
           },
           sessionsByServer: {
@@ -2095,11 +2340,24 @@ export const useAppStore = create<AppState>((set, get) => {
                     model: patch.model ?? sess.model,
                     thinking_level: patch.thinking_level ?? sess.thinking_level,
                     mode: patch.mode ?? sess.mode,
+                    auto_approve_all:
+                      resolvedAutoApprove !== undefined
+                        ? resolvedAutoApprove
+                        : sess.auto_approve_all,
                   }
                 : sess
             ),
           },
+          pendingPermissions:
+            resolvedAutoApprove === true
+              ? s.pendingPermissions.filter(
+                  (p) => !(p.server_id === activeServerId && p.session_id === activeSessionId)
+                )
+              : s.pendingPermissions,
         }));
+        if (resolvedAutoApprove === true) {
+          syncTrayFromState(get());
+        }
         return;
       }
 
@@ -2107,15 +2365,42 @@ export const useAppStore = create<AppState>((set, get) => {
       if (!target) return;
       try {
         const res = await bridgeClient.patchSessionConfig(target, activeSessionId, patch);
+        const finalAutoApprove =
+          res.session?.auto_approve_all ?? res.config.auto_approve_all ?? resolvedAutoApprove;
         set((s) => ({
           configBySession: { ...s.configBySession, [key]: res.config },
           sessionsByServer: res.session
             ? {
                 ...s.sessionsByServer,
-                [activeServerId]: upsertSession(s.sessionsByServer[activeServerId] ?? [], res.session),
+                [activeServerId]: upsertSession(s.sessionsByServer[activeServerId] ?? [], {
+                  ...res.session,
+                  ...(finalAutoApprove !== undefined ? { auto_approve_all: finalAutoApprove } : {}),
+                }),
               }
-            : s.sessionsByServer,
+            : finalAutoApprove !== undefined
+              ? {
+                  ...s.sessionsByServer,
+                  [activeServerId]: (s.sessionsByServer[activeServerId] ?? []).map((sess) =>
+                    sess.session_id === activeSessionId
+                      ? {
+                          ...sess,
+                          mode: patch.mode ?? sess.mode,
+                          auto_approve_all: finalAutoApprove,
+                        }
+                      : sess
+                  ),
+                }
+              : s.sessionsByServer,
+          pendingPermissions:
+            finalAutoApprove === true
+              ? s.pendingPermissions.filter(
+                  (p) => !(p.server_id === activeServerId && p.session_id === activeSessionId)
+                )
+              : s.pendingPermissions,
         }));
+        if (finalAutoApprove === true) {
+          syncTrayFromState(get());
+        }
       } catch (err) {
         get().pushToast({
           kind: 'error',
@@ -2130,15 +2415,28 @@ export const useAppStore = create<AppState>((set, get) => {
       if (files.length === 0) return;
 
       const isDraftMode = !activeSessionId;
+      const canCreateObjectUrl =
+        typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function';
       const staged: StagedAttachment[] = files.map((file) => {
-        const isImg = file.type.startsWith('image/');
+        const isImg = isImageFile(file);
+        const inferredMime = inferImageMimeFromName(file.name);
+        const mimeType =
+          file.type || inferredMime || (isImg ? 'image/png' : 'application/octet-stream');
+        let previewUrl: string | undefined;
+        if (isImg && canCreateObjectUrl) {
+          try {
+            previewUrl = URL.createObjectURL(file);
+          } catch {
+            previewUrl = undefined;
+          }
+        }
         return {
           localId: `att_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
           filename: file.name || (isImg ? 'pasted-image.png' : 'attachment.bin'),
-          mimeType: file.type || 'application/octet-stream',
+          mimeType,
           sizeBytes: file.size,
           kind: isImg ? 'image' : 'file',
-          previewUrl: isImg ? URL.createObjectURL(file) : undefined,
+          previewUrl,
           file,
           uploadState: isDraftMode && !demoMode ? 'staged' : 'uploading',
         };
@@ -2201,12 +2499,43 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     removeStagedAttachment: (localId) =>
-      set((s) => ({
-        stagedAttachments: s.stagedAttachments.filter((a) => a.localId !== localId),
-      })),
+      set((s) => {
+        const target = s.stagedAttachments.find((a) => a.localId === localId);
+        if (
+          target?.previewUrl &&
+          typeof URL !== 'undefined' &&
+          typeof URL.revokeObjectURL === 'function'
+        ) {
+          try {
+            URL.revokeObjectURL(target.previewUrl);
+          } catch {
+            // ignore
+          }
+        }
+        return {
+          stagedAttachments: s.stagedAttachments.filter((a) => a.localId !== localId),
+        };
+      }),
 
     sendPrompt: async (rawText, mode = 'auto') => {
       const text = rawText.trim();
+
+      // Intercept /btw <question> cleanly: never interrupts an active turn or mutates main timeline!
+      const btwMatch = /^\/btw(?:\s+([\s\S]*))?$/i.exec(text);
+      if (btwMatch) {
+        const question = (btwMatch[1] ?? '').trim();
+        if (!question) {
+          get().pushToast({
+            kind: 'info',
+            title: '请输入侧边问题',
+            detail: '用法：/btw <问题>（不打断主任务、不污染主对话上下文）',
+          });
+          return false;
+        }
+        void get().askBtw(question);
+        return true;
+      }
+
       const initial = get();
       if (initial.isSendingPrompt) return false;
       const { activeServerId, demoMode } = initial;
@@ -2461,24 +2790,85 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
-    cancelActiveTurn: async () => {
+    cancelActiveTurn: async (opts) => {
       const { activeServerId, activeSessionId, demoMode } = get();
       if (!activeSessionId) return;
+      const key = sessionKey(activeServerId, activeSessionId);
+
       if (demoMode) {
+        const acc = accumulators.get(key);
+        const queued = get().queuedPromptsBySession[key] ?? [];
+        const lastUser = (get().chatItemsBySession[key] ?? [])
+          .slice()
+          .reverse()
+          .find((it) => it.kind === 'user_message');
+        const shouldDispatch = !opts?.clearQueue && queued.length > 0;
+        const [nextQueued, ...restQueued] = queued;
+
         set((s) => ({
           sessionsByServer: updateSessionStatusInMap(
             s.sessionsByServer,
             activeServerId,
             activeSessionId,
-            'idle'
+            'idle',
+            false
           ),
+          parkedBySession: { ...s.parkedBySession, [key]: false },
+          chatItemsBySession: acc
+            ? { ...s.chatItemsBySession, [key]: acc.snapshot([], true).items }
+            : s.chatItemsBySession,
+          queuedPromptsBySession: opts?.clearQueue
+            ? { ...s.queuedPromptsBySession, [key]: [] }
+            : shouldDispatch
+              ? { ...s.queuedPromptsBySession, [key]: restQueued }
+              : s.queuedPromptsBySession,
         }));
-        get().pushToast({ kind: 'info', title: 'Stopped active generation' });
+        if (opts?.restoreToDraft && lastUser && lastUser.kind === 'user_message') {
+          get().injectComposerDraft(lastUser.text);
+        }
+        if (shouldDispatch && nextQueued) {
+          await get().sendPrompt(nextQueued.text, 'auto');
+          return;
+        }
+        get().pushToast({ kind: 'info', title: '已停止当前生成' });
         return;
       }
+
       const target = getTarget(get().servers, activeServerId);
       if (!target) return;
-      await bridgeClient.cancelTurn(target, activeSessionId);
+      try {
+        const res = await bridgeClient.cancelTurn(target, activeSessionId, {
+          clear_queue: Boolean(opts?.clearQueue),
+          dispatch_queued: !opts?.clearQueue,
+        });
+        if (opts?.clearQueue) {
+          set((s) => ({
+            queuedPromptsBySession: { ...s.queuedPromptsBySession, [key]: [] },
+          }));
+        } else if (Array.isArray(res.queued_prompts)) {
+          set((s) => ({
+            queuedPromptsBySession: { ...s.queuedPromptsBySession, [key]: res.queued_prompts! },
+          }));
+        } else if (res.dispatched_queue_id) {
+          set((s) => ({
+            queuedPromptsBySession: {
+              ...s.queuedPromptsBySession,
+              [key]: (s.queuedPromptsBySession[key] ?? []).filter(
+                (q) => q.queue_id !== res.dispatched_queue_id
+              ),
+            },
+          }));
+        }
+        if (opts?.restoreToDraft && res.last_user_message) {
+          get().injectComposerDraft(res.last_user_message);
+        }
+      } catch (err) {
+        get().pushToast({
+          kind: 'error',
+          title: '停止任务失败',
+          detail: (err as Error).message,
+        });
+      }
     },
 
     cancelQueuedPrompt: async (queueId) => {
@@ -2495,6 +2885,413 @@ export const useAppStore = create<AppState>((set, get) => {
           [key]: (s.queuedPromptsBySession[key] ?? []).filter((q) => q.queue_id !== queueId),
         },
       }));
+    },
+
+    sendQueuedPromptNow: async (queueId) => {
+      const { activeServerId, activeSessionId, demoMode } = get();
+      if (!activeSessionId) return;
+      const key = sessionKey(activeServerId, activeSessionId);
+      const queuedItem = (get().queuedPromptsBySession[key] ?? []).find(
+        (q) => q.queue_id === queueId
+      );
+
+      if (demoMode) {
+        set((s) => ({
+          queuedPromptsBySession: {
+            ...s.queuedPromptsBySession,
+            [key]: (s.queuedPromptsBySession[key] ?? []).filter((q) => q.queue_id !== queueId),
+          },
+          sessionsByServer: updateSessionStatusInMap(
+            s.sessionsByServer,
+            activeServerId,
+            activeSessionId,
+            'idle',
+            false
+          ),
+        }));
+        if (queuedItem) {
+          await get().sendPrompt(queuedItem.text, 'auto');
+        }
+        return;
+      }
+
+      const target = getTarget(get().servers, activeServerId);
+      if (!target) return;
+      try {
+        await bridgeClient.sendQueuedPromptNow(target, activeSessionId, queueId);
+        set((s) => ({
+          queuedPromptsBySession: {
+            ...s.queuedPromptsBySession,
+            [key]: (s.queuedPromptsBySession[key] ?? []).filter((q) => q.queue_id !== queueId),
+          },
+        }));
+      } catch (err) {
+        get().pushToast({
+          kind: 'error',
+          title: '立即发送失败',
+          detail: (err as Error).message,
+        });
+      }
+    },
+
+    reloadSessionEvents: async (serverId, sessionId) => {
+      if (get().demoMode) return;
+      const target = getTarget(get().servers, serverId);
+      if (!target) return;
+      const key = sessionKey(serverId, sessionId);
+      try {
+        const evRes = await bridgeClient.getSessionEvents(target, sessionId, 0, 500);
+        const acc = getOrCreateAccumulator(key, get().configBySession[key] ?? null);
+        acc.reset(evRes.events, get().configBySession[key] ?? null);
+        optimisticBySession.delete(key);
+        const sess = (get().sessionsByServer[serverId] ?? []).find(
+          (s) => s.session_id === sessionId
+        );
+        const isIdle = sess
+          ? sess.status === 'idle' || sess.status === 'error' || Boolean(sess.parked_waiting_subagents)
+          : true;
+        const snap = acc.snapshot([], isIdle);
+        set((s) => ({
+          chatItemsBySession: { ...s.chatItemsBySession, [key]: snap.items },
+          ...(snap.latestContextUsage
+            ? { contextUsageBySession: { ...s.contextUsageBySession, [key]: snap.latestContextUsage } }
+            : {}),
+          ...(snap.latestSessionMetrics
+            ? { metricsBySession: { ...s.metricsBySession, [key]: snap.latestSessionMetrics } }
+            : {}),
+        }));
+      } catch {
+        // non-fatal background reload
+      }
+    },
+
+    rewindSession: async (targetSeq, editText) => {
+      const { activeServerId, activeSessionId, demoMode } = get();
+      if (!activeSessionId || targetSeq <= 0) return false;
+      const key = sessionKey(activeServerId, activeSessionId);
+
+      if (demoMode) {
+        const acc = getOrCreateAccumulator(key, get().configBySession[key] ?? DEMO_CONFIG_OPTIONS);
+        const raw = acc.getOrderedEvents();
+        const targetItem = (get().chatItemsBySession[key] ?? []).find(
+          (it) => it.kind === 'user_message' && it.seq === targetSeq
+        );
+        const restoredText = targetItem && targetItem.kind === 'user_message' ? targetItem.text : '';
+        const kept = raw.filter((ev) => ev.seq < targetSeq);
+        acc.reset(kept, get().configBySession[key] ?? DEMO_CONFIG_OPTIONS);
+        set((s) => ({
+          chatItemsBySession: { ...s.chatItemsBySession, [key]: acc.snapshot([], true).items },
+          queuedPromptsBySession: { ...s.queuedPromptsBySession, [key]: [] },
+          sessionsByServer: updateSessionStatusInMap(
+            s.sessionsByServer,
+            activeServerId,
+            activeSessionId,
+            'idle',
+            false
+          ),
+        }));
+        if (editText && editText.trim()) {
+          await get().sendPrompt(editText.trim(), 'auto');
+          get().pushToast({ kind: 'success', title: '已修改并重新发送' });
+        } else {
+          if (restoredText) {
+            get().injectComposerDraft(restoredText);
+          }
+          get().pushToast({ kind: 'info', title: '已回退并将内容恢复到输入框' });
+        }
+        return true;
+      }
+
+      const target = getTarget(get().servers, activeServerId);
+      if (!target) return false;
+      try {
+        const res = await bridgeClient.rewindSession(target, activeSessionId, {
+          target_seq: targetSeq,
+          ...(editText !== undefined ? { edit_text: editText } : {}),
+        });
+        if (res.session) {
+          set((s) => ({
+            sessionsByServer: {
+              ...s.sessionsByServer,
+              [activeServerId]: upsertSession(s.sessionsByServer[activeServerId] ?? [], res.session!),
+            },
+            queuedPromptsBySession: { ...s.queuedPromptsBySession, [key]: [] },
+          }));
+        }
+        await get().reloadSessionEvents(activeServerId, activeSessionId);
+        if (editText && editText.trim()) {
+          get().pushToast({ kind: 'success', title: '已修改并重新发送' });
+        } else {
+          if (res.restored_text) {
+            get().injectComposerDraft(res.restored_text);
+          }
+          get().pushToast({ kind: 'info', title: '已回退并将内容恢复到输入框' });
+        }
+        return true;
+      } catch (err) {
+        get().pushToast({
+          kind: 'error',
+          title: '回退失败',
+          detail: (err as Error).message,
+        });
+        return false;
+      }
+    },
+
+    forkSession: async (opts) => {
+      const { activeServerId, activeSessionId, demoMode } = get();
+      if (!activeSessionId) return null;
+      const sourceKey = sessionKey(activeServerId, activeSessionId);
+      const sourceSess = (get().sessionsByServer[activeServerId] ?? []).find(
+        (s) => s.session_id === activeSessionId
+      );
+
+      if (demoMode) {
+        const now = new Date().toISOString();
+        const newSid = `sess_branch_${Date.now().toString(36)}`;
+        const srcAcc = accumulators.get(sourceKey);
+        const srcEvents = srcAcc ? srcAcc.getOrderedEvents() : [];
+        const cutoff = opts?.upToSeq && opts.upToSeq > 0 ? opts.upToSeq : Number.MAX_SAFE_INTEGER;
+        const copied = srcEvents
+          .filter((ev) => ev.seq <= cutoff)
+          .map((ev) => ({ ...ev, session_id: newSid }));
+        const existingBranches = computeLocalBranches(
+          get().sessionsByServer[activeServerId] ?? [],
+          activeSessionId
+        );
+        const branchLabel = opts?.branchLabel || `分支 ${existingBranches.length}`;
+        const forkedSess: SessionSummary = {
+          ...(sourceSess ?? {
+            session_id: newSid,
+            project_id: '',
+            cwd: 'C:\\Users\\Rinyi\\dev\\agy-mobile',
+            pool: 'standard',
+            title: 'Branched Thread',
+            status: 'idle' as const,
+            model: 'claude-sonnet-4-5',
+            thinking_level: 'medium',
+            mode: 'default',
+            subagent_count: 0,
+            running_subagent_count: 0,
+            has_swarm: false,
+            swarm_working_count: 0,
+            swarm_member_count: 0,
+            created_at: now,
+            updated_at: now,
+          }),
+          session_id: newSid,
+          title: opts?.title || `${sourceSess?.title || 'Thread'} (${branchLabel})`,
+          status: 'idle',
+          parent_session_id: activeSessionId,
+          branch_from_seq: opts?.upToSeq ?? (srcEvents[srcEvents.length - 1]?.seq || 0),
+          branch_label: branchLabel,
+          created_at: now,
+          updated_at: now,
+        };
+        const newKey = sessionKey(activeServerId, newSid);
+        const newAcc = getOrCreateAccumulator(newKey, get().configBySession[sourceKey] ?? DEMO_CONFIG_OPTIONS);
+        newAcc.reset(copied, get().configBySession[sourceKey] ?? DEMO_CONFIG_OPTIONS);
+        const nextSessions = [forkedSess, ...(get().sessionsByServer[activeServerId] ?? [])];
+        const tree = computeLocalBranches(nextSessions, newSid);
+        const nextBranchesBySession = { ...get().branchesBySession };
+        for (const b of tree) {
+          nextBranchesBySession[sessionKey(activeServerId, b.session_id)] = tree;
+        }
+        set((s) => ({
+          sessionsByServer: {
+            ...s.sessionsByServer,
+            [activeServerId]: nextSessions,
+          },
+          activeSessionId: newSid,
+          chatItemsBySession: { ...s.chatItemsBySession, [newKey]: newAcc.snapshot([], true).items },
+          configBySession: {
+            ...s.configBySession,
+            [newKey]: s.configBySession[sourceKey] ?? DEMO_CONFIG_OPTIONS,
+          },
+          commandsBySession: {
+            ...s.commandsBySession,
+            [newKey]: s.commandsBySession[sourceKey] ?? DEMO_SLASH_COMMANDS,
+          },
+          branchesBySession: nextBranchesBySession,
+        }));
+        get().pushToast({ kind: 'success', title: `已创建新分支「${branchLabel}」` });
+        return forkedSess;
+      }
+
+      const target = getTarget(get().servers, activeServerId);
+      if (!target) return null;
+      try {
+        const res = await bridgeClient.forkSession(target, activeSessionId, {
+          ...(opts?.upToSeq ? { up_to_seq: opts.upToSeq } : {}),
+          ...(opts?.title ? { title: opts.title } : {}),
+          ...(opts?.branchLabel ? { branch_label: opts.branchLabel } : {}),
+          ...(opts?.initialPrompt ? { initial_prompt: opts.initialPrompt } : {}),
+        });
+        const forked = res.session;
+        set((s) => ({
+          sessionsByServer: {
+            ...s.sessionsByServer,
+            [activeServerId]: upsertSession(s.sessionsByServer[activeServerId] ?? [], forked),
+          },
+        }));
+        await get().selectSession(activeServerId, forked.session_id);
+        await get().refreshSessionBranches(activeServerId, forked.session_id);
+        get().pushToast({
+          kind: 'success',
+          title: `已切换到新分支${forked.branch_label ? `「${forked.branch_label}」` : ''}`,
+        });
+        return forked;
+      } catch (err) {
+        get().pushToast({
+          kind: 'error',
+          title: '创建分支失败',
+          detail: (err as Error).message,
+        });
+        return null;
+      }
+    },
+
+    refreshSessionBranches: async (serverId, sessionId) => {
+      const srvId = serverId ?? get().activeServerId;
+      const sid = sessionId ?? get().activeSessionId;
+      if (!sid) return;
+      const key = sessionKey(srvId, sid);
+
+      if (get().demoMode) {
+        const tree = computeLocalBranches(get().sessionsByServer[srvId] ?? [], sid);
+        set((s) => {
+          const next = { ...s.branchesBySession };
+          for (const b of tree) {
+            next[sessionKey(srvId, b.session_id)] = tree;
+          }
+          next[key] = tree;
+          return { branchesBySession: next };
+        });
+        return;
+      }
+
+      const target = getTarget(get().servers, srvId);
+      if (!target) return;
+      try {
+        const res = await bridgeClient.listSessionBranches(target, sid);
+        if (res.branches.length > 0) {
+          set((s) => {
+            const next = { ...s.branchesBySession };
+            for (const b of res.branches) {
+              next[sessionKey(srvId, b.session_id)] = res.branches;
+            }
+            next[key] = res.branches;
+            return { branchesBySession: next };
+          });
+        }
+      } catch {
+        // Older bridge without /branches — fall back to client-side parent_session_id tree
+        const tree = computeLocalBranches(get().sessionsByServer[srvId] ?? [], sid);
+        if (tree.length > 1) {
+          set((s) => ({
+            branchesBySession: { ...s.branchesBySession, [key]: tree },
+          }));
+        }
+      }
+    },
+
+    askBtw: async (question) => {
+      const clean = question.trim();
+      if (!clean) return;
+      const { activeServerId, activeSessionId, demoMode } = get();
+      const cardId = `btw_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+
+      set({
+        btwCard: {
+          id: cardId,
+          sessionId: activeSessionId ?? '',
+          question: clean,
+          answer: '',
+          status: 'loading',
+        },
+      });
+
+      if (demoMode) {
+        await new Promise((resolve) => setTimeout(resolve, 180));
+        if (get().btwCard?.id !== cardId) return;
+        set({
+          btwCard: {
+            id: cardId,
+            sessionId: activeSessionId ?? '',
+            question: clean,
+            answer: `**侧边快答（不污染主上下文）**：\n\n针对「${clean}」，当前主任务仍在独立运行。你可以直接复制此回答，或点击下方将其转为主对话继续深入。`,
+            status: 'done',
+            durationMs: 180,
+          },
+        });
+        return;
+      }
+
+      if (!activeSessionId) {
+        set({
+          btwCard: {
+            id: cardId,
+            sessionId: '',
+            question: clean,
+            answer: '',
+            status: 'error',
+            error: '请先打开或开始一个会话后再使用 /btw 侧边提问。',
+          },
+        });
+        return;
+      }
+
+      const target = getTarget(get().servers, activeServerId);
+      if (!target) {
+        set({
+          btwCard: {
+            id: cardId,
+            sessionId: activeSessionId,
+            question: clean,
+            answer: '',
+            status: 'error',
+            error: '当前未连接到服务器。',
+          },
+        });
+        return;
+      }
+
+      try {
+        const res = await bridgeClient.askSessionBtw(target, activeSessionId, clean);
+        if (get().btwCard?.id !== cardId) return;
+        set({
+          btwCard: {
+            id: cardId,
+            sessionId: activeSessionId,
+            question: res.question || clean,
+            answer: res.answer || '（无回答内容）',
+            status: 'done',
+            durationMs: res.duration_ms,
+          },
+        });
+      } catch (err) {
+        if (get().btwCard?.id !== cardId) return;
+        set({
+          btwCard: {
+            id: cardId,
+            sessionId: activeSessionId,
+            question: clean,
+            answer: '',
+            status: 'error',
+            error: (err as Error).message,
+          },
+        });
+      }
+    },
+
+    dismissBtwCard: () => set({ btwCard: null }),
+
+    sendBtwToMain: async () => {
+      const card = get().btwCard;
+      if (!card) return;
+      const q = card.question;
+      set({ btwCard: null });
+      await get().sendPrompt(q, 'auto');
     },
 
     respondPermission: async (perm, optionId) => {
@@ -2554,21 +3351,189 @@ export const useAppStore = create<AppState>((set, get) => {
       syncTrayFromState(get());
     },
 
+    allowAllInSession: async (serverId, sessionId) => {
+      const key = sessionKey(serverId, sessionId);
+      if (get().demoMode) {
+        set((s) => {
+          const curCfg = s.configBySession[key] ?? DEMO_CONFIG_OPTIONS;
+          return {
+            configBySession: {
+              ...s.configBySession,
+              [key]: { ...curCfg, current_mode_id: 'bypass', auto_approve_all: true },
+            },
+            sessionsByServer: {
+              ...s.sessionsByServer,
+              [serverId]: (s.sessionsByServer[serverId] ?? []).map((sess) =>
+                sess.session_id === sessionId
+                  ? { ...sess, mode: 'bypass', auto_approve_all: true, status: 'idle' }
+                  : sess
+              ),
+            },
+            pendingPermissions: s.pendingPermissions.filter(
+              (p) => !(p.server_id === serverId && p.session_id === sessionId)
+            ),
+          };
+        });
+        syncTrayFromState(get());
+        get().pushToast({
+          kind: 'success',
+          title: 'Allow All enabled for this session',
+        });
+        return;
+      }
+
+      const target = getTarget(get().servers, serverId);
+      if (!target) return;
+      try {
+        const res = await bridgeClient.patchSessionConfig(target, sessionId, {
+          mode: 'bypass',
+          auto_approve_all: true,
+        });
+        set((s) => ({
+          configBySession: { ...s.configBySession, [key]: { ...res.config, auto_approve_all: true } },
+          sessionsByServer: res.session
+            ? {
+                ...s.sessionsByServer,
+                [serverId]: upsertSession(s.sessionsByServer[serverId] ?? [], {
+                  ...res.session,
+                  auto_approve_all: true,
+                }),
+              }
+            : {
+                ...s.sessionsByServer,
+                [serverId]: (s.sessionsByServer[serverId] ?? []).map((sess) =>
+                  sess.session_id === sessionId
+                    ? { ...sess, mode: 'bypass', auto_approve_all: true }
+                    : sess
+                ),
+              },
+          pendingPermissions: s.pendingPermissions.filter(
+            (p) => !(p.server_id === serverId && p.session_id === sessionId)
+          ),
+        }));
+        syncTrayFromState(get());
+        get().pushToast({
+          kind: 'success',
+          title: 'Allow All enabled for this session',
+        });
+      } catch (err) {
+        get().pushToast({
+          kind: 'error',
+          title: 'Failed to enable Allow All',
+          detail: (err as Error).message,
+        });
+      }
+    },
+
+    refreshSystemPermissions: async (serverId) => {
+      const sid = serverId ?? get().activeServerId;
+      if (get().demoMode) return;
+      const target = getTarget(get().servers, sid);
+      if (!target) return;
+      try {
+        const res = await bridgeClient.getSystemPermissions(target);
+        set((s) => ({
+          globalAutoApproveByServer: {
+            ...s.globalAutoApproveByServer,
+            [sid]: res.auto_approve_all,
+          },
+        }));
+      } catch {
+        // Older bridge without /api/v1/system/permissions — keep default false quietly
+      }
+    },
+
+    setGlobalAutoApproveAll: async (enabled) => {
+      const sid = get().activeServerId;
+      if (get().demoMode) {
+        set((s) => ({
+          globalAutoApproveByServer: {
+            ...s.globalAutoApproveByServer,
+            [sid]: enabled,
+          },
+          pendingPermissions: enabled
+            ? s.pendingPermissions.filter((p) => p.server_id !== sid)
+            : s.pendingPermissions,
+        }));
+        if (enabled) syncTrayFromState(get());
+        get().pushToast({
+          kind: 'success',
+          title: enabled ? 'Global Auto-Approve enabled' : 'Global Auto-Approve disabled',
+        });
+        return;
+      }
+
+      const target = getTarget(get().servers, sid);
+      if (!target) return;
+      try {
+        const res = await bridgeClient.setSystemPermissions(target, { auto_approve_all: enabled });
+        set((s) => ({
+          globalAutoApproveByServer: {
+            ...s.globalAutoApproveByServer,
+            [sid]: res.auto_approve_all,
+          },
+          pendingPermissions: res.auto_approve_all
+            ? s.pendingPermissions.filter((p) => p.server_id !== sid)
+            : s.pendingPermissions,
+        }));
+        if (res.auto_approve_all) syncTrayFromState(get());
+        get().pushToast({
+          kind: 'success',
+          title: res.auto_approve_all
+            ? 'Global Auto-Approve enabled'
+            : 'Global Auto-Approve disabled',
+        });
+      } catch (err) {
+        get().pushToast({
+          kind: 'error',
+          title: 'Failed to update global permissions',
+          detail: (err as Error).message,
+        });
+      }
+    },
+
     refreshRightPane: async () => {
       if (get().demoMode) return;
-      const { activeServerId, diffStaged } = get();
+      const { activeServerId, activeSessionId, diffStaged } = get();
       const target = getTarget(get().servers, activeServerId);
       if (!target) return;
 
       const projectId = resolveActiveProjectId(get());
+      const key = activeSessionId ? sessionKey(activeServerId, activeSessionId) : '';
+
       if (!projectId) {
-        set({ ...EMPTY_RIGHT_PANE_STATE });
+        if (!activeSessionId) {
+          set({ ...EMPTY_RIGHT_PANE_STATE });
+          return;
+        }
+        set({ ...EMPTY_RIGHT_PANE_STATE, rightPaneLoading: true });
+        try {
+          const actRes = await bridgeClient
+            .getSessionActivity(target, activeSessionId)
+            .catch(() => null);
+          set((s) => ({
+            ...(actRes?.activity
+              ? { activityBySession: { ...s.activityBySession, [key]: actRes.activity } }
+              : {}),
+            ...(actRes
+              ? {
+                  queuedPromptsBySession: {
+                    ...s.queuedPromptsBySession,
+                    [key]: actRes.queued_prompts,
+                  },
+                }
+              : {}),
+            rightPaneLoading: false,
+          }));
+        } catch {
+          set({ rightPaneLoading: false });
+        }
         return;
       }
 
       set({ rightPaneLoading: true });
       try {
-        const [gitStatus, diffRes, gitLog, rootTree] = await Promise.all([
+        const [gitStatus, diffRes, gitLog, rootTree, actRes] = await Promise.all([
           bridgeClient.getGitStatus(target, projectId).catch(() => null),
           bridgeClient.getGitDiff(target, projectId, { staged: diffStaged }).catch(() => ({
             path: '',
@@ -2581,6 +3546,9 @@ export const useAppStore = create<AppState>((set, get) => {
             path: '',
             entries: [],
           })),
+          activeSessionId
+            ? bridgeClient.getSessionActivity(target, activeSessionId).catch(() => null)
+            : Promise.resolve(null),
         ]);
         const diffFiles = parseUnifiedDiff(diffRes.diff);
         set((s) => ({
@@ -2593,6 +3561,17 @@ export const useAppStore = create<AppState>((set, get) => {
           workspaceFileIndex: Array.from(
             new Set([...s.workspaceFileIndex, ...rootTree.entries.map((e) => e.path)])
           ),
+          ...(actRes?.activity && key
+            ? { activityBySession: { ...s.activityBySession, [key]: actRes.activity } }
+            : {}),
+          ...(actRes && key
+            ? {
+                queuedPromptsBySession: {
+                  ...s.queuedPromptsBySession,
+                  [key]: actRes.queued_prompts,
+                },
+              }
+            : {}),
           rightPaneLoading: false,
         }));
       } catch {
@@ -2932,14 +3911,62 @@ function updateSessionStatusInMap(
   map: Record<string, SessionSummary[]>,
   serverId: string,
   sessionId: string,
-  status: SessionSummary['status']
+  status: SessionSummary['status'],
+  parkedWaitingSubagents?: boolean
 ): Record<string, SessionSummary[]> {
   const list = map[serverId];
   if (!list) return map;
   return {
     ...map,
-    [serverId]: list.map((s) => (s.session_id === sessionId ? { ...s, status } : s)),
+    [serverId]: list.map((s) =>
+      s.session_id === sessionId
+        ? {
+            ...s,
+            status,
+            ...(parkedWaitingSubagents !== undefined
+              ? { parked_waiting_subagents: parkedWaitingSubagents }
+              : {}),
+          }
+        : s
+    ),
   };
+}
+
+export function computeLocalBranches(
+  sessions: SessionSummary[],
+  sessionId: string
+): SessionSummary[] {
+  const byId = new Map(sessions.map((s) => [s.session_id, s]));
+  const current = byId.get(sessionId);
+  if (!current) return [];
+
+  // Walk up parent_session_id to find root (with cycle guard)
+  let rootId = current.session_id;
+  const visited = new Set<string>([rootId]);
+  let cursor = current;
+  while (cursor.parent_session_id && byId.has(cursor.parent_session_id) && !visited.has(cursor.parent_session_id)) {
+    rootId = cursor.parent_session_id;
+    visited.add(rootId);
+    cursor = byId.get(rootId)!;
+  }
+
+  // Collect all sessions whose ancestor chain reaches rootId
+  const family: SessionSummary[] = [];
+  for (const s of sessions) {
+    let cid = s.session_id;
+    const seen = new Set<string>([cid]);
+    let match = cid === rootId;
+    while (!match && byId.get(cid)?.parent_session_id) {
+      const parent = byId.get(cid)!.parent_session_id!;
+      if (seen.has(parent) || !byId.has(parent)) break;
+      seen.add(parent);
+      cid = parent;
+      if (cid === rootId) match = true;
+    }
+    if (match) family.push(s);
+  }
+
+  return family.sort((a, b) => (a.created_at || '').localeCompare(b.created_at || ''));
 }
 
 function normalizeWsState(raw: string): ConnectionState {

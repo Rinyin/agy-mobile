@@ -54,6 +54,7 @@ type SwarmMember struct {
 	LastPostSeq    int    `json:"last_post_seq"`
 	LastPostTime   string `json:"last_post_time"`
 	ConversationID string `json:"conversation_id"`
+	Workspace      string `json:"workspace,omitempty"`
 }
 
 // SwarmThread describes a logical work thread extracted from swarm/plan.json tool inputs.
@@ -75,13 +76,25 @@ type SwarmBoardMessage struct {
 
 // ToolEvent is the normalized ACP tool_call / tool_call_update input fed to ApplyToolEvent.
 type ToolEvent struct {
-	ToolCallID  string          `json:"tool_call_id"`
-	ToolName    string          `json:"tool_name"`
-	Title       string          `json:"title"`
-	Status      string          `json:"status"`
-	RawInput    json.RawMessage `json:"raw_input,omitempty"`
-	RawOutput   json.RawMessage `json:"raw_output,omitempty"`
-	ContentText string          `json:"content_text,omitempty"`
+	ParentSessionID string          `json:"parent_session_id,omitempty"`
+	ToolCallID      string          `json:"tool_call_id"`
+	ToolName        string          `json:"tool_name"`
+	Title           string          `json:"title"`
+	Status          string          `json:"status"`
+	RawInput        json.RawMessage `json:"raw_input,omitempty"`
+	RawOutput       json.RawMessage `json:"raw_output,omitempty"`
+	ContentText     string          `json:"content_text,omitempty"`
+	Meta            json.RawMessage `json:"meta,omitempty"`
+	Locations       []string        `json:"locations,omitempty"`
+}
+
+// SessionRef is a lightweight official ACP session/list entry used for ToS-compliant
+// Swarm worker conversation_id correlation without ever touching ~/.gemini/.
+type SessionRef struct {
+	SessionID string
+	Cwd       string
+	Title     string
+	UpdatedAt string
 }
 
 // ActivitySummary provides lightweight session-list counters derived from AgentActivity.

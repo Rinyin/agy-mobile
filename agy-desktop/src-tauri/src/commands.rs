@@ -8,6 +8,7 @@ use crate::bridge_io::{
     execute_http_request, execute_upload_file, BridgeHttpRequest, BridgeHttpResponse,
     BridgeUploadRequest, BridgeUploadResponse, BridgeWsConnectRequest,
 };
+use crate::clipboard::{self, ClipboardAttachment};
 use crate::desktop_actions;
 use crate::pty::{PtyKillRequest, PtyResizeRequest, PtySpawnRequest, PtySpawnResponse, PtyWriteRequest};
 use crate::security::validate_safe_user_path;
@@ -205,6 +206,11 @@ pub async fn pick_files_dialog(
         }
         None => Ok(Vec::new()),
     }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn read_clipboard_attachments() -> Result<Vec<ClipboardAttachment>, String> {
+    clipboard::read_clipboard_attachments()
 }
 
 // --- Native OS Launchers & Official agy Login ---

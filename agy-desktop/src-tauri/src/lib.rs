@@ -1,4 +1,5 @@
 pub mod bridge_io;
+pub mod clipboard;
 pub mod commands;
 pub mod desktop_actions;
 pub mod pty;
@@ -96,6 +97,7 @@ pub fn run() {
             commands::get_windows_proxy_status,
             commands::pick_folder_dialog,
             commands::pick_files_dialog,
+            commands::read_clipboard_attachments,
             commands::open_in_explorer,
             commands::open_in_terminal,
             commands::open_in_editor,

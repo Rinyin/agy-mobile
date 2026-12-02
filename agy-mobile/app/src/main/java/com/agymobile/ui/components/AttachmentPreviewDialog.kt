@@ -4,10 +4,21 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -61,13 +72,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -79,6 +95,7 @@ import com.agymobile.model.AttachmentPreviewState
 import com.agymobile.ui.theme.AgyTheme
 import java.io.File
 import java.util.Locale
+import kotlin.math.abs
 import kotlinx.coroutines.delay
 
 /**
@@ -128,8 +145,29 @@ private fun ImageAttachmentDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    var scale by remember(state) { mutableFloatStateOf(1f) }
+    val density = LocalDensity.current
+    val dismissThresholdPx = remember(density) { with(density) { 116.dp.toPx() } }
+
+    var targetScale by remember(state) { mutableFloatStateOf(1f) }
+    var isPinching by remember(state) { mutableStateOf(false) }
+    val animatedScale by animateFloatAsState(
+        targetValue = targetScale,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "image_zoom_scale"
+    )
+    val effectiveScale = if (isPinching) targetScale else animatedScale
+
     var offset by remember(state) { mutableStateOf(Offset.Zero) }
+    var rawDragY by remember(state) { mutableFloatStateOf(0f) }
+    var isVerticalDragging by remember(state) { mutableStateOf(false) }
+    val animatedDragY by animateFloatAsState(
+        targetValue = rawDragY,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "image_dismiss_drag_y"
+    )
+    val effectiveDragY = if (isVerticalDragging) rawDragY else animatedDragY
+
+    var showChrome by remember(state) { mutableStateOf(true) }
     var externalError by remember(state) { mutableStateOf<String?>(null) }
 
     val imageData: Any? = remember(state.filePath, state.localUri) {
@@ -137,6 +175,13 @@ private fun ImageAttachmentDialog(
             state.filePath.isNotBlank() -> File(state.filePath)
             !state.localUri.isNullOrBlank() -> state.localUri
             else -> null
+        }
+    }
+
+    if (!externalError.isNullOrBlank()) {
+        LaunchedEffect(externalError) {
+            delay(2600)
+            externalError = null
         }
     }
 
@@ -148,150 +193,274 @@ private fun ImageAttachmentDialog(
         )
     ) {
         BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color(0xFF0A0A0A))
+            modifier = Modifier.fillMaxSize()
         ) {
             val viewportWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
             val viewportHeightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+            val backdropAlpha = (1f - (abs(effectiveDragY) / (viewportHeightPx * 0.45f))).coerceIn(0.18f, 1f)
 
-            // Pinch-to-zoom, pan & double-tap 1x <-> 2.5x canvas
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(state) {
-                        detectTransformGestures { _, pan, zoom, _ ->
-                            val newScale = (scale * zoom).coerceIn(1f, 5f)
-                            if (newScale <= 1.02f) {
-                                scale = 1f
-                                offset = Offset.Zero
-                            } else {
-                                val maxOffsetX = (viewportWidthPx * (newScale - 1f)) / 2f
-                                val maxOffsetY = (viewportHeightPx * (newScale - 1f)) / 2f
-                                scale = newScale
-                                offset = Offset(
-                                    x = (offset.x + pan.x).coerceIn(-maxOffsetX, maxOffsetX),
-                                    y = (offset.y + pan.y).coerceIn(-maxOffsetY, maxOffsetY)
+                    .background(Color(0xFF0C0C0E).copy(alpha = backdropAlpha))
+            ) {
+                // Interactive canvas: pinch-to-zoom, pan, swipe-down-to-dismiss at 1x, single-tap chrome toggle & spring double-tap zoom
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(state) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                var accumulatedY = 0f
+                                var accumulatedX = 0f
+                                var draggingVertically = false
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val pressedCount = event.changes.count { it.pressed }
+                                    if (pressedCount == 0) break
+
+                                    val zoom = event.calculateZoom()
+                                    val pan = event.calculatePan()
+
+                                    if (pressedCount >= 2 || targetScale > 1.02f) {
+                                        isPinching = true
+                                        if (draggingVertically) {
+                                            draggingVertically = false
+                                            isVerticalDragging = false
+                                            rawDragY = 0f
+                                        }
+                                        val newScale = (targetScale * zoom).coerceIn(1f, 5f)
+                                        if (newScale <= 1.02f) {
+                                            targetScale = 1f
+                                            offset = Offset.Zero
+                                        } else {
+                                            val maxOffsetX = (viewportWidthPx * (newScale - 1f)) / 2f
+                                            val maxOffsetY = (viewportHeightPx * (newScale - 1f)) / 2f
+                                            targetScale = newScale
+                                            offset = Offset(
+                                                x = (offset.x + pan.x).coerceIn(-maxOffsetX, maxOffsetX),
+                                                y = (offset.y + pan.y).coerceIn(-maxOffsetY, maxOffsetY)
+                                            )
+                                        }
+                                        event.changes.forEach { change ->
+                                            if (change.positionChanged()) change.consume()
+                                        }
+                                    } else {
+                                        accumulatedX += pan.x
+                                        accumulatedY += pan.y
+                                        if (!draggingVertically &&
+                                            abs(accumulatedY) > viewConfiguration.touchSlop &&
+                                            abs(accumulatedY) > abs(accumulatedX)
+                                        ) {
+                                            draggingVertically = true
+                                            isVerticalDragging = true
+                                        }
+                                        if (draggingVertically) {
+                                            val nextY = rawDragY + pan.y
+                                            rawDragY = if (nextY < 0f) rawDragY + pan.y * 0.28f else nextY
+                                            event.changes.forEach { change ->
+                                                if (change.positionChanged()) change.consume()
+                                            }
+                                        }
+                                    }
+                                } while (true)
+
+                                isPinching = false
+                                if (draggingVertically) {
+                                    isVerticalDragging = false
+                                    if (rawDragY > dismissThresholdPx) {
+                                        onDismiss()
+                                    } else {
+                                        rawDragY = 0f
+                                    }
+                                }
+                            }
+                        }
+                        .pointerInput(state) {
+                            detectTapGestures(
+                                onTap = { showChrome = !showChrome },
+                                onDoubleTap = {
+                                    if (targetScale > 1.2f) {
+                                        targetScale = 1f
+                                        offset = Offset.Zero
+                                    } else {
+                                        targetScale = 2.5f
+                                        offset = Offset.Zero
+                                    }
+                                }
+                            )
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    AsyncImage(
+                        model = ImageRequest.Builder(context)
+                            .data(imageData)
+                            .crossfade(true)
+                            .build(),
+                        contentDescription = state.filename,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                scaleX = effectiveScale
+                                scaleY = effectiveScale
+                                translationX = offset.x
+                                translationY = offset.y + effectiveDragY
+                            }
+                    )
+                }
+
+                // Subtle top gradient scrim with translucent circular glass buttons
+                AnimatedVisibility(
+                    visible = showChrome && !isVerticalDragging,
+                    enter = fadeIn(animationSpec = tween(160)),
+                    exit = fadeOut(animationSpec = tween(140)),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(Color(0x88000000), Color.Transparent)
+                                )
+                            )
+                            .statusBarsPadding()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        ViewerGlassIconButton(
+                            icon = Icons.Filled.Close,
+                            contentDescription = "关闭预览",
+                            onClick = onDismiss
+                        )
+
+                        if (state.filePath.isNotBlank()) {
+                            ViewerGlassIconButton(
+                                icon = Icons.AutoMirrored.Filled.OpenInNew,
+                                contentDescription = "外部打开",
+                                onClick = {
+                                    launchExternalViewer(
+                                        context = context,
+                                        filePath = state.filePath,
+                                        mimeType = state.mimeType.ifBlank { "image/*" },
+                                        onCreateShareableUri = onCreateShareableUri,
+                                        onError = { externalError = it }
+                                    )
+                                }
+                            )
+                        }
+                    }
+                }
+
+                // Subtle bottom gradient scrim with clean filename + human-readable size (+ zoom badge ONLY when zoomed)
+                AnimatedVisibility(
+                    visible = showChrome && !isVerticalDragging,
+                    enter = fadeIn(animationSpec = tween(160)),
+                    exit = fadeOut(animationSpec = tween(140)),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(Color.Transparent, Color(0x88000000))
+                                )
+                            )
+                            .navigationBarsPadding()
+                            .padding(horizontal = 20.dp, vertical = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = state.filename.ifBlank { "图片" },
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                color = Color(0xFFF5F5F7),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (state.sizeBytes > 0L) {
+                                Text(
+                                    text = formatPreviewBytes(state.sizeBytes),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xB8F5F5F7),
+                                    maxLines = 1
+                                )
+                            }
+                        }
+
+                        if (effectiveScale > 1.05f) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = Color(0x4D1C1C1E),
+                                border = BorderStroke(1.dp, Color(0x2EFFFFFF))
+                            ) {
+                                Text(
+                                    text = String.format(Locale.US, "%.1f×", effectiveScale),
+                                    style = AgyTheme.codeTypography.badgeMono,
+                                    color = Color(0xFFF5F5F7),
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
                                 )
                             }
                         }
                     }
-                    .pointerInput(state) {
-                        detectTapGestures(
-                            onDoubleTap = {
-                                if (scale > 1.2f) {
-                                    scale = 1f
-                                    offset = Offset.Zero
-                                } else {
-                                    scale = 2.5f
-                                    offset = Offset.Zero
-                                }
-                            }
-                        )
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                AsyncImage(
-                    model = ImageRequest.Builder(context)
-                        .data(imageData)
-                        .crossfade(true)
-                        .build(),
-                    contentDescription = state.filename,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer {
-                            scaleX = scale
-                            scaleY = scale
-                            translationX = offset.x
-                            translationY = offset.y
-                        }
-                )
-            }
-
-            // Minimalist translucent top bar
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.TopCenter)
-                    .background(Color(0xB80D0D0D))
-                    .statusBarsPadding()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = state.filename.ifBlank { "图片预览" },
-                        style = MaterialTheme.typography.titleSmall,
-                        color = Color(0xFFF5F5F5),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    val meta = buildList {
-                        if (state.sizeBytes > 0L) add(formatPreviewBytes(state.sizeBytes))
-                        if (state.mimeType.isNotBlank()) add(state.mimeType)
-                        if (scale > 1.05f) add(String.format(Locale.US, "%.1fx", scale))
-                    }.joinToString(" · ")
-                    if (meta.isNotBlank()) {
-                        Text(
-                            text = meta,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color(0xFFB4B4B4),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
                 }
 
-                if (state.filePath.isNotBlank()) {
-                    IconButton(
-                        onClick = {
-                            launchExternalViewer(
-                                context = context,
-                                filePath = state.filePath,
-                                mimeType = state.mimeType.ifBlank { "image/*" },
-                                onCreateShareableUri = onCreateShareableUri,
-                                onError = { externalError = it }
-                            )
-                        }
+                if (!externalError.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = Color(0xEB222226),
+                        border = BorderStroke(1.dp, Color(0x33FFFFFF)),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .statusBarsPadding()
+                            .padding(top = 64.dp, start = 24.dp, end = 24.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                            contentDescription = "外部打开",
-                            tint = Color(0xFFF5F5F5),
-                            modifier = Modifier.size(20.dp)
+                        Text(
+                            text = externalError.orEmpty(),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color(0xFFF5F5F7),
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
                         )
                     }
                 }
-
-                IconButton(onClick = onDismiss) {
-                    Icon(
-                        imageVector = Icons.Filled.Close,
-                        contentDescription = "关闭预览",
-                        tint = Color(0xFFF5F5F5),
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
             }
+        }
+    }
+}
 
-            if (!externalError.isNullOrBlank()) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = Color(0xE62B2B2B),
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .navigationBarsPadding()
-                        .padding(bottom = 20.dp, start = 20.dp, end = 20.dp)
-                ) {
-                    Text(
-                        text = externalError.orEmpty(),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Color(0xFFF5F5F5),
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
-                    )
-                }
-            }
+@Composable
+private fun ViewerGlassIconButton(
+    icon: ImageVector,
+    contentDescription: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = CircleShape,
+        color = Color(0x4D1C1C1E),
+        border = BorderStroke(1.dp, Color(0x2EFFFFFF)),
+        modifier = Modifier
+            .size(40.dp)
+            .clip(CircleShape)
+            .clickable(onClick = onClick)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = Color(0xFFF5F5F7),
+                modifier = Modifier.size(19.dp)
+            )
         }
     }
 }
@@ -721,23 +890,32 @@ private fun LoadingAttachmentDialog(
 ) {
     Dialog(onDismissRequest = onDismiss) {
         Surface(
-            shape = RoundedCornerShape(22.dp),
+            shape = RoundedCornerShape(24.dp),
             color = MaterialTheme.colorScheme.surface,
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-            shadowElevation = 10.dp,
+            shadowElevation = 12.dp,
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 24.dp, vertical = 22.dp),
+                    .padding(horizontal = 24.dp, vertical = 24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(28.dp),
-                    strokeWidth = 2.4.dp
-                )
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(AgyTheme.colors.popoverIconBadge),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(22.dp),
+                        strokeWidth = 2.2.dp,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
                 Text(
                     text = state.filename.ifBlank { "正在加载附件…" },
                     style = MaterialTheme.typography.titleSmall,
@@ -747,7 +925,7 @@ private fun LoadingAttachmentDialog(
                 )
                 Text(
                     text = if (state.sizeBytes > 0L) {
-                        "正在获取预览（${formatPreviewBytes(state.sizeBytes)}）…"
+                        "正在获取内容 · ${formatPreviewBytes(state.sizeBytes)}"
                     } else {
                         "正在获取附件内容…"
                     },
@@ -756,7 +934,8 @@ private fun LoadingAttachmentDialog(
                 )
                 OutlinedButton(
                     onClick = onDismiss,
-                    shape = RoundedCornerShape(999.dp)
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                 ) {
                     Text("取消")
                 }
@@ -772,25 +951,33 @@ private fun ErrorAttachmentDialog(
 ) {
     Dialog(onDismissRequest = onDismiss) {
         Surface(
-            shape = RoundedCornerShape(22.dp),
+            shape = RoundedCornerShape(24.dp),
             color = MaterialTheme.colorScheme.surface,
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-            shadowElevation = 10.dp,
+            shadowElevation = 12.dp,
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 24.dp, vertical = 22.dp),
+                    .padding(horizontal = 24.dp, vertical = 24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Filled.ErrorOutline,
-                    contentDescription = null,
-                    modifier = Modifier.size(30.dp),
-                    tint = MaterialTheme.colorScheme.error
-                )
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.errorContainer),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.ErrorOutline,
+                        contentDescription = null,
+                        modifier = Modifier.size(24.dp),
+                        tint = MaterialTheme.colorScheme.error
+                    )
+                }
                 Text(
                     text = state.filename.ifBlank { "无法预览附件" },
                     style = MaterialTheme.typography.titleSmall,
@@ -809,6 +996,7 @@ private fun ErrorAttachmentDialog(
                 OutlinedButton(
                     onClick = onDismiss,
                     shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("关闭")

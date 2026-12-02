@@ -11,11 +11,18 @@ import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,7 +34,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -35,6 +41,7 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -59,6 +66,7 @@ import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.DataUsage
@@ -78,8 +86,6 @@ import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -90,6 +96,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -108,6 +115,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -130,6 +138,7 @@ import com.agymobile.ui.components.PermissionApprovalSheet
 import com.agymobile.ui.components.ProxyStatusInlineCard
 import com.agymobile.ui.components.ProxyStatusSheet
 import com.agymobile.ui.components.QuotaSheet
+import com.agymobile.ui.components.SessionBranchesSheet
 import com.agymobile.ui.components.buildEcosystemDrawerSummary
 import com.agymobile.ui.components.buildProxyDrawerSummary
 import com.agymobile.ui.components.buildQuotaDrawerSummary
@@ -154,12 +163,15 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
 
     AgyMobileTheme(dynamicColor = useDynamicColor) {
         val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
-        val snackbarHostState = remember { SnackbarHostState() }
         val scope = rememberCoroutineScope()
+
+        var activeToastMessage by remember { mutableStateOf<String?>(null) }
+        var toastVersion by remember { mutableLongStateOf(0L) }
 
         var showPairingScreen by rememberSaveable { mutableStateOf(false) }
         var showContextUsageSheet by rememberSaveable { mutableStateOf(false) }
         var showAgentActivitySheet by rememberSaveable { mutableStateOf(false) }
+        var showBranchesSheet by rememberSaveable { mutableStateOf(false) }
         var showQuotaSheet by rememberSaveable { mutableStateOf(false) }
         var showEcosystemSheet by rememberSaveable { mutableStateOf(false) }
         var showProxySheet by rememberSaveable { mutableStateOf(false) }
@@ -183,12 +195,25 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
             viewModel.loadProxyStatus(force = false)
         }
 
+        val openSettingsSheet: () -> Unit = {
+            showSettingsSheet = true
+            viewModel.loadSystemPermissions()
+        }
+
         LaunchedEffect(uiState.snackbarMessage) {
             val msg = uiState.snackbarMessage
             if (!msg.isNullOrBlank()) {
-                snackbarHostState.showSnackbar(msg)
+                activeToastMessage = msg
+                toastVersion++
                 viewModel.consumeSnackbar()
             }
+        }
+
+        LaunchedEffect(toastVersion) {
+            val msg = activeToastMessage ?: return@LaunchedEffect
+            val isErrorOrWarning = isToastWarningOrError(msg)
+            delay(if (isErrorOrWarning) 3200L else 1800L)
+            activeToastMessage = null
         }
 
         // System Back returns from DIFF/FILES to CHAT (when no file viewer is open), or from a subagent session to parent
@@ -275,22 +300,14 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                     },
                     onOpenSettings = {
                         scope.launch { drawerState.close() }
-                        showSettingsSheet = true
+                        openSettingsSheet()
                     }
                 )
             }
         ) {
             Scaffold(
                 containerColor = MaterialTheme.colorScheme.background,
-                contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                snackbarHost = {
-                    SnackbarHost(
-                        hostState = snackbarHostState,
-                        modifier = Modifier
-                            .navigationBarsPadding()
-                            .imePadding()
-                    )
-                }
+                contentWindowInsets = WindowInsets(0, 0, 0, 0)
             ) { _ ->
                 val bgColor = MaterialTheme.colorScheme.background
                 val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
@@ -304,7 +321,7 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                     if (uiState.servers.isEmpty()) {
                         NoServersOnboardingScreen(
                             onAddServer = { showPairingScreen = true },
-                            onOpenSettings = { showSettingsSheet = true },
+                            onOpenSettings = openSettingsSheet,
                             modifier = Modifier
                                 .fillMaxSize()
                                 .statusBarsPadding()
@@ -334,16 +351,28 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                                 onPendingAttachmentClick = viewModel::openPendingAttachmentPreview,
                                 onConsumeRollbackText = { viewModel.updateComposerText("") },
                                 onStageAttachmentUri = viewModel::stageAttachmentUri,
+                                onShowMessage = viewModel::showSnackbarMessage,
                                 onRemoveStagedAttachment = viewModel::removeStagedAttachment,
                                 onSendPrompt = { text, mode ->
                                     viewModel.sendPrompt(text = text, mode = mode)
                                 },
                                 onInterruptAndSend = viewModel::interruptAndSend,
                                 onCancelQueuedPrompt = viewModel::cancelQueuedPrompt,
+                                onSendQueuedPromptNow = viewModel::sendQueuedPromptNow,
                                 onInterruptQueuedPrompt = viewModel::interruptAndSendQueuedPrompt,
-                                onCancelTurn = viewModel::cancelActiveTurn,
+                                onCancelTurn = { viewModel.cancelActiveTurn() },
+                                onRewindToInput = { seq -> viewModel.rewindSession(targetSeq = seq, editText = null) },
+                                onRewindAndEdit = { seq, newText -> viewModel.rewindSession(targetSeq = seq, editText = newText) },
+                                onForkFromSeq = { seq -> viewModel.forkSession(upToSeq = seq) },
+                                onOpenBranchesSheet = {
+                                    showBranchesSheet = true
+                                    viewModel.refreshSessionBranches()
+                                },
+                                onDismissBtwCard = viewModel::dismissBtwCard,
+                                onPromoteBtwToMain = viewModel::promoteBtwToMainChat,
                                 onOpenPermissionSheet = viewModel::openPermissionSheet,
                                 onQuickRespondPermission = viewModel::respondPermission,
+                                onAllowAllInSession = { viewModel.enableSessionAutoApproveAll() },
                                 onInspectDiffPath = { path ->
                                     viewModel.selectTab(WorkspaceTab.DIFF)
                                     viewModel.loadDiff(path = path, staged = false)
@@ -439,14 +468,26 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                                 .padding(top = 58.dp, start = 14.dp, end = 14.dp)
                         )
                     }
+
+                    // 5. Sleek frosted floating pill toast anchored at TopCenter (NEVER covers composer or IME keyboard)
+                    FloatingPillToastOverlay(
+                        message = activeToastMessage,
+                        onDismiss = { activeToastMessage = null },
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .statusBarsPadding()
+                            .padding(top = 60.dp, start = 24.dp, end = 24.dp)
+                            .zIndex(10f)
+                    )
                 }
             }
         }
 
-        // Context Window Occupancy BottomSheet
+        // Context Window Occupancy + TPS & Cache Analytics BottomSheet
         if (showContextUsageSheet && uiState.activeSession != null) {
             ContextUsageSheet(
                 usage = uiState.activeContextUsage,
+                sessionMetrics = uiState.activeSessionMetrics,
                 isSessionRunning = uiState.isActiveSessionRunning,
                 isSendingPrompt = uiState.isSendingPrompt,
                 onCompactContext = {
@@ -478,6 +519,21 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                 },
                 onRefresh = viewModel::refreshSessionActivity,
                 onDismiss = { showAgentActivitySheet = false }
+            )
+        }
+
+        // Session Branch Tree Switcher BottomSheet
+        if (showBranchesSheet && uiState.activeSessionId != null) {
+            SessionBranchesSheet(
+                activeSessionId = uiState.activeSessionId.orEmpty(),
+                rootSessionId = uiState.rootBranchSessionId,
+                branches = uiState.sessionBranches,
+                isLoading = uiState.isLoadingBranches,
+                isMutating = uiState.isMutatingSessionBranch,
+                onSelectBranch = viewModel::selectSession,
+                onCreateBranchFromCurrent = { viewModel.forkSession() },
+                onRefresh = viewModel::refreshSessionBranches,
+                onDismiss = { showBranchesSheet = false }
             )
         }
 
@@ -565,6 +621,9 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                 isResponding = activePermission.reqId in uiState.respondingPermissionIds,
                 serverName = permServerName,
                 onRespond = viewModel::respondPermission,
+                onAllowAllInSession = {
+                    viewModel.enableSessionAutoApproveAll(activePermission.sessionId)
+                },
                 onDismiss = viewModel::dismissPermissionSheet
             )
         }
@@ -582,13 +641,14 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
             )
         }
 
-        // Settings & Onboarding Sheet (POST_NOTIFICATIONS, battery optimization, VISIBILITY_PRIVATE, remote proxy)
+        // Settings & Onboarding Sheet (POST_NOTIFICATIONS, battery optimization, VISIBILITY_PRIVATE, global allow-all, remote proxy)
         if (showSettingsSheet) {
             SettingsOnboardingSheet(
                 uiState = uiState,
                 useDynamicColor = useDynamicColor,
                 onToggleDynamicColor = { useDynamicColor = it },
                 onToggleHideLowRiskOnLockscreen = viewModel::setHideLowRiskActionsOnLockscreen,
+                onToggleGlobalAutoApproveAll = viewModel::setGlobalAutoApproveAll,
                 onOpenProxySheet = {
                     showSettingsSheet = false
                     openProxySheet()
@@ -2015,6 +2075,7 @@ private fun SettingsOnboardingSheet(
     useDynamicColor: Boolean,
     onToggleDynamicColor: (Boolean) -> Unit,
     onToggleHideLowRiskOnLockscreen: (Boolean) -> Unit,
+    onToggleGlobalAutoApproveAll: (Boolean) -> Unit,
     onOpenProxySheet: () -> Unit,
     onReloadProxy: () -> Unit,
     onReconnect: () -> Unit,
@@ -2200,6 +2261,64 @@ private fun SettingsOnboardingSheet(
                 }
             }
 
+            // 3b. Global Auto-Approve All Permissions toggle (PUT /api/v1/system/permissions)
+            if (uiState.activeServer != null) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(
+                        1.dp,
+                        if (uiState.globalAutoApproveAll) {
+                            agyColors.warning.copy(alpha = 0.45f)
+                        } else {
+                            MaterialTheme.colorScheme.outlineVariant
+                        }
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.VerifiedUser,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                            tint = if (uiState.globalAutoApproveAll) {
+                                agyColors.warning
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "全局全部允许所有审批",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = when {
+                                    uiState.systemPermissionsUnsupported ->
+                                        "当前服务端 Bridge 版本暂不支持全局策略，请升级 agy-bridge"
+                                    uiState.globalAutoApproveAll ->
+                                        "已开启：服务端自动放行所有会话的文件写入与终端命令"
+                                    else ->
+                                        "开启后自动放行当前服务器所有会话的命令与编辑审批，无需逐条确认"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = uiState.globalAutoApproveAll,
+                            enabled = !uiState.isUpdatingSystemPermissions && !uiState.systemPermissionsUnsupported,
+                            onCheckedChange = onToggleGlobalAutoApproveAll
+                        )
+                    }
+                }
+            }
+
             // 4. Optional Material You dynamic color (Android 12+)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 Surface(
@@ -2337,6 +2456,87 @@ private fun NoServersOnboardingScreen(
                 text = "配置通知与后台保活权限",
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        }
+    }
+}
+
+private fun isToastWarningOrError(message: String): Boolean {
+    val lower = message.lowercase()
+    return message.contains("失败") ||
+        message.contains("错误") ||
+        message.contains("无法") ||
+        message.contains("超过") ||
+        message.contains("缺失") ||
+        message.contains("不支持") ||
+        message.contains("未能") ||
+        message.contains("不能为空") ||
+        lower.contains("error") ||
+        lower.contains("fail")
+}
+
+@Composable
+private fun FloatingPillToastOverlay(
+    message: String?,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val isDark = isSystemInDarkTheme()
+    val agyColors = AgyTheme.colors
+    var lastMessage by remember { mutableStateOf("") }
+    if (!message.isNullOrBlank()) {
+        lastMessage = message
+    }
+    val displayMsg = message ?: lastMessage
+    val isAlert = remember(displayMsg) { isToastWarningOrError(displayMsg) }
+
+    val containerColor = if (isDark) Color(0xF226262A) else Color(0xF7FFFFFF)
+    val borderColor = if (isDark) Color(0xFF3A3A40) else Color(0xFFE5E5E5)
+    val textColor = if (isDark) Color(0xFFF2F2F5) else Color(0xFF171717)
+
+    AnimatedVisibility(
+        visible = !message.isNullOrBlank(),
+        enter = fadeIn(animationSpec = tween(160)) + slideInVertically(animationSpec = tween(180)) { -it / 2 },
+        exit = fadeOut(animationSpec = tween(160)) + slideOutVertically(animationSpec = tween(160)) { -it / 2 },
+        modifier = modifier
+    ) {
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = containerColor,
+            border = BorderStroke(1.dp, borderColor),
+            shadowElevation = 6.dp,
+            modifier = Modifier
+                .wrapContentWidth()
+                .clip(RoundedCornerShape(999.dp))
+                .clickable(onClick = onDismiss)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                if (isAlert) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.error)
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Filled.Check,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp),
+                        tint = agyColors.online
+                    )
+                }
+                Text(
+                    text = displayMsg,
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                    color = textColor,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }

@@ -1,13 +1,21 @@
 package com.agymobile.ui.screens
 
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.content.MediaType
+import androidx.compose.foundation.content.ReceiveContentListener
+import androidx.compose.foundation.content.consume
+import androidx.compose.foundation.content.contentReceiver
+import androidx.compose.foundation.content.hasMediaType
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -36,15 +44,23 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.clearText
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.InsertDriveFile
@@ -52,6 +68,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -59,11 +76,13 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -76,6 +95,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
@@ -83,14 +103,17 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.agymobile.data.repository.ClipboardInspectionHint
+import com.agymobile.data.repository.PastedImageHelper
 import com.agymobile.model.AttachmentSummary
 import com.agymobile.model.AttachmentUploadState
 import com.agymobile.model.ChatItem
@@ -103,7 +126,9 @@ import com.agymobile.model.SessionConfigOptions
 import com.agymobile.model.SessionSummary
 import com.agymobile.model.SlashCommandItem
 import com.agymobile.model.SlashCommandMatcher
+import com.agymobile.model.TurnMetrics
 import com.agymobile.state.AgyUiState
+import com.agymobile.state.BtwCardState
 import com.agymobile.state.PROJECT_FILTER_NONE
 import com.agymobile.state.WorkspaceTab
 import com.agymobile.ui.components.AgentActivityChip
@@ -123,8 +148,10 @@ import com.agymobile.ui.components.buildChatTimelineEntries
 import com.agymobile.ui.theme.AgyTheme
 import java.io.File
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun ChatScreen(
@@ -139,14 +166,23 @@ fun ChatScreen(
     onPendingAttachmentClick: (PendingAttachment) -> Unit,
     onConsumeRollbackText: () -> Unit,
     onStageAttachmentUri: (String) -> Unit,
+    onShowMessage: (String) -> Unit = {},
     onRemoveStagedAttachment: (String) -> Unit,
     onSendPrompt: (text: String, mode: String) -> Unit,
     onInterruptAndSend: (text: String) -> Unit,
     onCancelQueuedPrompt: (queueId: String) -> Unit,
+    onSendQueuedPromptNow: (queueId: String) -> Unit = {},
     onInterruptQueuedPrompt: (QueuedPromptItem) -> Unit,
     onCancelTurn: () -> Unit,
+    onRewindToInput: (targetSeq: Long) -> Unit = {},
+    onRewindAndEdit: (targetSeq: Long, editedText: String) -> Unit = { _, _ -> },
+    onForkFromSeq: (upToSeq: Long) -> Unit = {},
+    onOpenBranchesSheet: () -> Unit = {},
+    onDismissBtwCard: () -> Unit = {},
+    onPromoteBtwToMain: () -> Unit = {},
     onOpenPermissionSheet: (PendingPermission) -> Unit,
     onQuickRespondPermission: (reqId: String, optionId: String) -> Unit,
+    onAllowAllInSession: () -> Unit = {},
     onInspectDiffPath: (String) -> Unit,
     onSelectDraftProject: (String?) -> Unit = {},
     onOpenNewSessionDialog: () -> Unit,
@@ -161,6 +197,7 @@ fun ChatScreen(
     val isTurnActive = uiState.isActiveSessionRunning
 
     var plusMenuPage by remember(sessionKey) { mutableStateOf<ComposerPlusMenuPage?>(null) }
+    var editingUserMessage by remember(sessionKey) { mutableStateOf<ChatItem.UserMessage?>(null) }
 
     // Memoized timeline grouping consecutive Thought / ToolCall / Plan operations per turn
     val timelineEntries = remember(uiState.chatItems, isTurnActive) {
@@ -288,6 +325,7 @@ fun ChatScreen(
                     entries = timelineEntries,
                     listState = listState,
                     isTurnActive = isTurnActive,
+                    isMutatingSessionBranch = uiState.isMutatingSessionBranch,
                     topContentPadding = topContentPadding,
                     cachedAttachmentFiles = uiState.cachedAttachmentFiles,
                     groupExpandOverrides = groupExpandOverrides,
@@ -296,7 +334,10 @@ fun ChatScreen(
                         groupExpandOverrides[groupId] = !current
                     },
                     onAttachmentClick = onAttachmentClick,
-                    onInspectDiffPath = onInspectDiffPath
+                    onInspectDiffPath = onInspectDiffPath,
+                    onRequestEditMessage = { editingUserMessage = it },
+                    onRewindToInput = onRewindToInput,
+                    onForkFromSeq = onForkFromSeq
                 )
 
                 if (!isNearBottom && timelineEntries.size > 2) {
@@ -342,6 +383,7 @@ fun ChatScreen(
                 respondingIds = uiState.respondingPermissionIds,
                 onOpenSheet = onOpenPermissionSheet,
                 onQuickRespond = onQuickRespondPermission,
+                onAllowAllInSession = onAllowAllInSession,
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
             )
         }
@@ -350,8 +392,19 @@ fun ChatScreen(
         if (uiState.queuedPrompts.isNotEmpty()) {
             QueuedPromptsStrip(
                 queuedPrompts = uiState.queuedPrompts,
-                onInterruptQueued = onInterruptQueuedPrompt,
+                onSendQueuedNow = { item -> onSendQueuedPromptNow(item.queueId) },
                 onCancelQueued = onCancelQueuedPrompt,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
+            )
+        }
+
+        // Ephemeral `/btw` side-question floating card (never interrupts active turn or pollutes main timeline)
+        val btwCard = uiState.btwCard
+        if (btwCard != null) {
+            BtwFloatingCard(
+                state = btwCard,
+                onPromoteToMain = onPromoteBtwToMain,
+                onDismiss = onDismissBtwCard,
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
             )
         }
@@ -362,6 +415,7 @@ fun ChatScreen(
                 session = activeSession,
                 uiState = uiState,
                 onOpenAgentActivity = onOpenAgentActivitySheet,
+                onOpenBranches = onOpenBranchesSheet,
                 onSelectTab = onSelectTab,
                 onOpenContextUsage = onOpenContextUsageSheet
             )
@@ -397,6 +451,8 @@ fun ChatScreen(
             onPickFile = {
                 filePickerLauncher.launch(arrayOf("*/*"))
             },
+            onStageAttachmentUri = onStageAttachmentUri,
+            onPasteError = onShowMessage,
             onRemoveAttachment = onRemoveStagedAttachment,
             onSend = { text, mode ->
                 onSendPrompt(text, mode)
@@ -413,6 +469,18 @@ fun ChatScreen(
             onCancel = onCancelTurn
         )
     }
+
+    val editingMsg = editingUserMessage
+    if (editingMsg != null) {
+        EditRewindMessageDialog(
+            initialText = editingMsg.text,
+            onConfirm = { newText ->
+                editingUserMessage = null
+                onRewindAndEdit(editingMsg.seq, newText)
+            },
+            onDismiss = { editingUserMessage = null }
+        )
+    }
 }
 
 /**
@@ -425,12 +493,16 @@ private fun ChatTimelineList(
     entries: List<ChatTimelineEntry>,
     listState: LazyListState,
     isTurnActive: Boolean,
+    isMutatingSessionBranch: Boolean,
     topContentPadding: Dp,
     cachedAttachmentFiles: Map<String, String>,
     groupExpandOverrides: Map<String, Boolean>,
     onToggleOperationGroup: (groupId: String, defaultExpanded: Boolean) -> Unit,
     onAttachmentClick: (AttachmentSummary) -> Unit,
-    onInspectDiffPath: (String) -> Unit
+    onInspectDiffPath: (String) -> Unit,
+    onRequestEditMessage: (ChatItem.UserMessage) -> Unit,
+    onRewindToInput: (Long) -> Unit,
+    onForkFromSeq: (Long) -> Unit
 ) {
     val lastActiveBoundary = remember(entries) {
         entries.indexOfLast { entry ->
@@ -461,9 +533,13 @@ private fun ChatTimelineList(
                     ChatTimelineItem(
                         item = entry.item,
                         forceSettled = forceSettled,
+                        isMutatingSessionBranch = isMutatingSessionBranch,
                         cachedAttachmentFiles = cachedAttachmentFiles,
                         onAttachmentClick = onAttachmentClick,
-                        onInspectDiffPath = onInspectDiffPath
+                        onInspectDiffPath = onInspectDiffPath,
+                        onRequestEditMessage = onRequestEditMessage,
+                        onRewindToInput = onRewindToInput,
+                        onForkFromSeq = onForkFromSeq
                     )
                 }
                 is ChatTimelineEntry.OperationGroup -> {
@@ -493,6 +569,7 @@ private fun ComposerQuickMicroStrip(
     session: SessionSummary,
     uiState: AgyUiState,
     onOpenAgentActivity: () -> Unit,
+    onOpenBranches: () -> Unit,
     onSelectTab: (WorkspaceTab) -> Unit,
     onOpenContextUsage: () -> Unit
 ) {
@@ -500,13 +577,16 @@ private fun ComposerQuickMicroStrip(
     val hasSwarmOrSubagents = effectiveActivity?.hasAnyActivity == true ||
         session.hasSwarm ||
         session.subagentCount > 0
+    val hasBranches = uiState.hasBranchTree
     val hasProject = session.projectId.isNotBlank()
     val dirtyCount = uiState.activeProject?.dirtyCount ?: 0
     val isSandbox = session.isSandbox
+    val isAutoApproveAll = session.autoApproveAll
     val usage = uiState.activeContextUsage
-    val hasContextUsage = usage != null && (usage.hasWindowData || usage.effectiveUsedTokens > 0L)
+    val hasContextUsage = (usage != null && (usage.hasWindowData || usage.effectiveUsedTokens > 0L)) ||
+        uiState.activeSessionMetrics?.hasAnyData == true
 
-    if (!hasSwarmOrSubagents && !hasProject && !isSandbox && !hasContextUsage) return
+    if (!hasSwarmOrSubagents && !hasBranches && !hasProject && !isSandbox && !isAutoApproveAll && !hasContextUsage) return
 
     Row(
         modifier = Modifier
@@ -529,6 +609,36 @@ private fun ComposerQuickMicroStrip(
                     session = session,
                     onClick = onOpenAgentActivity
                 )
+            }
+            if (hasBranches) {
+                val branchCount = uiState.sessionBranches.size
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(onClick = onOpenBranches)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.AccountTree,
+                            contentDescription = "切换会话分支",
+                            modifier = Modifier.size(11.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = if (branchCount > 1) "分支 ($branchCount)" else "分支",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
+                        )
+                    }
+                }
             }
             if (hasProject) {
                 MicroNavPill(
@@ -562,6 +672,21 @@ private fun ComposerQuickMicroStrip(
                             color = AgyTheme.colors.sandbox
                         )
                     }
+                }
+            }
+            if (isAutoApproveAll) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = AgyTheme.colors.warningContainer,
+                    border = BorderStroke(1.dp, AgyTheme.colors.warning.copy(alpha = 0.35f))
+                ) {
+                    Text(
+                        text = "全部允许",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AgyTheme.colors.onWarningContainer,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                    )
                 }
             }
         }
@@ -603,17 +728,29 @@ private fun MicroNavPill(
 private fun ChatTimelineItem(
     item: ChatItem,
     forceSettled: Boolean,
+    isMutatingSessionBranch: Boolean,
     cachedAttachmentFiles: Map<String, String>,
     onAttachmentClick: (AttachmentSummary) -> Unit,
-    onInspectDiffPath: (String) -> Unit
+    onInspectDiffPath: (String) -> Unit,
+    onRequestEditMessage: (ChatItem.UserMessage) -> Unit,
+    onRewindToInput: (Long) -> Unit,
+    onForkFromSeq: (Long) -> Unit
 ) {
     when (item) {
         is ChatItem.UserMessage -> UserMessageBubble(
             item = item,
+            isMutatingSessionBranch = isMutatingSessionBranch,
             cachedAttachmentFiles = cachedAttachmentFiles,
-            onAttachmentClick = onAttachmentClick
+            onAttachmentClick = onAttachmentClick,
+            onEditClick = { onRequestEditMessage(item) },
+            onRewindClick = { onRewindToInput(item.seq) },
+            onForkClick = { onForkFromSeq(item.seq) }
         )
-        is ChatItem.AgentMessage -> AgentMessageView(item = item)
+        is ChatItem.AgentMessage -> AgentMessageView(
+            item = item,
+            isMutatingSessionBranch = isMutatingSessionBranch,
+            onForkFromHere = { onForkFromSeq(item.seq) }
+        )
         is ChatItem.ThoughtBlock -> ThoughtCard(item = item, forceSettled = forceSettled)
         is ChatItem.PlanCard -> PlanCard(item = item)
         is ChatItem.ToolCallCard -> ToolCallCard(item = item, forceSettled = forceSettled)
@@ -627,21 +764,28 @@ private fun ChatTimelineItem(
 }
 
 /**
- * ChatGPT-style right-aligned soft neutral pill bubble (20dp corners, max ~82% screen width).
+ * ChatGPT-style right-aligned soft neutral pill bubble (20dp corners, max ~82% screen width)
+ * with subtle Edit / Rewind / Branch micro-actions for persisted messages.
  * Avoids BoxWithConstraints/SubcomposeLayout inside LazyColumn for silky 60fps scrolling.
  */
 @Composable
 private fun UserMessageBubble(
     item: ChatItem.UserMessage,
+    isMutatingSessionBranch: Boolean,
     cachedAttachmentFiles: Map<String, String>,
-    onAttachmentClick: (AttachmentSummary) -> Unit
+    onAttachmentClick: (AttachmentSummary) -> Unit,
+    onEditClick: () -> Unit,
+    onRewindClick: () -> Unit,
+    onForkClick: () -> Unit
 ) {
     val screenWidthDp = LocalConfiguration.current.screenWidthDp
     val bubbleMaxWidth = remember(screenWidthDp) { (screenWidthDp * 0.82f).dp }
+    val isPersistedSeq = item.seq > 0L && item.seq < Long.MAX_VALUE - 1_000L
 
-    Row(
+    Column(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.End
+        horizontalAlignment = Alignment.End,
+        verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
         Surface(
             shape = RoundedCornerShape(20.dp),
@@ -670,6 +814,62 @@ private fun UserMessageBubble(
                 }
             }
         }
+
+        if (isPersistedSeq) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                modifier = Modifier.padding(end = 4.dp)
+            ) {
+                MessageMicroActionButton(
+                    icon = Icons.Filled.Edit,
+                    label = "修改",
+                    enabled = !isMutatingSessionBranch,
+                    onClick = onEditClick
+                )
+                MessageMicroActionButton(
+                    icon = Icons.AutoMirrored.Filled.Undo,
+                    label = "回退",
+                    enabled = !isMutatingSessionBranch,
+                    onClick = onRewindClick
+                )
+                MessageMicroActionButton(
+                    icon = Icons.Filled.AccountTree,
+                    label = "分支",
+                    enabled = !isMutatingSessionBranch,
+                    onClick = onForkClick
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MessageMicroActionButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 3.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            modifier = Modifier.size(12.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (enabled) 0.68f else 0.35f)
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (enabled) 0.68f else 0.35f)
+        )
     }
 }
 
@@ -765,9 +965,26 @@ private fun UserAttachmentsStrip(
  * with a quiet copy button when streaming completes.
  */
 @Composable
-private fun AgentMessageView(item: ChatItem.AgentMessage) {
+private fun AgentMessageView(
+    item: ChatItem.AgentMessage,
+    isMutatingSessionBranch: Boolean,
+    onForkFromHere: () -> Unit
+) {
     val clipboard = LocalClipboardManager.current
     var copied by remember(item.id) { mutableStateOf(false) }
+    var showMetricsDetail by remember(item.id) { mutableStateOf(false) }
+
+    val streamStartMs = remember(item.id) { System.currentTimeMillis() }
+    var liveNowMs by remember(item.id) { mutableStateOf(streamStartMs) }
+
+    if (item.isStreaming) {
+        LaunchedEffect(item.id, item.isStreaming) {
+            while (true) {
+                delay(350)
+                liveNowMs = System.currentTimeMillis()
+            }
+        }
+    }
 
     if (copied) {
         LaunchedEffect(Unit) {
@@ -785,34 +1002,92 @@ private fun AgentMessageView(item: ChatItem.AgentMessage) {
             isStreaming = item.isStreaming
         )
 
+        if (item.isStreaming && item.text.isNotBlank()) {
+            val elapsedMs = (liveNowMs - streamStartMs).coerceAtLeast(1L)
+            val estTokens = TurnMetrics.estimateTokensFromText(item.text)
+            val liveTps = if (elapsedMs >= 300L) TurnMetrics.computeTps(estTokens, elapsedMs) else 0.0
+            if (liveTps > 0.0) {
+                Text(
+                    text = "~${TurnMetrics.formatTps(liveTps)}",
+                    style = AgyTheme.codeTypography.badgeMono,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
+                )
+            }
+        }
+
         if (!item.isStreaming && item.text.isNotBlank()) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                IconButton(
-                    onClick = {
-                        clipboard.setText(AnnotatedString(item.text))
-                        copied = true
-                    },
-                    modifier = Modifier.size(26.dp)
+            val metrics = item.turnMetrics?.takeIf { it.hasDisplayableMetrics }
+            val compactMetrics = remember(metrics) { metrics?.formatCompactSummary().orEmpty() }
+            val detailMetrics = remember(metrics) { metrics?.formatDetailBreakdown().orEmpty() }
+
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Icon(
-                        imageVector = if (copied) Icons.Filled.Check else Icons.Filled.ContentCopy,
-                        contentDescription = "复制回复",
-                        modifier = Modifier.size(14.dp),
-                        tint = if (copied) {
-                            AgyTheme.colors.online
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
+                    IconButton(
+                        onClick = {
+                            clipboard.setText(AnnotatedString(item.text))
+                            copied = true
+                        },
+                        modifier = Modifier.size(26.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (copied) Icons.Filled.Check else Icons.Filled.ContentCopy,
+                            contentDescription = "复制回复",
+                            modifier = Modifier.size(14.dp),
+                            tint = if (copied) {
+                                AgyTheme.colors.online
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
+                            }
+                        )
+                    }
+                    if (item.seq > 0L) {
+                        IconButton(
+                            onClick = onForkFromHere,
+                            enabled = !isMutatingSessionBranch,
+                            modifier = Modifier.size(26.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.AccountTree,
+                                contentDescription = "从此处分支",
+                                modifier = Modifier.size(14.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(
+                                    alpha = if (isMutatingSessionBranch) 0.35f else 0.72f
+                                )
+                            )
                         }
-                    )
+                    }
+                    if (copied) {
+                        Text(
+                            text = "已复制",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AgyTheme.colors.online
+                        )
+                    } else if (compactMetrics.isNotBlank()) {
+                        Text(
+                            text = compactMetrics,
+                            style = AgyTheme.codeTypography.badgeMono,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(enabled = detailMetrics.isNotBlank()) {
+                                    showMetricsDetail = !showMetricsDetail
+                                }
+                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                        )
+                    }
                 }
-                if (copied) {
+                if (showMetricsDetail && detailMetrics.isNotBlank()) {
                     Text(
-                        text = "已复制",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = AgyTheme.colors.online
+                        text = detailMetrics,
+                        style = AgyTheme.codeTypography.badgeMono,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.68f),
+                        modifier = Modifier.padding(start = 4.dp)
                     )
                 }
             }
@@ -920,12 +1195,12 @@ private fun SystemNoticeRow(item: ChatItem.SystemNotice) {
 
 /**
  * Compact neutral strip displaying queued mid-run interjections with
- * immediate "立即打断发送" and "取消" actions.
+ * 1-tap "立即发送" (`POST /queue/{id}/send`) and "取消" actions.
  */
 @Composable
 private fun QueuedPromptsStrip(
     queuedPrompts: List<QueuedPromptItem>,
-    onInterruptQueued: (QueuedPromptItem) -> Unit,
+    onSendQueuedNow: (QueuedPromptItem) -> Unit,
     onCancelQueued: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -967,14 +1242,19 @@ private fun QueuedPromptsStrip(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    TextButton(
-                        onClick = { onInterruptQueued(item) },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable { onSendQueuedNow(item) }
                     ) {
                         Text(
-                            text = "立即打断",
+                            text = "立即发送",
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = MaterialTheme.colorScheme.onSurface
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
                         )
                     }
                     IconButton(
@@ -995,11 +1275,219 @@ private fun QueuedPromptsStrip(
 }
 
 /**
+ * Dismissible floating card for `/btw` side-questions placed directly above the composer.
+ * Never interrupts an active main turn and never pollutes main chat history.
+ */
+@Composable
+private fun BtwFloatingCard(
+    state: BtwCardState,
+    onPromoteToMain: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val clipboard = LocalClipboardManager.current
+    var copied by remember(state.question, state.answer) { mutableStateOf(false) }
+
+    if (copied) {
+        LaunchedEffect(Unit) {
+            delay(1600)
+            copied = false
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        shadowElevation = 2.dp,
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh
+                    ) {
+                        Text(
+                            text = "/btw 侧边提问",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                    if (!state.isLoading && state.durationMs > 0L) {
+                        Text(
+                            text = TurnMetrics.formatDurationMs(state.durationMs),
+                            style = AgyTheme.codeTypography.badgeMono,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(26.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "关闭侧边提问",
+                        modifier = Modifier.size(15.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            Text(
+                text = state.question,
+                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+
+            when {
+                state.isLoading -> {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(vertical = 4.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "正在独立上下文中思考，不会打断当前主任务…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                !state.error.isNullOrBlank() -> {
+                    Text(
+                        text = state.error,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                else -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 220.dp)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        MarkdownRenderer(
+                            markdown = state.answer,
+                            isStreaming = false
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString(state.answer))
+                                copied = true
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = if (copied) "已复制" else "复制",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (copied) AgyTheme.colors.online else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        TextButton(
+                            onClick = onPromoteToMain,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = "转为主对话",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditRewindMessageDialog(
+    initialText: String,
+    onConfirm: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var editedText by remember(initialText) { mutableStateOf(initialText) }
+    val trimmed = editedText.trim()
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "修改并重发",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "将从此条消息回退历史记录，并在干净上下文中重新发送修改后的内容。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = editedText,
+                    onValueChange = { editedText = it },
+                    minLines = 2,
+                    maxLines = 6,
+                    placeholder = { Text("输入修改后的消息…") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(trimmed) },
+                enabled = trimmed.isNotEmpty()
+            ) {
+                Text("修改并重发")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        }
+    )
+}
+
+/**
  * Signature ChatGPT-style floating pill composer with:
  * - Local isolated TextField state so typing NEVER recomposes the chat LazyColumn
  * - Never blocked during active runs: supports mid-run interjection (排队插话 / 打断并发送)
  *   alongside the circular Stop (■) button.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ChatComposerBar(
     sessionKey: String,
@@ -1024,24 +1512,78 @@ private fun ChatComposerBar(
     draftProjectName: String?,
     onPickImage: () -> Unit,
     onPickFile: () -> Unit,
+    onStageAttachmentUri: (String) -> Unit,
+    onPasteError: (String) -> Unit,
     onRemoveAttachment: (String) -> Unit,
     onSend: (text: String, mode: String) -> Unit,
     onInterruptAndSend: (text: String) -> Unit,
     onCancel: () -> Unit
 ) {
     val agyColors = AgyTheme.colors
-    var draftValue by rememberSaveable(sessionKey, stateSaver = TextFieldValue.Saver) {
-        mutableStateOf(TextFieldValue(""))
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val coroutineScope = rememberCoroutineScope()
+
+    val draftState = rememberSaveable(sessionKey, saver = TextFieldState.Saver) {
+        TextFieldState()
     }
     var slashPopoverDismissedForText by remember(sessionKey) { mutableStateOf<String?>(null) }
     var preferInterrupt by rememberSaveable(sessionKey) { mutableStateOf(false) }
 
-    val draftText = draftValue.text
-    val matchedSlashCommands = remember(availableCommands, draftText, hasSession, slashPopoverDismissedForText) {
+    var clipboardImageSignature by remember { mutableStateOf<String?>(null) }
+    var dismissedClipSignature by rememberSaveable { mutableStateOf<String?>(null) }
+    var stagedClipSignature by rememberSaveable { mutableStateOf<String?>(null) }
+    var isPastingClipboardImage by remember { mutableStateOf(false) }
+
+    val refreshClipboardHint = remember(context) {
+        {
+            clipboardImageSignature = PastedImageHelper.detectClipboardImageSignature(context)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        refreshClipboardHint()
+    }
+
+    DisposableEffect(lifecycleOwner, refreshClipboardHint) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                refreshClipboardHint()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    DisposableEffect(context, refreshClipboardHint) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val listener = ClipboardManager.OnPrimaryClipChangedListener {
+            refreshClipboardHint()
+        }
+        runCatching { cm?.addPrimaryClipChangedListener(listener) }
+        onDispose {
+            runCatching { cm?.removePrimaryClipChangedListener(listener) }
+        }
+    }
+
+    val draftText = draftState.text.toString()
+    LaunchedEffect(draftText) {
+        if (slashPopoverDismissedForText != null && slashPopoverDismissedForText != draftText) {
+            slashPopoverDismissedForText = null
+        }
+    }
+
+    val mergedSlashCommands = remember(availableCommands) {
+        SlashCommandMatcher.withBuiltins(availableCommands)
+    }
+
+    val matchedSlashCommands = remember(mergedSlashCommands, draftText, hasSession, slashPopoverDismissedForText) {
         if (!hasSession || slashPopoverDismissedForText == draftText) {
             emptyList()
         } else {
-            SlashCommandMatcher.filter(availableCommands, draftText)
+            SlashCommandMatcher.filter(mergedSlashCommands, draftText)
         }
     }
 
@@ -1052,12 +1594,10 @@ private fun ChatComposerBar(
         label = "plus_icon_rotation"
     )
 
-    // Restore text cleanly if a send failed and ViewModel rolled back `composerText`
+    // Restore text cleanly on send-failure rollback, cancel-to-draft, or rewind-to-input
     LaunchedEffect(rollbackText) {
         if (rollbackText.isNotBlank()) {
-            if (draftValue.text.isBlank()) {
-                draftValue = TextFieldValue(rollbackText, TextRange(rollbackText.length))
-            }
+            draftState.setTextAndPlaceCursorAtEnd(rollbackText)
             onConsumeRollbackText()
         }
     }
@@ -1073,6 +1613,58 @@ private fun ChatComposerBar(
     val hasInput = draftText.isNotBlank() || stagedAttachments.isNotEmpty()
     val canSend = canCompose && !isSending && hasInput
 
+    val receiveContentListener = remember(context, canCompose, onStageAttachmentUri, onPasteError) {
+        ReceiveContentListener { transferableContent ->
+            if (!canCompose) return@ReceiveContentListener transferableContent
+            val clipData = transferableContent.clipEntry.clipData
+            val clipMimes = PastedImageHelper.extractClipMimeTypes(clipData.description)
+            val hasDirectImage = transferableContent.hasMediaType(MediaType.Image)
+            if (!hasDirectImage &&
+                PastedImageHelper.shouldInspectClipboardForImage(clipMimes) == ClipboardInspectionHint.NOT_IMAGE
+            ) {
+                return@ReceiveContentListener transferableContent
+            }
+
+            transferableContent.consume { item ->
+                val uri = item.uri ?: return@consume false
+                val resolvedMime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+                val displayName = PastedImageHelper.queryDisplayName(context, uri)
+                if (!PastedImageHelper.isImageClipCandidate(clipMimes, resolvedMime, displayName)) {
+                    return@consume false
+                }
+                // Acquire stream synchronously while IME/system temporary URI read grant is active,
+                // then immediately copy bytes into app cache on Dispatchers.IO.
+                val openedStream = runCatching {
+                    context.contentResolver.openInputStream(uri)
+                }.getOrNull() ?: return@consume false
+
+                val hintedMime = resolvedMime ?: clipMimes.firstOrNull { PastedImageHelper.isImageMimeType(it) }
+                clipboardImageSignature?.let { stagedClipSignature = it }
+                coroutineScope.launch(Dispatchers.IO) {
+                    val cached = PastedImageHelper.cachePastedImageFromStream(
+                        context = context,
+                        inputStream = openedStream,
+                        hintedMime = hintedMime,
+                        hintedDisplayName = displayName
+                    )
+                    withContext(Dispatchers.Main) {
+                        cached.onSuccess { durableUri ->
+                            onStageAttachmentUri(durableUri.toString())
+                        }.onFailure { err ->
+                            onPasteError(err.message ?: "粘贴图片失败")
+                        }
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    val showClipboardImagePill = canCompose &&
+        clipboardImageSignature != null &&
+        clipboardImageSignature != dismissedClipSignature &&
+        clipboardImageSignature != stagedClipSignature
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1086,14 +1678,40 @@ private fun ChatComposerBar(
             SlashCommandPopover(
                 commands = matchedSlashCommands,
                 onSelect = { cmd ->
-                    val inserted = cmd.insertText
-                    draftValue = TextFieldValue(
-                        text = inserted,
-                        selection = TextRange(inserted.length)
-                    )
+                    draftState.setTextAndPlaceCursorAtEnd(cmd.insertText)
                     slashPopoverDismissedForText = null
                 },
                 onDismiss = { slashPopoverDismissedForText = draftText }
+            )
+        }
+
+        if (showClipboardImagePill) {
+            val currentSig = clipboardImageSignature
+            ClipboardImageQuickPastePill(
+                isLoading = isPastingClipboardImage,
+                onPaste = {
+                    if (isPastingClipboardImage) return@ClipboardImageQuickPastePill
+                    isPastingClipboardImage = true
+                    coroutineScope.launch(Dispatchers.IO) {
+                        val extracted = PastedImageHelper.extractAndCacheClipboardImages(context)
+                        withContext(Dispatchers.Main) {
+                            isPastingClipboardImage = false
+                            extracted.onSuccess { uris ->
+                                if (uris.isNotEmpty()) {
+                                    uris.forEach { onStageAttachmentUri(it.toString()) }
+                                    stagedClipSignature = currentSig
+                                } else {
+                                    dismissedClipSignature = currentSig
+                                    onPasteError("未能在剪贴板中读取到图片")
+                                }
+                            }.onFailure { err ->
+                                dismissedClipSignature = currentSig
+                                onPasteError(err.message ?: "读取剪贴板图片失败")
+                            }
+                        }
+                    }
+                },
+                onDismiss = { dismissedClipSignature = currentSig }
             )
         }
 
@@ -1122,7 +1740,7 @@ private fun ChatComposerBar(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 InterjectionModeChip(
-                    label = "排队插话",
+                    label = "即时插话",
                     icon = Icons.Filled.Schedule,
                     selected = !preferInterrupt,
                     onClick = { preferInterrupt = false }
@@ -1198,7 +1816,8 @@ private fun ChatComposerBar(
                     }
                 }
 
-                // Borderless input (NEVER disabled while running, and immediately usable in zero-session draft mode!)
+                // Borderless input (NEVER disabled while running, supports IME/clipboard image paste,
+                // and immediately usable in zero-session draft mode!)
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -1220,20 +1839,21 @@ private fun ChatComposerBar(
                         )
                     }
                     BasicTextField(
-                        value = draftValue,
-                        onValueChange = { next ->
-                            if (next.text != draftValue.text) {
-                                slashPopoverDismissedForText = null
-                            }
-                            draftValue = next
-                        },
+                        state = draftState,
                         enabled = canCompose,
-                        maxLines = 5,
+                        lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 5),
                         textStyle = MaterialTheme.typography.bodyLarge.copy(
                             color = MaterialTheme.colorScheme.onSurface
                         ),
                         cursorBrush = SolidColor(MaterialTheme.colorScheme.onSurface),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .contentReceiver(receiveContentListener)
+                            .onFocusChanged { focusState ->
+                                if (focusState.isFocused) {
+                                    refreshClipboardHint()
+                                }
+                            }
                     )
                 }
 
@@ -1286,8 +1906,8 @@ private fun ChatComposerBar(
                             .size(38.dp)
                             .clip(CircleShape)
                             .clickable(enabled = canSend) {
-                                val textToSend = draftValue.text
-                                draftValue = TextFieldValue("")
+                                val textToSend = draftState.text.toString()
+                                draftState.clearText()
                                 slashPopoverDismissedForText = null
                                 if (isRunning && preferInterrupt) {
                                     onInterruptAndSend(textToSend)
@@ -1321,6 +1941,69 @@ private fun ChatComposerBar(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ClipboardImageQuickPastePill(
+    isLoading: Boolean,
+    onPaste: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.Start
+    ) {
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(enabled = !isLoading, onClick = onPaste)
+                        .padding(end = 6.dp, top = 2.dp, bottom = 2.dp)
+                ) {
+                    if (isLoading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 1.8.dp,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.Image,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                            tint = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                    Text(
+                        text = if (isLoading) "正在读取图片…" else "粘贴剪贴板图片",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(22.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "忽略剪贴板图片",
+                        modifier = Modifier.size(14.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
         }

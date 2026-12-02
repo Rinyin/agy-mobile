@@ -7,10 +7,13 @@ import com.agymobile.model.AgentListResponse
 import com.agymobile.model.AttachmentPreviewState
 import com.agymobile.model.AttachmentSummary
 import com.agymobile.model.AttachmentUploadResult
+import com.agymobile.model.BtwResponse
+import com.agymobile.model.CancelSessionResponse
 import com.agymobile.model.ChatItem
 import com.agymobile.model.ConnectionState
 import com.agymobile.model.FileContentResponse
 import com.agymobile.model.FileTreeResponse
+import com.agymobile.model.ForkSessionResponse
 import com.agymobile.model.GitDiffResponse
 import com.agymobile.model.GitLogResponse
 import com.agymobile.model.GitStatusResponse
@@ -25,11 +28,14 @@ import com.agymobile.model.ProxyStatus
 import com.agymobile.model.QueuedPromptItem
 import com.agymobile.model.QuotaSnapshot
 import com.agymobile.model.RespondPermissionResponse
+import com.agymobile.model.RewindSessionResponse
 import com.agymobile.model.ServerProfile
 import com.agymobile.model.SessionActivityResponse
+import com.agymobile.model.SessionBranchesResponse
 import com.agymobile.model.SessionConfigOptions
 import com.agymobile.model.SessionSummary
 import com.agymobile.model.SlashCommandItem
+import com.agymobile.model.SystemPermissionsStatus
 import com.agymobile.model.UpdateProxyRequest
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -88,7 +94,8 @@ interface AgyRepositoryContract {
         sessionId: String,
         model: String?,
         thinkingLevel: String?,
-        mode: String?
+        mode: String?,
+        autoApproveAll: Boolean? = null
     ): Result<SessionConfigOptions>
 
     suspend fun resolveAttachmentMetadata(uriString: String): Result<PendingAttachment>
@@ -126,7 +133,46 @@ interface AgyRepositoryContract {
 
     suspend fun cancelQueuedPrompt(serverId: String, sessionId: String, queueId: String): Result<Unit>
 
-    suspend fun cancelTurn(serverId: String, sessionId: String): Result<Unit>
+    suspend fun sendQueuedPromptNow(
+        serverId: String,
+        sessionId: String,
+        queueId: String
+    ): Result<PromptResponse>
+
+    suspend fun cancelTurn(
+        serverId: String,
+        sessionId: String,
+        clearQueue: Boolean? = null,
+        dispatchQueued: Boolean? = null
+    ): Result<CancelSessionResponse>
+
+    suspend fun rewindSession(
+        serverId: String,
+        sessionId: String,
+        targetSeq: Long,
+        editText: String? = null,
+        attachmentIds: List<String> = emptyList()
+    ): Result<RewindSessionResponse>
+
+    suspend fun forkSession(
+        serverId: String,
+        sessionId: String,
+        upToSeq: Long? = null,
+        title: String? = null,
+        branchLabel: String? = null,
+        initialPrompt: String? = null
+    ): Result<ForkSessionResponse>
+
+    suspend fun listSessionBranches(
+        serverId: String,
+        sessionId: String
+    ): Result<SessionBranchesResponse>
+
+    suspend fun askSessionBtw(
+        serverId: String,
+        sessionId: String,
+        question: String
+    ): Result<BtwResponse>
 
     suspend fun respondPermission(
         serverId: String,
@@ -152,6 +198,12 @@ interface AgyRepositoryContract {
     suspend fun getProxyStatus(serverId: String): Result<ProxyStatus>
     suspend fun updateProxy(serverId: String, request: UpdateProxyRequest): Result<ProxyStatus>
     suspend fun reloadProxy(serverId: String, force: Boolean = false): Result<ProxyStatus>
+
+    suspend fun getSystemPermissions(serverId: String): Result<SystemPermissionsStatus>
+    suspend fun updateSystemPermissions(
+        serverId: String,
+        autoApproveAll: Boolean
+    ): Result<SystemPermissionsStatus>
 
     suspend fun getSessionCommands(serverId: String, sessionId: String): Result<List<SlashCommandItem>>
 

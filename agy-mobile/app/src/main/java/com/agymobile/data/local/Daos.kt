@@ -140,6 +140,36 @@ interface SessionDao {
     @Query(
         """
         UPDATE sessions
+        SET metrics_json = :metricsJson,
+            updated_at = CASE WHEN :updatedAt != '' THEN :updatedAt ELSE updated_at END
+        WHERE server_id = :serverId AND session_id = :sessionId
+        """
+    )
+    suspend fun updateSessionMetrics(
+        serverId: String,
+        sessionId: String,
+        metricsJson: String,
+        updatedAt: String
+    )
+
+    @Query(
+        """
+        UPDATE sessions
+        SET auto_approve_all = :autoApproveAll,
+            updated_at = CASE WHEN :updatedAt != '' THEN :updatedAt ELSE updated_at END
+        WHERE server_id = :serverId AND session_id = :sessionId
+        """
+    )
+    suspend fun updateAutoApproveAll(
+        serverId: String,
+        sessionId: String,
+        autoApproveAll: Boolean,
+        updatedAt: String
+    )
+
+    @Query(
+        """
+        UPDATE sessions
         SET agent_activity_json = :agentActivityJson,
             subagent_count = :subagentCount,
             running_subagent_count = :runningSubagentCount,
@@ -208,6 +238,9 @@ interface CachedEventDao {
 
     @Query("DELETE FROM cached_events WHERE server_id = :serverId AND session_id = :sessionId")
     suspend fun deleteBySession(serverId: String, sessionId: String)
+
+    @Query("DELETE FROM cached_events WHERE server_id = :serverId AND session_id = :sessionId AND seq >= :fromSeq")
+    suspend fun deleteFromSeq(serverId: String, sessionId: String, fromSeq: Long)
 
     @Query("DELETE FROM cached_events WHERE server_id = :serverId")
     suspend fun deleteByServer(serverId: String)

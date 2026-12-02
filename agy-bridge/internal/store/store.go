@@ -102,24 +102,31 @@ func NormalizeContextUsage(u *ContextUsage) {
 
 // Session represents a stored ACP session row.
 type Session struct {
-	SessionID            string        `json:"session_id"`
-	ProjectID            string        `json:"project_id"`
-	Cwd                  string        `json:"cwd"`
-	Pool                 string        `json:"pool"` // standard | sandbox
-	Title                string        `json:"title"`
-	Status               string        `json:"status"` // idle | running | waiting_permission | error
-	Model                string        `json:"model"`
-	ThinkingLevel        string        `json:"thinking_level"`
-	Mode                 string        `json:"mode"`
-	ContextUsage         *ContextUsage `json:"context_usage,omitempty"`
-	AgentActivityJSON    string        `json:"-"`
-	SubagentCount        int           `json:"subagent_count,omitempty"`
-	RunningSubagentCount int           `json:"running_subagent_count,omitempty"`
-	HasSwarm             bool          `json:"has_swarm,omitempty"`
-	SwarmWorkingCount    int           `json:"swarm_working_count,omitempty"`
-	SwarmMemberCount     int           `json:"swarm_member_count,omitempty"`
-	CreatedAt            time.Time     `json:"created_at"`
-	UpdatedAt            time.Time     `json:"updated_at"`
+	SessionID            string          `json:"session_id"`
+	ProjectID            string          `json:"project_id"`
+	Cwd                  string          `json:"cwd"`
+	Pool                 string          `json:"pool"` // standard | sandbox
+	Title                string          `json:"title"`
+	Status               string          `json:"status"` // idle | running | waiting_permission | error
+	Model                string          `json:"model"`
+	ThinkingLevel        string          `json:"thinking_level"`
+	Mode                 string          `json:"mode"`
+	AutoApproveAll       bool            `json:"auto_approve_all"`
+	ParentSessionID      string          `json:"parent_session_id,omitempty"`
+	BranchFromSeq        int64           `json:"branch_from_seq,omitempty"`
+	BranchLabel          string          `json:"branch_label,omitempty"`
+	ACPSessionID         string          `json:"-"`
+	ContextSeed          string          `json:"-"`
+	ContextUsage         *ContextUsage   `json:"context_usage,omitempty"`
+	Metrics              *SessionMetrics `json:"metrics,omitempty"`
+	AgentActivityJSON    string          `json:"-"`
+	SubagentCount        int             `json:"subagent_count,omitempty"`
+	RunningSubagentCount int             `json:"running_subagent_count,omitempty"`
+	HasSwarm             bool            `json:"has_swarm,omitempty"`
+	SwarmWorkingCount    int             `json:"swarm_working_count,omitempty"`
+	SwarmMemberCount     int             `json:"swarm_member_count,omitempty"`
+	CreatedAt            time.Time       `json:"created_at"`
+	UpdatedAt            time.Time       `json:"updated_at"`
 }
 
 // Event matches the Section 4.3 WebSocket / REST event envelope.
@@ -222,7 +229,14 @@ CREATE TABLE IF NOT EXISTS sessions (
     model               TEXT DEFAULT '',
     thinking_level      TEXT DEFAULT '',
     mode                TEXT DEFAULT '',
+    auto_approve_all    INTEGER NOT NULL DEFAULT 0,
+    parent_session_id   TEXT NOT NULL DEFAULT '',
+    branch_from_seq     INTEGER NOT NULL DEFAULT 0,
+    branch_label        TEXT NOT NULL DEFAULT '',
+    acp_session_id      TEXT NOT NULL DEFAULT '',
+    context_seed        TEXT NOT NULL DEFAULT '',
     context_usage_json  TEXT NOT NULL DEFAULT '',
+    metrics_json        TEXT NOT NULL DEFAULT '',
     agent_activity_json TEXT NOT NULL DEFAULT '',
     created_at          DATETIME NOT NULL,
     updated_at          DATETIME NOT NULL
@@ -313,6 +327,41 @@ func (s *Store) migrateSessionsContextUsage(ctx context.Context) error {
 			return fmt.Errorf("migrate sessions add agent_activity_json: %w", err)
 		}
 	}
+	if !cols["metrics_json"] {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN metrics_json TEXT NOT NULL DEFAULT '';`); err != nil {
+			return fmt.Errorf("migrate sessions add metrics_json: %w", err)
+		}
+	}
+	if !cols["auto_approve_all"] {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN auto_approve_all INTEGER NOT NULL DEFAULT 0;`); err != nil {
+			return fmt.Errorf("migrate sessions add auto_approve_all: %w", err)
+		}
+	}
+	if !cols["parent_session_id"] {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN parent_session_id TEXT NOT NULL DEFAULT '';`); err != nil {
+			return fmt.Errorf("migrate sessions add parent_session_id: %w", err)
+		}
+	}
+	if !cols["branch_from_seq"] {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN branch_from_seq INTEGER NOT NULL DEFAULT 0;`); err != nil {
+			return fmt.Errorf("migrate sessions add branch_from_seq: %w", err)
+		}
+	}
+	if !cols["branch_label"] {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN branch_label TEXT NOT NULL DEFAULT '';`); err != nil {
+			return fmt.Errorf("migrate sessions add branch_label: %w", err)
+		}
+	}
+	if !cols["acp_session_id"] {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN acp_session_id TEXT NOT NULL DEFAULT '';`); err != nil {
+			return fmt.Errorf("migrate sessions add acp_session_id: %w", err)
+		}
+	}
+	if !cols["context_seed"] {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN context_seed TEXT NOT NULL DEFAULT '';`); err != nil {
+			return fmt.Errorf("migrate sessions add context_seed: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -340,11 +389,23 @@ func (s *Store) UpsertSession(ctx context.Context, sess Session) error {
 			usageJSON = string(b)
 		}
 	}
+	var metricsJSON string
+	if sess.Metrics != nil {
+		if b, err := json.Marshal(sess.Metrics); err == nil {
+			metricsJSON = string(b)
+		}
+	}
+	autoApproveInt := 0
+	if sess.AutoApproveAll {
+		autoApproveInt = 1
+	}
 
 	const q = `
 INSERT INTO sessions (
-    session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, context_usage_json, agent_activity_json, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, auto_approve_all,
+    parent_session_id, branch_from_seq, branch_label, acp_session_id, context_seed,
+    context_usage_json, metrics_json, agent_activity_json, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(session_id) DO UPDATE SET
     project_id          = excluded.project_id,
     cwd                 = excluded.cwd,
@@ -354,7 +415,14 @@ ON CONFLICT(session_id) DO UPDATE SET
     model               = CASE WHEN excluded.model != '' THEN excluded.model ELSE sessions.model END,
     thinking_level      = CASE WHEN excluded.thinking_level != '' THEN excluded.thinking_level ELSE sessions.thinking_level END,
     mode                = CASE WHEN excluded.mode != '' THEN excluded.mode ELSE sessions.mode END,
+    auto_approve_all    = CASE WHEN excluded.auto_approve_all != 0 THEN 1 ELSE sessions.auto_approve_all END,
+    parent_session_id   = CASE WHEN excluded.parent_session_id != '' THEN excluded.parent_session_id ELSE sessions.parent_session_id END,
+    branch_from_seq     = CASE WHEN excluded.branch_from_seq != 0 THEN excluded.branch_from_seq ELSE sessions.branch_from_seq END,
+    branch_label        = CASE WHEN excluded.branch_label != '' THEN excluded.branch_label ELSE sessions.branch_label END,
+    acp_session_id      = CASE WHEN excluded.acp_session_id != '' THEN excluded.acp_session_id ELSE sessions.acp_session_id END,
+    context_seed        = CASE WHEN excluded.context_seed != '' THEN excluded.context_seed ELSE sessions.context_seed END,
     context_usage_json  = CASE WHEN excluded.context_usage_json != '' THEN excluded.context_usage_json ELSE sessions.context_usage_json END,
+    metrics_json        = CASE WHEN excluded.metrics_json != '' THEN excluded.metrics_json ELSE sessions.metrics_json END,
     agent_activity_json = CASE WHEN excluded.agent_activity_json != '' THEN excluded.agent_activity_json ELSE sessions.agent_activity_json END,
     updated_at          = excluded.updated_at;
 `
@@ -368,7 +436,14 @@ ON CONFLICT(session_id) DO UPDATE SET
 		sess.Model,
 		sess.ThinkingLevel,
 		sess.Mode,
+		autoApproveInt,
+		sess.ParentSessionID,
+		sess.BranchFromSeq,
+		sess.BranchLabel,
+		sess.ACPSessionID,
+		sess.ContextSeed,
 		usageJSON,
+		metricsJSON,
 		sess.AgentActivityJSON,
 		sess.CreatedAt.UTC().Format(time.RFC3339Nano),
 		sess.UpdatedAt.UTC().Format(time.RFC3339Nano),
@@ -379,11 +454,11 @@ ON CONFLICT(session_id) DO UPDATE SET
 	return nil
 }
 
+const sessionSelectColumns = `session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, auto_approve_all, parent_session_id, branch_from_seq, branch_label, acp_session_id, context_seed, context_usage_json, metrics_json, agent_activity_json, created_at, updated_at`
+
 // GetSession fetches a single session by ID.
 func (s *Store) GetSession(ctx context.Context, sessionID string) (*Session, error) {
-	const q = `
-SELECT session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, context_usage_json, agent_activity_json, created_at, updated_at
-FROM sessions WHERE session_id = ?;`
+	const q = `SELECT ` + sessionSelectColumns + ` FROM sessions WHERE session_id = ?;`
 	row := s.db.QueryRowContext(ctx, q, sessionID)
 	sess, err := scanSession(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -407,7 +482,7 @@ func (s *Store) ListSessions(ctx context.Context, projectID string) ([]Session, 
 	switch projectID {
 	case "":
 		const q = `
-SELECT session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, context_usage_json, agent_activity_json, created_at, updated_at
+SELECT ` + sessionSelectColumns + `
 FROM sessions
 ORDER BY
     CASE status
@@ -419,7 +494,7 @@ ORDER BY
 		rows, err = s.db.QueryContext(ctx, q)
 	case "_none", "__none__":
 		const q = `
-SELECT session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, context_usage_json, agent_activity_json, created_at, updated_at
+SELECT ` + sessionSelectColumns + `
 FROM sessions
 WHERE project_id = ''
 ORDER BY
@@ -432,7 +507,7 @@ ORDER BY
 		rows, err = s.db.QueryContext(ctx, q)
 	default:
 		const q = `
-SELECT session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, context_usage_json, agent_activity_json, created_at, updated_at
+SELECT ` + sessionSelectColumns + `
 FROM sessions
 WHERE project_id = ?
 ORDER BY
@@ -610,6 +685,223 @@ func (s *Store) UpdateSessionContextUsage(ctx context.Context, sessionID string,
 		return nil, fmt.Errorf("commit context usage tx: %w", err)
 	}
 	return &cur, nil
+}
+
+// UpdateSessionAutoApproveAll explicitly sets auto_approve_all (0/1) on a session row.
+func (s *Store) UpdateSessionAutoApproveAll(ctx context.Context, sessionID string, enabled bool) error {
+	val := 0
+	if enabled {
+		val = 1
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET auto_approve_all = ?, updated_at = ? WHERE session_id = ?;`,
+		val, now, sessionID,
+	)
+	if err != nil {
+		return fmt.Errorf("update session auto_approve_all %s: %w", sessionID, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateSessionACPBinding explicitly updates a session's backing official ACP session ID
+// and one-shot context_seed (used by rewind and fork).
+func (s *Store) UpdateSessionACPBinding(ctx context.Context, sessionID, acpSessionID, contextSeed string) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET acp_session_id = ?, context_seed = ?, updated_at = ? WHERE session_id = ?;`,
+		acpSessionID, contextSeed, now, sessionID,
+	)
+	if err != nil {
+		return fmt.Errorf("update session acp binding %s: %w", sessionID, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ClearSessionContextSeed clears a session's one-shot context_seed after it has been sent once.
+func (s *Store) ClearSessionContextSeed(ctx context.Context, sessionID string) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET context_seed = '', updated_at = ? WHERE session_id = ?;`,
+		now, sessionID,
+	)
+	if err != nil {
+		return fmt.Errorf("clear session context seed %s: %w", sessionID, err)
+	}
+	return nil
+}
+
+// DeleteSessionEventsFromSeq deletes all stored events for sessionID with seq >= fromSeq.
+func (s *Store) DeleteSessionEventsFromSeq(ctx context.Context, sessionID string, fromSeq int64) (int64, error) {
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM events WHERE session_id = ? AND seq >= ?;`,
+		sessionID, fromSeq,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("delete session events from seq %d: %w", fromSeq, err)
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+// ListSessionEventsAll returns all events for sessionID ordered ascending by seq.
+func (s *Store) ListSessionEventsAll(ctx context.Context, sessionID string) ([]Event, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT seq, session_id, type, payload_json, created_at FROM events WHERE session_id = ? ORDER BY seq ASC;`,
+		sessionID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list all session events: %w", err)
+	}
+	defer rows.Close()
+	return scanEvents(rows)
+}
+
+// ListSessionEventsUpTo returns events for sessionID with seq <= upToSeq (or all if upToSeq <= 0), ordered ascending.
+func (s *Store) ListSessionEventsUpTo(ctx context.Context, sessionID string, upToSeq int64) ([]Event, error) {
+	if upToSeq <= 0 {
+		return s.ListSessionEventsAll(ctx, sessionID)
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT seq, session_id, type, payload_json, created_at FROM events WHERE session_id = ? AND seq <= ? ORDER BY seq ASC;`,
+		sessionID, upToSeq,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list session events up to %d: %w", upToSeq, err)
+	}
+	defer rows.Close()
+	return scanEvents(rows)
+}
+
+// CopySessionEventsUpToSeq copies events for srcSessionID (with seq <= upToSeq when upToSeq > 0, else all)
+// into dstSessionID preserving event type, payload, and timestamps, returning (copiedCount, maxCopiedSrcSeq, err).
+func (s *Store) CopySessionEventsUpToSeq(ctx context.Context, srcSessionID, dstSessionID string, upToSeq int64) (int, int64, error) {
+	srcEvents, err := s.ListSessionEventsUpTo(ctx, srcSessionID, upToSeq)
+	if err != nil {
+		return 0, 0, err
+	}
+	if len(srcEvents) == 0 {
+		return 0, 0, nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, fmt.Errorf("begin copy session events tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO events (session_id, type, payload_json, created_at) VALUES (?, ?, ?, ?);`)
+	if err != nil {
+		return 0, 0, fmt.Errorf("prepare copy session events: %w", err)
+	}
+	defer stmt.Close()
+
+	var maxSrcSeq int64
+	copied := 0
+	for _, ev := range srcEvents {
+		// Skip internal rewind notifications when cloning history into a new branch.
+		if ev.Type == "session.rewound" {
+			continue
+		}
+		if _, err := stmt.ExecContext(ctx, dstSessionID, ev.Type, string(ev.Payload), ev.Ts); err != nil {
+			return 0, 0, fmt.Errorf("copy event seq %d: %w", ev.Seq, err)
+		}
+		copied++
+		if ev.Seq > maxSrcSeq {
+			maxSrcSeq = ev.Seq
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, fmt.Errorf("commit copy session events tx: %w", err)
+	}
+	return copied, maxSrcSeq, nil
+}
+
+// LastUserMessage returns the latest user_message text recorded in turn.started or user_message_chunk
+// events for sessionID (or "" if none exists).
+func (s *Store) LastUserMessage(ctx context.Context, sessionID string) (string, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT type, payload_json FROM events WHERE session_id = ? AND type IN ('turn.started', 'session.update') ORDER BY seq DESC LIMIT 50;`,
+		sessionID,
+	)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var evType, payloadStr string
+		if err := rows.Scan(&evType, &payloadStr); err != nil {
+			return "", err
+		}
+		if evType == "turn.started" {
+			var p struct {
+				UserMessage string `json:"user_message"`
+			}
+			if json.Unmarshal([]byte(payloadStr), &p) == nil && p.UserMessage != "" {
+				return p.UserMessage, nil
+			}
+		} else if evType == "session.update" {
+			var p struct {
+				Kind string `json:"kind"`
+				Text string `json:"text"`
+			}
+			if json.Unmarshal([]byte(payloadStr), &p) == nil && p.Kind == "user_message_chunk" && p.Text != "" {
+				return p.Text, nil
+			}
+		}
+	}
+	return "", rows.Err()
+}
+
+// RecordSessionTurnMetrics atomically accumulates a completed turn's TurnMetrics into
+// sessions.metrics_json and returns the updated cumulative SessionMetrics snapshot.
+func (s *Store) RecordSessionTurnMetrics(ctx context.Context, sessionID string, tm TurnMetrics) (*SessionMetrics, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin session metrics tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	var existingJSON string
+	err = tx.QueryRowContext(ctx, `SELECT metrics_json FROM sessions WHERE session_id = ?;`, sessionID).Scan(&existingJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read session metrics %s: %w", sessionID, err)
+	}
+
+	var cur *SessionMetrics
+	if existingJSON != "" {
+		var parsed SessionMetrics
+		if json.Unmarshal([]byte(existingJSON), &parsed) == nil {
+			cur = &parsed
+		}
+	}
+
+	merged := AccumulateSessionMetrics(cur, tm)
+	mergedBytes, err := json.Marshal(&merged)
+	if err != nil {
+		return nil, fmt.Errorf("marshal session metrics: %w", err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE sessions SET metrics_json = ?, updated_at = ? WHERE session_id = ?;`,
+		string(mergedBytes), now, sessionID,
+	); err != nil {
+		return nil, fmt.Errorf("update session metrics %s: %w", sessionID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit session metrics tx: %w", err)
+	}
+	return &merged, nil
 }
 
 // GetSessionAgentActivityJSON returns the raw stored agent_activity_json for a session.
@@ -1034,21 +1326,32 @@ type rowScanner interface {
 func scanSession(r rowScanner) (Session, error) {
 	var (
 		sess                   Session
+		autoApproveInt         int
 		usageJSON              string
+		metricsJSON            string
 		activityJSON           string
 		createdStr, updatedStr string
 	)
 	if err := r.Scan(
 		&sess.SessionID, &sess.ProjectID, &sess.Cwd, &sess.Pool, &sess.Title,
-		&sess.Status, &sess.Model, &sess.ThinkingLevel, &sess.Mode, &usageJSON, &activityJSON, &createdStr, &updatedStr,
+		&sess.Status, &sess.Model, &sess.ThinkingLevel, &sess.Mode, &autoApproveInt,
+		&sess.ParentSessionID, &sess.BranchFromSeq, &sess.BranchLabel, &sess.ACPSessionID, &sess.ContextSeed,
+		&usageJSON, &metricsJSON, &activityJSON, &createdStr, &updatedStr,
 	); err != nil {
 		return Session{}, err
 	}
+	sess.AutoApproveAll = autoApproveInt != 0
 	if usageJSON != "" {
 		var u ContextUsage
 		if err := json.Unmarshal([]byte(usageJSON), &u); err == nil {
 			NormalizeContextUsage(&u)
 			sess.ContextUsage = &u
+		}
+	}
+	if metricsJSON != "" {
+		var m SessionMetrics
+		if err := json.Unmarshal([]byte(metricsJSON), &m); err == nil {
+			sess.Metrics = &m
 		}
 	}
 	if activityJSON != "" {

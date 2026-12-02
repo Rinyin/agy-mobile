@@ -1,6 +1,7 @@
 import type { SlashCommandItem } from '../types/models';
 
 export const BUILTIN_SLASH_COMMANDS: SlashCommandItem[] = [
+  { name: 'btw', description: '临时侧边提问（不打断主任务、不污染主对话上下文）', source: 'builtin' },
   { name: 'compact', description: 'Compact conversation history to free context window', source: 'builtin' },
   { name: 'plan', description: 'Draft a step-by-step plan before modifying files', source: 'builtin' },
   { name: 'goal', description: 'Run an autonomous multi-step goal until verified complete', source: 'builtin' },

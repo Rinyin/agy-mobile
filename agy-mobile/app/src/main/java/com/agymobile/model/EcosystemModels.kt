@@ -173,6 +173,51 @@ data class SessionCommandsResponse(
  * Pure-Kotlin slash command query extraction and prefix filtering for the chat composer.
  */
 object SlashCommandMatcher {
+    val BUILTIN_COMMANDS: List<SlashCommandItem> = listOf(
+        SlashCommandItem(
+            name = "btw",
+            description = "侧边临时提问，不打断当前任务、不污染主上下文",
+            inputHint = "<问题>"
+        )
+    )
+
+    /**
+     * Merges bridge-provided slash commands with built-in client commands (e.g. `/btw`),
+     * deduplicating by normalized bare name while preserving server metadata if present.
+     */
+    fun withBuiltins(commands: List<SlashCommandItem>): List<SlashCommandItem> {
+        val seen = HashSet<String>(commands.size + BUILTIN_COMMANDS.size)
+        val merged = ArrayList<SlashCommandItem>(commands.size + BUILTIN_COMMANDS.size)
+        for (cmd in commands) {
+            val key = cmd.bareName.lowercase()
+            if (key.isNotEmpty() && seen.add(key)) {
+                merged.add(cmd)
+            }
+        }
+        for (builtin in BUILTIN_COMMANDS) {
+            val key = builtin.bareName.lowercase()
+            if (key.isNotEmpty() && seen.add(key)) {
+                merged.add(builtin)
+            }
+        }
+        return merged
+    }
+
+    /**
+     * Parses a `/btw <question>` invocation.
+     * - Returns `null` if [rawText] is NOT a `/btw` command.
+     * - Returns `""` if the user submitted `/btw` without a question body.
+     * - Returns the trimmed question text otherwise.
+     */
+    fun parseBtwQuestion(rawText: String): String? {
+        val trimmed = rawText.trim()
+        if (!trimmed.startsWith("/btw", ignoreCase = true)) return null
+        if (trimmed.length == 4) return ""
+        val next = trimmed[4]
+        if (!next.isWhitespace()) return null
+        return trimmed.substring(4).trim()
+    }
+
     /**
      * Returns the lowercase-ready command prefix after `/` ONLY when [composerText] begins with `/`
      * and contains no whitespace (meaning the user is still typing the command token).

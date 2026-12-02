@@ -48,6 +48,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.agymobile.model.ContextUsage
+import com.agymobile.model.SessionMetrics
+import com.agymobile.model.TurnMetrics
 import com.agymobile.ui.theme.AgyTheme
 
 /**
@@ -209,6 +211,7 @@ fun ContextUsageSummaryRow(
 @Composable
 fun ContextUsageSheet(
     usage: ContextUsage?,
+    sessionMetrics: SessionMetrics? = null,
     isSessionRunning: Boolean,
     isSendingPrompt: Boolean,
     onCompactContext: () -> Unit,
@@ -463,6 +466,12 @@ fun ContextUsageSheet(
                 }
             }
 
+            // Performance & Cache Analytics section (TPS, TTFT, cache hit progress bar, cumulative totals)
+            PerformanceAndCacheSection(
+                usage = usage,
+                sessionMetrics = sessionMetrics
+            )
+
             // Subtle advisory tip banner when occupancy >= 75%
             if (hasWindow && percent >= 75.0) {
                 val isCritical = percent >= 90.0
@@ -567,6 +576,229 @@ fun ContextUsageSheet(
                     Text("新建会话")
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun PerformanceAndCacheSection(
+    usage: ContextUsage?,
+    sessionMetrics: SessionMetrics?
+) {
+    val agyColors = AgyTheme.colors
+    val hasMetrics = sessionMetrics?.hasAnyData == true
+    val hasUsageBreakdown = usage?.hasBreakdownData == true
+    if (!hasMetrics && !hasUsageBreakdown) return
+
+    val fallbackCache = usage?.let {
+        TurnMetrics.computeCacheStats(
+            inputTokens = it.inputTokens,
+            outputTokens = it.outputTokens,
+            cachedReadTokens = it.cachedReadTokens,
+            cachedWriteTokens = it.cachedWriteTokens,
+            totalTokens = it.totalTokens
+        )
+    }
+
+    val cacheHitPercent = when {
+        hasMetrics -> sessionMetrics!!.effectiveCacheHitPercent
+        fallbackCache != null -> fallbackCache.cacheHitPercent
+        else -> 0.0
+    }
+    val cachedReadTotal = when {
+        hasMetrics -> sessionMetrics!!.totalCachedReadTokens
+        usage != null -> usage.cachedReadTokens
+        else -> 0L
+    }
+    val cachedWriteTotal = when {
+        hasMetrics -> sessionMetrics!!.totalCachedWriteTokens
+        usage != null -> usage.cachedWriteTokens
+        else -> 0L
+    }
+    val uncachedInputTotal = when {
+        hasMetrics -> sessionMetrics!!.totalUncachedInputTokens
+        fallbackCache != null -> fallbackCache.uncachedInputTokens
+        else -> 0L
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = "性能与缓存统计",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // TPS & TTFT metric tiles
+                if (hasMetrics) {
+                    val m = sessionMetrics!!
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        PerfStatTile(
+                            label = "最近 TPS",
+                            value = TurnMetrics.formatTps(m.effectiveLastTps),
+                            modifier = Modifier.weight(1f)
+                        )
+                        PerfStatTile(
+                            label = "平均 TPS",
+                            value = TurnMetrics.formatTps(m.effectiveAvgTps),
+                            modifier = Modifier.weight(1f)
+                        )
+                        PerfStatTile(
+                            label = "首字 TTFT",
+                            value = if (m.lastTtftMs > 0L) TurnMetrics.formatDurationMs(m.lastTtftMs) else "--",
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                // Cache hit rate progress bar
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "缓存命中率",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = buildString {
+                                append(TurnMetrics.formatCacheHitPercent(cacheHitPercent))
+                                if (cachedReadTotal > 0L) {
+                                    append(" · 已省 ")
+                                    append(ContextUsage.formatTokenCount(cachedReadTotal))
+                                }
+                            },
+                            style = AgyTheme.codeTypography.filePath.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (cacheHitPercent >= 50.0) {
+                                agyColors.online
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            }
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    ) {
+                        val frac = (cacheHitPercent / 100.0).toFloat().coerceIn(0f, 1f)
+                        if (frac > 0f) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(frac.coerceAtLeast(0.02f))
+                                    .fillMaxHeight()
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(
+                                        if (cacheHitPercent >= 50.0) {
+                                            agyColors.online
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurface
+                                        }
+                                    )
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
+
+                val detailRows = buildList {
+                    add("缓存读取 (Cached Read)" to ContextUsage.formatExactTokenCount(cachedReadTotal))
+                    add("缓存写入 (Cached Write)" to ContextUsage.formatExactTokenCount(cachedWriteTotal))
+                    add("未缓存输入 (Uncached)" to ContextUsage.formatExactTokenCount(uncachedInputTotal))
+                    if (hasMetrics) {
+                        val m = sessionMetrics!!
+                        if (m.turnCount > 0) {
+                            add("统计轮次" to "${m.turnCount} 轮")
+                        }
+                        if (m.totalOutputTokens > 0L || m.totalThoughtTokens > 0L) {
+                            add(
+                                "累计输出 / 思考" to "${ContextUsage.formatExactTokenCount(m.totalOutputTokens)} / ${
+                                    ContextUsage.formatExactTokenCount(m.totalThoughtTokens)
+                                }"
+                            )
+                        }
+                        if (m.totalTokens > 0L) {
+                            add("会话累计总 Token" to ContextUsage.formatExactTokenCount(m.totalTokens))
+                        }
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    detailRows.forEach { (label, value) ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = value,
+                                style = AgyTheme.codeTypography.filePath,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PerfStatTile(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = value,
+                style = AgyTheme.codeTypography.badgeMono.copy(fontWeight = FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

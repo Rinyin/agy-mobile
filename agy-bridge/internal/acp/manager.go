@@ -323,6 +323,19 @@ func (m *PoolManager) CachedAvailableCommands(sessionID string) []AvailableComma
 	return cloneAvailableCommands(cmds)
 }
 
+// MirrorAvailableCommands copies cached slash commands from a backing ACP session ID
+// to a logical bridge session ID (used when a rewound session points to a fresh ACP session).
+func (m *PoolManager) MirrorAvailableCommands(fromSessionID, toSessionID string) {
+	if fromSessionID == "" || toSessionID == "" || fromSessionID == toSessionID {
+		return
+	}
+	m.metaMu.Lock()
+	defer m.metaMu.Unlock()
+	if cmds := m.sessionCommands[fromSessionID]; len(cmds) > 0 {
+		m.sessionCommands[toSessionID] = cloneAvailableCommands(cmds)
+	}
+}
+
 func cloneAvailableCommands(cmds []AvailableCommand) []AvailableCommand {
 	if cmds == nil {
 		return nil
@@ -485,6 +498,13 @@ func (m *PoolManager) NewSession(ctx context.Context, cwd string, sandbox bool, 
 	if sandbox {
 		pool = PoolSandbox
 	}
+	return m.NewSessionInPool(ctx, cwd, pool, additionalDirs...)
+}
+
+// NewSessionInPool calls `session/new` on an explicit pool ("standard", "sandbox", or "appdir:<dir>"),
+// optionally forwarding validated additionalDirectories when non-empty.
+func (m *PoolManager) NewSessionInPool(ctx context.Context, cwd, pool string, additionalDirs ...string) (*SessionMeta, error) {
+	pool = m.normalizePool(pool)
 	cl, _, err := m.ensurePool(ctx, pool)
 	if err != nil {
 		return nil, err

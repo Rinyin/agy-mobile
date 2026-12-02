@@ -3,10 +3,15 @@ import type {
   AgentActivity,
   AgentListResponse,
   AttachmentSummary,
+  BtwResponse,
+  CancelTurnRequest,
+  CancelTurnResponse,
   ConfigOption,
   EventEnvelope,
   FileContentResponse,
   FileTreeResponse,
+  ForkSessionRequest,
+  ForkSessionResponse,
   GitDiffResponse,
   GitLogEntry,
   GitStatusResponse,
@@ -14,6 +19,7 @@ import type {
   ModeOption,
   PairingInfo,
   PairingRotateResponse,
+  PatchSessionConfigRequest,
   PendingPermission,
   PermissionOption,
   PluginListResponse,
@@ -22,10 +28,14 @@ import type {
   ProxyStatus,
   QueuedPromptItem,
   QuotaSnapshot,
+  RewindSessionRequest,
+  RewindSessionResponse,
   ServerInfo,
+  SessionBranchesResponse,
   SessionConfigOptions,
   SessionSummary,
   SlashCommandItem,
+  SystemPermissionsStatus,
   UpdateProxyRequest,
 } from '../types/models';
 import { bridgeHttpRequest, bridgeUploadFile, fileToBase64 } from './tauri';
@@ -224,7 +234,19 @@ export function parseSessionConfigOptions(raw: Record<string, unknown>): Session
     currentModeId = modeCfg.current_value;
   }
 
-  return { config_options, modes, current_mode_id: currentModeId };
+  const autoApprove =
+    typeof raw.auto_approve_all === 'boolean'
+      ? raw.auto_approve_all
+      : typeof raw.autoApproveAll === 'boolean'
+        ? raw.autoApproveAll
+        : undefined;
+
+  return {
+    config_options,
+    modes,
+    current_mode_id: currentModeId,
+    ...(autoApprove !== undefined ? { auto_approve_all: autoApprove } : {}),
+  };
 }
 
 function normalizeModeOption(item: unknown): ModeOption {
@@ -330,6 +352,29 @@ export const bridgeClient = {
     return requestJson<ProxyStatus>(target, 'POST', ['api', 'v1', 'system', 'proxy', 'reload'], {
       body: { force },
     });
+  },
+
+  // --- System Permissions (Global Allow-All) ---
+  async getSystemPermissions(target: BridgeTarget): Promise<SystemPermissionsStatus> {
+    const raw = await requestJson<Partial<SystemPermissionsStatus>>(
+      target,
+      'GET',
+      ['api', 'v1', 'system', 'permissions']
+    );
+    return { auto_approve_all: Boolean(raw.auto_approve_all) };
+  },
+
+  async setSystemPermissions(
+    target: BridgeTarget,
+    req: SystemPermissionsStatus
+  ): Promise<SystemPermissionsStatus> {
+    const raw = await requestJson<Partial<SystemPermissionsStatus>>(
+      target,
+      'PUT',
+      ['api', 'v1', 'system', 'permissions'],
+      { body: { auto_approve_all: Boolean(req.auto_approve_all) } }
+    );
+    return { auto_approve_all: Boolean(raw.auto_approve_all ?? req.auto_approve_all) };
   },
 
   // --- Pairing ---
@@ -487,6 +532,19 @@ export const bridgeClient = {
     await requestJson(target, 'DELETE', ['api', 'v1', 'sessions', sessionId, 'queue', queueId]);
   },
 
+  async sendQueuedPromptNow(
+    target: BridgeTarget,
+    sessionId: string,
+    queueId: string
+  ): Promise<PromptResult> {
+    return requestJson<PromptResult>(
+      target,
+      'POST',
+      ['api', 'v1', 'sessions', sessionId, 'queue', queueId, 'send'],
+      { body: {} }
+    );
+  },
+
   async getSessionActivity(target: BridgeTarget, sessionId: string): Promise<SessionActivityResult> {
     const raw = await requestJson<Partial<SessionActivityResult>>(
       target,
@@ -499,14 +557,78 @@ export const bridgeClient = {
     };
   },
 
-  async cancelTurn(target: BridgeTarget, sessionId: string): Promise<void> {
-    await requestJson(target, 'POST', ['api', 'v1', 'sessions', sessionId, 'cancel'], { body: {} });
+  async cancelTurn(
+    target: BridgeTarget,
+    sessionId: string,
+    opts?: CancelTurnRequest
+  ): Promise<CancelTurnResponse> {
+    return requestJson<CancelTurnResponse>(
+      target,
+      'POST',
+      ['api', 'v1', 'sessions', sessionId, 'cancel'],
+      { body: opts ?? {} }
+    );
+  },
+
+  async rewindSession(
+    target: BridgeTarget,
+    sessionId: string,
+    req: RewindSessionRequest
+  ): Promise<RewindSessionResponse> {
+    return requestJson<RewindSessionResponse>(
+      target,
+      'POST',
+      ['api', 'v1', 'sessions', sessionId, 'rewind'],
+      { body: req }
+    );
+  },
+
+  async forkSession(
+    target: BridgeTarget,
+    sessionId: string,
+    req?: ForkSessionRequest
+  ): Promise<ForkSessionResponse> {
+    return requestJson<ForkSessionResponse>(
+      target,
+      'POST',
+      ['api', 'v1', 'sessions', sessionId, 'fork'],
+      { body: req ?? {} }
+    );
+  },
+
+  async listSessionBranches(
+    target: BridgeTarget,
+    sessionId: string
+  ): Promise<SessionBranchesResponse> {
+    const raw = await requestJson<Partial<SessionBranchesResponse>>(
+      target,
+      'GET',
+      ['api', 'v1', 'sessions', sessionId, 'branches']
+    );
+    return {
+      root_session_id: String(raw.root_session_id ?? sessionId),
+      current_session_id: String(raw.current_session_id ?? sessionId),
+      branches: Array.isArray(raw.branches) ? raw.branches : [],
+    };
+  },
+
+  async askSessionBtw(
+    target: BridgeTarget,
+    sessionId: string,
+    question: string
+  ): Promise<BtwResponse> {
+    return requestJson<BtwResponse>(
+      target,
+      'POST',
+      ['api', 'v1', 'sessions', sessionId, 'btw'],
+      { body: { question } }
+    );
   },
 
   async patchSessionConfig(
     target: BridgeTarget,
     sessionId: string,
-    patch: { model?: string; thinking_level?: string; mode?: string }
+    patch: PatchSessionConfigRequest
   ): Promise<ActivateSessionResult> {
     const raw = await requestJson<Record<string, unknown>>(
       target,

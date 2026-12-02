@@ -442,6 +442,8 @@ type ToolRawData struct {
 	RawInput    json.RawMessage
 	RawOutput   json.RawMessage
 	ContentText string
+	Meta        json.RawMessage
+	Locations   []string
 }
 
 // NormalizedUpdate is the result of parsing an ACP `session/update` notification.
@@ -550,9 +552,14 @@ func NormalizeSessionUpdate(paramsRaw json.RawMessage) (*NormalizedUpdate, bool)
 			payload["input_summary"] = summarizeRawJSON(rawIn, 400)
 		}
 		var rawOutputCopy json.RawMessage
-		if rawOut, ok := firstRaw(upd, "rawOutput", "raw_output", "output"); ok {
+		if rawOut, ok := firstRaw(upd, "rawOutput", "raw_output", "output", "result"); ok {
 			rawOutputCopy = append(json.RawMessage(nil), rawOut...)
 		}
+		var metaCopy json.RawMessage
+		if rawMeta, ok := firstRaw(upd, "_meta", "meta"); ok {
+			metaCopy = append(json.RawMessage(nil), rawMeta...)
+		}
+		locations := extractToolLocations(upd)
 		fullOut := extractFullToolOutput(upd)
 		if outText := extractToolOutput(upd); outText != "" {
 			payload["output"] = outText
@@ -571,6 +578,8 @@ func NormalizeSessionUpdate(paramsRaw json.RawMessage) (*NormalizedUpdate, bool)
 			RawInput:    rawInputCopy,
 			RawOutput:   rawOutputCopy,
 			ContentText: fullOut,
+			Meta:        metaCopy,
+			Locations:   locations,
 		}
 		return res, true
 
@@ -584,9 +593,14 @@ func NormalizeSessionUpdate(paramsRaw json.RawMessage) (*NormalizedUpdate, bool)
 			rawInputCopy = append(json.RawMessage(nil), rawIn...)
 		}
 		var rawOutputCopy json.RawMessage
-		if rawOut, ok := firstRaw(upd, "rawOutput", "raw_output", "output"); ok {
+		if rawOut, ok := firstRaw(upd, "rawOutput", "raw_output", "output", "result"); ok {
 			rawOutputCopy = append(json.RawMessage(nil), rawOut...)
 		}
+		var metaCopy json.RawMessage
+		if rawMeta, ok := firstRaw(upd, "_meta", "meta"); ok {
+			metaCopy = append(json.RawMessage(nil), rawMeta...)
+		}
+		locations := extractToolLocations(upd)
 		fullOut := extractFullToolOutput(upd)
 		outText := extractToolOutput(upd)
 		diff := extractDiffPreview(upd)
@@ -617,6 +631,8 @@ func NormalizeSessionUpdate(paramsRaw json.RawMessage) (*NormalizedUpdate, bool)
 			RawInput:    rawInputCopy,
 			RawOutput:   rawOutputCopy,
 			ContentText: fullOut,
+			Meta:        metaCopy,
+			Locations:   locations,
 		}
 		return res, true
 
@@ -845,7 +861,7 @@ func extractUpdateContentText(upd map[string]json.RawMessage) string {
 }
 
 func extractToolOutput(upd map[string]json.RawMessage) string {
-	if rawOut, ok := firstRaw(upd, "rawOutput", "raw_output", "output"); ok {
+	if rawOut, ok := firstRaw(upd, "rawOutput", "raw_output", "output", "result"); ok {
 		var s string
 		if json.Unmarshal(rawOut, &s) == nil {
 			return s
@@ -859,7 +875,7 @@ func extractFullToolOutput(upd map[string]json.RawMessage) string {
 	if t := extractContentArrayText(upd); t != "" {
 		return t
 	}
-	if rawOut, ok := firstRaw(upd, "rawOutput", "raw_output", "output"); ok {
+	if rawOut, ok := firstRaw(upd, "rawOutput", "raw_output", "output", "result"); ok {
 		var s string
 		if json.Unmarshal(rawOut, &s) == nil {
 			return s
@@ -867,6 +883,38 @@ func extractFullToolOutput(upd map[string]json.RawMessage) string {
 		return strings.TrimSpace(string(rawOut))
 	}
 	return ""
+}
+
+func extractToolLocations(upd map[string]json.RawMessage) []string {
+	locRaw, ok := firstRaw(upd, "locations")
+	if !ok {
+		return nil
+	}
+	var items []map[string]json.RawMessage
+	if json.Unmarshal(locRaw, &items) == nil && len(items) > 0 {
+		out := make([]string, 0, len(items))
+		for _, it := range items {
+			if p := strings.TrimSpace(extractString(it, "path", "uri", "filePath", "file_path")); p != "" {
+				out = append(out, p)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	var strItems []string
+	if json.Unmarshal(locRaw, &strItems) == nil && len(strItems) > 0 {
+		out := make([]string, 0, len(strItems))
+		for _, s := range strItems {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return nil
 }
 
 func extractContentArrayText(upd map[string]json.RawMessage) string {
@@ -880,6 +928,20 @@ func extractContentArrayText(upd map[string]json.RawMessage) string {
 					if json.Unmarshal(sub, &subObj) == nil {
 						if t := extractString(subObj, "text"); t != "" {
 							parts = append(parts, t)
+						} else if resRaw, ok := firstRaw(subObj, "resource"); ok {
+							var resObj map[string]json.RawMessage
+							if json.Unmarshal(resRaw, &resObj) == nil {
+								if rt := extractString(resObj, "text", "uri"); rt != "" {
+									parts = append(parts, rt)
+								}
+							}
+						}
+					}
+				} else if resRaw, ok := firstRaw(it, "resource"); ok {
+					var resObj map[string]json.RawMessage
+					if json.Unmarshal(resRaw, &resObj) == nil {
+						if rt := extractString(resObj, "text", "uri"); rt != "" {
+							parts = append(parts, rt)
 						}
 					}
 				} else if t := extractString(it, "text", "newText", "new_text"); t != "" {

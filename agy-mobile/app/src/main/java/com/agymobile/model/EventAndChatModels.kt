@@ -48,6 +48,7 @@ object EventType {
     const val PERMISSION_RESOLVED = "permission.resolved"
     const val TURN_COMPLETED = "turn.completed"
     const val TURN_FAILED = "turn.failed"
+    const val SESSION_REWOUND = "session.rewound"
     const val SERVER_STATUS = "server.status"
     const val PROXY_UPDATED = "proxy.updated"
 }
@@ -64,6 +65,7 @@ object SessionUpdateKind {
     const val USAGE_UPDATE = "usage_update"
     const val AGENT_ACTIVITY_UPDATE = "agent_activity_update"
     const val AVAILABLE_COMMANDS = "available_commands"
+    const val SESSION_STATUS = "session_status"
 }
 
 @Immutable
@@ -233,7 +235,8 @@ sealed interface ChatItem {
         override val seq: Long,
         override val timestamp: String,
         val text: String,
-        val isStreaming: Boolean = false
+        val isStreaming: Boolean = false,
+        val turnMetrics: TurnMetrics? = null
     ) : ChatItem
 
     @Immutable

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
+  Folder,
   FolderOpen,
   FolderPlus,
   GitBranch,
@@ -18,8 +19,10 @@ const EMPTY_SESSIONS: SessionSummary[] = [];
 
 export function WorkspaceTargetPicker({
   placement = 'up',
+  variant = 'strip',
 }: {
   placement?: 'up' | 'down';
+  variant?: 'strip' | 'pill';
 }) {
   const servers = useAppStore((s) => s.servers);
   const activeServerId = useAppStore((s) => s.activeServerId);
@@ -61,7 +64,7 @@ export function WorkspaceTargetPicker({
     };
   }, [open]);
 
-  // Inside an active conversation: crisp read-only workspace badge
+  // Inside an active conversation: clean borderless workspace badge inside Codex docked top strip
   if (activeSession) {
     const activeProject = activeSession.project_id
       ? projects.find((p) => p.id === activeSession.project_id) ?? null
@@ -73,26 +76,30 @@ export function WorkspaceTargetPicker({
         data-testid="active-workspace-badge"
         title={
           isProjectless
-            ? 'No Project — general / projectless conversation'
+            ? '无项目 — 通用对话'
             : activeProject?.path || activeSession.cwd || activeSession.project_id
         }
-        className="inline-flex h-7 max-w-[200px] items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2 text-[11.5px] font-medium text-[var(--ink-secondary)]"
+        className={
+          variant === 'strip'
+            ? 'inline-flex max-w-[220px] items-center gap-1.5 rounded-lg px-1.5 py-0.5 text-[12.5px] font-medium text-[var(--ink-secondary)]'
+            : 'inline-flex h-7 max-w-[200px] items-center gap-1.5 rounded-full bg-[var(--bg-surface-subtle)] px-2.5 text-[11.5px] font-medium text-[var(--ink-secondary)]'
+        }
       >
         {isProjectless ? (
           <>
-            <MessageSquare className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" strokeWidth={1.75} />
+            <MessageSquare className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" strokeWidth={1.65} />
             <span className="truncate">No Project</span>
           </>
         ) : (
           <>
-            <FolderOpen className="h-3 w-3 shrink-0 text-[var(--accent)]" strokeWidth={1.75} />
+            <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" strokeWidth={1.65} />
             <span className="truncate">
               {activeProject?.name ||
                 activeSession.cwd.replace(/[\\/]+$/, '').split(/[\\/]/).pop() ||
                 activeSession.project_id}
             </span>
             {activeProject?.git_branch && (
-              <span className="hidden items-center gap-0.5 truncate rounded bg-[var(--bg-surface)] px-1 py-0.2 text-[10px] font-normal text-[var(--ink-faint)] sm:inline-flex">
+              <span className="hidden items-center gap-0.5 truncate rounded-md bg-[var(--bg-surface)]/80 px-1.5 py-0.2 text-[10.5px] font-normal text-[var(--ink-faint)] sm:inline-flex">
                 <GitBranch className="h-2.5 w-2.5 shrink-0" />
                 {activeProject.git_branch}
               </span>
@@ -103,7 +110,7 @@ export function WorkspaceTargetPicker({
     );
   }
 
-  // Zero-session draft canvas: interactive Workspace Target Selector pill
+  // Zero-session draft canvas: interactive Workspace Target Selector
   const selectedProject =
     draftProjectId && draftProjectId !== PROJECT_FILTER_NONE
       ? projects.find((p) => p.id === draftProjectId) ?? null
@@ -120,22 +127,26 @@ export function WorkspaceTargetPicker({
         onClick={() => setOpen((v) => !v)}
         title={
           isNoProject
-            ? 'Start a No Project (general) conversation'
-            : `Start in ${selectedProject.name} (${selectedProject.path})`
+            ? '开始无项目通用对话'
+            : `在 ${selectedProject.name} (${selectedProject.path}) 中开始对话`
         }
-        className="inline-flex h-7 max-w-[240px] items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 text-[11.5px] font-medium text-[var(--ink-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-hover)] focus:outline-none"
+        className={
+          variant === 'strip'
+            ? 'inline-flex max-w-[260px] items-center gap-1.5 rounded-lg px-1.5 py-0.5 text-[12.5px] font-medium text-[var(--ink-primary)] transition hover:bg-black/[0.04] focus:outline-none dark:hover:bg-white/[0.06]'
+            : 'inline-flex h-7 max-w-[240px] items-center gap-1.5 rounded-full bg-[var(--bg-surface-subtle)] px-2.5 text-[12px] font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-surface-hover)] focus:outline-none'
+        }
       >
         {isNoProject ? (
           <>
-            <MessageSquare className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" strokeWidth={1.75} />
+            <MessageSquare className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" strokeWidth={1.65} />
             <span className="truncate">No Project</span>
           </>
         ) : (
           <>
-            <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" strokeWidth={1.75} />
+            <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" strokeWidth={1.65} />
             <span className="truncate">{selectedProject.name}</span>
             {selectedProject.git_branch && (
-              <span className="hidden max-w-[96px] items-center gap-0.5 truncate rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-normal text-[var(--ink-muted)] ring-1 ring-[var(--border-subtle)] sm:inline-flex">
+              <span className="hidden max-w-[96px] items-center gap-0.5 truncate rounded-md bg-[var(--bg-surface)]/80 px-1.5 py-0.2 text-[10.5px] font-normal text-[var(--ink-faint)] sm:inline-flex">
                 <GitBranch className="h-2.5 w-2.5 shrink-0" />
                 <span className="truncate">{selectedProject.git_branch}</span>
               </span>
@@ -149,15 +160,14 @@ export function WorkspaceTargetPicker({
         <div
           role="listbox"
           aria-label="Select workspace target"
-          className={`absolute left-0 z-40 w-[300px] overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-popover)] ${
-            placement === 'up' ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
+          className={`absolute left-0 z-40 w-[300px] overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-popover)] ${
+            placement === 'up' ? 'bottom-full mb-2' : 'top-full mt-2'
           }`}
         >
-          <div className="px-2 py-1 text-[10.5px] font-semibold uppercase tracking-[0.06em] text-[var(--ink-faint)]">
-            Workspace Target
+          <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--ink-faint)]">
+            选择工作区文件夹
           </div>
 
-          {/* First-class No Project option */}
           <button
             type="button"
             role="option"
@@ -166,22 +176,22 @@ export function WorkspaceTargetPicker({
               setDraftProjectId(PROJECT_FILTER_NONE);
               setOpen(false);
             }}
-            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition ${
+            className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition ${
               isNoProject
                 ? 'bg-[var(--bg-surface-active)] text-[var(--ink-primary)]'
                 : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-surface-hover)]'
             }`}
           >
             <div className="flex min-w-0 items-center gap-2">
-              <MessageSquare className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" strokeWidth={1.75} />
+              <MessageSquare className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" strokeWidth={1.7} />
               <div className="min-w-0">
                 <div className="truncate text-[12.5px] font-medium leading-tight">No Project</div>
                 <div className="truncate text-[10.5px] text-[var(--ink-faint)]">
-                  General conversation without a bound folder
+                  不绑定项目目录的通用对话
                 </div>
               </div>
             </div>
-            {isNoProject && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />}
+            {isNoProject && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--ink-primary)]" />}
           </button>
 
           {projects.length > 0 && (
@@ -200,7 +210,7 @@ export function WorkspaceTargetPicker({
                         setDraftProjectId(proj.id);
                         setOpen(false);
                       }}
-                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition ${
+                      className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left transition ${
                         selected
                           ? 'bg-[var(--bg-surface-active)] text-[var(--ink-primary)]'
                           : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-surface-hover)]'
@@ -208,8 +218,8 @@ export function WorkspaceTargetPicker({
                     >
                       <div className="flex min-w-0 flex-1 items-start gap-2">
                         <FolderOpen
-                          className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent)]"
-                          strokeWidth={1.75}
+                          className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]"
+                          strokeWidth={1.7}
                         />
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5">
@@ -217,14 +227,9 @@ export function WorkspaceTargetPicker({
                               {proj.name}
                             </span>
                             {proj.git_branch && (
-                              <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-[var(--bg-surface-subtle)] px-1 py-0.5 text-[9.5px] text-[var(--ink-muted)]">
+                              <span className="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-[var(--bg-surface-subtle)] px-1 py-0.5 text-[9.5px] text-[var(--ink-muted)]">
                                 <GitBranch className="h-2.5 w-2.5 shrink-0" />
                                 {proj.git_branch}
-                              </span>
-                            )}
-                            {proj.dirty_count > 0 && (
-                              <span className="shrink-0 rounded bg-[var(--warn-soft)] px-1 text-[9.5px] font-medium text-[var(--warn)]">
-                                {proj.dirty_count}
                               </span>
                             )}
                           </div>
@@ -233,7 +238,7 @@ export function WorkspaceTargetPicker({
                           </div>
                         </div>
                       </div>
-                      {selected && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />}
+                      {selected && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--ink-primary)]" />}
                     </button>
                   );
                 })}
@@ -250,9 +255,9 @@ export function WorkspaceTargetPicker({
                   setOpen(false);
                   void openLocalFolder();
                 }}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12px] font-medium text-[var(--accent-ink)] transition hover:bg-[var(--accent-soft)]"
+                className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-[12px] font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-surface-hover)]"
               >
-                <FolderPlus className="h-3.5 w-3.5 shrink-0" strokeWidth={1.8} />
+                <FolderPlus className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" strokeWidth={1.75} />
                 <span>+ Open Local Folder…</span>
               </button>
             </>

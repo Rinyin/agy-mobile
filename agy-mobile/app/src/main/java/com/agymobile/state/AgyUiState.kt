@@ -25,6 +25,7 @@ import com.agymobile.model.QueuedPromptItem
 import com.agymobile.model.QuotaSnapshot
 import com.agymobile.model.ServerProfile
 import com.agymobile.model.SessionConfigOptions
+import com.agymobile.model.SessionMetrics
 import com.agymobile.model.SessionStatus
 import com.agymobile.model.SessionSummary
 import com.agymobile.model.SlashCommandItem
@@ -50,6 +51,19 @@ data class ParentSessionBreadcrumb(
     val serverId: String,
     val sessionId: String,
     val title: String
+)
+
+/**
+ * Floating ephemeral `/btw` side-question state rendered above the chat composer without
+ * mutating the main conversation timeline or interrupting active turns.
+ */
+@Immutable
+data class BtwCardState(
+    val question: String,
+    val answer: String = "",
+    val isLoading: Boolean = false,
+    val error: String? = null,
+    val durationMs: Long = 0L
 )
 
 /**
@@ -87,6 +101,11 @@ data class AgyUiState(
     val activeSessionConfig: SessionConfigOptions = SessionConfigOptions(),
     val availableCommands: List<SlashCommandItem> = emptyList(),
     val parentSessionBreadcrumb: ParentSessionBreadcrumb? = null,
+    val sessionBranches: List<SessionSummary> = emptyList(),
+    val rootBranchSessionId: String = "",
+    val isLoadingBranches: Boolean = false,
+    val isMutatingSessionBranch: Boolean = false,
+    val btwCard: BtwCardState? = null,
 
     // Workspace tabs & chat stream
     val selectedTab: WorkspaceTab = WorkspaceTab.CHAT,
@@ -164,6 +183,10 @@ data class AgyUiState(
     val pairingError: String? = null,
     val pairingSuccessServerName: String? = null,
     val hideLowRiskActionsOnLockscreen: Boolean = true,
+    val globalAutoApproveAll: Boolean = false,
+    val isLoadingSystemPermissions: Boolean = false,
+    val isUpdatingSystemPermissions: Boolean = false,
+    val systemPermissionsUnsupported: Boolean = false,
     val snackbarMessage: String? = null
 ) {
     val activeServer: ServerProfile?
@@ -175,6 +198,9 @@ data class AgyUiState(
     val isActiveSessionRunning: Boolean
         get() = activeSession?.parsedStatus?.isActive == true
 
+    val hasBranchTree: Boolean
+        get() = sessionBranches.size > 1 || activeSession?.isBranch == true
+
     val effectiveActiveAgentActivity: AgentActivity?
         get() {
             val raw = activeAgentActivity ?: activeSession?.agentActivity ?: return null
@@ -184,6 +210,9 @@ data class AgyUiState(
 
     val activeContextUsage: ContextUsage?
         get() = activeSession?.contextUsage
+
+    val activeSessionMetrics: SessionMetrics?
+        get() = activeSession?.metrics
 
     val activeProject: ProjectSummary?
         get() {

@@ -294,6 +294,404 @@ data class ContextUsage(
 }
 
 /**
+ * Per-turn TPS, TTFT, and cache calculation metrics emitted on `turn.completed`
+ * (`turn_metrics`) and fallback-computable from raw token usage.
+ */
+@Immutable
+@Serializable
+data class TurnMetrics(
+    @SerialName("duration_ms")
+    @JsonNames("durationMs")
+    val durationMs: Long = 0L,
+    @SerialName("ttft_ms")
+    @JsonNames("ttftMs")
+    val ttftMs: Long = 0L,
+    @SerialName("generation_ms")
+    @JsonNames("generationMs")
+    val generationMs: Long = 0L,
+    @SerialName("input_tokens")
+    @JsonNames("inputTokens")
+    val inputTokens: Long = 0L,
+    @SerialName("output_tokens")
+    @JsonNames("outputTokens")
+    val outputTokens: Long = 0L,
+    @SerialName("thought_tokens")
+    @JsonNames("thoughtTokens")
+    val thoughtTokens: Long = 0L,
+    @SerialName("cached_read_tokens")
+    @JsonNames("cachedReadTokens")
+    val cachedReadTokens: Long = 0L,
+    @SerialName("cached_write_tokens")
+    @JsonNames("cachedWriteTokens")
+    val cachedWriteTokens: Long = 0L,
+    @SerialName("uncached_input_tokens")
+    @JsonNames("uncachedInputTokens")
+    val uncachedInputTokens: Long = 0L,
+    @SerialName("total_tokens")
+    @JsonNames("totalTokens")
+    val totalTokens: Long = 0L,
+    @SerialName("tps")
+    val tps: Double = 0.0,
+    @SerialName("generation_tps")
+    @JsonNames("generationTps")
+    val generationTps: Double = 0.0,
+    @SerialName("cache_hit_percent")
+    @JsonNames("cacheHitPercent")
+    val cacheHitPercent: Double = 0.0,
+    @SerialName("cache_saved_tokens")
+    @JsonNames("cacheSavedTokens")
+    val cacheSavedTokens: Long = 0L
+) {
+    val generatedTokens: Long
+        get() = maxOf(outputTokens.coerceAtLeast(0L), thoughtTokens.coerceAtLeast(0L))
+
+    val effectiveTps: Double
+        get() = when {
+            generationTps > 0.0 -> generationTps
+            tps > 0.0 -> tps
+            generationMs > 0L -> computeTps(generatedTokens, generationMs)
+            durationMs > 0L -> computeTps(generatedTokens, durationMs)
+            else -> 0.0
+        }
+
+    val effectiveCacheHitPercent: Double
+        get() = if (cacheHitPercent > 0.0) {
+            cacheHitPercent.coerceIn(0.0, 100.0)
+        } else {
+            computeCacheStats(
+                inputTokens = inputTokens,
+                outputTokens = outputTokens,
+                cachedReadTokens = cachedReadTokens,
+                cachedWriteTokens = cachedWriteTokens,
+                totalTokens = totalTokens
+            ).cacheHitPercent
+        }
+
+    val effectiveCacheSavedTokens: Long
+        get() = if (cacheSavedTokens > 0L) cacheSavedTokens else cachedReadTokens.coerceAtLeast(0L)
+
+    val effectiveUncachedInputTokens: Long
+        get() = if (uncachedInputTokens > 0L || inputTokens == 0L) {
+            uncachedInputTokens.coerceAtLeast(0L)
+        } else {
+            computeCacheStats(
+                inputTokens = inputTokens,
+                outputTokens = outputTokens,
+                cachedReadTokens = cachedReadTokens,
+                cachedWriteTokens = cachedWriteTokens,
+                totalTokens = totalTokens
+            ).uncachedInputTokens
+        }
+
+    val hasDisplayableMetrics: Boolean
+        get() = effectiveTps > 0.0 ||
+            durationMs > 0L ||
+            generatedTokens > 0L ||
+            cachedReadTokens > 0L ||
+            effectiveCacheHitPercent > 0.0
+
+    fun formatCompactSummary(): String = buildList {
+        if (effectiveTps > 0.0) {
+            add(formatTps(effectiveTps))
+        }
+        val saved = effectiveCacheSavedTokens
+        val hitPct = effectiveCacheHitPercent
+        if (saved > 0L || hitPct > 0.0) {
+            val readPart = if (saved > 0L) " (${ContextUsage.formatTokenCount(saved)})" else ""
+            add("缓存 ${formatCacheHitPercent(hitPct)}$readPart")
+        }
+        if (durationMs > 0L) {
+            add(formatDurationMs(durationMs))
+        }
+    }.joinToString(" · ")
+
+    fun formatDetailBreakdown(): String = buildList {
+        if (ttftMs > 0L) add("首字 ${formatDurationMs(ttftMs)}")
+        if (outputTokens > 0L) add("输出 ${ContextUsage.formatTokenCount(outputTokens)}")
+        if (thoughtTokens > 0L) add("思考 ${ContextUsage.formatTokenCount(thoughtTokens)}")
+        if (cachedReadTokens > 0L) add("缓存读 ${ContextUsage.formatTokenCount(cachedReadTokens)}")
+        if (cachedWriteTokens > 0L) add("缓存写 ${ContextUsage.formatTokenCount(cachedWriteTokens)}")
+        if (effectiveUncachedInputTokens > 0L) add("未命中 ${ContextUsage.formatTokenCount(effectiveUncachedInputTokens)}")
+    }.joinToString(" · ")
+
+    data class CacheStats(
+        val promptTotal: Long,
+        val uncachedInputTokens: Long,
+        val cacheHitPercent: Double,
+        val cacheSavedTokens: Long
+    )
+
+    companion object {
+        /**
+         * Exact cross-provider cache calculation (handles BOTH Gemini-style where `input_tokens`
+         * includes `cached_read_tokens`, and Anthropic-style where `input_tokens` excludes cached tokens).
+         */
+        fun computeCacheStats(
+            inputTokens: Long,
+            outputTokens: Long,
+            cachedReadTokens: Long,
+            cachedWriteTokens: Long,
+            totalTokens: Long
+        ): CacheStats {
+            val safeIn = inputTokens.coerceAtLeast(0L)
+            val safeOut = outputTokens.coerceAtLeast(0L)
+            val safeRead = cachedReadTokens.coerceAtLeast(0L)
+            val safeWrite = cachedWriteTokens.coerceAtLeast(0L)
+            val safeTotal = totalTokens.coerceAtLeast(0L)
+
+            val isGeminiStyle = safeRead > 0L &&
+                safeRead <= safeIn &&
+                (safeTotal == 0L || safeIn + safeOut >= safeTotal - 4L)
+
+            val promptTotal: Long
+            val uncached: Long
+            if (isGeminiStyle) {
+                promptTotal = safeIn
+                uncached = (safeIn - safeRead).coerceAtLeast(0L)
+            } else {
+                promptTotal = safeIn + safeRead + safeWrite
+                uncached = safeIn
+            }
+
+            val hitPercent = if (promptTotal > 0L) {
+                val raw = (safeRead.toDouble() / promptTotal.toDouble()) * 100.0
+                (round(raw * 10.0) / 10.0).coerceIn(0.0, 100.0)
+            } else {
+                0.0
+            }
+
+            return CacheStats(
+                promptTotal = promptTotal,
+                uncachedInputTokens = uncached,
+                cacheHitPercent = hitPercent,
+                cacheSavedTokens = safeRead
+            )
+        }
+
+        fun computeTps(generatedTokens: Long, durationMs: Long): Double {
+            if (generatedTokens <= 0L || durationMs <= 0L) return 0.0
+            val raw = generatedTokens.toDouble() / (durationMs.toDouble() / 1000.0)
+            return round(raw * 100.0) / 100.0
+        }
+
+        fun fromUsageFallback(
+            usage: ContextUsage,
+            durationMs: Long = 0L,
+            ttftMs: Long = 0L
+        ): TurnMetrics {
+            val cache = computeCacheStats(
+                inputTokens = usage.inputTokens,
+                outputTokens = usage.outputTokens,
+                cachedReadTokens = usage.cachedReadTokens,
+                cachedWriteTokens = usage.cachedWriteTokens,
+                totalTokens = usage.totalTokens
+            )
+            val genMs = if (durationMs > 0L && ttftMs in 1 until durationMs) {
+                durationMs - ttftMs
+            } else {
+                durationMs
+            }
+            val genTokens = maxOf(usage.outputTokens.coerceAtLeast(0L), usage.thoughtTokens.coerceAtLeast(0L))
+            val overallTps = computeTps(genTokens, durationMs)
+            val genTps = if (genMs > 0L) computeTps(genTokens, genMs) else overallTps
+            return TurnMetrics(
+                durationMs = durationMs.coerceAtLeast(0L),
+                ttftMs = ttftMs.coerceAtLeast(0L),
+                generationMs = genMs.coerceAtLeast(0L),
+                inputTokens = usage.inputTokens.coerceAtLeast(0L),
+                outputTokens = usage.outputTokens.coerceAtLeast(0L),
+                thoughtTokens = usage.thoughtTokens.coerceAtLeast(0L),
+                cachedReadTokens = usage.cachedReadTokens.coerceAtLeast(0L),
+                cachedWriteTokens = usage.cachedWriteTokens.coerceAtLeast(0L),
+                uncachedInputTokens = cache.uncachedInputTokens,
+                totalTokens = usage.totalTokens.coerceAtLeast(0L),
+                tps = overallTps,
+                generationTps = genTps,
+                cacheHitPercent = cache.cacheHitPercent,
+                cacheSavedTokens = cache.cacheSavedTokens
+            )
+        }
+
+        fun formatTps(tps: Double): String {
+            if (tps <= 0.0 || tps.isNaN() || tps.isInfinite()) return "--"
+            return String.format(Locale.US, "%.1f tok/s", tps)
+        }
+
+        fun formatDurationMs(durationMs: Long): String {
+            val safe = durationMs.coerceAtLeast(0L)
+            return when {
+                safe < 1_000L -> "${safe}ms"
+                safe < 60_000L -> String.format(Locale.US, "%.1fs", safe / 1000.0)
+                else -> {
+                    val mins = safe / 60_000L
+                    val secs = (safe % 60_000L) / 1_000L
+                    "${mins}m ${secs}s"
+                }
+            }
+        }
+
+        fun formatCacheHitPercent(percent: Double): String {
+            val clamped = percent.coerceIn(0.0, 100.0)
+            return String.format(Locale.US, "%.1f%%", clamped)
+        }
+
+        /**
+         * Lightweight heuristic token estimator used solely for live streaming speed (`~tok/s`)
+         * before the authoritative `turn_metrics` arrives on `turn.completed`.
+         */
+        fun estimateTokensFromText(text: String): Long {
+            if (text.isBlank()) return 0L
+            var cjkCount = 0
+            var otherCount = 0
+            for (ch in text) {
+                if (ch.code >= 0x2E80) cjkCount++ else otherCount++
+            }
+            val est = (cjkCount * 0.65) + (otherCount * 0.25)
+            return est.toLong().coerceAtLeast(1L)
+        }
+    }
+}
+
+/**
+ * Cumulative session TPS, TTFT, and cache analytics persisted by `agy-bridge`
+ * and exposed via `SessionSummary.metrics` and `turn.completed` `session_metrics`.
+ */
+@Immutable
+@Serializable
+data class SessionMetrics(
+    @SerialName("turn_count")
+    @JsonNames("turnCount")
+    val turnCount: Int = 0,
+    @SerialName("total_input_tokens")
+    @JsonNames("totalInputTokens")
+    val totalInputTokens: Long = 0L,
+    @SerialName("total_output_tokens")
+    @JsonNames("totalOutputTokens")
+    val totalOutputTokens: Long = 0L,
+    @SerialName("total_thought_tokens")
+    @JsonNames("totalThoughtTokens")
+    val totalThoughtTokens: Long = 0L,
+    @SerialName("total_cached_read_tokens")
+    @JsonNames("totalCachedReadTokens")
+    val totalCachedReadTokens: Long = 0L,
+    @SerialName("total_cached_write_tokens")
+    @JsonNames("totalCachedWriteTokens")
+    val totalCachedWriteTokens: Long = 0L,
+    @SerialName("total_uncached_input_tokens")
+    @JsonNames("totalUncachedInputTokens")
+    val totalUncachedInputTokens: Long = 0L,
+    @SerialName("total_tokens")
+    @JsonNames("totalTokens")
+    val totalTokens: Long = 0L,
+    @SerialName("total_duration_ms")
+    @JsonNames("totalDurationMs")
+    val totalDurationMs: Long = 0L,
+    @SerialName("total_generation_ms")
+    @JsonNames("totalGenerationMs")
+    val totalGenerationMs: Long = 0L,
+    @SerialName("last_tps")
+    @JsonNames("lastTps")
+    val lastTps: Double = 0.0,
+    @SerialName("last_generation_tps")
+    @JsonNames("lastGenerationTps")
+    val lastGenerationTps: Double = 0.0,
+    @SerialName("avg_tps")
+    @JsonNames("avgTps")
+    val avgTps: Double = 0.0,
+    @SerialName("avg_generation_tps")
+    @JsonNames("avgGenerationTps")
+    val avgGenerationTps: Double = 0.0,
+    @SerialName("last_ttft_ms")
+    @JsonNames("lastTtftMs")
+    val lastTtftMs: Long = 0L,
+    @SerialName("last_cache_hit_percent")
+    @JsonNames("lastCacheHitPercent")
+    val lastCacheHitPercent: Double = 0.0,
+    @SerialName("cache_hit_percent")
+    @JsonNames("cacheHitPercent")
+    val cacheHitPercent: Double = 0.0
+) {
+    val hasAnyData: Boolean
+        get() = turnCount > 0 ||
+            totalTokens > 0L ||
+            totalOutputTokens > 0L ||
+            totalCachedReadTokens > 0L ||
+            lastTps > 0.0 ||
+            lastGenerationTps > 0.0
+
+    val effectiveLastTps: Double
+        get() = if (lastGenerationTps > 0.0) lastGenerationTps else lastTps
+
+    val effectiveAvgTps: Double
+        get() = if (avgGenerationTps > 0.0) avgGenerationTps else avgTps
+
+    val effectiveCacheHitPercent: Double
+        get() = if (cacheHitPercent > 0.0) {
+            cacheHitPercent.coerceIn(0.0, 100.0)
+        } else {
+            val denom = totalUncachedInputTokens + totalCachedReadTokens + totalCachedWriteTokens
+            if (denom > 0L) {
+                (round((totalCachedReadTokens.toDouble() / denom.toDouble()) * 1000.0) / 10.0).coerceIn(0.0, 100.0)
+            } else {
+                lastCacheHitPercent.coerceIn(0.0, 100.0)
+            }
+        }
+
+    fun accumulateTurn(turn: TurnMetrics): SessionMetrics {
+        val nextTurns = turnCount + 1
+        val nextIn = totalInputTokens + turn.inputTokens.coerceAtLeast(0L)
+        val nextOut = totalOutputTokens + turn.outputTokens.coerceAtLeast(0L)
+        val nextThought = totalThoughtTokens + turn.thoughtTokens.coerceAtLeast(0L)
+        val nextCachedRead = totalCachedReadTokens + turn.cachedReadTokens.coerceAtLeast(0L)
+        val nextCachedWrite = totalCachedWriteTokens + turn.cachedWriteTokens.coerceAtLeast(0L)
+        val nextUncached = totalUncachedInputTokens + turn.effectiveUncachedInputTokens
+        val nextTotal = totalTokens + turn.totalTokens.coerceAtLeast(0L)
+        val nextDur = totalDurationMs + turn.durationMs.coerceAtLeast(0L)
+        val turnGenMs = if (turn.generationMs > 0L) turn.generationMs else turn.durationMs
+        val nextGenDur = totalGenerationMs + turnGenMs.coerceAtLeast(0L)
+        val totalGenTokens = maxOf(nextOut, nextThought)
+        val nextAvgTps = TurnMetrics.computeTps(totalGenTokens, nextDur)
+        val nextAvgGenTps = if (nextGenDur > 0L) TurnMetrics.computeTps(totalGenTokens, nextGenDur) else nextAvgTps
+        val cacheDenom = nextUncached + nextCachedRead + nextCachedWrite
+        val nextCachePct = if (cacheDenom > 0L) {
+            (round((nextCachedRead.toDouble() / cacheDenom.toDouble()) * 1000.0) / 10.0).coerceIn(0.0, 100.0)
+        } else {
+            0.0
+        }
+        return SessionMetrics(
+            turnCount = nextTurns,
+            totalInputTokens = nextIn,
+            totalOutputTokens = nextOut,
+            totalThoughtTokens = nextThought,
+            totalCachedReadTokens = nextCachedRead,
+            totalCachedWriteTokens = nextCachedWrite,
+            totalUncachedInputTokens = nextUncached,
+            totalTokens = nextTotal,
+            totalDurationMs = nextDur,
+            totalGenerationMs = nextGenDur,
+            lastTps = if (turn.tps > 0.0) turn.tps else turn.effectiveTps,
+            lastGenerationTps = turn.effectiveTps,
+            avgTps = nextAvgTps,
+            avgGenerationTps = nextAvgGenTps,
+            lastTtftMs = turn.ttftMs.coerceAtLeast(0L),
+            lastCacheHitPercent = turn.effectiveCacheHitPercent,
+            cacheHitPercent = nextCachePct
+        )
+    }
+}
+
+/**
+ * Global Bridge permission setting (`GET/PUT /api/v1/system/permissions`).
+ */
+@Immutable
+@Serializable
+data class SystemPermissionsStatus(
+    @SerialName("auto_approve_all")
+    @JsonNames("autoApproveAll")
+    val autoApproveAll: Boolean = false
+)
+
+/**
  * Session summary returned by GET /api/v1/sessions and sync.snapshot.
  */
 @Immutable
@@ -320,9 +718,15 @@ data class SessionSummary(
     val thinkingLevel: String = "",
     @SerialName("mode")
     val mode: String = "",
+    @SerialName("auto_approve_all")
+    @JsonNames("autoApproveAll")
+    val autoApproveAll: Boolean = false,
     @SerialName("context_usage")
     @JsonNames("contextUsage")
     val contextUsage: ContextUsage? = null,
+    @SerialName("metrics")
+    @JsonNames("session_metrics", "sessionMetrics")
+    val metrics: SessionMetrics? = null,
     @SerialName("subagent_count")
     @JsonNames("subagentCount")
     val subagentCount: Int = 0,
@@ -341,6 +745,15 @@ data class SessionSummary(
     @SerialName("agent_activity")
     @JsonNames("agentActivity")
     val agentActivity: AgentActivity? = null,
+    @SerialName("parent_session_id")
+    @JsonNames("parentSessionId")
+    val parentSessionId: String = "",
+    @SerialName("branch_from_seq")
+    @JsonNames("branchFromSeq")
+    val branchFromSeq: Long = 0L,
+    @SerialName("branch_label")
+    @JsonNames("branchLabel")
+    val branchLabel: String = "",
     @SerialName("created_at")
     @JsonNames("createdAt")
     val createdAt: String = "",
@@ -353,6 +766,9 @@ data class SessionSummary(
 
     val isActive: Boolean
         get() = parsedStatus.isActive
+
+    val isBranch: Boolean
+        get() = parentSessionId.isNotBlank() || branchFromSeq > 0L || branchLabel.isNotBlank()
 
     val effectiveRunningSubagentCount: Int
         get() = if (parsedStatus.isActive) runningSubagentCount else 0
@@ -543,7 +959,10 @@ data class CreateSessionResponse(
     val currentModeId: String? = null,
     @SerialName("available_commands")
     @JsonNames("availableCommands", "commands")
-    val availableCommands: List<SlashCommandItem> = emptyList()
+    val availableCommands: List<SlashCommandItem> = emptyList(),
+    @SerialName("auto_approve_all")
+    @JsonNames("autoApproveAll")
+    val autoApproveAll: Boolean? = null
 ) {
     fun resolvedSessionId(): String = session?.sessionId ?: sessionId
 
@@ -589,7 +1008,10 @@ data class ActivateSessionResponse(
     val currentModeId: String? = null,
     @SerialName("available_commands")
     @JsonNames("availableCommands", "commands")
-    val availableCommands: List<SlashCommandItem> = emptyList()
+    val availableCommands: List<SlashCommandItem> = emptyList(),
+    @SerialName("auto_approve_all")
+    @JsonNames("autoApproveAll")
+    val autoApproveAll: Boolean? = null
 ) {
     fun toSessionConfigOptions(): SessionConfigOptions {
         val (modes, currentMode) = parseModesElement(
@@ -641,7 +1063,9 @@ data class PatchSessionConfigRequest(
     @SerialName("thinking_level")
     val thinkingLevel: String? = null,
     @SerialName("mode")
-    val mode: String? = null
+    val mode: String? = null,
+    @SerialName("auto_approve_all")
+    val autoApproveAll: Boolean? = null
 )
 
 @Serializable
@@ -659,4 +1083,104 @@ data class AttachmentUploadResult(
     @SerialName("size")
     @JsonNames("size_bytes", "sizeBytes")
     val size: Long = 0L
+)
+
+@Serializable
+data class CancelSessionRequest(
+    @SerialName("clear_queue")
+    val clearQueue: Boolean? = null,
+    @SerialName("dispatch_queued")
+    val dispatchQueued: Boolean? = null
+)
+
+@Immutable
+@Serializable
+data class CancelSessionResponse(
+    @SerialName("cancelled")
+    @JsonNames("canceled", "ok")
+    val cancelled: Boolean = true,
+    @SerialName("last_user_message")
+    @JsonNames("lastUserMessage")
+    val lastUserMessage: String = ""
+)
+
+@Serializable
+data class RewindSessionRequest(
+    @SerialName("target_seq")
+    val targetSeq: Long,
+    @SerialName("edit_text")
+    val editText: String? = null,
+    @SerialName("attachment_ids")
+    val attachmentIds: List<String> = emptyList()
+)
+
+@Immutable
+@Serializable
+data class RewindSessionResponse(
+    @SerialName("session")
+    val session: SessionSummary? = null,
+    @SerialName("rewound_to_seq")
+    @JsonNames("rewoundToSeq", "target_seq")
+    val rewoundToSeq: Long = 0L,
+    @SerialName("restored_text")
+    @JsonNames("restoredText")
+    val restoredText: String = "",
+    @SerialName("turn_id")
+    @JsonNames("turnId")
+    val turnId: String = ""
+)
+
+@Serializable
+data class ForkSessionRequest(
+    @SerialName("up_to_seq")
+    val upToSeq: Long? = null,
+    @SerialName("title")
+    val title: String? = null,
+    @SerialName("branch_label")
+    val branchLabel: String? = null,
+    @SerialName("initial_prompt")
+    val initialPrompt: String? = null
+)
+
+@Immutable
+@Serializable
+data class ForkSessionResponse(
+    @SerialName("session")
+    val session: SessionSummary,
+    @SerialName("branch_from_seq")
+    @JsonNames("branchFromSeq")
+    val branchFromSeq: Long = 0L
+)
+
+@Immutable
+@Serializable
+data class SessionBranchesResponse(
+    @SerialName("root_session_id")
+    @JsonNames("rootSessionId")
+    val rootSessionId: String = "",
+    @SerialName("current_session_id")
+    @JsonNames("currentSessionId")
+    val currentSessionId: String = "",
+    @SerialName("branches")
+    val branches: List<SessionSummary> = emptyList()
+)
+
+@Serializable
+data class BtwRequest(
+    @SerialName("question")
+    val question: String
+)
+
+@Immutable
+@Serializable
+data class BtwResponse(
+    @SerialName("question")
+    val question: String = "",
+    @SerialName("answer")
+    val answer: String = "",
+    @SerialName("duration_ms")
+    @JsonNames("durationMs")
+    val durationMs: Long = 0L,
+    @SerialName("usage")
+    val usage: ContextUsage? = null
 )

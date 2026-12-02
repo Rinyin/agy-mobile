@@ -21,12 +21,14 @@ export function SettingsModal() {
   const windowsProxy = useAppStore((s) => s.windowsProxy);
   const servers = useAppStore((s) => s.servers);
   const activeServerId = useAppStore((s) => s.activeServerId);
+  const globalAutoApprove = useAppStore((s) => Boolean(s.globalAutoApproveByServer[s.activeServerId]));
 
   const setActiveModal = useAppStore((s) => s.setActiveModal);
   const setTheme = useAppStore((s) => s.setTheme);
   const updatePreferences = useAppStore((s) => s.updatePreferences);
   const updateProxyConfig = useAppStore((s) => s.updateProxyConfig);
   const reloadProxy = useAppStore((s) => s.reloadProxy);
+  const setGlobalAutoApproveAll = useAppStore((s) => s.setGlobalAutoApproveAll);
   const restartLocalBridge = useAppStore((s) => s.restartLocalBridge);
   const removeRemoteServer = useAppStore((s) => s.removeRemoteServer);
   const launchAgyLoginFlow = useAppStore((s) => s.launchAgyLoginFlow);
@@ -327,6 +329,26 @@ export function SettingsModal() {
                 checked={preferences.launch_at_login}
                 label="Launch at login"
                 onChange={(v) => void updatePreferences({ launch_at_login: v })}
+              />
+            </div>
+            <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-2">
+              <div className="pr-3">
+                <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--ink-primary)]">
+                  <span>Auto-Approve All Permissions</span>
+                  {globalAutoApprove && (
+                    <span className="rounded-full bg-[var(--warn-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--warn)]">
+                      Bypass Active
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] text-[var(--ink-muted)]">
+                  Automatically approve all file edits and terminal commands across sessions on this bridge without interrupting prompts
+                </div>
+              </div>
+              <ToggleSwitch
+                checked={globalAutoApprove}
+                label="Auto-Approve All Permissions"
+                onChange={(v) => void setGlobalAutoApproveAll(v)}
               />
             </div>
           </div>

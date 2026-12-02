@@ -11,16 +11,24 @@ import com.agymobile.model.EventType
 import com.agymobile.model.ModeOption
 import com.agymobile.model.PlanStep
 import com.agymobile.model.SessionConfigOptions
+import com.agymobile.model.SessionMetrics
 import com.agymobile.model.SessionUpdateKind
 import com.agymobile.model.SlashCommandItem
 import com.agymobile.model.ToolCallStatus
+import com.agymobile.model.TurnMetrics
 import com.agymobile.model.parseModesElement
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
+
+data class SessionStatusUpdate(
+    val status: String,
+    val parkedWaitingSubagents: Boolean = false
+)
 
 data class OptimisticUserMessage(
     val localId: String,
@@ -36,8 +44,11 @@ data class AccumulatedSessionTimeline(
     val latestConfig: SessionConfigOptions? = null,
     val latestTitle: String? = null,
     val latestContextUsage: ContextUsage? = null,
+    val latestSessionMetrics: SessionMetrics? = null,
     val latestAgentActivity: AgentActivity? = null,
-    val latestAvailableCommands: List<SlashCommandItem>? = null
+    val latestAvailableCommands: List<SlashCommandItem>? = null,
+    val latestStatusOverride: String? = null,
+    val parkedWaitingSubagents: Boolean = false
 )
 
 /**
@@ -64,9 +75,15 @@ class IncrementalChatAccumulator(
         private set
     var latestContextUsage: ContextUsage? = null
         private set
+    var latestSessionMetrics: SessionMetrics? = null
+        private set
     var latestAgentActivity: AgentActivity? = null
         private set
     var latestAvailableCommands: List<SlashCommandItem>? = null
+        private set
+    var latestStatusOverride: String? = null
+        private set
+    var parkedWaitingSubagents: Boolean = false
         private set
 
     fun currentMaxSeq(): Long = maxSeq
@@ -178,8 +195,11 @@ class IncrementalChatAccumulator(
             latestConfig = latestConfig,
             latestTitle = latestTitle,
             latestContextUsage = latestContextUsage,
+            latestSessionMetrics = latestSessionMetrics,
             latestAgentActivity = latestAgentActivity,
-            latestAvailableCommands = latestAvailableCommands
+            latestAvailableCommands = latestAvailableCommands,
+            latestStatusOverride = latestStatusOverride,
+            parkedWaitingSubagents = parkedWaitingSubagents
         )
     }
 
@@ -205,8 +225,11 @@ class IncrementalChatAccumulator(
         latestConfig = initialConfigSnapshot
         latestTitle = null
         latestContextUsage = null
+        latestSessionMetrics = null
         latestAgentActivity = null
         latestAvailableCommands = null
+        latestStatusOverride = null
+        parkedWaitingSubagents = false
 
         val ordered = rawBySeq.values.sortedBy { it.seq }
         for (ev in ordered) {
@@ -226,6 +249,21 @@ class IncrementalChatAccumulator(
                 is ChatItem.ThoughtBlock -> if (item.isStreaming) {
                     items[i] = item.copy(isStreaming = false)
                 }
+                else -> Unit
+            }
+        }
+    }
+
+    private fun attachTurnMetricsToLatestAgentMessage(metrics: TurnMetrics) {
+        for (i in items.indices.reversed()) {
+            when (val item = items[i]) {
+                is ChatItem.AgentMessage -> {
+                    if (item.turnMetrics == null) {
+                        items[i] = item.copy(turnMetrics = metrics)
+                    }
+                    return
+                }
+                is ChatItem.UserMessage -> return
                 else -> Unit
             }
         }
@@ -322,6 +360,8 @@ class IncrementalChatAccumulator(
                             ?: ChatEventAccumulator.extractChunkText(env.payload)
                             ?: ""
                         if (delta.isNotEmpty()) {
+                            parkedWaitingSubagents = false
+                            latestStatusOverride = "running"
                             val last = items.lastOrNull()
                             if (last is ChatItem.AgentMessage && last.isStreaming) {
                                 items[items.lastIndex] = last.copy(text = last.text + delta)
@@ -346,6 +386,8 @@ class IncrementalChatAccumulator(
                             ?: ChatEventAccumulator.extractChunkText(env.payload)
                             ?: ""
                         if (delta.isNotEmpty()) {
+                            parkedWaitingSubagents = false
+                            latestStatusOverride = "running"
                             val last = items.lastOrNull()
                             if (last is ChatItem.ThoughtBlock && last.isStreaming) {
                                 items[items.lastIndex] = last.copy(text = last.text + delta)
@@ -428,8 +470,20 @@ class IncrementalChatAccumulator(
                                 } else {
                                     unsettledToolIndices.add(existingIdx)
                                 }
+                                if (updated.toolName.contains("swarm_wait", ignoreCase = true) &&
+                                    updated.output.contains("Waiting for a message", ignoreCase = true)
+                                ) {
+                                    parkedWaitingSubagents = true
+                                    latestStatusOverride = "idle"
+                                    finalizeStreamingItems()
+                                    settleNonTerminalToolCalls(ToolCallStatus.COMPLETED)
+                                }
                             }
                         } else {
+                            if (!toolName.contains("swarm_wait", ignoreCase = true)) {
+                                parkedWaitingSubagents = false
+                                latestStatusOverride = "running"
+                            }
                             finalizeStreamingItems()
                             val initialStatus = resolvedIncomingStatus.ifBlank { ToolCallStatus.RUNNING }
                             val card = ChatItem.ToolCallCard(
@@ -538,6 +592,20 @@ class IncrementalChatAccumulator(
                             latestAvailableCommands = parsed
                         }
                     }
+
+                    SessionUpdateKind.SESSION_STATUS -> {
+                        val statusUpdate = ChatEventAccumulator.extractSessionStatusUpdate(body, env.payload)
+                        if (statusUpdate != null) {
+                            latestStatusOverride = statusUpdate.status
+                            parkedWaitingSubagents = statusUpdate.parkedWaitingSubagents
+                            if (statusUpdate.status.equals("idle", ignoreCase = true) ||
+                                statusUpdate.parkedWaitingSubagents
+                            ) {
+                                finalizeStreamingItems()
+                                settleNonTerminalToolCalls(ToolCallStatus.COMPLETED)
+                            }
+                        }
+                    }
                 }
             }
 
@@ -549,8 +617,20 @@ class IncrementalChatAccumulator(
                 settleNonTerminalToolCalls(
                     if (isCancelled) ToolCallStatus.CANCELLED else ToolCallStatus.COMPLETED
                 )
-                ChatEventAccumulator.extractContextUsage(env.payload, env.ts)?.let { parsed ->
-                    latestContextUsage = latestContextUsage?.mergeWith(parsed) ?: parsed
+                val parsedUsage = ChatEventAccumulator.extractContextUsage(env.payload, env.ts)
+                if (parsedUsage != null) {
+                    latestContextUsage = latestContextUsage?.mergeWith(parsedUsage) ?: parsedUsage
+                }
+                val parsedTurnMetrics = ChatEventAccumulator.extractTurnMetrics(env.payload)
+                    ?: parsedUsage?.takeIf { it.hasBreakdownData }?.let { TurnMetrics.fromUsageFallback(it) }
+                if (parsedTurnMetrics != null && parsedTurnMetrics.hasDisplayableMetrics) {
+                    attachTurnMetricsToLatestAgentMessage(parsedTurnMetrics)
+                }
+                val parsedSessionMetrics = ChatEventAccumulator.extractSessionMetrics(env.payload)
+                if (parsedSessionMetrics != null) {
+                    latestSessionMetrics = parsedSessionMetrics
+                } else if (parsedTurnMetrics != null && parsedTurnMetrics.hasDisplayableMetrics) {
+                    latestSessionMetrics = (latestSessionMetrics ?: SessionMetrics()).accumulateTurn(parsedTurnMetrics)
                 }
                 if (isCancelled) {
                     items.add(
@@ -712,6 +792,25 @@ object ChatEventAccumulator {
         return stamped.normalized()
     }
 
+    fun extractTurnMetrics(payload: JsonObject): TurnMetrics? {
+        val obj = (payload["turn_metrics"] as? JsonObject)
+            ?: (payload["turnMetrics"] as? JsonObject)
+            ?: return null
+        return runCatching {
+            AgyJson.decodeFromJsonElement<TurnMetrics>(obj)
+        }.getOrNull()?.takeIf { it.hasDisplayableMetrics }
+    }
+
+    fun extractSessionMetrics(payload: JsonObject): SessionMetrics? {
+        val obj = (payload["session_metrics"] as? JsonObject)
+            ?: (payload["sessionMetrics"] as? JsonObject)
+            ?: (payload["metrics"] as? JsonObject)
+            ?: return null
+        return runCatching {
+            AgyJson.decodeFromJsonElement<SessionMetrics>(obj)
+        }.getOrNull()?.takeIf { it.hasAnyData }
+    }
+
     fun extractAgentActivity(payload: JsonObject): AgentActivity? {
         val target = (payload["activity"] as? JsonObject)
             ?: (payload["agent_activity"] as? JsonObject)
@@ -742,6 +841,22 @@ object ChatEventAccumulator {
                 else -> null
             }
         }
+    }
+
+    fun extractSessionStatusUpdate(
+        payload: JsonObject,
+        outerPayload: JsonObject = JsonObject(emptyMap())
+    ): SessionStatusUpdate? {
+        val rawStatus = payload.stringField("status") ?: outerPayload.stringField("status")
+        val parked = ((payload["parked_waiting_subagents"] ?: payload["parkedWaitingSubagents"]
+            ?: outerPayload["parked_waiting_subagents"] ?: outerPayload["parkedWaitingSubagents"]) as? JsonPrimitive)
+            ?.booleanOrNull ?: false
+        val normalizedStatus = rawStatus?.trim()?.lowercase()?.ifBlank { null }
+            ?: if (parked) "idle" else return null
+        return SessionStatusUpdate(
+            status = normalizedStatus,
+            parkedWaitingSubagents = parked
+        )
     }
 
     internal fun extractUserMessage(payload: JsonObject): Pair<String, List<AttachmentSummary>> {

@@ -5,6 +5,7 @@ import type {
   BridgeHttpResponse,
   BridgeUploadRequest,
   BridgeUploadResponse,
+  ClipboardAttachment,
   FileDialogFilter,
   LocalBridgeInfo,
   NativeNotificationPayload,
@@ -344,6 +345,13 @@ export async function pickFilesDialog(
 ): Promise<string[]> {
   if (isTauri()) {
     return tauriInvoke<string[]>('pick_files_dialog', { multiple, filters });
+  }
+  return [];
+}
+
+export async function readClipboardAttachments(): Promise<ClipboardAttachment[]> {
+  if (isTauri()) {
+    return tauriInvoke<ClipboardAttachment[]>('read_clipboard_attachments');
   }
   return [];
 }

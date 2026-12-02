@@ -6,6 +6,7 @@ import { MiniDiffPreview } from './TimelineItems';
 interface PermissionBarProps {
   permissions: PendingPermission[];
   onRespond: (perm: PendingPermission, optionId: string) => Promise<void>;
+  onAllowAllInSession?: (perm: PendingPermission) => Promise<void>;
 }
 
 /**
@@ -17,6 +18,7 @@ interface PermissionBarProps {
 export const PermissionBar = memo(function PermissionBar({
   permissions,
   onRespond,
+  onAllowAllInSession,
 }: PermissionBarProps) {
   const [submittingId, setSubmittingId] = useState<string | null>(null);
   const [diffExpanded, setDiffExpanded] = useState(false);
@@ -30,6 +32,16 @@ export const PermissionBar = memo(function PermissionBar({
     setSubmittingId(optionId);
     try {
       await onRespond(current, optionId);
+    } finally {
+      setSubmittingId(null);
+    }
+  };
+
+  const handleAllowAll = async () => {
+    if (submittingId || !onAllowAllInSession) return;
+    setSubmittingId('__allow_all__');
+    try {
+      await onAllowAllInSession(current);
     } finally {
       setSubmittingId(null);
     }
@@ -99,28 +111,45 @@ export const PermissionBar = memo(function PermissionBar({
           </div>
         )}
 
-        <div className="flex flex-wrap items-center justify-end gap-1.5 pt-1">
-          {current.options.map((opt) => {
-            const isReject = /reject|deny|cancel/i.test(opt.kind || opt.option_id);
-            const isPrimary = /allow_once|allow$/i.test(opt.kind || opt.option_id);
-            return (
-              <button
-                key={opt.option_id}
-                type="button"
-                disabled={submittingId !== null}
-                onClick={() => void handleChoose(opt.option_id)}
-                className={`rounded-lg px-3 py-1.5 text-[12px] font-medium transition disabled:opacity-50 ${
-                  isPrimary
-                    ? 'bg-[var(--ink-primary)] text-[var(--bg-surface)] hover:opacity-90'
-                    : isReject
-                      ? 'border border-[var(--danger)]/35 bg-[var(--danger-soft)] text-[var(--danger)] hover:brightness-95'
-                      : 'border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--ink-primary)] hover:bg-[var(--bg-surface-hover)]'
-                }`}
-              >
-                {opt.label}
-              </button>
-            );
-          })}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+          {onAllowAllInSession ? (
+            <button
+              type="button"
+              disabled={submittingId !== null}
+              onClick={() => void handleAllowAll()}
+              title="Enable Allow All (Bypass) mode for this session and approve queued commands"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--warn)]/35 bg-[var(--warn-soft)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--warn)] transition hover:brightness-95 disabled:opacity-50"
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              <span>Allow All in Session</span>
+            </button>
+          ) : (
+            <span />
+          )}
+
+          <div className="flex flex-wrap items-center justify-end gap-1.5">
+            {current.options.map((opt) => {
+              const isReject = /reject|deny|cancel/i.test(opt.kind || opt.option_id);
+              const isPrimary = /allow_once|allow$/i.test(opt.kind || opt.option_id);
+              return (
+                <button
+                  key={opt.option_id}
+                  type="button"
+                  disabled={submittingId !== null}
+                  onClick={() => void handleChoose(opt.option_id)}
+                  className={`rounded-lg px-3 py-1.5 text-[12px] font-medium transition disabled:opacity-50 ${
+                    isPrimary
+                      ? 'bg-[var(--ink-primary)] text-[var(--bg-surface)] hover:opacity-90'
+                      : isReject
+                        ? 'border border-[var(--danger)]/35 bg-[var(--danger-soft)] text-[var(--danger)] hover:brightness-95'
+                        : 'border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--ink-primary)] hover:bg-[var(--bg-surface-hover)]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
       </div>
     </div>

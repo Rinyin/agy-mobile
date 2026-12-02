@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as tauri from '../api/tauri';
 import { App } from '../App';
 import { PermissionBar } from './PermissionBar';
 import {
@@ -15,13 +16,23 @@ describe('Desktop UI Components & Store Transitions', () => {
     window.history.replaceState({}, '', '/?demo=1&theme=light');
   });
 
-  it('boots in demo mode, switches themes, and opens Command Palette', async () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('boots in demo mode with Codex rounded shell, machine switcher dropdown, theme switch, and Command Palette', async () => {
     render(<App />);
 
     await waitFor(() => {
-      expect(screen.getByText('This PC (Local)')).toBeInTheDocument();
-      expect(screen.getByText('ubuntu-gpu-01')).toBeInTheDocument();
+      expect(screen.getByTestId('workspace-sheet')).toBeInTheDocument();
+      expect(screen.getByTestId('machine-switcher-trigger')).toBeInTheDocument();
     });
+
+    // Open Codex-style Machine Switcher dropdown -> shows Local PC + Remote server
+    fireEvent.click(screen.getByTestId('machine-switcher-trigger'));
+    const machinePopover = screen.getByTestId('machine-switcher-popover');
+    expect(within(machinePopover).getByText('This PC (Local)')).toBeInTheDocument();
+    expect(within(machinePopover).getByText('ubuntu-gpu-01')).toBeInTheDocument();
 
     expect(document.documentElement.getAttribute('data-theme')).toBe('light');
 
@@ -74,15 +85,18 @@ describe('Desktop UI Components & Store Transitions', () => {
     });
   });
 
-  it('triggers slash command and @file mention autocomplete in Composer and blocks .gemini workspaces', async () => {
+  it('triggers slash command (incl. /btw) and @file mention autocomplete in Composer and blocks .gemini workspaces', async () => {
     render(<App />);
     await waitFor(() => {
-      expect(screen.getByPlaceholderText(/Ask Antigravity anything/i)).toBeInTheDocument();
+      expect(screen.getByLabelText('Prompt input')).toBeInTheDocument();
     });
 
-    const textarea = screen.getByPlaceholderText(/Ask Antigravity anything/i) as HTMLTextAreaElement;
-    fireEvent.change(textarea, { target: { value: '/com', selectionStart: 4 } });
+    const textarea = screen.getByLabelText('Prompt input') as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: '/bt', selectionStart: 3 } });
     expect(screen.getByRole('listbox', { name: 'Slash commands' })).toBeInTheDocument();
+    expect(screen.getByText('/btw')).toBeInTheDocument();
+
+    fireEvent.change(textarea, { target: { value: '/com', selectionStart: 4 } });
     expect(screen.getByText('/compact')).toBeInTheDocument();
 
     fireEvent.change(textarea, { target: { value: 'Inspect @sysp', selectionStart: 13 } });
@@ -139,8 +153,7 @@ describe('Desktop UI Components & Store Transitions', () => {
     expect(useAppStore.getState().parentBreadcrumb).toBeNull();
   });
 
-  it('renders Ready-to-Type Draft Canvas with No Project + workspace picker and auto-creates thread on Enter', async () => {
-    // Seed persisted last project as cloud-gateway (proj_api)
+  it('renders Ready-to-Type Draft Canvas with No Project + docked workspace picker and auto-creates thread on Enter', async () => {
     window.localStorage.setItem(
       LAST_PROJECT_STORAGE_KEY,
       JSON.stringify({ local: 'proj_api' })
@@ -153,15 +166,14 @@ describe('Desktop UI Components & Store Transitions', () => {
       expect(screen.getByTestId('draft-canvas')).toBeInTheDocument();
     });
 
-    // Sidebar chip is renamed to "No Project" (never "CLI")
+    // Dedicated No Project group in unified project sidebar
     expect(screen.getByRole('button', { name: 'No Project' })).toBeInTheDocument();
 
-    // Workspace Target Selector pill restores persisted last project ("cloud-gateway")
+    // Workspace Target Selector inside docked context strip restores persisted last project ("cloud-gateway")
     const targetBtn = screen.getByRole('button', { name: 'Workspace target' });
     expect(targetBtn).toHaveTextContent('cloud-gateway');
 
-    // Composer textarea is immediately enabled and usable in zero-session draft state
-    const textarea = screen.getByPlaceholderText(/Ask Antigravity anything/i) as HTMLTextAreaElement;
+    const textarea = screen.getByLabelText('Prompt input') as HTMLTextAreaElement;
     expect(textarea).not.toBeDisabled();
 
     // Switch Workspace Target to "No Project" via the picker popover
@@ -173,10 +185,11 @@ describe('Desktop UI Components & Store Transitions', () => {
     expect(targetBtn).toHaveTextContent('No Project');
     expect(useAppStore.getState().draftProjectId).toBe(PROJECT_FILTER_NONE);
 
-    // Toggle --sandbox pill on and type prompt + press Enter -> auto-creates No Project sandbox session!
-    const sandboxBtn = screen.getByRole('button', { name: /^Sandbox$/i });
-    fireEvent.click(sandboxBtn);
-    expect(sandboxBtn).toHaveAttribute('aria-pressed', 'true');
+    // Toggle --sandbox via the clean '+' composer actions menu
+    fireEvent.click(screen.getByRole('button', { name: 'Composer actions' }));
+    const sandboxItem = screen.getByRole('menuitemcheckbox', { name: 'Sandbox' });
+    fireEvent.click(sandboxItem);
+    expect(sandboxItem).toHaveAttribute('aria-checked', 'true');
 
     fireEvent.change(textarea, { target: { value: 'Hello from zero-session draft!' } });
     fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: false });
@@ -197,7 +210,7 @@ describe('Desktop UI Components & Store Transitions', () => {
     // Active session shows read-only workspace badge ("No Project")
     expect(screen.getByTestId('active-workspace-badge')).toHaveTextContent('No Project');
 
-    // Clicking "+ New" enters Draft Canvas immediately (no blocking modal) & focuses textarea
+    // Clicking "新聊天" enters Draft Canvas immediately & focuses textarea
     fireEvent.click(screen.getByRole('button', { name: /^New$/i }));
     await waitFor(() => {
       expect(screen.getByTestId('draft-canvas')).toBeInTheDocument();
@@ -205,5 +218,258 @@ describe('Desktop UI Components & Store Transitions', () => {
     expect(useAppStore.getState().activeSessionId).toBeNull();
     expect(useAppStore.getState().draftProjectId).toBe(PROJECT_FILTER_NONE);
     expect(document.activeElement).toBe(textarea);
+  });
+
+  it('pastes browser and native Win32 clipboard images with thumbnail previews and opens frosted lightbox', async () => {
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn().mockReturnValue('blob:test-img-preview');
+    URL.revokeObjectURL = vi.fn();
+
+    try {
+      window.history.replaceState({}, '', '/?demo=1&theme=light&draft=1');
+      render(<App />);
+      await waitFor(() => {
+        expect(screen.getByTestId('draft-canvas')).toBeInTheDocument();
+      });
+
+      const textarea = screen.getByLabelText('Prompt input') as HTMLTextAreaElement;
+
+      // 1. Plain text paste MUST NOT trigger native clipboard fallback
+      const nativeSpy = vi.spyOn(tauri, 'readClipboardAttachments').mockResolvedValue([
+        {
+          file_name: 'pasted-image-20261201-171000.png',
+          mime_type: 'image/png',
+          base64_data: btoa('\x89PNG\r\n\x1a\n'),
+          file_path: null,
+        },
+      ]);
+
+      fireEvent.paste(textarea, {
+        clipboardData: {
+          getData: (t: string) => (t === 'text/plain' ? 'plain text paste' : ''),
+          items: [{ kind: 'string', type: 'text/plain', getAsFile: () => null }],
+          files: [],
+        },
+      });
+      expect(nativeSpy).not.toHaveBeenCalled();
+
+      // 2. Native clipboard fallback fires when WebView2 delivers no files and no plain text
+      fireEvent.paste(textarea, {
+        clipboardData: {
+          getData: () => '',
+          items: [],
+          files: [],
+        },
+      });
+
+      await waitFor(() => {
+        expect(nativeSpy).toHaveBeenCalledTimes(1);
+        expect(screen.getByTestId('staged-attachment-chip')).toBeInTheDocument();
+      });
+
+      const thumb = within(screen.getByTestId('staged-attachment-chip')).getByRole('img');
+      expect(thumb).toHaveAttribute('src', 'blob:test-img-preview');
+
+      fireEvent.click(thumb);
+      const lightbox = await screen.findByTestId('image-lightbox');
+      expect(lightbox).toBeInTheDocument();
+      expect(within(lightbox).getByRole('button', { name: 'Zoom in' })).toBeInTheDocument();
+      expect(within(lightbox).getByRole('button', { name: 'Download image' })).toBeInTheDocument();
+      expect(within(lightbox).getByRole('button', { name: 'Close preview' })).toBeInTheDocument();
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+    }
+  });
+
+  it('opens historical killed Swarm members, displays TPS & Cache analytics, supports Allow All Bypass, and anchors toasts top-right', async () => {
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText('High Risk')).toBeInTheDocument();
+    });
+
+    // 1. PermissionBar Allow All in Session -> enables bypass & clears permissions + top-right toast
+    fireEvent.click(screen.getByRole('button', { name: 'Allow All in Session' }));
+    await waitFor(() => {
+      expect(useAppStore.getState().pendingPermissions).toHaveLength(0);
+      expect(screen.getByTestId('allow-all-pill')).toBeInTheDocument();
+    });
+    const toastHost = screen.getByTestId('toast-host');
+    expect(toastHost.className).toContain('top-14');
+    expect(toastHost.className).toContain('right-4');
+    expect(toastHost.className).not.toContain('bottom-');
+
+    // 2. Context & Performance popover displays Performance & Cache metrics
+    fireEvent.click(screen.getByRole('button', { name: 'Context and performance analytics' }));
+    const popover = await screen.findByTestId('context-popover');
+    expect(within(popover).getByText('Performance & Cache')).toBeInTheDocument();
+    expect(within(popover).getByText('157.6')).toBeInTheDocument();
+    expect(within(popover).getByText('420ms')).toBeInTheDocument();
+    expect(within(popover).getByText('79.9%')).toBeInTheDocument();
+
+    // 3. Switch to sess_mobile_02 -> shows per-turn TPS & Cache footer on completed agent message
+    await act(async () => {
+      await useAppStore.getState().selectSession('local', 'sess_mobile_02');
+    });
+    await waitFor(() => {
+      const footer = screen.getByTestId('turn-metrics-footer');
+      expect(footer).toHaveTextContent('157.6 tok/s');
+      expect(footer).toHaveTextContent('Cache 81.8% (9.2K read)');
+    });
+
+    // 4. Switch back to sess_proxy_01, open Swarm tab, and click historical KILLED member card!
+    await act(async () => {
+      await useAppStore.getState().selectSession('local', 'sess_proxy_01');
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Swarm' }));
+    const killedCard = await screen.findByTestId('swarm-member-proxy-audit');
+    expect(within(killedCard).getByText('killed')).toBeInTheDocument();
+    fireEvent.click(killedCard);
+
+    await waitFor(() => {
+      expect(useAppStore.getState().activeSessionId).toBe('sess_worker_audit');
+      expect(useAppStore.getState().parentBreadcrumb?.sessionId).toBe('sess_proxy_01');
+    });
+  });
+
+  it('enforces single-row Codex composer with unified Model+Thinking picker, zero native selects, and 1-click queued send', async () => {
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('composer-bottom-bar')).toBeInTheDocument();
+    });
+
+    const bottomBar = screen.getByTestId('composer-bottom-bar');
+    // Strictly single-row (flex-nowrap), zero native <select> elements, no Queue|Interrupt toggle!
+    expect(bottomBar.className).toContain('flex-nowrap');
+    expect(bottomBar.querySelectorAll('select')).toHaveLength(0);
+    expect(within(bottomBar).queryByRole('button', { name: 'Queue' })).toBeNull();
+    expect(within(bottomBar).queryByRole('button', { name: 'Interrupt' })).toBeNull();
+
+    // Unified Model + Thinking picker opens both Model list and segmented Thinking bar
+    const modelTrigger = screen.getByTestId('model-thinking-trigger');
+    fireEvent.click(modelTrigger);
+    const modelPopover = screen.getByTestId('model-thinking-popover');
+    expect(within(modelPopover).getByTestId('thinking-segmented-bar')).toBeInTheDocument();
+
+    // Switch thinking level inside unified popover
+    const highBtn = within(modelPopover).getByRole('button', { name: /High/i });
+    fireEvent.click(highBtn);
+    await waitFor(() => {
+      const active = (useAppStore.getState().sessionsByServer['local'] ?? []).find(
+        (s) => s.session_id === 'sess_proxy_01'
+      );
+      expect(active?.thinking_level).toBe('high');
+    });
+
+    // Queued prompt strip shows 1-click "立即发送" button and dispatches immediately
+    const sendNowBtn = await screen.findByTestId('send-queued-now-q_demo_1');
+    expect(sendNowBtn).toHaveTextContent('立即发送');
+    fireEvent.click(sendNowBtn);
+    await waitFor(() => {
+      expect(useAppStore.getState().queuedPromptsBySession['local::sess_proxy_01']).toHaveLength(0);
+    });
+  });
+
+  it('supports Stage 2 Rewind, inline Edit & Resend, Fork + Branch Switcher, and /btw side-question card', async () => {
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByLabelText('Prompt input')).toBeInTheDocument();
+    });
+
+    // Switch to sess_mobile_02 which has clean user + agent messages
+    await act(async () => {
+      await useAppStore.getState().selectSession('local', 'sess_mobile_02');
+    });
+
+    const textarea = screen.getByLabelText('Prompt input') as HTMLTextAreaElement;
+
+    // 1. /btw side-question renders floating BTW card without mutating main chat items
+    const beforeItemsLen = (useAppStore.getState().chatItemsBySession['local::sess_mobile_02'] ?? []).length;
+    fireEvent.change(textarea, { target: { value: '/btw 代理端口是多少？' } });
+    fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: false });
+
+    const btwCard = await screen.findByTestId('btw-card');
+    expect(within(btwCard).getByText('代理端口是多少？')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(within(btwCard).getByText(/侧边快答/)).toBeInTheDocument();
+    });
+    expect(useAppStore.getState().chatItemsBySession['local::sess_mobile_02']).toHaveLength(beforeItemsLen);
+
+    fireEvent.click(within(btwCard).getByRole('button', { name: 'Dismiss BTW answer' }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('btw-card')).toBeNull();
+    });
+
+    // 2. Fork from user message -> switches to new branch & displays Branch Switcher with 2 branches
+    const forkBtn = screen.getAllByRole('button', { name: '从此消息创建分支' })[0];
+    fireEvent.click(forkBtn);
+    await waitFor(() => {
+      expect(useAppStore.getState().activeSessionId).not.toBe('sess_mobile_02');
+    });
+
+    const branchTriggers = screen.getAllByTestId('branch-switcher-trigger');
+    expect(branchTriggers.length).toBeGreaterThanOrEqual(1);
+    expect(branchTriggers[0]).toHaveTextContent('分支 (2)');
+
+    // Open branch switcher and switch back to original session
+    fireEvent.click(branchTriggers[0]);
+    const branchPopover = screen.getByTestId('branch-switcher-popover');
+    fireEvent.click(within(branchPopover).getByText('主线'));
+    await waitFor(() => {
+      expect(useAppStore.getState().activeSessionId).toBe('sess_mobile_02');
+    });
+
+    // 3. Inline Edit & Resend user message -> opens edit textarea and re-sends updated prompt
+    const editBtn = screen.getAllByRole('button', { name: '修改消息' })[0];
+    fireEvent.click(editBtn);
+    const editBox = screen.getByLabelText('Edit message') as HTMLTextAreaElement;
+    fireEvent.change(editBox, { target: { value: 'Edited prompt text' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存并重发' }));
+    await waitFor(() => {
+      const items = useAppStore.getState().chatItemsBySession['local::sess_mobile_02'] ?? [];
+      expect(items.some((i) => i.kind === 'user_message' && i.text === 'Edited prompt text')).toBe(true);
+    });
+
+    // 4. Rewind user message -> restores its text directly into the Composer textarea!
+    const rewindBtn = screen.getAllByRole('button', { name: '回退到此消息' })[0];
+    fireEvent.click(rewindBtn);
+    await waitFor(() => {
+      expect(textarea.value).toBe('Edited prompt text');
+    });
+  });
+
+  it('hides spinner and displays parked badge when coordinator is parked waiting on subagents', async () => {
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('workspace-sheet')).toBeInTheDocument();
+    });
+
+    // Mark sess_proxy_01 as idle & parked_waiting_subagents (and clear permissions + remote running)
+    act(() => {
+      const st = useAppStore.getState();
+      useAppStore.setState({
+        pendingPermissions: [],
+        parkedBySession: { ...st.parkedBySession, 'local::sess_proxy_01': true },
+        sessionsByServer: {
+          local: (st.sessionsByServer.local ?? []).map((s) =>
+            s.session_id === 'sess_proxy_01'
+              ? { ...s, status: 'idle', parked_waiting_subagents: true }
+              : { ...s, status: 'idle' }
+          ),
+          srv_linux_gpu: (st.sessionsByServer.srv_linux_gpu ?? []).map((s) => ({
+            ...s,
+            status: 'idle',
+          })),
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('parked-subagents-badge')).toHaveTextContent('等待子代理响应');
+    });
+    // No spinning operation-group spinner and no active running pill in Titlebar!
+    expect(screen.queryByTestId('opgroup-spinner')).toBeNull();
+    expect(screen.queryByTestId('live-activity-pill')).toBeNull();
   });
 });
