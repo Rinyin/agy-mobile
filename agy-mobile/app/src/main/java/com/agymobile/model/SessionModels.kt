@@ -340,7 +340,10 @@ data class TurnMetrics(
     val cacheHitPercent: Double = 0.0,
     @SerialName("cache_saved_tokens")
     @JsonNames("cacheSavedTokens")
-    val cacheSavedTokens: Long = 0L
+    val cacheSavedTokens: Long = 0L,
+    @SerialName("has_usage")
+    @JsonNames("hasUsage")
+    val hasUsage: Boolean? = null
 ) {
     val generatedTokens: Long
         get() = maxOf(outputTokens.coerceAtLeast(0L), thoughtTokens.coerceAtLeast(0L))
@@ -353,6 +356,12 @@ data class TurnMetrics(
             durationMs > 0L -> computeTps(generatedTokens, durationMs)
             else -> 0.0
         }
+
+    internal val hasUsageSample: Boolean
+        get() = hasUsage ?: (
+            inputTokens > 0L || outputTokens > 0L || thoughtTokens > 0L ||
+                cachedReadTokens > 0L || cachedWriteTokens > 0L || totalTokens > 0L
+            )
 
     val effectiveCacheHitPercent: Double
         get() = if (cacheHitPercent > 0.0) {
@@ -439,9 +448,8 @@ data class TurnMetrics(
             val safeWrite = cachedWriteTokens.coerceAtLeast(0L)
             val safeTotal = totalTokens.coerceAtLeast(0L)
 
-            val isGeminiStyle = safeRead > 0L &&
-                safeRead <= safeIn &&
-                (safeTotal == 0L || safeIn + safeOut >= safeTotal - 4L)
+            val isGeminiStyle = safeRead <= safeIn &&
+                if (safeTotal > 0L) safeIn + safeOut >= safeTotal - 4L else safeRead > 0L
 
             val promptTotal: Long
             val uncached: Long
@@ -508,7 +516,8 @@ data class TurnMetrics(
                 tps = overallTps,
                 generationTps = genTps,
                 cacheHitPercent = cache.cacheHitPercent,
-                cacheSavedTokens = cache.cacheSavedTokens
+                cacheSavedTokens = cache.cacheSavedTokens,
+                hasUsage = true
             )
         }
 
@@ -551,6 +560,21 @@ data class TurnMetrics(
         }
     }
 }
+
+@Immutable
+@Serializable
+data class SessionMetricSamples(
+    @SerialName("overall_tokens")
+    val overallTokens: Long = 0L,
+    @SerialName("overall_ms")
+    val overallMs: Long = 0L,
+    @SerialName("generation_tokens")
+    val generationTokens: Long = 0L,
+    @SerialName("generation_ms")
+    val generationMs: Long = 0L,
+    @SerialName("prompt_tokens")
+    val promptTokens: Long = 0L
+)
 
 /**
  * Cumulative session TPS, TTFT, and cache analytics persisted by `agy-bridge`
@@ -609,7 +633,8 @@ data class SessionMetrics(
     val lastCacheHitPercent: Double = 0.0,
     @SerialName("cache_hit_percent")
     @JsonNames("cacheHitPercent")
-    val cacheHitPercent: Double = 0.0
+    val cacheHitPercent: Double = 0.0,
+    val samples: SessionMetricSamples? = null
 ) {
     val hasAnyData: Boolean
         get() = turnCount > 0 ||
@@ -629,7 +654,7 @@ data class SessionMetrics(
         get() = if (cacheHitPercent > 0.0) {
             cacheHitPercent.coerceIn(0.0, 100.0)
         } else {
-            val denom = totalUncachedInputTokens + totalCachedReadTokens + totalCachedWriteTokens
+            val denom = samples?.promptTokens ?: (totalUncachedInputTokens + totalCachedReadTokens + totalCachedWriteTokens)
             if (denom > 0L) {
                 (round((totalCachedReadTokens.toDouble() / denom.toDouble()) * 1000.0) / 10.0).coerceIn(0.0, 100.0)
             } else {
@@ -647,12 +672,26 @@ data class SessionMetrics(
         val nextUncached = totalUncachedInputTokens + turn.effectiveUncachedInputTokens
         val nextTotal = totalTokens + turn.totalTokens.coerceAtLeast(0L)
         val nextDur = totalDurationMs + turn.durationMs.coerceAtLeast(0L)
-        val turnGenMs = if (turn.generationMs > 0L) turn.generationMs else turn.durationMs
-        val nextGenDur = totalGenerationMs + turnGenMs.coerceAtLeast(0L)
-        val totalGenTokens = maxOf(nextOut, nextThought)
-        val nextAvgTps = TurnMetrics.computeTps(totalGenTokens, nextDur)
-        val nextAvgGenTps = if (nextGenDur > 0L) TurnMetrics.computeTps(totalGenTokens, nextGenDur) else nextAvgTps
-        val cacheDenom = nextUncached + nextCachedRead + nextCachedWrite
+        val nextGenDur = totalGenerationMs + turn.generationMs.coerceAtLeast(0L)
+        val previous = samples ?: legacySamples()
+        val sampledDuration = if (turn.hasUsageSample) turn.durationMs.coerceAtLeast(0L) else 0L
+        val sampledGeneration = when {
+            !turn.hasUsageSample -> 0L
+            turn.generationMs > 0L -> turn.generationMs
+            turn.hasUsage == null && turn.generationTps > 0.0 -> sampledDuration
+            else -> 0L
+        }
+        val turnPrompt = if (turn.hasUsageSample) TurnMetrics.computeCacheStats(
+            turn.inputTokens, turn.outputTokens, turn.cachedReadTokens, turn.cachedWriteTokens, turn.totalTokens
+        ).promptTotal else 0L
+        val updatedSamples = SessionMetricSamples(
+            overallTokens = previous.overallTokens + if (sampledDuration > 0L) turn.generatedTokens else 0L,
+            overallMs = previous.overallMs + sampledDuration,
+            generationTokens = previous.generationTokens + if (sampledGeneration > 0L) turn.generatedTokens else 0L,
+            generationMs = previous.generationMs + sampledGeneration,
+            promptTokens = previous.promptTokens + turnPrompt
+        )
+        val cacheDenom = updatedSamples.promptTokens
         val nextCachePct = if (cacheDenom > 0L) {
             (round((nextCachedRead.toDouble() / cacheDenom.toDouble()) * 1000.0) / 10.0).coerceIn(0.0, 100.0)
         } else {
@@ -669,13 +708,28 @@ data class SessionMetrics(
             totalTokens = nextTotal,
             totalDurationMs = nextDur,
             totalGenerationMs = nextGenDur,
-            lastTps = if (turn.tps > 0.0) turn.tps else turn.effectiveTps,
-            lastGenerationTps = turn.effectiveTps,
-            avgTps = nextAvgTps,
-            avgGenerationTps = nextAvgGenTps,
-            lastTtftMs = turn.ttftMs.coerceAtLeast(0L),
-            lastCacheHitPercent = turn.effectiveCacheHitPercent,
-            cacheHitPercent = nextCachePct
+            lastTps = if (sampledDuration > 0L) TurnMetrics.computeTps(turn.generatedTokens, sampledDuration) else lastTps,
+            lastGenerationTps = if (sampledDuration > 0L) TurnMetrics.computeTps(turn.generatedTokens, sampledGeneration) else lastGenerationTps,
+            avgTps = TurnMetrics.computeTps(updatedSamples.overallTokens, updatedSamples.overallMs),
+            avgGenerationTps = TurnMetrics.computeTps(updatedSamples.generationTokens, updatedSamples.generationMs),
+            lastTtftMs = if (sampledDuration > 0L) turn.ttftMs.coerceAtLeast(0L) else lastTtftMs,
+            lastCacheHitPercent = if (turn.hasUsageSample) turn.effectiveCacheHitPercent else lastCacheHitPercent,
+            cacheHitPercent = nextCachePct,
+            samples = updatedSamples
+        )
+    }
+
+    private fun legacySamples(): SessionMetricSamples {
+        val generated = maxOf(totalOutputTokens, totalThoughtTokens)
+        val prompt = TurnMetrics.computeCacheStats(
+            totalInputTokens, totalOutputTokens, totalCachedReadTokens, totalCachedWriteTokens, totalTokens
+        ).promptTotal
+        return SessionMetricSamples(
+            overallTokens = generated,
+            overallMs = totalDurationMs,
+            generationTokens = generated,
+            generationMs = if (totalGenerationMs > 0L) totalGenerationMs else if (avgGenerationTps > 0.0) totalDurationMs else 0L,
+            promptTokens = prompt
         )
     }
 }
@@ -1127,7 +1181,10 @@ data class RewindSessionResponse(
     val restoredText: String = "",
     @SerialName("turn_id")
     @JsonNames("turnId")
-    val turnId: String = ""
+    val turnId: String = "",
+    @SerialName("rewind_event_seq")
+    @JsonNames("rewindEventSeq")
+    val rewindEventSeq: Long = 0L
 )
 
 @Serializable

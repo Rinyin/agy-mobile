@@ -295,6 +295,10 @@ CREATE TABLE IF NOT EXISTS bridge_preferences (
     value           TEXT NOT NULL DEFAULT '',
     updated_at      DATETIME NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS retired_acp_sessions (
+    session_id      TEXT PRIMARY KEY
+);
 `
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("init schema: %w", err)
@@ -384,6 +388,10 @@ func (s *Store) migrateSessionsContextUsage(ctx context.Context) error {
 
 // UpsertSession inserts or updates a session record.
 func (s *Store) UpsertSession(ctx context.Context, sess Session) error {
+	return upsertSession(ctx, s.db, sess)
+}
+
+func upsertSession(ctx context.Context, qer contextExecer, sess Session) error {
 	now := time.Now().UTC()
 	if sess.Pool == "" {
 		sess.Pool = PoolStandard
@@ -443,7 +451,7 @@ ON CONFLICT(session_id) DO UPDATE SET
     agent_activity_json = CASE WHEN excluded.agent_activity_json != '' THEN excluded.agent_activity_json ELSE sessions.agent_activity_json END,
     updated_at          = excluded.updated_at;
 `
-	_, err := s.db.ExecContext(ctx, q,
+	_, err := qer.ExecContext(ctx, q,
 		sess.SessionID,
 		sess.ProjectID,
 		sess.Cwd,
@@ -489,7 +497,7 @@ func (s *Store) GetSession(ctx context.Context, sessionID string) (*Session, err
 
 // ListSessions lists sessions, optionally filtered by projectID.
 // When projectID is "", returns all sessions (including projectless CLI sessions).
-// When projectID is "_none" or "__none__", returns only projectless CLI sessions (project_id = '').
+// When projectID is "_none" or "__none__", returns only projectless CLI sessions (project_id = ”).
 // Active sessions (waiting_permission, running) are ordered first, then by updated_at descending.
 func (s *Store) ListSessions(ctx context.Context, projectID string) ([]Session, error) {
 	var (
@@ -770,7 +778,7 @@ func (s *Store) DeleteSessionEventsFromSeq(ctx context.Context, sessionID string
 // ListSessionEventsAll returns all events for sessionID ordered ascending by seq.
 func (s *Store) ListSessionEventsAll(ctx context.Context, sessionID string) ([]Event, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT seq, session_id, type, payload_json, created_at FROM events WHERE session_id = ? ORDER BY seq ASC;`,
+		`SELECT seq, session_id, type, payload_json, created_at FROM events WHERE session_id = ? AND type NOT IN ('session.created', 'session.deleted') ORDER BY seq ASC;`,
 		sessionID,
 	)
 	if err != nil {
@@ -786,7 +794,7 @@ func (s *Store) ListSessionEventsUpTo(ctx context.Context, sessionID string, upT
 		return s.ListSessionEventsAll(ctx, sessionID)
 	}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT seq, session_id, type, payload_json, created_at FROM events WHERE session_id = ? AND seq <= ? ORDER BY seq ASC;`,
+		`SELECT seq, session_id, type, payload_json, created_at FROM events WHERE session_id = ? AND seq <= ? AND type NOT IN ('session.created', 'session.deleted') ORDER BY seq ASC;`,
 		sessionID, upToSeq,
 	)
 	if err != nil {
@@ -813,29 +821,42 @@ func (s *Store) CopySessionEventsUpToSeq(ctx context.Context, srcSessionID, dstS
 	}
 	defer tx.Rollback()
 
-	stmt, err := tx.PrepareContext(ctx, `INSERT INTO events (session_id, type, payload_json, created_at) VALUES (?, ?, ?, ?);`)
+	copied, maxSrcSeq, err := copySessionEvents(ctx, tx, dstSessionID, srcEvents)
 	if err != nil {
-		return 0, 0, fmt.Errorf("prepare copy session events: %w", err)
+		return 0, 0, err
 	}
-	defer stmt.Close()
+	if err := tx.Commit(); err != nil {
+		return 0, 0, fmt.Errorf("commit copy session events tx: %w", err)
+	}
+	return copied, maxSrcSeq, nil
+}
 
+func copySessionEvents(ctx context.Context, qer contextExecer, dstSessionID string, srcEvents []Event) (int, int64, error) {
 	var maxSrcSeq int64
 	copied := 0
 	for _, ev := range srcEvents {
-		// Skip internal rewind notifications when cloning history into a new branch.
-		if ev.Type == "session.rewound" {
+		// Session lifecycle events belong to the source, not the new branch.
+		switch ev.Type {
+		case "session.created", "session.rewound", "session.deleted":
 			continue
 		}
-		if _, err := stmt.ExecContext(ctx, dstSessionID, ev.Type, string(ev.Payload), ev.Ts); err != nil {
+		payload := ev.Payload
+		if ev.Type == "turn.completed" {
+			var fields map[string]json.RawMessage
+			if json.Unmarshal(payload, &fields) == nil {
+				delete(fields, "session_metrics")
+				if cleaned, err := json.Marshal(fields); err == nil {
+					payload = cleaned
+				}
+			}
+		}
+		if _, err := qer.ExecContext(ctx, `INSERT INTO events (session_id, type, payload_json, created_at) VALUES (?, ?, ?, ?);`, dstSessionID, ev.Type, string(payload), ev.Ts); err != nil {
 			return 0, 0, fmt.Errorf("copy event seq %d: %w", ev.Seq, err)
 		}
 		copied++
 		if ev.Seq > maxSrcSeq {
 			maxSrcSeq = ev.Seq
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, 0, fmt.Errorf("commit copy session events tx: %w", err)
 	}
 	return copied, maxSrcSeq, nil
 }
@@ -886,8 +907,19 @@ func (s *Store) RecordSessionTurnMetrics(ctx context.Context, sessionID string, 
 	}
 	defer tx.Rollback()
 
+	metrics, err := recordSessionTurnMetrics(ctx, tx, sessionID, tm)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit session metrics tx: %w", err)
+	}
+	return metrics, nil
+}
+
+func recordSessionTurnMetrics(ctx context.Context, tx *sql.Tx, sessionID string, tm TurnMetrics) (*SessionMetrics, error) {
 	var existingJSON string
-	err = tx.QueryRowContext(ctx, `SELECT metrics_json FROM sessions WHERE session_id = ?;`, sessionID).Scan(&existingJSON)
+	err := tx.QueryRowContext(ctx, `SELECT metrics_json FROM sessions WHERE session_id = ?;`, sessionID).Scan(&existingJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -902,6 +934,15 @@ func (s *Store) RecordSessionTurnMetrics(ctx context.Context, sessionID string, 
 			cur = &parsed
 		}
 	}
+	if cur == nil || cur.Samples == nil {
+		events, err := readSessionMetricEvents(ctx, tx, sessionID)
+		if err != nil {
+			return nil, err
+		}
+		if replayed := SessionMetricsFromEvents(events); replayed != nil {
+			cur = replayed
+		}
+	}
 
 	merged := AccumulateSessionMetrics(cur, tm)
 	mergedBytes, err := json.Marshal(&merged)
@@ -914,9 +955,6 @@ func (s *Store) RecordSessionTurnMetrics(ctx context.Context, sessionID string, 
 		string(mergedBytes), now, sessionID,
 	); err != nil {
 		return nil, fmt.Errorf("update session metrics %s: %w", sessionID, err)
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("commit session metrics tx: %w", err)
 	}
 	return &merged, nil
 }
@@ -952,38 +990,62 @@ func (s *Store) UpdateSessionAgentActivityJSON(ctx context.Context, sessionID, a
 
 // DeleteSession removes a session and cleans up its stored events, permissions, and attachment files.
 func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
+	_, err := s.deleteSession(ctx, sessionID, false, "")
+	return err
+}
+
+// DeleteSessionWithEvent records the deletion for connected and reconnecting clients.
+func (s *Store) DeleteSessionWithEvent(ctx context.Context, sessionID, acpID string) (Event, error) {
+	return s.deleteSession(ctx, sessionID, true, acpID)
+}
+
+func (s *Store) deleteSession(ctx context.Context, sessionID string, publish bool, acpID string) (Event, error) {
 	atts, err := s.ListSessionAttachments(ctx, sessionID)
-	if err == nil {
-		for _, a := range atts {
-			if a.DiskPath != "" {
-				_ = os.Remove(a.DiskPath)
-			}
-		}
+	if err != nil {
+		return Event{}, err
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("begin delete session tx: %w", err)
+		return Event{}, fmt.Errorf("begin delete session tx: %w", err)
 	}
 	defer tx.Rollback()
 
 	res, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE session_id = ?;`, sessionID)
 	if err != nil {
-		return fmt.Errorf("delete session: %w", err)
+		return Event{}, fmt.Errorf("delete session: %w", err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
+		return Event{}, ErrNotFound
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM events WHERE session_id = ?;`, sessionID); err != nil {
-		return fmt.Errorf("delete session events: %w", err)
+		return Event{}, fmt.Errorf("delete session events: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM permissions WHERE session_id = ?;`, sessionID); err != nil {
-		return fmt.Errorf("delete session permissions: %w", err)
+		return Event{}, fmt.Errorf("delete session permissions: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM attachments WHERE session_id = ?;`, sessionID); err != nil {
-		return fmt.Errorf("delete session attachments: %w", err)
+		return Event{}, fmt.Errorf("delete session attachments: %w", err)
 	}
-	return tx.Commit()
+	var ev Event
+	if publish {
+		if err := recordRetiredACPSession(ctx, tx, acpID); err != nil {
+			return Event{}, err
+		}
+		ev, err = appendEvent(ctx, tx, sessionID, "session.deleted", nil)
+		if err != nil {
+			return Event{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return Event{}, err
+	}
+	for _, a := range atts {
+		if a.DiskPath != "" {
+			_ = os.Remove(a.DiskPath)
+		}
+	}
+	return ev, nil
 }
 
 // CountActiveSessions returns the count of sessions currently running or waiting for permission.
@@ -1078,6 +1140,10 @@ func (s *Store) ResetStaleRunningSessions(ctx context.Context) error {
 
 // AppendEvent inserts a new event into the global monotonic stream and returns the saved Event.
 func (s *Store) AppendEvent(ctx context.Context, sessionID, eventType string, payload any) (Event, error) {
+	return appendEvent(ctx, s.db, sessionID, eventType, payload)
+}
+
+func appendEvent(ctx context.Context, qer contextExecer, sessionID, eventType string, payload any) (Event, error) {
 	var raw json.RawMessage
 	switch v := payload.(type) {
 	case nil:
@@ -1103,7 +1169,7 @@ func (s *Store) AppendEvent(ctx context.Context, sessionID, eventType string, pa
 	}
 
 	ts := time.Now().UTC().Format(time.RFC3339Nano)
-	res, err := s.db.ExecContext(ctx,
+	res, err := qer.ExecContext(ctx,
 		`INSERT INTO events (session_id, type, payload_json, created_at) VALUES (?, ?, ?, ?);`,
 		sessionID, eventType, string(raw), ts,
 	)
@@ -1146,7 +1212,7 @@ func (s *Store) ListSessionEvents(ctx context.Context, sessionID string, afterSe
 		limit = 200
 	}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT seq, session_id, type, payload_json, created_at FROM events WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?;`,
+		`SELECT seq, session_id, type, payload_json, created_at FROM events WHERE session_id = ? AND seq > ? AND type NOT IN ('session.created', 'session.deleted') ORDER BY seq ASC LIMIT ?;`,
 		sessionID, afterSeq, limit,
 	)
 	if err != nil {

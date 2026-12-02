@@ -357,6 +357,68 @@ class BridgeRestAndWebSocketTest {
     }
 
     @Test
+    fun `WebSocket replays a full burst after the consumer stalls`(): Unit = runBlocking {
+        val sockets = CopyOnWriteArrayList<WebSocket>()
+        fun burst(fromSeq: Long) = MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                sockets.add(webSocket)
+                for (seq in fromSeq..300L) {
+                    webSocket.send("""{"seq":$seq,"session_id":"s1","type":"session.update","payload":{}}""")
+                }
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(code, reason)
+            }
+        })
+
+        server.enqueue(burst(1))
+        server.enqueue(burst(2))
+        val lastSeq = AtomicLong(0L)
+        val releaseConsumer = CompletableDeferred<Unit>()
+        val firstApplied = CompletableDeferred<Unit>()
+        val replayApplied = CompletableDeferred<List<Long>>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val httpClient = OkHttpClient.Builder().build()
+        val client = BridgeWebSocketClient(
+            serverId = "srv1",
+            baseUrl = baseUrl,
+            tokenProvider = { "ws-token" },
+            lastAckedSeqProvider = { lastSeq.get() },
+            scope = scope,
+            baseHttpClient = httpClient
+        )
+        val collector = scope.launch {
+            val received = mutableListOf<Long>()
+            client.events.collect { event ->
+                received.add(event.seq)
+                lastSeq.set(event.seq)
+                if (event.seq == 1L) {
+                    firstApplied.complete(Unit)
+                    releaseConsumer.await()
+                }
+                if (event.seq == 300L) replayApplied.complete(received.toList())
+            }
+        }
+
+        try {
+            client.start()
+            withTimeout(5_000L) { firstApplied.await() }
+            assertEquals("/api/v1/ws?after_seq=0", server.takeRequest(5, TimeUnit.SECONDS)?.path)
+            assertEquals("/api/v1/ws?after_seq=1", server.takeRequest(5, TimeUnit.SECONDS)?.path)
+            releaseConsumer.complete(Unit)
+            assertEquals((1L..300L).toList(), withTimeout(5_000L) { replayApplied.await() })
+        } finally {
+            client.stop()
+            collector.cancel()
+            sockets.forEach { it.close(1000, "test_done") }
+            httpClient.connectionPool.evictAll()
+            httpClient.dispatcher.executorService.shutdown()
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun `sync snapshot never advances durable last_acked_seq watermark even if seq is non-zero`() {
         val snapshotWithSeq = EventEnvelope(seq = 120L, type = EventType.SYNC_SNAPSHOT)
         val snapshotZeroSeq = EventEnvelope(seq = 0L, type = EventType.SYNC_SNAPSHOT)

@@ -104,17 +104,19 @@ type ManagerOptions struct {
 }
 
 type poolState struct {
-	name   string
-	mu     sync.Mutex
-	client *RPCClient
-	init   *InitializeResult
+	name       string
+	mu         sync.Mutex
+	client     *RPCClient
+	init       *InitializeResult
+	generation uint64
 }
 
 // PoolManager orchestrates official `agy acp` process pools:
-// - standard pool (`agy acp --process-per-session [--app-data-dir <dir>]`)
-// - lazy sandbox pool (`agy acp --process-per-session --sandbox [--app-data-dir <dir>]`)
-// - optional extra `--app-data-dir` pools (`appdir:<dir>`) for discovering & resuming sessions from
-//   other official Antigravity app data directories (e.g. `antigravity-cli` alongside `antigravity`),
+//   - standard pool (`agy acp --process-per-session [--app-data-dir <dir>]`)
+//   - lazy sandbox pool (`agy acp --process-per-session --sandbox [--app-data-dir <dir>]`)
+//   - optional extra `--app-data-dir` pools (`appdir:<dir>`) for discovering & resuming sessions from
+//     other official Antigravity app data directories (e.g. `antigravity-cli` alongside `antigravity`),
+//
 // and transparently routes every sessionId to its owning pool.
 type PoolManager struct {
 	opts   ManagerOptions
@@ -132,7 +134,8 @@ type PoolManager struct {
 	sessionPools    map[string]string             // sessionId -> "standard" | "sandbox"
 	sessionMetas    map[string]*SessionMeta       // sessionId -> latest configOptions/modes
 	sessionCommands map[string][]AvailableCommand // sessionId -> latest available_commands
-	activePool      map[string]bool               // sessionId -> currently loaded/active in pool
+	activePool      map[string]*RPCClient         // sessionId -> worker that loaded the session
+	activating      map[string]chan struct{}      // sessionId -> current load/resume operation
 	cachedTier      *QuotaTier                    // latest observed _meta.antigravity.tier
 
 	statusMu   sync.RWMutex
@@ -185,7 +188,8 @@ func NewPoolManager(opts ManagerOptions) *PoolManager {
 		sessionPools:    make(map[string]string),
 		sessionMetas:    make(map[string]*SessionMeta),
 		sessionCommands: make(map[string][]AvailableCommand),
-		activePool:      make(map[string]bool),
+		activePool:      make(map[string]*RPCClient),
+		activating:      make(map[string]chan struct{}),
 		authStatus:      AuthStatusUnknown,
 	}
 }
@@ -242,9 +246,6 @@ func (m *PoolManager) Close() error {
 			}
 		}
 	}
-	m.metaMu.Lock()
-	clear(m.activePool)
-	m.metaMu.Unlock()
 	return firstErr
 }
 
@@ -537,7 +538,7 @@ func (m *PoolManager) NewSessionInPool(ctx context.Context, cwd, pool string, ad
 		meta.AvailableCommands = cloneAvailableCommands(cmds)
 	}
 	m.sessionMetas[meta.SessionID] = cloneSessionMeta(&meta)
-	m.activePool[meta.SessionID] = true
+	m.activePool[meta.SessionID] = cl
 	if meta.Tier != nil {
 		m.cachedTier = cloneQuotaTier(meta.Tier)
 	}
@@ -550,26 +551,49 @@ func (m *PoolManager) NewSessionInPool(ctx context.Context, cwd, pool string, ad
 // If preferResume is true (e.g. Bridge already has cached events in SQLite), tries `session/resume`
 // first to avoid replaying duplicate history, falling back to `session/load`.
 func (m *PoolManager) ActivateSession(ctx context.Context, sessionID, cwd, pool string, preferResume bool) (*SessionMeta, error) {
+	meta, _, err := m.activateSession(ctx, sessionID, cwd, pool, preferResume)
+	return meta, err
+}
+
+func (m *PoolManager) activateSession(ctx context.Context, sessionID, cwd, pool string, preferResume bool) (*SessionMeta, *RPCClient, error) {
 	if pool == "" {
 		pool = m.SessionPool(sessionID)
 	}
+	pool = m.normalizePool(pool)
 	m.RegisterSessionPool(sessionID, pool)
 
-	cl, _, err := m.ensurePool(ctx, pool)
-	if err != nil {
-		return nil, err
-	}
-
-	// If already active in this running pool and we have cached metadata, return a deep clone immediately.
-	m.metaMu.RLock()
-	alreadyActive := m.activePool[sessionID]
-	var cachedClone *SessionMeta
-	if alreadyActive && m.sessionMetas[sessionID] != nil {
-		cachedClone = cloneSessionMeta(m.sessionMetas[sessionID])
-	}
-	m.metaMu.RUnlock()
-	if cachedClone != nil {
-		return cachedClone, nil
+	var cl *RPCClient
+	for {
+		var err error
+		cl, _, err = m.ensurePool(ctx, pool)
+		if err != nil {
+			return nil, nil, err
+		}
+		m.metaMu.Lock()
+		if m.activePool[sessionID] == cl && m.sessionMetas[sessionID] != nil {
+			meta := cloneSessionMeta(m.sessionMetas[sessionID])
+			m.metaMu.Unlock()
+			return meta, cl, nil
+		}
+		if done := m.activating[sessionID]; done != nil {
+			m.metaMu.Unlock()
+			select {
+			case <-done:
+				continue
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		}
+		done := make(chan struct{})
+		m.activating[sessionID] = done
+		m.metaMu.Unlock()
+		defer func() {
+			m.metaMu.Lock()
+			delete(m.activating, sessionID)
+			close(done)
+			m.metaMu.Unlock()
+		}()
+		break
 	}
 
 	callCtx, cancel := withDefaultTimeout(ctx, timeoutSessionOp)
@@ -597,12 +621,12 @@ func (m *PoolManager) ActivateSession(ctx context.Context, sessionID, cwd, pool 
 		}
 		lastErr = m.classifyRPCError(err)
 		if IsAuthRequiredError(lastErr) {
-			return nil, lastErr
+			return nil, nil, lastErr
 		}
 		m.logger.Debug("acp activate fallback", "method", method, "session_id", sessionID, "err", err)
 	}
 	if lastErr != nil {
-		return nil, lastErr
+		return nil, nil, lastErr
 	}
 	m.markAuthenticated()
 
@@ -617,13 +641,13 @@ func (m *PoolManager) ActivateSession(ctx context.Context, sessionID, cwd, pool 
 		meta.AvailableCommands = cloneAvailableCommands(cmds)
 	}
 	m.sessionMetas[sessionID] = cloneSessionMeta(&meta)
-	m.activePool[sessionID] = true
+	m.activePool[sessionID] = cl
 	if meta.Tier != nil {
 		m.cachedTier = cloneQuotaTier(meta.Tier)
 	}
 	m.metaMu.Unlock()
 
-	return cloneSessionMeta(&meta), nil
+	return cloneSessionMeta(&meta), cl, nil
 }
 
 // CloseSession closes an ACP session and cleans up its pool routing state.
@@ -663,7 +687,21 @@ func (m *PoolManager) Prompt(ctx context.Context, sessionID string, blocks []Pro
 	if err != nil {
 		return nil, err
 	}
+	return m.prompt(ctx, cl, sessionID, blocks)
+}
 
+// PromptSession resumes an existing session on the same ACP worker that will run its prompt.
+func (m *PoolManager) PromptSession(ctx context.Context, sessionID, cwd, pool string, blocks []PromptBlock) (*PromptResult, error) {
+	activateCtx, cancel := context.WithTimeout(ctx, timeoutSessionOp)
+	_, cl, err := m.activateSession(activateCtx, sessionID, cwd, pool, true)
+	cancel()
+	if err != nil {
+		return nil, err
+	}
+	return m.prompt(ctx, cl, sessionID, blocks)
+}
+
+func (m *PoolManager) prompt(ctx context.Context, cl *RPCClient, sessionID string, blocks []PromptBlock) (*PromptResult, error) {
 	var res PromptResult
 	params := map[string]any{
 		"sessionId": sessionID,
@@ -690,12 +728,7 @@ func (m *PoolManager) Cancel(ctx context.Context, sessionID string) error {
 	callCtx, cancel := withDefaultTimeout(ctx, timeoutCancel)
 	defer cancel()
 
-	// ACP supports session/cancel as notification or request; try request and fall back if needed.
-	if err := cl.Notify("session/cancel", map[string]any{"sessionId": sessionID}); err != nil {
-		return err
-	}
-	_ = callCtx
-	return nil
+	return cl.NotifyContext(callCtx, "session/cancel", map[string]any{"sessionId": sessionID})
 }
 
 // SetConfig updates model, thinking_level (mapped to ACP `thought_level`), and/or mode on a session.
@@ -711,7 +744,19 @@ func (m *PoolManager) SetConfig(ctx context.Context, sessionID, model, thinkingL
 	if meta == nil {
 		meta = &SessionMeta{SessionID: sessionID}
 	}
+	return m.setConfig(ctx, cl, meta, sessionID, model, thinkingLevel, mode)
+}
 
+// SetSessionConfig resumes an existing session on the worker that will change its configuration.
+func (m *PoolManager) SetSessionConfig(ctx context.Context, sessionID, cwd, pool, model, thinkingLevel, mode string) (*SessionMeta, error) {
+	meta, cl, err := m.activateSession(ctx, sessionID, cwd, pool, true)
+	if err != nil {
+		return nil, err
+	}
+	return m.setConfig(ctx, cl, meta, sessionID, model, thinkingLevel, mode)
+}
+
+func (m *PoolManager) setConfig(ctx context.Context, cl *RPCClient, meta *SessionMeta, sessionID, model, thinkingLevel, mode string) (*SessionMeta, error) {
 	applyConfigOption := func(configID, value string) error {
 		callCtx, cancel := withDefaultTimeout(ctx, timeoutConfigOp)
 		defer cancel()
@@ -869,6 +914,8 @@ func (m *PoolManager) ensurePool(ctx context.Context, pool string) (*RPCClient, 
 	if ps.client != nil && ps.client.Alive() {
 		return ps.client, ps.init, nil
 	}
+	ps.generation++
+	generation := ps.generation
 
 	rpcOpts := RPCOptions{
 		Label:  pool,
@@ -884,15 +931,17 @@ func (m *PoolManager) ensurePool(ctx context.Context, pool string) (*RPCClient, 
 		OnExit: func(exitErr error) {
 			m.logger.Warn("acp pool exited", "pool", pool, "err", exitErr)
 			m.metaMu.Lock()
-			for sid, p := range m.sessionPools {
-				if p == pool {
+			for sid, client := range m.activePool {
+				if !client.Alive() {
 					delete(m.activePool, sid)
 				}
 			}
 			m.metaMu.Unlock()
-			if pool == PoolStandard {
+			ps.mu.Lock()
+			if pool == PoolStandard && ps.generation == generation {
 				m.updateStatus(false, m.AuthStatus())
 			}
+			ps.mu.Unlock()
 		},
 	}
 

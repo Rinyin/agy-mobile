@@ -395,6 +395,8 @@ export class IncrementalChatAccumulator {
   latestAgentActivity: AgentActivity | null = null;
   latestCommands: SlashCommandItem[] | null = null;
   latestSessionStatus: AccumulatedSessionStatus | null = null;
+  hasRewindUsage = false;
+  hasRewindMetrics = false;
 
   constructor(initialConfig: SessionConfigOptions | null = null) {
     this.initialConfigSnapshot = initialConfig;
@@ -426,6 +428,18 @@ export class IncrementalChatAccumulator {
       }
     }
     this.rebuildFromRaw();
+  }
+
+  replaceHistory(
+    events: EventEnvelope[],
+    initialConfig: SessionConfigOptions | null,
+    liveAfterSeq: number
+  ) {
+    const historySeqs = new Set(events.map((event) => event.seq));
+    const live = [...this.rawBySeq.values()].filter(
+      (event) => event.seq > liveAfterSeq && !historySeqs.has(event.seq)
+    );
+    this.reset([...events, ...live], initialConfig);
   }
 
   append(env: EventEnvelope): boolean {
@@ -534,6 +548,8 @@ export class IncrementalChatAccumulator {
     this.latestAgentActivity = null;
     this.latestCommands = null;
     this.latestSessionStatus = null;
+    this.hasRewindUsage = false;
+    this.hasRewindMetrics = false;
 
     const ordered = Array.from(this.rawBySeq.values()).sort((a, b) => a.seq - b.seq);
     for (const ev of ordered) {
@@ -568,6 +584,19 @@ export class IncrementalChatAccumulator {
     const payload = asObj(env.payload) ?? {};
 
     switch (env.type) {
+      case 'session.rewound': {
+        this.latestSessionStatus = { status: 'idle', parkedWaitingSubagents: false };
+        if ('usage' in payload) {
+          this.latestContextUsage = extractContextUsage(payload, env.ts);
+          this.hasRewindUsage = true;
+        }
+        if ('session_metrics' in payload) {
+          this.latestSessionMetrics = parseSessionMetrics(payload.session_metrics);
+          this.hasRewindMetrics = true;
+        }
+        break;
+      }
+
       case 'turn.started': {
         this.finalizeStreamingItems();
         this.settleNonTerminalToolCalls('completed');

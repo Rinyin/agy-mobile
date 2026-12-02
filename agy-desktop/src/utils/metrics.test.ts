@@ -8,6 +8,8 @@ import {
   formatDurationMs,
   formatPercent1,
   formatTps,
+  parseSessionMetrics,
+  parseTurnMetrics,
 } from './metrics';
 
 describe('TPS & Cache Analytics (#61 exact contract)', () => {
@@ -104,5 +106,41 @@ describe('TPS & Cache Analytics (#61 exact contract)', () => {
     expect(estimateStreamingTps('hello world streaming text', 1000, 1100)).toBeNull();
     const est = estimateStreamingTps('a'.repeat(160), 1_000, 2_000); // 40 tokens in 1s -> 40.0
     expect(est).toBe(40);
+  });
+
+  it('round-trips sampled token and duration pairs without counting unavailable usage', () => {
+    const output = parseTurnMetrics({
+      has_usage: true, output_tokens: 100, duration_ms: 1000, generation_ms: 1000,
+    })!;
+    const thought = parseTurnMetrics({
+      has_usage: true, thought_tokens: 100, duration_ms: 1000,
+    })!;
+    const unknown = parseTurnMetrics({
+      has_usage: false, duration_ms: 9000, generation_ms: 6000,
+    })!;
+    const first = accumulateSessionMetrics(null, output);
+    const second = accumulateSessionMetrics(parseSessionMetrics(first), thought);
+    const third = accumulateSessionMetrics(parseSessionMetrics(second), unknown);
+    expect(thought.generation_tps).toBe(0);
+    expect(third.turn_count).toBe(3);
+    expect(third.total_duration_ms).toBe(11_000);
+    expect(third.avg_tps).toBe(100);
+    expect(third.avg_generation_tps).toBe(100);
+    expect(third.last_tps).toBe(100);
+    expect(third.samples).toEqual({
+      overall_tokens: 200, overall_ms: 2000, generation_tokens: 100, generation_ms: 1000, prompt_tokens: 0,
+    });
+  });
+
+  it('sums normalized prompt tokens for sessions that change providers', () => {
+    const gemini = parseTurnMetrics({
+      input_tokens: 1000, output_tokens: 100, cached_read_tokens: 900, cached_write_tokens: 500, total_tokens: 1100,
+    })!;
+    const anthropic = parseTurnMetrics({
+      input_tokens: 100, output_tokens: 100, cached_read_tokens: 100, cached_write_tokens: 100, total_tokens: 400,
+    })!;
+    const result = accumulateSessionMetrics(accumulateSessionMetrics(null, gemini), anthropic);
+    expect(result.cache_hit_percent).toBe(76.9);
+    expect(result.samples?.prompt_tokens).toBe(1300);
   });
 });

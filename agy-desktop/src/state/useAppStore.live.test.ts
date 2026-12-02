@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { bridgeClient } from '../api/bridgeClient';
 import * as tauri from '../api/tauri';
-import type { ManagedServer, ProjectSummary, SessionSummary } from '../types/models';
+import type { EventEnvelope, ManagedServer, ProjectSummary, SessionSummary } from '../types/models';
 import {
   LAST_MODEL_CONFIG_STORAGE_KEY,
   LAST_PROJECT_STORAGE_KEY,
@@ -51,6 +51,44 @@ function makeSession(sessionId: string, projectId: string): SessionSummary {
     created_at: '2026-12-01T10:00:00Z',
     updated_at: '2026-12-01T10:00:00Z',
   };
+}
+
+function stubLiveBridge(latestSeq: number) {
+  let onFrame: ((frame: tauri.BridgeWsEventPayload) => void) | undefined;
+  vi.spyOn(tauri, 'isDemoMode').mockReturnValue(false);
+  vi.spyOn(tauri, 'onBridgeWsEvent').mockImplementation(async (callback) => {
+    onFrame = callback;
+    return () => {};
+  });
+  vi.spyOn(tauri, 'onBridgeWsState').mockResolvedValue(() => {});
+  vi.spyOn(tauri, 'onWindowsProxyChanged').mockResolvedValue(() => {});
+  vi.spyOn(tauri, 'onTrayOpenPairing').mockResolvedValue(() => {});
+  vi.spyOn(tauri, 'getAppPreferences').mockResolvedValue({
+    close_to_tray: true, launch_at_login: false, theme: 'light',
+  });
+  vi.spyOn(tauri, 'getLocalBridgeInfo').mockResolvedValue({
+    status: 'running', local_url: 'http://127.0.0.1:18787', remote_url: '',
+    token: 'tok_local', server_name: 'PC', pairing_uri: '',
+  });
+  vi.spyOn(tauri, 'listRemoteServers').mockResolvedValue([]);
+  vi.spyOn(tauri, 'getWindowsProxyStatus').mockResolvedValue(null as never);
+  const info = {
+    server_name: 'Windows', bridge_version: '1.1.0', agy_version: '1.5',
+    auth_status: 'authenticated' as const, agy_ready: true, latest_seq: latestSeq,
+    active_task_count: 0, pending_permission_count: 0,
+  };
+  const getInfo = vi.spyOn(bridgeClient, 'getInfo').mockResolvedValue({ info, latencyMs: 1 });
+  const listSessions = vi.spyOn(bridgeClient, 'listSessions').mockResolvedValue([]);
+  vi.spyOn(bridgeClient, 'listProjects').mockResolvedValue([]);
+  vi.spyOn(bridgeClient, 'listPendingPermissions').mockResolvedValue([]);
+  vi.spyOn(bridgeClient, 'getSystemProxy').mockResolvedValue(null as never);
+  const emit = (seq: number, type: string, session_id: string, payload: EventEnvelope['payload']) => {
+    onFrame?.({
+      server_id: 'local',
+      data: JSON.stringify({ seq, ts: '2026-12-02T00:00:00Z', type, session_id, payload }),
+    });
+  };
+  return { emit, info, getInfo, listSessions };
 }
 
 describe('useAppStore Live Bridge Behavior', () => {
@@ -110,6 +148,215 @@ describe('useAppStore Live Bridge Behavior', () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
+
+  it('reconnects at the last received event and keeps the first baseline until a frame arrives', async () => {
+    const { emit, info, getInfo } = stubLiveBridge(14);
+    const connect = vi.mocked(tauri.bridgeWsConnect);
+    const resumeSeq = () => new URL(connect.mock.lastCall![0].ws_url).searchParams.get('after_seq');
+    await useAppStore.getState().initialize();
+    expect(resumeSeq()).toBe('14');
+    expect(useAppStore.getState().servers[0].lastAckedSeq).toBe(0);
+
+    emit(0, 'sync.snapshot', '', {
+      latest_seq: 19,
+      sessions_summary: [makeSession('reconnect-shared', '')],
+    });
+    await vi.waitFor(() => expect(useAppStore.getState().sessionsByServer.local).toHaveLength(1));
+    expect(useAppStore.getState().servers[0].lastAckedSeq).toBe(0);
+
+    getInfo.mockResolvedValue({ info: { ...info, latest_seq: 20 }, latencyMs: 1 });
+    await useAppStore.getState().refreshServer('local');
+    expect(resumeSeq()).toBe('14');
+
+    emit(17, 'test.replay', '', {});
+    emit(16, 'test.replay', '', {});
+    await vi.waitFor(() => expect(useAppStore.getState().servers[0].lastAckedSeq).toBe(17));
+    await useAppStore.getState().refreshServer('local');
+    expect(resumeSeq()).toBe('17');
+  });
+
+  it('paginates session history and retains live messages received during the load', async () => {
+    const { emit } = stubLiveBridge(0);
+    await useAppStore.getState().initialize();
+    const sid = 'hydrate-shared';
+    const key = `local::${sid}`;
+    const ts = '2026-12-02T00:00:00Z';
+    const page = Array.from({ length: 500 }, (_, i) => ({
+      seq: i + 1, ts, session_id: sid, type: 'test.history', payload: {},
+    }));
+    const events = vi.spyOn(bridgeClient, 'getSessionEvents')
+      .mockResolvedValueOnce({ events: page, latest_seq: 501 })
+      .mockResolvedValueOnce({
+        latest_seq: 501,
+        events: [{
+          seq: 501, ts, session_id: sid, type: 'turn.started',
+          payload: { turn_id: 'older', user_message: 'Second page message' },
+        }],
+      });
+    vi.spyOn(bridgeClient, 'activateSession').mockResolvedValue({
+      session: makeSession(sid, ''), session_id: sid,
+      config: { config_options: [], modes: [], current_mode_id: 'default' },
+      available_commands: [],
+    });
+    vi.spyOn(bridgeClient, 'getSessionActivity').mockResolvedValue({ activity: null, queued_prompts: [] });
+    vi.spyOn(bridgeClient, 'listSessionBranches').mockResolvedValue({
+      root_session_id: sid, current_session_id: sid, branches: [],
+    });
+    let releaseCommands!: () => void;
+    vi.spyOn(bridgeClient, 'getSessionCommands').mockImplementation(
+      () => new Promise((resolve) => { releaseCommands = () => resolve([]); })
+    );
+    const selection = useAppStore.getState().selectSession('local', sid);
+    await vi.waitFor(() => expect(events).toHaveBeenCalledTimes(2));
+    expect(events.mock.calls.map(([, , cursor]) => cursor)).toEqual([0, 500]);
+
+    emit(502, 'turn.started', sid, { turn_id: 'mobile', user_message: 'Mobile asked' });
+    emit(503, 'session.update', sid, { kind: 'message_chunk', text: 'Model answered' });
+    emit(504, 'turn.completed', sid, { turn_id: 'mobile' });
+    await vi.waitFor(() => expect(useAppStore.getState().chatItemsBySession[key]).toHaveLength(2));
+    releaseCommands();
+    await selection;
+    expect(useAppStore.getState().chatItemsBySession[key]).toMatchObject([
+      { kind: 'user_message', text: 'Second page message' },
+      { kind: 'user_message', text: 'Mobile asked' },
+      { kind: 'agent_message', text: 'Model answered' },
+    ]);
+  });
+
+  it('applies remote session creation and deletion from live lifecycle events', async () => {
+    const { emit, listSessions } = stubLiveBridge(0);
+    await useAppStore.getState().initialize();
+    const session = makeSession('mobile-new', '');
+    const sid = session.session_id;
+    const key = `local::${sid}`;
+    emit(1, 'session.created', sid, { session });
+    emit(2, 'turn.started', sid, { turn_id: 'mobile', user_message: 'Mobile asked' });
+    emit(3, 'session.update', sid, { kind: 'message_chunk', text: 'Model answered' });
+    emit(4, 'turn.completed', sid, { turn_id: 'mobile' });
+    await vi.waitFor(() => {
+      expect(useAppStore.getState().sessionsByServer.local).toMatchObject([session]);
+      expect(useAppStore.getState().chatItemsBySession[key]).toHaveLength(2);
+    });
+    expect(listSessions).toHaveBeenCalledTimes(1);
+    useAppStore.setState({ activeSessionId: sid });
+
+    emit(5, 'session.deleted', sid, {});
+    await vi.waitFor(() => expect(useAppStore.getState().servers[0].lastAckedSeq).toBe(5));
+    expect(useAppStore.getState().sessionsByServer.local).toEqual([]);
+    expect(useAppStore.getState().activeSessionId).toBeNull();
+    expect(useAppStore.getState().chatItemsBySession[key]).toBeUndefined();
+  });
+
+  it('looks up a remote turn in an unknown session when a legacy bridge omits creation events', async () => {
+    const { emit, listSessions } = stubLiveBridge(0);
+    await useAppStore.getState().initialize();
+    const session = makeSession('legacy-mobile', '');
+    listSessions.mockResolvedValue([session]);
+    emit(1, 'turn.started', session.session_id, { turn_id: 'legacy', user_message: 'Legacy mobile asked' });
+    await vi.waitFor(() => expect(useAppStore.getState().sessionsByServer.local).toContainEqual(session));
+    expect(listSessions).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps authoritative rewind statistics after replaying the surviving history', async () => {
+    const { emit } = stubLiveBridge(0);
+    await useAppStore.getState().initialize();
+    const session = makeSession('remote-rewound', '');
+    const sid = session.session_id;
+    const key = `local::${sid}`;
+    const ts = '2026-12-02T00:00:00Z';
+    const completed = {
+      seq: 2, ts, session_id: sid, type: 'turn.completed',
+      payload: {
+        usage: { used_tokens: 250, context_window_size: 1_000 },
+        session_metrics: { turn_count: 2, total_tokens: 250 },
+      },
+    };
+    emit(1, 'session.created', sid, { session });
+    emit(completed.seq, completed.type, sid, completed.payload);
+    await vi.waitFor(() => {
+      expect(useAppStore.getState().contextUsageBySession[key]?.used_tokens).toBe(250);
+      expect(useAppStore.getState().metricsBySession[key]?.turn_count).toBe(2);
+    });
+
+    const rewound = {
+      seq: 3, ts, session_id: sid, type: 'session.rewound',
+      payload: { usage: null, session_metrics: { turn_count: 1, total_tokens: 100 } },
+    };
+    const events = vi.spyOn(bridgeClient, 'getSessionEvents').mockResolvedValue({
+      latest_seq: 3, events: [completed, rewound],
+    });
+    emit(rewound.seq, rewound.type, sid, rewound.payload);
+    await vi.waitFor(() => {
+      expect(events).toHaveBeenCalledTimes(1);
+      expect(useAppStore.getState().contextUsageBySession[key]).toBeUndefined();
+      expect(useAppStore.getState().metricsBySession[key]?.turn_count).toBe(1);
+    });
+
+    const fullyRewound = { ...rewound, seq: 4, payload: { usage: null, session_metrics: null } };
+    events.mockResolvedValue({ latest_seq: 4, events: [fullyRewound] });
+    emit(fullyRewound.seq, fullyRewound.type, sid, fullyRewound.payload);
+    await vi.waitFor(() => {
+      expect(events).toHaveBeenCalledTimes(2);
+      expect(useAppStore.getState().metricsBySession[key]).toBeUndefined();
+    });
+  });
+
+  it('keeps newer live turns and queued prompts when the local rewind response arrives late', async () => {
+    const { emit } = stubLiveBridge(0);
+    await useAppStore.getState().initialize();
+    const session = makeSession('late-rewind-response', '');
+    const sid = session.session_id;
+    const key = `local::${sid}`;
+    emit(1, 'session.created', sid, { session });
+    await vi.waitFor(() => expect(useAppStore.getState().sessionsByServer.local).toHaveLength(1));
+    useAppStore.setState({ activeSessionId: sid });
+
+    let respond!: (value: Awaited<ReturnType<typeof bridgeClient.rewindSession>>) => void;
+    vi.spyOn(bridgeClient, 'rewindSession').mockImplementation(
+      () => new Promise((resolve) => { respond = resolve; })
+    );
+    const events = vi.spyOn(bridgeClient, 'getSessionEvents').mockResolvedValue({ events: [], latest_seq: 4 });
+    const request = useAppStore.getState().rewindSession(1);
+    emit(2, 'session.rewound', sid, { target_seq: 1 });
+    emit(3, 'turn.started', sid, { turn_id: 'newer', user_message: 'Newer turn' });
+    emit(4, 'turn.queued', sid, { queue_id: 'another', text: 'Next up', position: 1 });
+    await vi.waitFor(() => expect(useAppStore.getState().servers[0].lastAckedSeq).toBe(4));
+    respond({ session, rewind_event_seq: 2, rewound_to_seq: 1, restored_text: 'Edit me' });
+    expect(await request).toBe(true);
+    expect(useAppStore.getState().sessionsByServer.local[0].status).toBe('running');
+    expect(useAppStore.getState().queuedPromptsBySession[key]).toMatchObject([{ queue_id: 'another' }]);
+    expect(useAppStore.getState().composerDraftText).toBe('Edit me');
+    expect(events).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['refreshServer', 'syncServerProjectsAndSessions'] as const)(
+    '%s preserves live changes while accepting unrelated REST sessions',
+    async (refresh) => {
+      const { emit, listSessions } = stubLiveBridge(0);
+      await useAppStore.getState().initialize();
+      const removed = makeSession('removed-during-refresh', '');
+      const started = makeSession('started-during-refresh', '');
+      const created = makeSession('created-during-refresh', '');
+      const imported = makeSession('imported-by-refresh', '');
+      useAppStore.setState({ sessionsByServer: { local: [removed, started] } });
+
+      let respond!: (sessions: SessionSummary[]) => void;
+      listSessions.mockImplementation(() => new Promise((resolve) => { respond = resolve; }));
+      const request = useAppStore.getState()[refresh]('local');
+      emit(1, 'session.deleted', removed.session_id, {});
+      emit(2, 'session.created', created.session_id, { session: created });
+      emit(3, 'turn.started', started.session_id, { turn_id: 'live', user_message: 'Started' });
+      await vi.waitFor(() => expect(useAppStore.getState().servers[0].lastAckedSeq).toBe(3));
+
+      respond([removed, started, imported]);
+      await request;
+      expect(useAppStore.getState().sessionsByServer.local).toMatchObject([
+        { session_id: created.session_id },
+        { session_id: started.session_id, status: 'running' },
+        { session_id: imported.session_id },
+      ]);
+    }
+  );
 
   it('awaits activateSession strictly before calling getSessionEvents/Activity/Commands', async () => {
     const callOrder: string[] = [];

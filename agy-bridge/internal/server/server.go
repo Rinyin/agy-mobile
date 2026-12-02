@@ -32,9 +32,9 @@ import (
 )
 
 const (
-	BridgeVersion             = "1.0.0"
-	maxEmbeddedTextBytes      = 128 * 1024 // 128 KiB inline embeddedContext threshold
-	sessionListSyncMinGap     = 5 * time.Second
+	BridgeVersion         = "1.0.0"
+	maxEmbeddedTextBytes  = 128 * 1024 // 128 KiB inline embeddedContext threshold
+	sessionListSyncMinGap = 5 * time.Second
 )
 
 type sessionTurnState struct {
@@ -45,7 +45,7 @@ type sessionTurnState struct {
 	parkedWaitingSubagents bool
 	lastUserMessage        string
 	startedAt              time.Time
-	firstChunkAt           time.Time
+	timing                 store.GenerationTiming
 	swarmWaitToolIDs       map[string]bool
 	openToolCalls          map[string]bool
 	cancels                map[uint64]context.CancelFunc
@@ -72,6 +72,7 @@ type Server struct {
 	acpMgr      *acp.PoolManager
 	permQueue   *permission.Queue
 	promptQueue *promptQueue
+	eventMu     sync.Mutex // Keeps durable appends and live broadcasts in the same sequence order.
 	hub         *Hub
 	logger      *slog.Logger
 	mux         *http.ServeMux
@@ -80,8 +81,12 @@ type Server struct {
 	tokenMu     sync.RWMutex
 	tokenSHA256 string
 
-	turnsMu     sync.Mutex
-	activeTurns map[string]*sessionTurnState
+	turnsMu        sync.Mutex
+	activeTurns    map[string]*sessionTurnState
+	sessionOpsMu   sync.Mutex
+	sessionOps     map[string]*sessionOperations
+	acpRewindMu    sync.RWMutex
+	acpDiscoveryMu sync.RWMutex
 
 	activityMu       sync.Mutex
 	activityTrackers map[string]*agentviz.Tracker
@@ -117,15 +122,15 @@ type Server struct {
 // Options configures Server construction.
 type Options struct {
 	Config           *config.Config
-	ConfigPath       string               // Optional config.yaml path for atomic runtime persistence
+	ConfigPath       string // Optional config.yaml path for atomic runtime persistence
 	Store            *store.Store
 	Logger           *slog.Logger
-	ProcessFactory   acp.ProcessFactory   // Optional override for unit tests
-	ProxyManager     *sysproxy.Manager    // Optional override for unit tests
-	Ecosystem        *ecosystem.Service   // Optional override for unit tests
-	LocalListenAddr  string               // Optional bound local listener address
-	RemoteListenAddr string               // Optional bound remote listener address
-	ExtraListenAddrs []string             // Optional additional bound LAN/Tailscale remote listener addresses
+	ProcessFactory   acp.ProcessFactory // Optional override for unit tests
+	ProxyManager     *sysproxy.Manager  // Optional override for unit tests
+	Ecosystem        *ecosystem.Service // Optional override for unit tests
+	LocalListenAddr  string             // Optional bound local listener address
+	RemoteListenAddr string             // Optional bound remote listener address
+	ExtraListenAddrs []string           // Optional additional bound LAN/Tailscale remote listener addresses
 }
 
 // New constructs a wired Server instance (call StartACP separately to boot the standard pool).
@@ -186,7 +191,7 @@ func New(opts Options) *Server {
 		s.proxyMgr = pm
 	}
 
-	s.hub = NewHub(opts.Store, s.buildSnapshot, logger)
+	s.hub = NewHub(opts.Store, s.buildInitialSnapshot, logger)
 
 	s.permQueue = permission.NewQueue(permission.HookFuncs{
 		Created:  s.onPermissionCreated,
@@ -236,6 +241,7 @@ func New(opts Options) *Server {
 				}
 			}
 		}
+		s.restoreRetiredACPSessions(ctx)
 		cancel()
 	}
 
@@ -504,6 +510,8 @@ func (s *Server) registerRoutes() {
 // --- Event persistence & broadcast helper ---
 
 func (s *Server) emitEvent(sessionID, evType string, payload any) {
+	s.eventMu.Lock()
+	defer s.eventMu.Unlock()
 	if s.shuttingDown.Load() {
 		return
 	}
@@ -517,6 +525,23 @@ func (s *Server) emitEvent(sessionID, evType string, payload any) {
 		return
 	}
 	s.hub.Broadcast(ev)
+}
+
+func (s *Server) createSessionWithEvent(ctx context.Context, sess store.Session) error {
+	s.eventMu.Lock()
+	defer s.eventMu.Unlock()
+	ev, err := s.store.CreateSessionWithEvent(ctx, sess)
+	if err != nil {
+		return err
+	}
+	s.hub.Broadcast(ev)
+	return nil
+}
+
+func (s *Server) buildInitialSnapshot(ctx context.Context) (SyncSnapshotPayload, error) {
+	s.eventMu.Lock()
+	defer s.eventMu.Unlock()
+	return s.buildSnapshot(ctx)
 }
 
 func (s *Server) buildSnapshot(ctx context.Context) (SyncSnapshotPayload, error) {
@@ -555,12 +580,18 @@ func (s *Server) onACPUpdate(pool string, upd *acp.NormalizedUpdate) {
 	if upd == nil {
 		return
 	}
+	receivedAt := time.Now()
 
 	// Ephemeral /btw side-question sessions are completely isolated: collect chunks in memory
 	// and never persist events or broadcast them to WebSocket clients.
 	if upd.SessionID != "" && s.dispatchEphemeralACPUpdate(upd) {
 		return
 	}
+	finish, ok := s.beginACPWrite(upd.SessionID)
+	if !ok {
+		return
+	}
+	defer finish()
 
 	// Remap backing ACP session ID -> stable logical session ID (for rewound sessions).
 	rawACPSessionID := upd.SessionID
@@ -572,6 +603,7 @@ func (s *Server) onACPUpdate(pool string, upd *acp.NormalizedUpdate) {
 			upd.SessionID = logicalID
 		}
 	}
+	s.observeTurnTiming(upd, receivedAt)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -646,13 +678,11 @@ func (s *Server) onACPUpdate(pool string, upd *acp.NormalizedUpdate) {
 	}
 
 	if upd.EmitEvent {
-		if (upd.Kind == "message_chunk" || upd.Kind == "thought_chunk") && upd.SessionID != "" {
-			s.markTurnFirstChunk(upd.SessionID, time.Now().UTC())
-		}
 		s.emitEvent(upd.SessionID, "session.update", upd.Payload)
 	}
 	if shouldParkAfterEmit && upd.SessionID != "" {
 		for _, tcID := range danglingToolsToSettle {
+			s.setTurnWait(upd.SessionID, "tool:"+tcID, false)
 			s.emitEvent(upd.SessionID, "session.update", map[string]any{
 				"kind":         "tool_call_update",
 				"tool_call_id": tcID,
@@ -696,12 +726,34 @@ func (s *Server) onACPUpdate(pool string, upd *acp.NormalizedUpdate) {
 	}
 }
 
-func (s *Server) markTurnFirstChunk(sessionID string, now time.Time) {
+func (s *Server) observeTurnTiming(upd *acp.NormalizedUpdate, at time.Time) {
 	s.turnsMu.Lock()
-	if st, ok := s.activeTurns[sessionID]; ok && st != nil && st.firstChunkAt.IsZero() {
-		st.firstChunkAt = now
+	defer s.turnsMu.Unlock()
+	st := s.activeTurns[upd.SessionID]
+	if st == nil || st.finishing {
+		return
 	}
-	s.turnsMu.Unlock()
+	if upd.EmitEvent && (upd.Kind == "message_chunk" || upd.Kind == "thought_chunk") {
+		if text, _ := upd.Payload["text"].(string); text != "" {
+			st.timing.ObserveChunk(at)
+		}
+	}
+	if tool := upd.ToolRaw; tool != nil && tool.ToolCallID != "" {
+		switch strings.ToLower(strings.TrimSpace(tool.Status)) {
+		case "completed", "failed", "cancelled", "canceled", "rejected", "error":
+			st.timing.SetWaiting("tool:"+tool.ToolCallID, false, at)
+		case "pending", "running", "in_progress", "in-progress", "":
+			st.timing.SetWaiting("tool:"+tool.ToolCallID, true, at)
+		}
+	}
+}
+
+func (s *Server) setTurnWait(sessionID, source string, waiting bool) {
+	s.turnsMu.Lock()
+	defer s.turnsMu.Unlock()
+	if st := s.activeTurns[sessionID]; st != nil && !st.finishing {
+		st.timing.SetWaiting(source, waiting, time.Now())
+	}
 }
 
 func (s *Server) recordActivityChildLinks(parentSessionID string, act *agentviz.AgentActivity) {
@@ -911,6 +963,11 @@ func (s *Server) onACPPermissionRequest(reqCtx context.Context, pool string, rpc
 		// Ephemeral /btw side-questions must never hang waiting for interactive tool approval.
 		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
 	}
+	finish, ok := s.beginACPWrite(rawSessionID)
+	if !ok {
+		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
+	}
+	defer finish()
 	sessionID := s.resolveLogicalSessionID(rawSessionID)
 
 	// Determine the project root for risk classification. Missing/unknown projectRoot fails closed to "high".
@@ -947,6 +1004,7 @@ func (s *Server) onACPPermissionRequest(reqCtx context.Context, pool string, rpc
 	}
 
 	req, waiter, err := s.permQueue.RegisterClassified("", sessionID, strings.TrimSpace(string(rpcID)), params, projectRoot)
+	finish()
 	if err != nil {
 		s.logger.Error("register permission request failed", "session_id", sessionID, "err", err)
 		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
@@ -996,6 +1054,7 @@ func (s *Server) onPermissionCreated(req *permission.Request) error {
 	}
 
 	if req.SessionID != "" {
+		s.setTurnWait(req.SessionID, "permission:"+req.ReqID, true)
 		_ = s.store.UpdateSessionStatus(ctx, req.SessionID, store.StatusWaitingPermission)
 	}
 
@@ -1019,6 +1078,7 @@ func (s *Server) onPermissionResolved(req *permission.Request, dec permission.De
 	defer cancel()
 
 	_ = s.store.ResolvePermission(ctx, req.ReqID, string(dec.Status), dec.OptionID, dec.ResolvedAt)
+	s.setTurnWait(req.SessionID, "permission:"+req.ReqID, false)
 
 	if req.SessionID != "" && len(s.permQueue.ListPendingBySession(req.SessionID)) == 0 {
 		s.turnsMu.Lock()
@@ -1219,6 +1279,8 @@ func (s *Server) runSyncSessionsFromACP(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	s.acpDiscoveryMu.RLock()
+	defer s.acpDiscoveryMu.RUnlock()
 	s.setCachedACPList(items)
 
 	autoDiscover := s.autoDiscoverWorkspaces()
@@ -1413,6 +1475,8 @@ func (s *Server) broadcastSyncSnapshot() {
 	if s.hub == nil || s.shuttingDown.Load() {
 		return
 	}
+	s.eventMu.Lock()
+	defer s.eventMu.Unlock()
 	ctx, cancel := context.WithTimeout(s.rootCtx, 5*time.Second)
 	defer cancel()
 	snap, err := s.buildSnapshot(ctx)
@@ -1484,6 +1548,8 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
 	defer cancel()
 
+	s.acpDiscoveryMu.Lock()
+	defer s.acpDiscoveryMu.Unlock()
 	meta, err := s.acpMgr.NewSession(ctx, cwd, req.Sandbox, additionalDirs...)
 	if err != nil {
 		s.writeACPError(w, err)
@@ -1528,7 +1594,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:     now,
 		UpdatedAt:     now,
 	}
-	if err := s.store.UpsertSession(ctx, sess); err != nil {
+	if err := s.createSessionWithEvent(ctx, sess); err != nil {
 		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
 		return
 	}
@@ -1619,6 +1685,11 @@ func (s *Server) handleActivateSession(w http.ResponseWriter, r *http.Request) {
 	req.ParentSessionID = strings.TrimSpace(req.ParentSessionID)
 	req.Title = strings.TrimSpace(req.Title)
 	req.Role = strings.TrimSpace(req.Role)
+	release, ok := s.beginSessionOperation(w, sessionID, false)
+	if !ok {
+		return
+	}
+	defer release()
 
 	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
 	defer cancel()
@@ -1626,7 +1697,7 @@ func (s *Server) handleActivateSession(w http.ResponseWriter, r *http.Request) {
 	var createdChild bool
 	sess, err := s.store.GetSession(ctx, sessionID)
 	if errors.Is(err, store.ErrNotFound) {
-		if req.ParentSessionID == "" {
+		if req.ParentSessionID == "" || s.shouldSkipSyncedACPSession(sessionID) {
 			writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("session %q not found", sessionID))
 			return
 		}
@@ -1717,6 +1788,9 @@ func (s *Server) handleActivateSession(w http.ResponseWriter, r *http.Request) {
 	cmds := s.acpMgr.CachedAvailableCommands(acpSessionID)
 	if len(cmds) == 0 && acpSessionID != sessionID {
 		cmds = s.acpMgr.CachedAvailableCommands(sessionID)
+	}
+	if createdChild {
+		s.emitEvent(sessionID, "session.created", map[string]any{"session": sess})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"session":            sess,
@@ -1910,6 +1984,11 @@ func firstNonEmptyString(values ...string) string {
 
 func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	sessionID := r.PathValue("id")
+	release, ok := s.beginSessionOperation(w, sessionID, true)
+	if !ok {
+		return
+	}
+	defer release()
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 
@@ -1918,30 +1997,58 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("session %q not found", sessionID))
 		return
 	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
+		return
+	}
 
-	s.promptQueue.ClearSession(sessionID)
-	s.cancelActiveTurn(sessionID, true)
+	acpID := effectiveACPSessionID(sess)
+	done := s.cancelActiveTurn(sessionID, true)
 	s.permQueue.CancelSession(sessionID)
+	if done != nil {
+		_ = s.acpMgr.Cancel(ctx, acpID)
+		select {
+		case <-done:
+		case <-ctx.Done():
+			writeError(w, http.StatusRequestTimeout, CodeInternalError, "active turn did not stop")
+			return
+		}
+	}
+	if err := s.deleteSessionWithEvent(ctx, sessionID, acpID); err != nil {
+		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
+		return
+	}
+	s.promptQueue.ClearSession(sessionID)
 	s.activityMu.Lock()
 	delete(s.activityTrackers, sessionID)
 	s.activityMu.Unlock()
 	s.childParentsMu.Lock()
 	delete(s.childParents, sessionID)
 	s.childParentsMu.Unlock()
-	acpID := effectiveACPSessionID(sess)
-	s.unbindACPSessionAliasesForLogical(sessionID)
 	_ = s.acpMgr.CloseSession(ctx, acpID)
-
-	if err := s.store.DeleteSession(ctx, sessionID); err != nil && !errors.Is(err, store.ErrNotFound) {
-		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
-		return
-	}
 	_ = os.RemoveAll(filepath.Join(s.cfg.Storage.UploadDir, sanitizePathSegment(sessionID)))
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deleted":    true,
 		"session_id": sessionID,
 	})
+}
+
+func (s *Server) deleteSessionWithEvent(ctx context.Context, sessionID, acpID string) error {
+	s.acpDiscoveryMu.Lock()
+	defer s.acpDiscoveryMu.Unlock()
+	s.acpRewindMu.Lock()
+	defer s.acpRewindMu.Unlock()
+	s.eventMu.Lock()
+	defer s.eventMu.Unlock()
+	ev, err := s.store.DeleteSessionWithEvent(ctx, sessionID, acpID)
+	if err != nil {
+		return err
+	}
+	s.unbindACPSessionAliasesForLogical(sessionID)
+	s.markRetiredACPSession(acpID)
+	s.hub.Broadcast(ev)
+	return nil
 }
 
 func (s *Server) handleGetSessionEvents(w http.ResponseWriter, r *http.Request) {
@@ -2016,6 +2123,11 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, CodeBadRequest, fmt.Sprintf("invalid prompt mode %q (expected auto|steer|queue|interrupt)", req.Mode))
 		return
 	}
+	release, ok := s.beginSessionOperation(w, sessionID, false)
+	if !ok {
+		return
+	}
+	defer release()
 
 	dbCtx, dbCancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer dbCancel()
@@ -2179,6 +2291,11 @@ func (s *Server) handleListSessionQueue(w http.ResponseWriter, r *http.Request) 
 func (s *Server) handleCancelQueuedPrompt(w http.ResponseWriter, r *http.Request) {
 	sessionID := r.PathValue("id")
 	queueID := r.PathValue("queue_id")
+	release, ok := s.beginSessionOperation(w, sessionID, false)
+	if !ok {
+		return
+	}
+	defer release()
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 
@@ -2216,6 +2333,11 @@ func (s *Server) handleSendQueuedPromptNow(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
+	release, ok := s.beginSessionOperation(w, sessionID, false)
+	if !ok {
+		return
+	}
+	defer release()
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
@@ -2480,33 +2602,21 @@ func (s *Server) runTurn(turnCtx context.Context, turnCancel context.CancelFunc,
 		}
 	}
 
-	// Ensure backing session is active inside its ACP pool (e.g., after daemon restart).
-	var (
-		res *acp.PromptResult
-		err error
-	)
-	if s.acpMgr.CachedSessionMeta(acpID) == nil {
-		actCtx, actCancel := context.WithTimeout(turnCtx, 30*time.Second)
-		_, err = s.acpMgr.ActivateSession(actCtx, acpID, safeCwd, sess.Pool, true)
-		actCancel()
-	}
-
 	seed := strings.TrimSpace(sess.ContextSeed)
 	effectiveBlocks := blocks
 	if seed != "" {
 		effectiveBlocks = prependContextSeed(blocks, seed)
 	}
 
-	if err == nil {
-		res, err = s.acpMgr.Prompt(turnCtx, acpID, effectiveBlocks)
-	}
+	res, err := s.acpMgr.PromptSession(turnCtx, acpID, safeCwd, sess.Pool, effectiveBlocks)
 
 	// Step 1: Decrement inFlight under turnsMu. If another steered prompt is still running,
 	// return immediately so we never emit premature turn.completed or mark session idle.
 	s.turnsMu.Lock()
 	delete(st.cancels, myGen)
 	st.inFlight--
-	hasFirstChunk := !st.firstChunkAt.IsZero()
+	turnFirstChunkAt := st.timing.FirstChunkAt()
+	hasFirstChunk := !turnFirstChunkAt.IsZero()
 	if st.inFlight > 0 {
 		s.turnsMu.Unlock()
 		if seed != "" && (err == nil || hasFirstChunk) {
@@ -2518,7 +2628,7 @@ func (s *Server) runTurn(turnCtx context.Context, turnCancel context.CancelFunc,
 	}
 	st.finishing = true
 	turnStartedAt := st.startedAt
-	turnFirstChunkAt := st.firstChunkAt
+	generationMs := st.timing.GenerationMillis()
 	s.turnsMu.Unlock()
 
 	if seed != "" && (err == nil || hasFirstChunk) {
@@ -2533,7 +2643,7 @@ func (s *Server) runTurn(turnCtx context.Context, turnCancel context.CancelFunc,
 	} else {
 		s.permQueue.CancelSession(sess.SessionID)
 
-		finishedAt := time.Now().UTC()
+		finishedAt := time.Now()
 		var durationMs int64
 		if !turnStartedAt.IsZero() && !finishedAt.Before(turnStartedAt) {
 			durationMs = finishedAt.Sub(turnStartedAt).Milliseconds()
@@ -2557,9 +2667,8 @@ func (s *Server) runTurn(turnCtx context.Context, turnCancel context.CancelFunc,
 		_ = s.store.UpdateSessionStatus(dbCtx, sess.SessionID, store.StatusIdle)
 		s.reconcileIdleSessionActivity(dbCtx, sess.SessionID, true)
 		var (
-			mergedUsage    *store.ContextUsage
-			resUsage       *acp.PromptUsage
-			sessionMetrics *store.SessionMetrics
+			mergedUsage *store.ContextUsage
+			resUsage    *acp.PromptUsage
 		)
 		if res != nil && res.Usage != nil {
 			resUsage = res.Usage
@@ -2581,10 +2690,7 @@ func (s *Server) runTurn(turnCtx context.Context, turnCancel context.CancelFunc,
 				mergedUsage = &patch
 			}
 		}
-		turnMetrics := store.ComputeTurnMetrics(resUsage, durationMs, ttftMs)
-		if sm, merr := s.store.RecordSessionTurnMetrics(dbCtx, sess.SessionID, turnMetrics); merr == nil && sm != nil {
-			sessionMetrics = sm
-		}
+		turnMetrics := store.ComputeTurnMetricsWithGeneration(resUsage, durationMs, ttftMs, generationMs)
 		dbCancel()
 
 		stopReason := "end_turn"
@@ -2600,10 +2706,7 @@ func (s *Server) runTurn(turnCtx context.Context, turnCancel context.CancelFunc,
 		if mergedUsage != nil {
 			completedPayload["usage"] = mergedUsage
 		}
-		if sessionMetrics != nil {
-			completedPayload["session_metrics"] = sessionMetrics
-		}
-		s.emitEvent(sess.SessionID, "turn.completed", completedPayload)
+		s.publishCompletedTurn(sess.SessionID, turnMetrics, completedPayload)
 	}
 
 	// Step 3: Atomically hand off to the next queued interjection (if any) or clear activeTurns.
@@ -2661,6 +2764,22 @@ func (s *Server) runTurn(turnCtx context.Context, turnCancel context.CancelFunc,
 	}
 }
 
+func (s *Server) publishCompletedTurn(sessionID string, metrics store.TurnMetrics, payload map[string]any) {
+	s.eventMu.Lock()
+	defer s.eventMu.Unlock()
+	if s.shuttingDown.Load() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ev, err := s.store.CompleteTurnWithEvent(ctx, sessionID, metrics, payload)
+	if err != nil {
+		s.logger.Error("persist completed turn failed", "session_id", sessionID, "err", err)
+		return
+	}
+	s.hub.Broadcast(ev)
+}
+
 func (s *Server) finishTurnFailed(sessionID, turnID string, err error) {
 	s.permQueue.CancelSession(sessionID)
 
@@ -2700,6 +2819,11 @@ func (s *Server) handleCancelSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	release, ok := s.beginSessionOperation(w, sessionID, false)
+	if !ok {
+		return
+	}
+	defer release()
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
@@ -2821,6 +2945,11 @@ func (s *Server) handlePatchSessionConfig(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	release, ok := s.beginSessionOperation(w, sessionID, false)
+	if !ok {
+		return
+	}
+	defer release()
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
 
@@ -2882,7 +3011,7 @@ func (s *Server) handlePatchSessionConfig(w http.ResponseWriter, r *http.Request
 
 	var meta *acp.SessionMeta
 	if modelReq != "" || thinkingReq != "" || acpMode != "" {
-		meta, err = s.acpMgr.SetConfig(ctx, acpSessionID, modelReq, thinkingReq, acpMode)
+		meta, err = s.acpMgr.SetSessionConfig(ctx, acpSessionID, s.resolveSafeActivateCwd(ctx, sess, ""), sess.Pool, modelReq, thinkingReq, acpMode)
 		if err != nil {
 			// If caller was only enabling bypass mode and upstream rejected optional "auto" mode switch,
 			// fall back cleanly to cached metadata so auto_approve_all still takes effect immediately.

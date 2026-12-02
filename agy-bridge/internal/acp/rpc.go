@@ -72,6 +72,19 @@ type rpcResponse struct {
 	Err    error
 }
 
+const (
+	writeWaiting = iota
+	writeStarted
+	writeFinished
+	writeCancelled
+)
+
+type rpcWrite struct {
+	data   []byte
+	state  atomic.Uint32
+	result chan error
+}
+
 // NotificationHandler receives server-to-client JSON-RPC notifications (e.g., session/update).
 type NotificationHandler func(method string, params json.RawMessage)
 
@@ -93,17 +106,18 @@ type RPCClient struct {
 	onRequest RequestHandler
 	onExit    func(err error)
 
-	writeMu sync.Mutex
-	nextID  atomic.Int64
+	writes         chan *rpcWrite
+	closeStdinOnce sync.Once
+	nextID         atomic.Int64
 
 	pendingMu sync.Mutex
 	pending   map[string]chan rpcResponse
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	closed atomic.Bool
-	doneCh chan struct{}
-	exitMu sync.Mutex
+	ctx     context.Context
+	cancel  context.CancelFunc
+	closed  atomic.Bool
+	doneCh  chan struct{}
+	exitMu  sync.Mutex
 	exitErr error
 }
 
@@ -170,6 +184,7 @@ func newRPCClient(stdin io.WriteCloser, stdout, stderr io.ReadCloser, cmd *exec.
 		onRequest: opts.OnRequest,
 		onExit:    opts.OnExit,
 		pending:   make(map[string]chan rpcResponse),
+		writes:    make(chan *rpcWrite),
 		ctx:       ctx,
 		cancel:    cancel,
 		doneCh:    make(chan struct{}),
@@ -178,6 +193,7 @@ func newRPCClient(stdin io.WriteCloser, stdout, stderr io.ReadCloser, cmd *exec.
 	if stderr != nil {
 		go c.drainStderr()
 	}
+	go c.writeLoop()
 	go c.readLoop()
 	return c
 }
@@ -223,33 +239,47 @@ func (c *RPCClient) Call(ctx context.Context, method string, params any, out any
 		Method:  method,
 		Params:  paramsRaw,
 	}
-	if err := c.writeFrame(frame); err != nil {
+	writeCtx, cancelWrite := context.WithTimeout(ctx, timeoutSessionOp)
+	err := c.writeFrame(writeCtx, frame)
+	cancelWrite()
+	if err != nil {
 		cleanup()
 		return fmt.Errorf("write request %s: %w", method, err)
 	}
 
+	var resp rpcResponse
 	select {
-	case resp := <-ch:
-		if resp.Err != nil {
-			return resp.Err
-		}
-		if out != nil && len(resp.Result) > 0 && !bytes.Equal(bytes.TrimSpace(resp.Result), []byte("null")) {
-			if err := json.Unmarshal(resp.Result, out); err != nil {
-				return fmt.Errorf("unmarshal result for %s: %w", method, err)
-			}
-		}
-		return nil
+	case resp = <-ch:
 	case <-ctx.Done():
 		cleanup()
 		return ctx.Err()
-	case <-c.doneCh:
-		cleanup()
-		return c.getExitErr()
+	case <-c.ctx.Done():
+		// Process exit can race with delivery of a final response already read from stdout.
+		select {
+		case resp = <-ch:
+		default:
+			cleanup()
+			return c.getExitErr()
+		}
 	}
+	if resp.Err != nil {
+		return resp.Err
+	}
+	if out != nil && len(resp.Result) > 0 && !bytes.Equal(bytes.TrimSpace(resp.Result), []byte("null")) {
+		if err := json.Unmarshal(resp.Result, out); err != nil {
+			return fmt.Errorf("unmarshal result for %s: %w", method, err)
+		}
+	}
+	return nil
 }
 
 // Notify sends a JSON-RPC 2.0 notification (no ID, no response expected).
 func (c *RPCClient) Notify(method string, params any) error {
+	return c.NotifyContext(c.ctx, method, params)
+}
+
+// NotifyContext sends a notification and bounds the time spent writing it to stdin.
+func (c *RPCClient) NotifyContext(ctx context.Context, method string, params any) error {
 	if c.closed.Load() {
 		return ErrClientClosed
 	}
@@ -261,7 +291,7 @@ func (c *RPCClient) Notify(method string, params any) error {
 		}
 		paramsRaw = b
 	}
-	return c.writeFrame(rpcEnvelope{
+	return c.writeFrame(ctx, rpcEnvelope{
 		JSONRPC: "2.0",
 		Method:  method,
 		Params:  paramsRaw,
@@ -289,9 +319,7 @@ func (c *RPCClient) Close() error {
 		return nil
 	}
 	c.cancel()
-	if c.stdin != nil {
-		_ = c.stdin.Close()
-	}
+	c.closeStdin()
 	if c.cmd != nil && c.cmd.Process != nil {
 		select {
 		case <-c.doneCh:
@@ -302,24 +330,97 @@ func (c *RPCClient) Close() error {
 			case <-time.After(2 * time.Second):
 			}
 		}
+	} else if c.stdout != nil {
+		_ = c.stdout.Close()
 	}
 	return nil
 }
 
-func (c *RPCClient) writeFrame(v any) error {
+func (c *RPCClient) closeStdin() {
+	c.closeStdinOnce.Do(func() {
+		if c.stdin != nil {
+			go c.stdin.Close()
+		}
+	})
+}
+
+func (c *RPCClient) abortWrite() {
+	if c.closed.Swap(true) {
+		return
+	}
+	c.cancel()
+	c.closeStdin()
+	go func() {
+		// A partially written JSON-RPC frame invalidates the stream. Killing the worker also
+		// unblocks a synchronous OS pipe write on platforms without pipe write deadlines.
+		if c.cmd != nil && c.cmd.Process != nil {
+			_ = c.cmd.Process.Kill()
+		} else if c.stdout != nil {
+			_ = c.stdout.Close()
+		}
+	}()
+}
+
+func (c *RPCClient) writeFrame(ctx context.Context, v any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	data, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	data = append(data, '\n')
-
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	if c.stdin == nil {
+	request := &rpcWrite{data: append(data, '\n'), result: make(chan error, 1)}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.ctx.Done():
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return ErrClientClosed
+	case c.writes <- request:
+	}
+	select {
+	case err := <-request.result:
+		return err
+	case <-ctx.Done():
+		if !request.state.CompareAndSwap(writeWaiting, writeCancelled) && request.state.CompareAndSwap(writeStarted, writeCancelled) {
+			c.abortWrite()
+		}
+		return ctx.Err()
+	case <-c.ctx.Done():
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		return ErrClientClosed
 	}
-	_, err = c.stdin.Write(data)
-	return err
+}
+
+func (c *RPCClient) writeLoop() {
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case request := <-c.writes:
+			if !request.state.CompareAndSwap(writeWaiting, writeStarted) {
+				continue
+			}
+			if c.closed.Load() || c.stdin == nil {
+				request.result <- ErrClientClosed
+				return
+			}
+			n, err := c.stdin.Write(request.data)
+			if err == nil && n != len(request.data) {
+				err = io.ErrShortWrite
+			}
+			request.state.Store(writeFinished)
+			request.result <- err
+			if err != nil {
+				c.abortWrite()
+				return
+			}
+		}
+	}
 }
 
 func (c *RPCClient) drainStderr() {
@@ -341,6 +442,7 @@ func (c *RPCClient) readLoop() {
 	defer func() {
 		c.closed.Store(true)
 		c.cancel()
+		c.closeStdin()
 		if c.cmd != nil {
 			waitErr := c.cmd.Wait()
 			if readErr == nil && waitErr != nil {
@@ -444,7 +546,9 @@ func (c *RPCClient) handleLine(line []byte) {
 
 func (c *RPCClient) handleInboundRequest(id json.RawMessage, method string, params json.RawMessage) {
 	if c.onRequest == nil {
-		_ = c.writeFrame(rpcEnvelope{
+		ctx, cancel := context.WithTimeout(c.ctx, timeoutCancel)
+		defer cancel()
+		_ = c.writeFrame(ctx, rpcEnvelope{
 			JSONRPC: "2.0",
 			ID:      id,
 			Error:   &RPCError{Code: -32601, Message: fmt.Sprintf("method %q not implemented by client", method)},
@@ -456,9 +560,11 @@ func (c *RPCClient) handleInboundRequest(id json.RawMessage, method string, para
 	if c.closed.Load() {
 		return
 	}
+	ctx, cancel := context.WithTimeout(c.ctx, timeoutCancel)
+	defer cancel()
 
 	if rpcErr != nil {
-		if err := c.writeFrame(rpcEnvelope{
+		if err := c.writeFrame(ctx, rpcEnvelope{
 			JSONRPC: "2.0",
 			ID:      id,
 			Error:   rpcErr,
@@ -475,7 +581,7 @@ func (c *RPCClient) handleInboundRequest(id json.RawMessage, method string, para
 		b, err := json.Marshal(res)
 		if err != nil {
 			c.logger.Error("failed to marshal inbound request response", "pool", c.label, "method", method, "err", err)
-			_ = c.writeFrame(rpcEnvelope{
+			_ = c.writeFrame(ctx, rpcEnvelope{
 				JSONRPC: "2.0",
 				ID:      id,
 				Error:   &RPCError{Code: -32603, Message: "internal marshal error"},
@@ -485,7 +591,7 @@ func (c *RPCClient) handleInboundRequest(id json.RawMessage, method string, para
 		resultRaw = b
 	}
 
-	if err := c.writeFrame(rpcEnvelope{
+	if err := c.writeFrame(ctx, rpcEnvelope{
 		JSONRPC: "2.0",
 		ID:      id,
 		Result:  resultRaw,

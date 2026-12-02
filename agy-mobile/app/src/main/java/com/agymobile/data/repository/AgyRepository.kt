@@ -5,7 +5,9 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.util.Log
 import androidx.core.content.FileProvider
+import androidx.room.withTransaction
 import com.agymobile.data.local.AgyDatabase
 import com.agymobile.data.local.CachedEventEntity
 import com.agymobile.data.local.ProjectEntity
@@ -76,6 +78,7 @@ import com.agymobile.model.TurnMetrics
 import com.agymobile.model.UpdateProxyRequest
 import com.agymobile.service.ActiveTaskMonitorService
 import com.agymobile.service.NotificationHelper
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -112,7 +115,7 @@ import java.util.concurrent.ConcurrentHashMap
  * - Android Keystore AES-256-GCM Bearer tokens (`TokenVault`)
  * - REST API (`BridgeRestClient`)
  * - Persistent WebSockets (`BridgeWebSocketClient`) with `after_seq` replay
- * - Per-session incremental O(1) timeline buffer with 40ms UI throttling & batched Room persistence
+ * - Per-session incremental timeline with 40ms UI throttling and durable replay
  * - Optimistic user message rendering & mid-run interjection queue management
  * - Subagent tracker & Swarm panel live activity state
  * - Network transition monitor (`NetworkMonitor`) & Foreground service / graded notifications
@@ -136,6 +139,8 @@ class AgyRepository(
 
     private val wsClients = ConcurrentHashMap<String, BridgeWebSocketClient>()
     private val wsJobs = ConcurrentHashMap<String, Job>()
+    private val sessionIndexMutex = Mutex()
+    private val sessionIndexRevisions = mutableMapOf<String, Long>()
     private val sessionConfigs = ConcurrentHashMap<String, MutableStateFlow<SessionConfigOptions>>()
     private val serverConfigTemplates = ConcurrentHashMap<String, SessionConfigOptions>()
     private val serverDraftConfigs = ConcurrentHashMap<String, MutableStateFlow<SessionConfigOptions>>()
@@ -365,15 +370,15 @@ class AgyRepository(
         private val serverId: String,
         private val sessionId: String
     ) {
+        val historyMutex = Mutex()
+        var historyRevision = 0L
+        var hasSyncedHistory = false
         private val mutex = Mutex()
         @Volatile
         private var hydrated = false
         private val accumulator = IncrementalChatAccumulator()
         private val optimisticMessages = ArrayList<OptimisticUserMessage>()
-        private val pendingPersist = ArrayList<CachedEventEntity>()
-        private var pendingMaxSeq: Long = 0L
         private var uiFlushJob: Job? = null
-        private var dbFlushJob: Job? = null
 
         val chatItems = MutableStateFlow<List<ChatItem>>(emptyList())
         val queuedPrompts = MutableStateFlow<List<QueuedPromptItem>>(emptyList())
@@ -423,24 +428,14 @@ class AgyRepository(
             }
         }
 
-        suspend fun appendLiveEvent(
-            envelope: EventEnvelope,
-            immediateUi: Boolean,
-            immediatePersist: Boolean
-        ) {
+        suspend fun appendLiveEvent(envelope: EventEnvelope, immediateUi: Boolean) {
             ensureHydrated()
-            val shouldFlushDbNow = withContext(Dispatchers.Default) {
+            withContext(Dispatchers.Default) {
                 mutex.withLock {
                     val prevActivity = accumulator.latestAgentActivity
                     val changed = accumulator.append(envelope)
                     if (envelope.type == EventType.TURN_STARTED) {
                         pruneConfirmedOptimisticsLocked()
-                    }
-                    if (envelope.seq > 0L && envelope.sessionId.isNotBlank()) {
-                        pendingPersist.add(CachedEventEntity.fromEnvelope(serverId, envelope))
-                        if (envelope.seq > pendingMaxSeq) {
-                            pendingMaxSeq = envelope.seq
-                        }
                     }
                     val nextActivity = accumulator.latestAgentActivity
                     if (nextActivity != null && nextActivity !== prevActivity && agentActivity.value != nextActivity) {
@@ -460,44 +455,22 @@ class AgyRepository(
                         }
                     }
 
-                    val flushNow = immediatePersist || pendingPersist.size >= PERSIST_BATCH_SIZE
-                    if (!flushNow && pendingPersist.isNotEmpty() && dbFlushJob?.isActive != true) {
-                        dbFlushJob = repoScope.launch {
-                            delay(PERSIST_FLUSH_DELAY_MS)
-                            flushPendingPersist()
-                        }
-                    }
-                    flushNow
                 }
-            }
-            if (shouldFlushDbNow) {
-                flushPendingPersist()
             }
         }
 
-        suspend fun resetToServerEvents(
-            events: List<EventEnvelope>,
-            settleNonTerminal: Boolean = false
-        ): AccumulatedSessionTimeline {
+        suspend fun resetAfterRewind(events: List<EventEnvelope>): AccumulatedSessionTimeline {
             return withContext(Dispatchers.Default) {
                 mutex.withLock {
                     hydrated = true
                     uiFlushJob?.cancel()
                     uiFlushJob = null
-                    dbFlushJob?.cancel()
-                    dbFlushJob = null
-                    pendingPersist.clear()
-                    pendingMaxSeq = 0L
-                    optimisticMessages.clear()
-                    queuedPrompts.value = emptyList()
                     val cfgFlow = configFlowFor(serverId, sessionId)
                     accumulator.reset(events = events, initialConfig = cfgFlow.value)
-                    val snap = accumulator.snapshot(
-                        optimisticMessages = emptyList(),
-                        settleNonTerminal = settleNonTerminal
-                    )
+                    pruneConfirmedOptimisticsLocked()
+                    val snap = accumulator.snapshot(optimisticMessages)
                     chatItems.value = snap.items
-                    snap.latestAgentActivity?.let { agentActivity.value = it }
+                    agentActivity.value = snap.latestAgentActivity
                     snap
                 }
             }
@@ -614,30 +587,8 @@ class AgyRepository(
             return reconciled
         }
 
-        suspend fun flushPendingPersist() {
-            val (batch, maxSeq) = mutex.withLock {
-                dbFlushJob?.cancel()
-                dbFlushJob = null
-                if (pendingPersist.isEmpty()) {
-                    return
-                }
-                val copy = pendingPersist.toList()
-                val seq = pendingMaxSeq
-                pendingPersist.clear()
-                pendingMaxSeq = 0L
-                copy to seq
-            }
-            withContext(Dispatchers.IO) {
-                cachedEventDao.upsertAll(batch)
-                if (maxSeq > 0L) {
-                    serverDao.advanceLastAckedSeq(serverId, maxSeq)
-                }
-            }
-        }
-
         fun dispose() {
             uiFlushJob?.cancel()
-            dbFlushJob?.cancel()
         }
 
         private fun pruneConfirmedOptimisticsLocked() {
@@ -661,8 +612,6 @@ class AgyRepository(
 
     override suspend fun connectServer(serverId: String) {
         val server = serverDao.getById(serverId) ?: return
-        if (wsClients.containsKey(serverId)) return
-
         val wsClient = BridgeWebSocketClient(
             serverId = serverId,
             baseUrl = server.baseUrl,
@@ -671,7 +620,7 @@ class AgyRepository(
             scope = repoScope,
             baseHttpClient = restClient.directBaseClient
         )
-        wsClients[serverId] = wsClient
+        if (wsClients.putIfAbsent(serverId, wsClient) != null) return
 
         val job = repoScope.launch {
             launch {
@@ -681,8 +630,19 @@ class AgyRepository(
                 }
             }
             launch {
+                var lastAppliedSeq = serverDao.getLastAckedSeq(serverId) ?: 0L
                 wsClient.events.collect { envelope ->
-                    handleWebSocketEvent(serverId, envelope)
+                    val durable = shouldAdvanceAckedSeq(envelope)
+                    if (durable && envelope.seq <= lastAppliedSeq) return@collect
+                    try {
+                        applyWebSocketEvent(serverId, envelope, durable)
+                        if (durable) lastAppliedSeq = envelope.seq
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w("AgyRepository", "Could not apply bridge event ${envelope.seq}", e)
+                        wsClient.retryFromDurableCursor()
+                    }
                 }
             }
         }
@@ -734,13 +694,14 @@ class AgyRepository(
 
         // Fetch sessions BEFORE projects so bridge ACP session/list auto-discovery finishes
         // registering newly discovered workspaces before GET /api/v1/projects runs.
+        val indexRevision = sessionIndexMutex.withLock { sessionIndexRevisions[serverId] }
         runCatching { restClient.listSessions(server.baseUrl, token) }
             .onSuccess { sessions ->
-                val merged = mergeSessionsWithCachedMetadata(serverId, sessions)
-                sessionDao.replaceForServer(
-                    serverId = serverId,
-                    sessions = merged
-                )
+                sessionIndexMutex.withLock {
+                    if (sessionIndexRevisions[serverId] == indexRevision) {
+                        sessionDao.replaceForServer(serverId, mergeSessionsWithCachedMetadata(serverId, sessions))
+                    }
+                }
             }
             .onFailure { handleAuthErrorIfNeeded(serverId, it) }
 
@@ -862,19 +823,8 @@ class AgyRepository(
     }
 
     private suspend fun disconnectServer(serverId: String) {
-        flushAllPendingPersistForServer(serverId)
         wsClients.remove(serverId)?.stop()
         wsJobs.remove(serverId)?.cancel()
-    }
-
-    private suspend fun flushAllPendingPersistForServer(serverId: String) {
-        val prefix = "$serverId::"
-        val controllers = sessionStreams.entries
-            .filter { it.key.startsWith(prefix) }
-            .map { it.value }
-        for (controller in controllers) {
-            controller.flushPendingPersist()
-        }
     }
 
     // -------------------------------------------------------------------------
@@ -1011,15 +961,19 @@ class AgyRepository(
         val (server, token) = requireServerCredentials(serverId)
         val controller = streamFor(serverId, sessionId)
         controller.ensureHydrated()
-        controller.flushPendingPersist()
 
-        var cursor = cachedEventDao.getMaxSeqForSession(serverId, sessionId)
+        val (startingCursor, revision) = controller.historyMutex.withLock {
+            // Older versions could acknowledge events that never reached Room. Scan the
+            // retained history once per opened session to repair gaps in that cache.
+            val cursor = if (controller.hasSyncedHistory) cachedEventDao.getMaxSeqForSession(serverId, sessionId) else 0L
+            cursor to controller.historyRevision
+        }
+        var cursor = startingCursor
+        var upperBound: Long? = null
         val pageSize = 200
-        var pagesFetched = 0
-        val maxPages = 25
         val fetchedEnvelopes = ArrayList<EventEnvelope>()
 
-        while (pagesFetched < maxPages) {
+        while (true) {
             val resp = restClient.getSessionEvents(
                 baseUrl = server.baseUrl,
                 token = token,
@@ -1027,37 +981,46 @@ class AgyRepository(
                 afterSeq = cursor,
                 limit = pageSize
             )
+            val head = upperBound ?: resp.latestSeq.takeIf { it > 0 } ?: Long.MAX_VALUE
+            upperBound = head
             if (resp.events.isEmpty()) break
 
             val normalized = resp.events.map { ev ->
                 if (ev.sessionId.isBlank()) ev.copy(sessionId = sessionId) else ev
             }
-            val entities = normalized.map { CachedEventEntity.fromEnvelope(serverId, it) }
-            cachedEventDao.upsertAll(entities)
-            fetchedEnvelopes.addAll(normalized)
+            fetchedEnvelopes.addAll(normalized.filter { it.seq > cursor && it.seq <= head })
 
             val maxInPage = normalized.maxOfOrNull { it.seq } ?: cursor
-            if (maxInPage > cursor) {
-                cursor = maxInPage
-                serverDao.advanceLastAckedSeq(serverId, maxInPage)
-            } else {
-                break
-            }
-            if (resp.events.size < pageSize) break
-            pagesFetched++
+            if (maxInPage <= cursor || maxInPage >= head || resp.events.size < pageSize) break
+            cursor = maxInPage
         }
 
+        controller.historyMutex.withLock {
+            if (controller.historyRevision != revision || sessionStreams[sessionKey(serverId, sessionId)] !== controller) {
+                return@withLock
+            }
+            mergeSessionHistory(serverId, sessionId, controller, fetchedEnvelopes)
+            controller.hasSyncedHistory = true
+        }
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    private suspend fun mergeSessionHistory(
+        serverId: String,
+        sessionId: String,
+        controller: SessionStreamController,
+        fetchedEnvelopes: List<EventEnvelope>
+    ) {
         val sessionStatus = SessionStatus.fromWire(sessionDao.getById(serverId, sessionId)?.status)
         if (fetchedEnvelopes.isNotEmpty()) {
-            val acc = controller.appendSyncedEvents(
-                events = fetchedEnvelopes,
-                settleNonTerminal = !sessionStatus.isActive
-            )
-            acc.latestContextUsage?.let { usage ->
-                mergeSessionContextUsage(serverId, sessionId, usage, usage.updatedAt)
-            }
-            acc.latestSessionMetrics?.let { metrics ->
-                persistSessionMetrics(serverId, sessionId, metrics, Instant.now().toString())
+            cachedEventDao.upsertAll(fetchedEnvelopes.map { CachedEventEntity.fromEnvelope(serverId, it) })
+            val rewinds = fetchedEnvelopes.filter { it.type == EventType.SESSION_REWOUND }
+            val acc = if (rewinds.isNotEmpty()) {
+                reconcileRewindHistory(serverId, sessionId, rewinds)
+            } else {
+                controller.appendSyncedEvents(fetchedEnvelopes, settleNonTerminal = !sessionStatus.isActive).also { timeline ->
+                    timeline.latestContextUsage?.let { mergeSessionContextUsage(serverId, sessionId, it, it.updatedAt) }
+                    timeline.latestSessionMetrics?.let { persistSessionMetrics(serverId, sessionId, it, Instant.now().toString()) }
+                }
             }
             acc.latestAvailableCommands?.let { cmds ->
                 if (cmds.isNotEmpty()) {
@@ -1078,8 +1041,7 @@ class AgyRepository(
         } else if (!sessionStatus.isActive) {
             controller.reconcileActivityForIdle()
         }
-        Unit
-    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+    }
 
     override suspend fun refreshSessionActivity(
         serverId: String,
@@ -1101,13 +1063,25 @@ class AgyRepository(
     override suspend fun deleteSession(serverId: String, sessionId: String): Result<Unit> = runCatching {
         val (server, token) = requireServerCredentials(serverId)
         restClient.deleteSession(server.baseUrl, token, sessionId)
-        sessionStreams.remove(sessionKey(serverId, sessionId))?.dispose()
-        cachedEventDao.deleteBySession(serverId, sessionId)
-        sessionDao.deleteById(serverId, sessionId)
-        sessionConfigs.remove(sessionKey(serverId, sessionId))
-        sessionCommands.remove(sessionKey(serverId, sessionId))
-        Unit
+        val controller = sessionStreams[sessionKey(serverId, sessionId)]
+        if (controller != null) {
+            controller.historyMutex.withLock { removeCachedSession(serverId, sessionId) }
+        } else {
+            removeCachedSession(serverId, sessionId)
+        }
     }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    private suspend fun removeCachedSession(serverId: String, sessionId: String) {
+        db.withTransaction {
+            cachedEventDao.deleteBySession(serverId, sessionId)
+            sessionDao.deleteById(serverId, sessionId)
+        }
+        val key = sessionKey(serverId, sessionId)
+        sessionStreams.remove(key)?.dispose()
+        sessionConfigs.remove(key)
+        sessionCommands.remove(key)
+        parkedIdleSessions.remove(key)
+    }
 
     override suspend fun updateSessionConfig(
         serverId: String,
@@ -1574,12 +1548,13 @@ class AgyRepository(
                 attachmentIds = attachmentIds
             )
         )
-        parkedIdleSessions.remove(sessionKey(serverId, sessionId))
-        resp.session?.let { updated ->
-            val merged = mergeSessionsWithCachedMetadata(serverId, listOf(updated)).first()
-            sessionDao.upsert(merged)
+        // The authoritative marker is part of both WS replay and REST history.
+        // Synchronizing history leaves already-received edit turns intact.
+        if (resp.rewindEventSeq <= 0L ||
+            cachedEventDao.getMaxSeqForSession(serverId, sessionId) < resp.rewindEventSeq
+        ) {
+            syncSessionEvents(serverId, sessionId)
         }
-        reloadSessionAfterRewind(serverId, sessionId, resp.rewoundToSeq.takeIf { it > 0L } ?: targetSeq)
         resp
     }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
 
@@ -1625,52 +1600,32 @@ class AgyRepository(
         restClient.askSessionBtw(server.baseUrl, token, sessionId, question)
     }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
 
-    private suspend fun reloadSessionAfterRewind(
+    // The caller holds the stream history mutex across persistence and replay.
+    private suspend fun reconcileRewindHistory(
         serverId: String,
         sessionId: String,
-        targetSeq: Long
-    ) {
+        markerEvents: List<EventEnvelope>
+    ): AccumulatedSessionTimeline {
         val controller = streamFor(serverId, sessionId)
-        if (targetSeq > 0L) {
-            cachedEventDao.deleteFromSeq(serverId, sessionId, targetSeq)
-        } else {
-            cachedEventDao.deleteBySession(serverId, sessionId)
-        }
-        val (server, token) = resolveServerCredentials(serverId) ?: run {
-            val remaining = cachedEventDao.getBySession(serverId, sessionId).map { it.toEnvelope() }
-            controller.resetToServerEvents(remaining, settleNonTerminal = true)
-            return
-        }
-        val fetched = ArrayList<EventEnvelope>()
-        var cursor = 0L
-        val pageSize = 200
-        var pages = 0
-        while (pages < 50) {
-            val resp = runCatching {
-                restClient.getSessionEvents(
-                    baseUrl = server.baseUrl,
-                    token = token,
-                    sessionId = sessionId,
-                    afterSeq = cursor,
-                    limit = pageSize
-                )
-            }.getOrNull() ?: break
-            if (resp.events.isEmpty()) break
-            val normalized = resp.events.map { ev ->
-                if (ev.sessionId.isBlank()) ev.copy(sessionId = sessionId) else ev
+        controller.historyRevision++
+        val events = db.withTransaction {
+            for (marker in markerEvents.sortedBy { it.seq }) {
+                val discarded = marker.rewoundSequenceRange() ?: continue
+                cachedEventDao.deleteSeqRange(serverId, sessionId, discarded.first, marker.seq)
+                cachedEventDao.upsert(CachedEventEntity.fromEnvelope(serverId, marker))
             }
-            fetched.addAll(normalized)
-            val maxInPage = normalized.maxOfOrNull { it.seq } ?: cursor
-            if (maxInPage > cursor) cursor = maxInPage else break
-            if (resp.events.size < pageSize) break
-            pages++
+            cachedEventDao.getBySession(serverId, sessionId).map { it.toEnvelope() }
         }
-        cachedEventDao.deleteBySession(serverId, sessionId)
-        if (fetched.isNotEmpty()) {
-            cachedEventDao.upsertAll(fetched.map { CachedEventEntity.fromEnvelope(serverId, it) })
+        val timeline = controller.resetAfterRewind(events)
+        db.withTransaction {
+            sessionDao.updateContextUsage(
+                serverId, sessionId, SessionEntity.encodeContextUsage(timeline.latestContextUsage), ""
+            )
+            sessionDao.updateSessionMetrics(
+                serverId, sessionId, SessionEntity.encodeSessionMetrics(timeline.latestSessionMetrics), ""
+            )
         }
-        val status = SessionStatus.fromWire(sessionDao.getById(serverId, sessionId)?.status)
-        controller.resetToServerEvents(fetched, settleNonTerminal = !status.isActive)
+        return timeline
     }
 
     override suspend fun respondPermission(
@@ -1885,22 +1840,60 @@ class AgyRepository(
     // Realtime WebSocket Event Handling
     // -------------------------------------------------------------------------
 
-    private suspend fun handleWebSocketEvent(serverId: String, envelope: EventEnvelope) {
-        var watermarkDeferredToBatch = false
+    private suspend fun applyWebSocketEvent(serverId: String, envelope: EventEnvelope, durable: Boolean) {
+        val apply: suspend () -> Unit = {
+            handleWebSocketEvent(serverId, envelope)
+            if (durable) persistWebSocketCursor(serverId, envelope)
+        }
+        val controller = when {
+            envelope.sessionId.isBlank() || envelope.type == EventType.SESSION_CREATED -> null
+            envelope.type == EventType.SESSION_DELETED -> sessionStreams[sessionKey(serverId, envelope.sessionId)]
+            else -> streamFor(serverId, envelope.sessionId)
+        }
+        if (controller == null) apply() else controller.historyMutex.withLock { apply() }
+    }
 
+    private suspend fun persistWebSocketCursor(serverId: String, envelope: EventEnvelope) {
+        db.withTransaction {
+            if (envelope.sessionId.isNotBlank() && envelope.type in cachedTranscriptEventTypes) {
+                cachedEventDao.upsert(CachedEventEntity.fromEnvelope(serverId, envelope))
+            }
+            serverDao.advanceLastAckedSeq(serverId, envelope.seq)
+        }
+    }
+
+    private suspend fun handleWebSocketEvent(serverId: String, envelope: EventEnvelope) {
         when (envelope.type) {
             EventType.SYNC_SNAPSHOT -> handleSyncSnapshot(serverId, envelope)
+
+            EventType.SESSION_CREATED -> {
+                val session = envelope.payload["session"]?.let {
+                    AgyJson.decodeFromJsonElement<SessionSummary>(it)
+                }
+                if (session != null && session.sessionId.isNotBlank()) {
+                    sessionIndexMutex.withLock {
+                        if (sessionDao.getById(serverId, session.sessionId) == null) {
+                            sessionDao.upsert(SessionEntity.fromDomain(serverId, session))
+                        }
+                        sessionIndexRevisions[serverId] = envelope.seq
+                    }
+                }
+            }
+
+            EventType.SESSION_DELETED -> {
+                if (envelope.sessionId.isNotBlank()) {
+                    sessionIndexMutex.withLock {
+                        removeCachedSession(serverId, envelope.sessionId)
+                        sessionIndexRevisions[serverId] = envelope.seq
+                    }
+                }
+            }
 
             EventType.TURN_STARTED -> {
                 if (envelope.sessionId.isNotBlank()) {
                     parkedIdleSessions.remove(sessionKey(serverId, envelope.sessionId))
                     val controller = streamFor(serverId, envelope.sessionId)
-                    controller.appendLiveEvent(
-                        envelope = envelope,
-                        immediateUi = true,
-                        immediatePersist = true
-                    )
-                    watermarkDeferredToBatch = envelope.seq > 0L
+                    controller.appendLiveEvent(envelope, immediateUi = true)
                     sessionDao.updateStatus(
                         serverId = serverId,
                         sessionId = envelope.sessionId,
@@ -1952,12 +1945,7 @@ class AgyRepository(
                         (rawKind == SessionUpdateKind.TOOL_CALL_UPDATE && !isTerminalToolUpdate)
 
                     val controller = streamFor(serverId, envelope.sessionId)
-                    controller.appendLiveEvent(
-                        envelope = envelope,
-                        immediateUi = !isHighFreqChunk,
-                        immediatePersist = !isHighFreqChunk
-                    )
-                    watermarkDeferredToBatch = envelope.seq > 0L
+                    controller.appendLiveEvent(envelope, immediateUi = !isHighFreqChunk)
 
                     // If a coordinator was previously parked in `swarm_wait` (idle) and resumes
                     // generating non-swarm_wait work, immediately restore Room status to `running`.
@@ -1994,7 +1982,6 @@ class AgyRepository(
                 val domain = wire.toDomain(serverId = serverId, fallbackSessionId = envelope.sessionId)
                 addOrUpdatePendingPermission(domain, notify = true)
                 if (domain.sessionId.isNotBlank()) {
-                    streamFor(serverId, domain.sessionId).flushPendingPersist()
                     sessionDao.updateStatus(
                         serverId = serverId,
                         sessionId = domain.sessionId,
@@ -2040,12 +2027,7 @@ class AgyRepository(
                     parkedIdleSessions.remove(sessionKey(serverId, envelope.sessionId))
                     val ts = envelope.ts.ifBlank { Instant.now().toString() }
                     val controller = streamFor(serverId, envelope.sessionId)
-                    controller.appendLiveEvent(
-                        envelope = envelope,
-                        immediateUi = true,
-                        immediatePersist = true
-                    )
-                    watermarkDeferredToBatch = envelope.seq > 0L
+                    controller.appendLiveEvent(envelope, immediateUi = true)
                     sessionDao.updateStatus(
                         serverId = serverId,
                         sessionId = envelope.sessionId,
@@ -2090,12 +2072,7 @@ class AgyRepository(
                 if (envelope.sessionId.isNotBlank()) {
                     parkedIdleSessions.remove(sessionKey(serverId, envelope.sessionId))
                     val controller = streamFor(serverId, envelope.sessionId)
-                    controller.appendLiveEvent(
-                        envelope = envelope,
-                        immediateUi = true,
-                        immediatePersist = true
-                    )
-                    watermarkDeferredToBatch = envelope.seq > 0L
+                    controller.appendLiveEvent(envelope, immediateUi = true)
                     val errorCode = (envelope.payload["error_code"] as? JsonPrimitive)?.contentOrNull.orEmpty()
                     val message = (envelope.payload["message"] as? JsonPrimitive)?.contentOrNull.orEmpty()
                     val isCancelled = errorCode.equals("CANCELLED", ignoreCase = true) ||
@@ -2126,13 +2103,10 @@ class AgyRepository(
             }
 
             EventType.SESSION_REWOUND -> {
-                if (envelope.sessionId.isNotBlank()) {
+                if (envelope.sessionId.isNotBlank() && envelope.rewoundSequenceRange() != null) {
                     parkedIdleSessions.remove(sessionKey(serverId, envelope.sessionId))
-                    val targetSeq = (envelope.payload["target_seq"] ?: envelope.payload["targetSeq"]
-                        ?: envelope.payload["rewound_to_seq"])
-                        ?.let { (it as? JsonPrimitive)?.contentOrNull?.toLongOrNull() }
-                        ?: 0L
-                    reloadSessionAfterRewind(serverId, envelope.sessionId, targetSeq)
+                    streamFor(serverId, envelope.sessionId).replaceQueuedPrompts(emptyList())
+                    reconcileRewindHistory(serverId, envelope.sessionId, listOf(envelope))
                 }
             }
 
@@ -2157,12 +2131,6 @@ class AgyRepository(
             }
         }
 
-        // Advance durable watermark ONLY after persisting/handling real events (NEVER on sync.snapshot,
-        // and flush any buffered lower-seq session events first so watermark never leaps over unpersisted chunks).
-        if (!watermarkDeferredToBatch && shouldAdvanceAckedSeq(envelope)) {
-            flushAllPendingPersistForServer(serverId)
-            serverDao.advanceLastAckedSeq(serverId, envelope.seq)
-        }
     }
 
     private suspend fun handleSyncSnapshot(serverId: String, envelope: EventEnvelope) {
@@ -2530,8 +2498,9 @@ class AgyRepository(
         private const val ATTACHMENT_PREVIEW_CACHE_DIR = "attachment_previews"
         private const val MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
         internal const val STREAM_UI_THROTTLE_MS = 40L
-        private const val PERSIST_FLUSH_DELAY_MS = 250L
-        private const val PERSIST_BATCH_SIZE = 20
+        private val cachedTranscriptEventTypes = setOf(
+            EventType.TURN_STARTED, EventType.SESSION_UPDATE, EventType.TURN_COMPLETED, EventType.TURN_FAILED
+        )
 
         /**
          * Determines whether an incoming WebSocket envelope may advance the durable `last_acked_seq`.

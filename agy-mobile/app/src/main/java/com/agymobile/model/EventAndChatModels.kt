@@ -44,6 +44,8 @@ object EventType {
     const val TURN_DEQUEUED = "turn.dequeued"
     const val TURN_QUEUE_CANCELLED = "turn.queue_cancelled"
     const val SESSION_UPDATE = "session.update"
+    const val SESSION_CREATED = "session.created"
+    const val SESSION_DELETED = "session.deleted"
     const val PERMISSION_REQUESTED = "permission.requested"
     const val PERMISSION_RESOLVED = "permission.resolved"
     const val TURN_COMPLETED = "turn.completed"

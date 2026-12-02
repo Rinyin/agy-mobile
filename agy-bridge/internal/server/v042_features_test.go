@@ -190,6 +190,28 @@ func TestHelperV042MockACP(t *testing.T) {
 							"update":    map[string]any{"sessionUpdate": "agent_thought_chunk", "content": map[string]any{"type": "text", "text": "thinking..."}},
 						},
 					})
+					if strings.Contains(text, "with tool wait") {
+						send(map[string]any{
+							"jsonrpc": "2.0", "method": "session/update",
+							"params": map[string]any{
+								"sessionId": p.SessionID,
+								"update": map[string]any{
+									"sessionUpdate": "tool_call", "toolCallId": "metrics-read",
+									"title": "Read documentation", "kind": "read", "status": "in_progress",
+								},
+							},
+						})
+						time.Sleep(300 * time.Millisecond)
+						send(map[string]any{
+							"jsonrpc": "2.0", "method": "session/update",
+							"params": map[string]any{
+								"sessionId": p.SessionID,
+								"update": map[string]any{
+									"sessionUpdate": "tool_call_update", "toolCallId": "metrics-read", "status": "completed",
+								},
+							},
+						})
+					}
 					time.Sleep(45 * time.Millisecond)
 					send(map[string]any{
 						"jsonrpc": "2.0",
@@ -498,6 +520,49 @@ func TestTurnMetricsAndSessionMetricsE2E(t *testing.T) {
 	if !found {
 		t.Fatalf("session %s missing from GET /sessions", sid)
 	}
+}
+
+func TestGenerationTPSExcludesObservedToolWait(t *testing.T) {
+	ts, _, token, _, _ := setupV042TestServer(t, "")
+	created := doReq(t, http.MethodPost, ts.URL+"/api/v1/sessions", token,
+		strings.NewReader(`{"project_id":"demo"}`), "application/json")
+	defer created.Body.Close()
+	if created.StatusCode != http.StatusCreated {
+		t.Fatalf("create session: HTTP %d", created.StatusCode)
+	}
+	var session store.Session
+	if err := json.NewDecoder(created.Body).Decode(&session); err != nil {
+		t.Fatal(err)
+	}
+	prompt := doReq(t, http.MethodPost, ts.URL+"/api/v1/sessions/"+session.SessionID+"/prompt", token,
+		strings.NewReader(`{"text":"[metrics-turn] with tool wait"}`), "application/json")
+	_ = prompt.Body.Close()
+	if prompt.StatusCode != http.StatusAccepted {
+		t.Fatalf("send prompt: HTTP %d", prompt.StatusCode)
+	}
+	events := waitForSessionEventContains(t, ts.URL, session.SessionID, token, 0, "turn.completed", "", 5*time.Second)
+	for _, event := range events {
+		if event.Type != "turn.completed" {
+			continue
+		}
+		var result struct {
+			TurnMetrics store.TurnMetrics `json:"turn_metrics"`
+		}
+		if err := json.Unmarshal(event.Payload, &result); err != nil {
+			t.Fatal(err)
+		}
+		turn := result.TurnMetrics
+		if turn.OutputTokens != 320 || turn.GenerationMs == 0 || turn.GenerationTPS <= turn.TPS {
+			t.Fatalf("expected a measured generation interval and 320 output tokens, got %+v", turn)
+		}
+		// Compare intervals from the same turn so machine speed cannot explain
+		// the difference. The mock adds a 300 ms wait after the first chunk.
+		if excluded := turn.DurationMs - turn.TTFTMs - turn.GenerationMs; excluded < 250 {
+			t.Fatalf("only %d ms excluded from generation timing, want the tool wait excluded: %+v", excluded, turn)
+		}
+		return
+	}
+	t.Fatal("missing turn.completed")
 }
 
 func TestAutoApproveAll_BypassPendingFlushGlobalAndModeReapply(t *testing.T) {

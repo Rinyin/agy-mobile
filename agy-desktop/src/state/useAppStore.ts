@@ -308,6 +308,10 @@ export function resolveTheme(mode: ThemeMode): ResolvedTheme {
 const accumulators = new Map<string, IncrementalChatAccumulator>();
 const optimisticBySession = new Map<string, OptimisticUserMessage[]>();
 const reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const sessionHistoryLoads = new Map<string, { liveAfterSeq: number }>();
+const initialStreamSeqByServer = new Map<string, number>();
+const snapshotSeqByServer = new Map<string, number>();
+const legacySessionRefreshes = new Map<string, Promise<void>>();
 
 function getOrCreateAccumulator(
   key: string,
@@ -319,6 +323,69 @@ function getOrCreateAccumulator(
     accumulators.set(key, acc);
   }
   return acc;
+}
+
+function beginSessionHistoryLoad(key: string) {
+  const load = { liveAfterSeq: accumulators.get(key)?.currentMaxSeq() ?? 0 };
+  sessionHistoryLoads.set(key, load);
+  return load;
+}
+
+function updateSessionValue<T>(record: Record<string, T>, key: string, value: T | null | undefined) {
+  if (value === undefined) return record;
+  const next = { ...record };
+  if (value === null) delete next[key];
+  else next[key] = value;
+  return next;
+}
+
+function reconcileSessionRefresh(
+  serverId: string,
+  fetched: SessionSummary[],
+  before: Pick<AppState, 'sessionsByServer' | 'metricsBySession'>,
+  current: Pick<AppState, 'sessionsByServer' | 'metricsBySession'>
+) {
+  const oldIndex = before.sessionsByServer[serverId];
+  const currentIndex = current.sessionsByServer[serverId];
+  const changes = new Map<string, SessionSummary | null>();
+  if (currentIndex !== oldIndex) {
+    const oldById = new Map((oldIndex ?? []).map((session) => [session.session_id, session]));
+    for (const session of currentIndex ?? []) {
+      if (oldById.get(session.session_id) !== session) changes.set(session.session_id, session);
+      oldById.delete(session.session_id);
+    }
+    for (const id of oldById.keys()) changes.set(id, null);
+  }
+
+  const metrics = { ...current.metricsBySession };
+  const sessions = fetched.flatMap((session) => {
+    const id = session.session_id;
+    if (changes.has(id)) {
+      const changed = changes.get(id);
+      changes.delete(id);
+      return changed ? [changed] : [];
+    }
+    const key = sessionKey(serverId, id);
+    if (session.metrics && current.metricsBySession[key] === before.metricsBySession[key]) {
+      metrics[key] = session.metrics;
+    }
+    return [session];
+  });
+  return { sessions: [...Array.from(changes.values()).filter((session) => session !== null), ...sessions], metrics };
+}
+
+async function getSessionHistory(target: BridgeTarget, sessionId: string): Promise<EventEnvelope[]> {
+  const events: EventEnvelope[] = [];
+  const pageSize = 500;
+  let cursor = 0;
+  while (true) {
+    const { events: page } = await bridgeClient.getSessionEvents(target, sessionId, cursor, pageSize);
+    events.push(...page);
+    if (page.length < pageSize) return events;
+    const next = page[page.length - 1].seq;
+    if (next <= cursor) throw new Error('Session history cursor did not advance.');
+    cursor = next;
+  }
 }
 
 let wsBatcher: StreamBatcher<{ serverId: string; envelope: EventEnvelope }> | null = null;
@@ -636,9 +703,11 @@ export const useAppStore = create<AppState>((set, get) => {
     let queuedPromptsBySession = state.queuedPromptsBySession;
     const touchedSessionKeys = new Set<string>();
     const rewoundSessionKeys = new Set<string>();
+    const deletedSessionKeys = new Set<string>();
     const newServerInfoPatches = new Map<string, Partial<ManagedServer>>();
     const serversReadyTransition = new Set<string>();
     const serversMissingProjects = new Set<string>();
+    const serversMissingSessions = new Set<string>();
     let sessionsChanged = false;
     let metricsChanged = false;
     let parkedChanged = false;
@@ -648,7 +717,8 @@ export const useAppStore = create<AppState>((set, get) => {
     for (const { serverId, envelope } of batch) {
       if (envelope.seq > 0) {
         const srv = servers.find((s) => s.id === serverId);
-        if (srv && envelope.seq > srv.lastAckedSeq) {
+        const ack = newServerInfoPatches.get(serverId)?.lastAckedSeq ?? srv?.lastAckedSeq ?? 0;
+        if (srv && envelope.seq > ack) {
           newServerInfoPatches.set(serverId, {
             ...(newServerInfoPatches.get(serverId) ?? {}),
             lastAckedSeq: envelope.seq,
@@ -659,6 +729,8 @@ export const useAppStore = create<AppState>((set, get) => {
       const payload = (envelope.payload ?? {}) as Record<string, unknown>;
 
       if (envelope.type === 'sync.snapshot') {
+        const latestSeq = Number(payload.latest_seq ?? 0);
+        snapshotSeqByServer.set(serverId, Number.isSafeInteger(latestSeq) ? latestSeq : 0);
         const snapSessions = Array.isArray(payload.sessions_summary)
           ? (payload.sessions_summary as SessionSummary[])
           : null;
@@ -720,13 +792,6 @@ export const useAppStore = create<AppState>((set, get) => {
           queuedPromptsBySession = nextQ;
           queueChanged = true;
         }
-        const latestSeq = Number(payload.latest_seq ?? 0);
-        if (latestSeq > 0) {
-          newServerInfoPatches.set(serverId, {
-            ...(newServerInfoPatches.get(serverId) ?? {}),
-            lastAckedSeq: latestSeq,
-          });
-        }
         continue;
       }
 
@@ -785,7 +850,13 @@ export const useAppStore = create<AppState>((set, get) => {
         continue;
       }
 
+      const sid = envelope.session_id;
+      const key = sessionKey(serverId, sid);
+      const coveredBySnapshot = envelope.seq > 0 && envelope.seq <= (snapshotSeqByServer.get(serverId) ?? 0);
+      if (sid && deletedSessionKeys.has(key)) continue;
+
       if (envelope.type === 'permission.requested') {
+        if (coveredBySnapshot) continue;
         const perm = normalizePermission(payload, serverId, envelope.session_id);
         if (!pendingPermissions.some((p) => p.req_id === perm.req_id)) {
           pendingPermissions = [...pendingPermissions, perm];
@@ -810,6 +881,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
 
       if (envelope.type === 'permission.resolved') {
+        if (coveredBySnapshot) continue;
         const reqId = String(payload.req_id ?? payload.reqId ?? '');
         if (reqId) {
           pendingPermissions = pendingPermissions.filter((p) => p.req_id !== reqId);
@@ -818,9 +890,44 @@ export const useAppStore = create<AppState>((set, get) => {
         continue;
       }
 
-      const sid = envelope.session_id;
       if (!sid) continue;
-      const key = sessionKey(serverId, sid);
+
+      if (envelope.type === 'session.created') {
+        const session = payload.session as SessionSummary | undefined;
+        const list = sessionsByServer[serverId] ?? [];
+        if (!coveredBySnapshot && session?.session_id === sid && !list.some((item) => item.session_id === sid)) {
+          sessionsByServer = { ...sessionsByServer, [serverId]: upsertSession(list, session) };
+          sessionsChanged = true;
+          if (session.metrics) {
+            if (metricsBySession === state.metricsBySession) metricsBySession = { ...metricsBySession };
+            metricsBySession[key] = session.metrics;
+            metricsChanged = true;
+          }
+          if (session.project_id && !(state.projectsByServer[serverId] ?? []).some((p) => p.id === session.project_id)) {
+            serversMissingProjects.add(serverId);
+          }
+        }
+        continue;
+      }
+
+      if (envelope.type === 'session.deleted') {
+        if (coveredBySnapshot && (sessionsByServer[serverId] ?? []).some((item) => item.session_id === sid)) continue;
+        sessionsByServer = {
+          ...sessionsByServer,
+          [serverId]: (sessionsByServer[serverId] ?? []).filter((item) => item.session_id !== sid),
+        };
+        sessionsChanged = true;
+        accumulators.delete(key);
+        optimisticBySession.delete(key);
+        sessionHistoryLoads.delete(key);
+        touchedSessionKeys.delete(key);
+        rewoundSessionKeys.delete(key);
+        deletedSessionKeys.add(key);
+        const remainingPermissions = pendingPermissions.filter((p) => !(p.server_id === serverId && p.session_id === sid));
+        permsChanged ||= remainingPermissions.length !== pendingPermissions.length;
+        pendingPermissions = remainingPermissions;
+        continue;
+      }
 
       if (envelope.type === 'turn.queued') {
         const item: QueuedPromptItem = {
@@ -866,10 +973,15 @@ export const useAppStore = create<AppState>((set, get) => {
           queuedPromptsBySession = { ...queuedPromptsBySession, [key]: [] };
           queueChanged = true;
         }
+        const acc = getOrCreateAccumulator(key, state.configBySession[key] ?? null);
+        if (acc.append(envelope)) touchedSessionKeys.add(key);
         continue;
       }
 
       if (envelope.type === 'turn.started') {
+        if (!coveredBySnapshot && !(sessionsByServer[serverId] ?? []).some((session) => session.session_id === sid)) {
+          serversMissingSessions.add(serverId);
+        }
         sessionsByServer = updateSessionStatusInMap(sessionsByServer, serverId, sid, 'running', false);
         sessionsChanged = true;
         if (parkedBySession[key]) {
@@ -1029,7 +1141,9 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         if (snap.latestCommands) nextCommands[key] = snap.latestCommands;
         if (snap.latestContextUsage) nextUsage[key] = snap.latestContextUsage;
+        else if (acc.hasRewindUsage) delete nextUsage[key];
         if (snap.latestSessionMetrics) nextMetrics[key] = snap.latestSessionMetrics;
+        else if (acc.hasRewindMetrics) delete nextMetrics[key];
         if (snap.latestAgentActivity) nextActivity[key] = snap.latestAgentActivity;
         if (snap.latestTitle && sess && sess.title !== snap.latestTitle) {
           nextSessions = {
@@ -1054,10 +1168,34 @@ export const useAppStore = create<AppState>((set, get) => {
       patch.parkedBySession = nextParked;
     }
 
+    let nextActiveSessionId: string | null = null;
+    if (deletedSessionKeys.size > 0) {
+      const omitDeletedSessions = <T,>(entries: Record<string, T>): Record<string, T> => {
+        const next = { ...entries };
+        for (const key of deletedSessionKeys) delete next[key];
+        return next;
+      };
+      patch.chatItemsBySession = omitDeletedSessions(patch.chatItemsBySession ?? state.chatItemsBySession);
+      patch.configBySession = omitDeletedSessions(patch.configBySession ?? state.configBySession);
+      patch.commandsBySession = omitDeletedSessions(patch.commandsBySession ?? state.commandsBySession);
+      patch.contextUsageBySession = omitDeletedSessions(patch.contextUsageBySession ?? state.contextUsageBySession);
+      patch.metricsBySession = omitDeletedSessions(patch.metricsBySession ?? state.metricsBySession);
+      patch.activityBySession = omitDeletedSessions(patch.activityBySession ?? state.activityBySession);
+      patch.queuedPromptsBySession = omitDeletedSessions(patch.queuedPromptsBySession ?? state.queuedPromptsBySession);
+      patch.parkedBySession = omitDeletedSessions(patch.parkedBySession ?? state.parkedBySession);
+      patch.branchesBySession = omitDeletedSessions(state.branchesBySession);
+      if (state.activeSessionId && deletedSessionKeys.has(sessionKey(state.activeServerId, state.activeSessionId))) {
+        nextActiveSessionId = sessionsByServer[state.activeServerId]?.[0]?.session_id ?? null;
+        patch.activeSessionId = nextActiveSessionId;
+        patch.parentBreadcrumb = null;
+        patch.stagedAttachments = [];
+      }
+    }
+
     if (Object.keys(patch).length > 0) {
       if (
         sessionsChanged &&
-        !state.activeSessionId &&
+        !(patch.activeSessionId === undefined ? state.activeSessionId : patch.activeSessionId) &&
         !state.draftProjectManuallySelected &&
         (patch.sessionsByServer?.[state.activeServerId] ?? null) !== null
       ) {
@@ -1077,6 +1215,10 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     }
 
+    if (nextActiveSessionId) {
+      void get().selectSession(state.activeServerId, nextActiveSessionId);
+    }
+
     for (const rk of rewoundSessionKeys) {
       const [srvId, sid] = rk.split('::');
       if (srvId && sid) {
@@ -1087,8 +1229,15 @@ export const useAppStore = create<AppState>((set, get) => {
     for (const srvId of serversReadyTransition) {
       void get().syncServerProjectsAndSessions(srvId, { forceSync: true });
     }
+    for (const srvId of serversMissingSessions) {
+      if (serversReadyTransition.has(srvId) || legacySessionRefreshes.has(srvId)) continue;
+      const refresh = get().syncServerProjectsAndSessions(srvId).finally(() => {
+        if (legacySessionRefreshes.get(srvId) === refresh) legacySessionRefreshes.delete(srvId);
+      });
+      legacySessionRefreshes.set(srvId, refresh);
+    }
     for (const srvId of serversMissingProjects) {
-      if (!serversReadyTransition.has(srvId)) {
+      if (!serversReadyTransition.has(srvId) && !serversMissingSessions.has(srvId)) {
         void get().refreshProjectsOnly(srvId);
       }
     }
@@ -1437,6 +1586,10 @@ export const useAppStore = create<AppState>((set, get) => {
       unlisteners = [];
       for (const t of reconnectTimers.values()) clearTimeout(t);
       reconnectTimers.clear();
+      sessionHistoryLoads.clear();
+      initialStreamSeqByServer.clear();
+      snapshotSeqByServer.clear();
+      legacySessionRefreshes.clear();
       wsBatcher?.clear();
       initialized = false;
     },
@@ -1597,14 +1750,15 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     refreshServer: async (serverId) => {
-      if (get().demoMode) return;
-      const target = getTarget(get().servers, serverId);
+      const before = get();
+      if (before.demoMode) return;
+      const target = getTarget(before.servers, serverId);
       if (!target) return;
 
       try {
         // Fetch info, sessions, and permissions first so bridge ACP session/list auto-discovery
         // finishes registering newly discovered Antigravity workspaces before listProjects runs.
-        const [{ info, latencyMs }, sessions, perms] = await Promise.all([
+        const [{ info, latencyMs }, fetchedSessions, perms] = await Promise.all([
           bridgeClient.getInfo(target),
           bridgeClient.listSessions(target).catch(() => []),
           bridgeClient.listPendingPermissions(target).catch(() => []),
@@ -1614,6 +1768,7 @@ export const useAppStore = create<AppState>((set, get) => {
           info.proxy ?? (await bridgeClient.getSystemProxy(target).catch(() => null));
 
         set((s) => {
+          const { sessions, metrics } = reconcileSessionRefresh(serverId, fetchedSessions, before, s);
           const shouldResolveDraft =
             s.activeServerId === serverId &&
             !s.activeSessionId &&
@@ -1631,12 +1786,6 @@ export const useAppStore = create<AppState>((set, get) => {
                 s.lastModelConfigByServer
               )
             : s.lastModelConfigByServer;
-          const nextMetrics = { ...s.metricsBySession };
-          for (const sess of sessions) {
-            if (sess.metrics) {
-              nextMetrics[sessionKey(serverId, sess.session_id)] = sess.metrics;
-            }
-          }
           return {
             servers: s.servers.map((srv) =>
               srv.id === serverId
@@ -1647,14 +1796,13 @@ export const useAppStore = create<AppState>((set, get) => {
                     platform: info.platform || srv.platform,
                     info,
                     proxyStatus,
-                    lastAckedSeq: Math.max(srv.lastAckedSeq, info.latest_seq || 0),
                     error: null,
                   }
                 : srv
             ),
             projectsByServer: { ...s.projectsByServer, [serverId]: projects },
             sessionsByServer: { ...s.sessionsByServer, [serverId]: sessions },
-            metricsBySession: nextMetrics,
+            metricsBySession: metrics,
             ...(nextLastModelConfig !== s.lastModelConfigByServer
               ? { lastModelConfigByServer: nextLastModelConfig }
               : {}),
@@ -1679,9 +1827,14 @@ export const useAppStore = create<AppState>((set, get) => {
 
         // Connect WebSocket for live events (always direct, bypassing system proxy)
         const srv = get().servers.find((s) => s.id === serverId);
+        // On first connection, the REST session history supplies earlier messages. Reconnecting
+        // before receiving a first frame must still use this same baseline to replay the gap.
+        if (!initialStreamSeqByServer.has(serverId)) {
+          initialStreamSeqByServer.set(serverId, info.latest_seq || 0);
+        }
         await tauri.bridgeWsConnect({
           server_id: serverId,
-          ws_url: buildWsUrl(target.baseUrl, srv?.lastAckedSeq),
+          ws_url: buildWsUrl(target.baseUrl, srv?.lastAckedSeq || initialStreamSeqByServer.get(serverId)),
           token: target.token,
           bypass_proxy: true,
         });
@@ -1712,11 +1865,12 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     syncServerProjectsAndSessions: async (serverId, opts) => {
-      if (get().demoMode) return;
-      const target = getTarget(get().servers, serverId);
+      const before = get();
+      if (before.demoMode) return;
+      const target = getTarget(before.servers, serverId);
       if (!target) return;
       try {
-        const sessions = await bridgeClient.listSessions(
+        const fetchedSessions = await bridgeClient.listSessions(
           target,
           opts?.forceSync ? { sync: true } : undefined
         );
@@ -1724,20 +1878,15 @@ export const useAppStore = create<AppState>((set, get) => {
           () => get().projectsByServer[serverId] ?? []
         );
         set((s) => {
+          const { sessions, metrics } = reconcileSessionRefresh(serverId, fetchedSessions, before, s);
           const shouldResolveDraft =
             s.activeServerId === serverId &&
             !s.activeSessionId &&
             !s.draftProjectManuallySelected;
-          const nextMetrics = { ...s.metricsBySession };
-          for (const sess of sessions) {
-            if (sess.metrics) {
-              nextMetrics[sessionKey(serverId, sess.session_id)] = sess.metrics;
-            }
-          }
           return {
             sessionsByServer: { ...s.sessionsByServer, [serverId]: sessions },
             projectsByServer: { ...s.projectsByServer, [serverId]: projects },
-            metricsBySession: nextMetrics,
+            metricsBySession: metrics,
             ...(shouldResolveDraft
               ? {
                   draftProjectId: resolveDefaultDraftProjectId(
@@ -1854,6 +2003,9 @@ export const useAppStore = create<AppState>((set, get) => {
     removeRemoteServer: async (serverId) => {
       if (serverId === 'local') return;
       cancelReconnect(serverId);
+      initialStreamSeqByServer.delete(serverId);
+      snapshotSeqByServer.delete(serverId);
+      legacySessionRefreshes.delete(serverId);
       if (!get().demoMode) {
         await tauri.bridgeWsDisconnect(serverId).catch(() => {});
         await tauri.deleteRemoteServer(serverId);
@@ -2236,6 +2388,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const target = getTarget(get().servers, serverId);
       if (!target) return;
 
+      const historyLoad = beginSessionHistoryLoad(key);
       try {
         // Activate FIRST so newly-drilled child sessions are authorized/created and ACP
         // `session/load` finishes replaying events into SQLite before GET /events runs.
@@ -2244,17 +2397,19 @@ export const useAppStore = create<AppState>((set, get) => {
           title: opts?.title,
           role: opts?.role,
         });
-        const [evRes, actRes, cmds] = await Promise.all([
-          bridgeClient.getSessionEvents(target, sessionId, 0, 500),
+        if (sessionHistoryLoads.get(key) !== historyLoad) return;
+        const [history, actRes, cmds] = await Promise.all([
+          getSessionHistory(target, sessionId),
           bridgeClient.getSessionActivity(target, sessionId).catch(() => ({
             activity: null,
             queued_prompts: [],
           })),
           bridgeClient.getSessionCommands(target, sessionId).catch(() => []),
         ]);
+        if (sessionHistoryLoads.get(key) !== historyLoad) return;
 
         const acc = getOrCreateAccumulator(key, activated.config);
-        acc.reset(evRes.events, activated.config);
+        acc.replaceHistory(history, activated.config, historyLoad.liveAfterSeq);
         const sess =
           activated.session ??
           (get().sessionsByServer[serverId] ?? []).find((s) => s.session_id === sessionId);
@@ -2324,20 +2479,14 @@ export const useAppStore = create<AppState>((set, get) => {
             ...s.commandsBySession,
             [key]: resolvedCmds,
           },
-          contextUsageBySession:
-            snap.latestContextUsage ?? normalizedSess?.context_usage
-              ? {
-                  ...s.contextUsageBySession,
-                  [key]: (snap.latestContextUsage ?? normalizedSess?.context_usage)!,
-                }
-              : s.contextUsageBySession,
-          metricsBySession:
-            snap.latestSessionMetrics ?? normalizedSess?.metrics
-              ? {
-                  ...s.metricsBySession,
-                  [key]: (snap.latestSessionMetrics ?? normalizedSess?.metrics)!,
-                }
-              : s.metricsBySession,
+          contextUsageBySession: updateSessionValue(
+            s.contextUsageBySession, key,
+            snap.latestContextUsage ?? (acc.hasRewindUsage ? null : normalizedSess?.context_usage ?? undefined)
+          ),
+          metricsBySession: updateSessionValue(
+            s.metricsBySession, key,
+            snap.latestSessionMetrics ?? (acc.hasRewindMetrics ? null : normalizedSess?.metrics ?? undefined)
+          ),
           activityBySession:
             actRes.activity ?? snap.latestAgentActivity ?? normalizedSess?.agent_activity
               ? {
@@ -2357,11 +2506,14 @@ export const useAppStore = create<AppState>((set, get) => {
           await get().refreshRightPane();
         }
       } catch (err) {
+        if (sessionHistoryLoads.get(key) !== historyLoad) return;
         get().pushToast({
           kind: 'error',
           title: 'Failed to load session',
           detail: (err as Error).message,
         });
+      } finally {
+        if (sessionHistoryLoads.get(key) === historyLoad) sessionHistoryLoads.delete(key);
       }
     },
 
@@ -2563,6 +2715,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const key = sessionKey(serverId, sessionId);
       accumulators.delete(key);
       optimisticBySession.delete(key);
+      sessionHistoryLoads.delete(key);
       set((s) => {
         const remaining = (s.sessionsByServer[serverId] ?? []).filter(
           (sess) => sess.session_id !== sessionId
@@ -3282,10 +3435,13 @@ export const useAppStore = create<AppState>((set, get) => {
       const target = getTarget(get().servers, serverId);
       if (!target) return;
       const key = sessionKey(serverId, sessionId);
+      const historyLoad = beginSessionHistoryLoad(key);
       try {
-        const evRes = await bridgeClient.getSessionEvents(target, sessionId, 0, 500);
-        const acc = getOrCreateAccumulator(key, get().configBySession[key] ?? null);
-        acc.reset(evRes.events, get().configBySession[key] ?? null);
+        const history = await getSessionHistory(target, sessionId);
+        if (sessionHistoryLoads.get(key) !== historyLoad) return;
+        const config = get().configBySession[key] ?? null;
+        const acc = getOrCreateAccumulator(key, config);
+        acc.replaceHistory(history, config, historyLoad.liveAfterSeq);
         optimisticBySession.delete(key);
         const sess = (get().sessionsByServer[serverId] ?? []).find(
           (s) => s.session_id === sessionId
@@ -3296,15 +3452,17 @@ export const useAppStore = create<AppState>((set, get) => {
         const snap = acc.snapshot([], isIdle);
         set((s) => ({
           chatItemsBySession: { ...s.chatItemsBySession, [key]: snap.items },
-          ...(snap.latestContextUsage
-            ? { contextUsageBySession: { ...s.contextUsageBySession, [key]: snap.latestContextUsage } }
-            : {}),
-          ...(snap.latestSessionMetrics
-            ? { metricsBySession: { ...s.metricsBySession, [key]: snap.latestSessionMetrics } }
-            : {}),
+          contextUsageBySession: updateSessionValue(
+            s.contextUsageBySession, key, snap.latestContextUsage ?? (acc.hasRewindUsage ? null : undefined)
+          ),
+          metricsBySession: updateSessionValue(
+            s.metricsBySession, key, snap.latestSessionMetrics ?? (acc.hasRewindMetrics ? null : undefined)
+          ),
         }));
       } catch {
         // non-fatal background reload
+      } finally {
+        if (sessionHistoryLoads.get(key) === historyLoad) sessionHistoryLoads.delete(key);
       }
     },
 
@@ -3352,20 +3510,26 @@ export const useAppStore = create<AppState>((set, get) => {
           target_seq: targetSeq,
           ...(editText !== undefined ? { edit_text: editText } : {}),
         });
-        if (res.session) {
-          set((s) => ({
-            sessionsByServer: {
-              ...s.sessionsByServer,
-              [activeServerId]: upsertSession(s.sessionsByServer[activeServerId] ?? [], res.session!),
-            },
-            queuedPromptsBySession: { ...s.queuedPromptsBySession, [key]: [] },
-          }));
+        const server = get().servers.find((item) => item.id === activeServerId);
+        const appliedLive = res.rewind_event_seq && (server?.lastAckedSeq ?? 0) >= res.rewind_event_seq;
+        if (!appliedLive) {
+          const session = res.session;
+          if (session) {
+            set((s) => ({
+              sessionsByServer: {
+                ...s.sessionsByServer,
+                [activeServerId]: upsertSession(s.sessionsByServer[activeServerId] ?? [], session),
+              },
+              queuedPromptsBySession: { ...s.queuedPromptsBySession, [key]: [] },
+            }));
+          }
+          await get().reloadSessionEvents(activeServerId, activeSessionId);
         }
-        await get().reloadSessionEvents(activeServerId, activeSessionId);
         if (editText && editText.trim()) {
           get().pushToast({ kind: 'success', title: '已修改并重新发送' });
         } else {
-          if (res.restored_text) {
+          const active = get();
+          if (res.restored_text && active.activeServerId === activeServerId && active.activeSessionId === activeSessionId) {
             get().injectComposerDraft(res.restored_text);
           }
           get().pushToast({ kind: 'info', title: '已回退并将内容恢复到输入框' });

@@ -9,6 +9,7 @@ import (
 // TurnMetrics captures per-turn TPS, TTFT, duration, and cache hit statistics
 // derived purely from official ACP `session/prompt` result.usage + turn timestamps.
 type TurnMetrics struct {
+	HasUsage            *bool   `json:"has_usage,omitempty"`
 	DurationMs          int64   `json:"duration_ms"`
 	TTFTMs              int64   `json:"ttft_ms"`
 	GenerationMs        int64   `json:"generation_ms"`
@@ -27,46 +28,53 @@ type TurnMetrics struct {
 
 // SessionMetrics accumulates cumulative token, timing, TPS, and cache statistics across turns.
 type SessionMetrics struct {
-	TurnCount                int64   `json:"turn_count"`
-	TotalInputTokens         int64   `json:"total_input_tokens"`
-	TotalOutputTokens        int64   `json:"total_output_tokens"`
-	TotalThoughtTokens       int64   `json:"total_thought_tokens"`
-	TotalCachedReadTokens    int64   `json:"total_cached_read_tokens"`
-	TotalCachedWriteTokens   int64   `json:"total_cached_write_tokens"`
-	TotalUncachedInputTokens int64   `json:"total_uncached_input_tokens"`
-	TotalTokens              int64   `json:"total_tokens"`
-	TotalDurationMs          int64   `json:"total_duration_ms"`
-	TotalGenerationMs        int64   `json:"total_generation_ms"`
-	LastTPS                  float64 `json:"last_tps"`
-	LastGenerationTPS        float64 `json:"last_generation_tps"`
-	AvgTPS                   float64 `json:"avg_tps"`
-	AvgGenerationTPS         float64 `json:"avg_generation_tps"`
-	LastTTFTMs               int64   `json:"last_ttft_ms"`
-	LastCacheHitPercent      float64 `json:"last_cache_hit_percent"`
-	CacheHitPercent          float64 `json:"cache_hit_percent"`
+	TurnCount                int64                 `json:"turn_count"`
+	TotalInputTokens         int64                 `json:"total_input_tokens"`
+	TotalOutputTokens        int64                 `json:"total_output_tokens"`
+	TotalThoughtTokens       int64                 `json:"total_thought_tokens"`
+	TotalCachedReadTokens    int64                 `json:"total_cached_read_tokens"`
+	TotalCachedWriteTokens   int64                 `json:"total_cached_write_tokens"`
+	TotalUncachedInputTokens int64                 `json:"total_uncached_input_tokens"`
+	TotalTokens              int64                 `json:"total_tokens"`
+	TotalDurationMs          int64                 `json:"total_duration_ms"`
+	TotalGenerationMs        int64                 `json:"total_generation_ms"`
+	LastTPS                  float64               `json:"last_tps"`
+	LastGenerationTPS        float64               `json:"last_generation_tps"`
+	AvgTPS                   float64               `json:"avg_tps"`
+	AvgGenerationTPS         float64               `json:"avg_generation_tps"`
+	LastTTFTMs               int64                 `json:"last_ttft_ms"`
+	LastCacheHitPercent      float64               `json:"last_cache_hit_percent"`
+	CacheHitPercent          float64               `json:"cache_hit_percent"`
+	Samples                  *SessionMetricSamples `json:"samples,omitempty"`
 }
 
-// ComputeTurnMetrics computes per-turn TPS, generation TPS, TTFT, and cache hit metrics
-// supporting both Gemini-style usage (input_tokens includes cached_read_tokens) and
-// Anthropic-style usage (input_tokens excludes cached_read_tokens and cached_write_tokens).
-func ComputeTurnMetrics(usage *acp.PromptUsage, durationMs, ttftMs int64) TurnMetrics {
-	if durationMs < 0 {
-		durationMs = 0
-	}
-	if ttftMs < 0 {
-		ttftMs = 0
-	}
-	if durationMs > 0 && ttftMs > durationMs {
-		ttftMs = durationMs
-	}
+// SessionMetricSamples pairs each token count with its measured duration and
+// retains the per-turn normalized cache denominator for cumulative rates.
+type SessionMetricSamples struct {
+	OverallTokens    int64 `json:"overall_tokens"`
+	OverallMs        int64 `json:"overall_ms"`
+	GenerationTokens int64 `json:"generation_tokens"`
+	GenerationMs     int64 `json:"generation_ms"`
+	PromptTokens     int64 `json:"prompt_tokens"`
+}
 
-	var generationMs int64
-	if ttftMs > 0 && durationMs > ttftMs {
-		generationMs = durationMs - ttftMs
-	} else if ttftMs == 0 {
+// ComputeTurnMetrics estimates generation time for historical callers that
+// provide overall duration and time to first chunk only.
+func ComputeTurnMetrics(usage *acp.PromptUsage, durationMs, ttftMs int64) TurnMetrics {
+	generationMs := durationMs - max(0, ttftMs)
+	if generationMs <= 0 {
 		generationMs = durationMs
 	}
+	return ComputeTurnMetricsWithGeneration(usage, durationMs, ttftMs, generationMs)
+}
 
+// ComputeTurnMetricsWithGeneration uses the observed generation duration.
+// A zero generation duration marks an unavailable generation sample.
+func ComputeTurnMetricsWithGeneration(usage *acp.PromptUsage, durationMs, ttftMs, generationMs int64) TurnMetrics {
+	durationMs = max(0, durationMs)
+	ttftMs = min(max(0, ttftMs), durationMs)
+	generationMs = min(max(0, generationMs), durationMs)
+	hasUsage := usage != nil
 	var input, output, thought, cachedRead, cachedWrite, total int64
 	if usage != nil {
 		input = clampNonNegative(usage.InputTokens)
@@ -77,41 +85,11 @@ func ComputeTurnMetrics(usage *acp.PromptUsage, durationMs, ttftMs int64) TurnMe
 		total = clampNonNegative(usage.TotalTokens)
 	}
 
-	// Exact Cache Calculation Rule:
-	// - Gemini-style: input_tokens includes cached_read_tokens (and input + output >= total - 4).
-	// - Anthropic-style: input_tokens excludes cached_read_tokens and cached_write_tokens.
-	var (
-		promptTotal   int64
-		uncachedInput int64
-	)
-	if cachedRead > 0 && cachedRead <= input && (total == 0 || input+output >= total-4) {
-		promptTotal = input
-		uncachedInput = input - cachedRead
-	} else {
-		promptTotal = input + cachedRead + cachedWrite
-		uncachedInput = input
-	}
-
-	var cacheHitPct float64
-	if promptTotal > 0 && cachedRead > 0 {
-		cacheHitPct = round1(clampFloat(float64(cachedRead)/float64(promptTotal)*100.0, 0, 100))
-	}
-
-	generatedTokens := output
-	if thought > generatedTokens {
-		generatedTokens = thought
-	}
-
-	var tps float64
-	if durationMs > 0 && generatedTokens > 0 {
-		tps = round2(float64(generatedTokens) / (float64(durationMs) / 1000.0))
-	}
-	genTPS := tps
-	if generationMs > 0 && generatedTokens > 0 {
-		genTPS = round2(float64(generatedTokens) / (float64(generationMs) / 1000.0))
-	}
+	promptTotal, uncachedInput := cachePromptTokens(input, output, cachedRead, cachedWrite, total)
+	generatedTokens := max(output, thought)
 
 	return TurnMetrics{
+		HasUsage:            &hasUsage,
 		DurationMs:          durationMs,
 		TTFTMs:              ttftMs,
 		GenerationMs:        generationMs,
@@ -122,11 +100,49 @@ func ComputeTurnMetrics(usage *acp.PromptUsage, durationMs, ttftMs int64) TurnMe
 		CachedWriteTokens:   cachedWrite,
 		UncachedInputTokens: uncachedInput,
 		TotalTokens:         total,
-		TPS:                 tps,
-		GenerationTPS:       genTPS,
-		CacheHitPercent:     cacheHitPct,
+		TPS:                 tokensPerSecond(generatedTokens, durationMs),
+		GenerationTPS:       tokensPerSecond(generatedTokens, generationMs),
+		CacheHitPercent:     cacheHitPercent(cachedRead, promptTotal),
 		CacheSavedTokens:    cachedRead,
 	}
+}
+
+func cachePromptTokens(input, output, read, write, total int64) (prompt, uncached int64) {
+	// Gemini includes cached tokens in input; Anthropic reports cache fields separately.
+	if read <= input && (total > 0 && input+output >= total-4 || total == 0 && read > 0) {
+		return input, input - read
+	}
+	return input + read + write, input
+}
+
+func tokensPerSecond(tokens, durationMs int64) float64 {
+	if tokens <= 0 || durationMs <= 0 {
+		return 0
+	}
+	return round2(float64(tokens) * 1000.0 / float64(durationMs))
+}
+
+func cacheHitPercent(cachedRead, promptTotal int64) float64 {
+	if cachedRead <= 0 || promptTotal <= 0 {
+		return 0
+	}
+	return round1(clampFloat(float64(cachedRead)/float64(promptTotal)*100.0, 0, 100))
+}
+
+func (tm TurnMetrics) sampledUsage() bool {
+	if tm.HasUsage != nil {
+		return *tm.HasUsage
+	}
+	return tm.InputTokens > 0 || tm.OutputTokens > 0 || tm.ThoughtTokens > 0 ||
+		tm.CachedReadTokens > 0 || tm.CachedWriteTokens > 0 || tm.TotalTokens > 0
+}
+
+func (tm TurnMetrics) sampledGenerationMs() int64 {
+	if tm.HasUsage == nil && tm.GenerationMs == 0 && tm.GenerationTPS > 0 {
+		// Older bridges used overall time as their per-turn generation fallback.
+		return tm.DurationMs
+	}
+	return tm.GenerationMs
 }
 
 // AccumulateSessionMetrics merges a single completed turn's TurnMetrics into cumulative SessionMetrics.
@@ -146,38 +162,54 @@ func AccumulateSessionMetrics(cur *SessionMetrics, tm TurnMetrics) SessionMetric
 	out.TotalDurationMs += tm.DurationMs
 	out.TotalGenerationMs += tm.GenerationMs
 
-	out.LastTPS = tm.TPS
-	out.LastGenerationTPS = tm.GenerationTPS
-	out.LastTTFTMs = tm.TTFTMs
-	out.LastCacheHitPercent = tm.CacheHitPercent
-
-	cumGenerated := out.TotalOutputTokens
-	if out.TotalThoughtTokens > cumGenerated {
-		cumGenerated = out.TotalThoughtTokens
+	samples := cur.metricSamples()
+	if tm.sampledUsage() {
+		generated := max(tm.OutputTokens, tm.ThoughtTokens)
+		if tm.DurationMs > 0 {
+			samples.OverallTokens += generated
+			samples.OverallMs += tm.DurationMs
+			out.LastTPS = tm.TPS
+			out.LastGenerationTPS = tm.GenerationTPS
+			out.LastTTFTMs = tm.TTFTMs
+		}
+		if duration := tm.sampledGenerationMs(); duration > 0 {
+			samples.GenerationTokens += generated
+			samples.GenerationMs += duration
+		}
+		prompt, _ := cachePromptTokens(tm.InputTokens, tm.OutputTokens, tm.CachedReadTokens, tm.CachedWriteTokens, tm.TotalTokens)
+		samples.PromptTokens += prompt
+		out.LastCacheHitPercent = tm.CacheHitPercent
 	}
-	if out.TotalDurationMs > 0 && cumGenerated > 0 {
-		out.AvgTPS = round2(float64(cumGenerated) / (float64(out.TotalDurationMs) / 1000.0))
-	}
-	if out.TotalGenerationMs > 0 && cumGenerated > 0 {
-		out.AvgGenerationTPS = round2(float64(cumGenerated) / (float64(out.TotalGenerationMs) / 1000.0))
-	} else {
-		out.AvgGenerationTPS = out.AvgTPS
-	}
-
-	// Cumulative cache hit rate consistent across Gemini-style and Anthropic-style usage.
-	var cumPromptTotal int64
-	if out.TotalCachedReadTokens > 0 && out.TotalInputTokens >= out.TotalUncachedInputTokens+out.TotalCachedReadTokens {
-		cumPromptTotal = out.TotalInputTokens
-	} else {
-		cumPromptTotal = out.TotalUncachedInputTokens + out.TotalCachedReadTokens + out.TotalCachedWriteTokens
-	}
-	if cumPromptTotal > 0 && out.TotalCachedReadTokens > 0 {
-		out.CacheHitPercent = round1(clampFloat(float64(out.TotalCachedReadTokens)/float64(cumPromptTotal)*100.0, 0, 100))
-	} else {
-		out.CacheHitPercent = 0
-	}
+	out.Samples = &samples
+	out.AvgTPS = tokensPerSecond(samples.OverallTokens, samples.OverallMs)
+	out.AvgGenerationTPS = tokensPerSecond(samples.GenerationTokens, samples.GenerationMs)
+	out.CacheHitPercent = cacheHitPercent(out.TotalCachedReadTokens, samples.PromptTokens)
 
 	return out
+}
+
+// metricSamples recovers an approximate baseline only when a legacy snapshot
+// exists without the corresponding turn history.
+func (m *SessionMetrics) metricSamples() SessionMetricSamples {
+	if m == nil {
+		return SessionMetricSamples{}
+	}
+	if m.Samples != nil {
+		return *m.Samples
+	}
+	generated := max(m.TotalOutputTokens, m.TotalThoughtTokens)
+	prompt, _ := cachePromptTokens(m.TotalInputTokens, m.TotalOutputTokens, m.TotalCachedReadTokens, m.TotalCachedWriteTokens, m.TotalTokens)
+	generationMs := m.TotalGenerationMs
+	if generationMs == 0 && m.AvgGenerationTPS > 0 {
+		generationMs = m.TotalDurationMs
+	}
+	return SessionMetricSamples{
+		OverallTokens:    generated,
+		OverallMs:        m.TotalDurationMs,
+		GenerationTokens: generated,
+		GenerationMs:     generationMs,
+		PromptTokens:     prompt,
+	}
 }
 
 func clampNonNegative(v int64) int64 {

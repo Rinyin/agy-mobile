@@ -122,7 +122,7 @@ export function buildWsUrl(baseUrl: string, afterSeq?: number): string {
       ? `ws://${cleanBase.slice('http://'.length)}`
       : cleanBase;
   const url = new URL(`${wsBase}/api/v1/ws`);
-  if (afterSeq !== undefined && afterSeq > 0) {
+  if (afterSeq !== undefined && afterSeq >= 0) {
     url.searchParams.set('after_seq', String(afterSeq));
   }
   return url.toString();

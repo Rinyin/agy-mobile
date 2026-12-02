@@ -1,4 +1,4 @@
-import type { ContextUsage, SessionMetrics, TurnMetrics } from '../types/models';
+import type { ContextUsage, SessionMetrics, SessionMetricSamples, TurnMetrics } from '../types/models';
 
 export interface CacheStatsInput {
   input_tokens: number;
@@ -55,9 +55,8 @@ export function calculateCacheStats(input: CacheStatsInput): CacheStatsResult {
   let uncachedInputTokens: number;
 
   if (
-    cachedRead > 0 &&
     cachedRead <= inputTokens &&
-    (totalTokens === 0 || inputTokens + outputTokens >= totalTokens - 4)
+    (totalTokens > 0 ? inputTokens + outputTokens >= totalTokens - 4 : cachedRead > 0)
   ) {
     // Gemini-style: input_tokens already includes cached_read_tokens
     promptTotal = inputTokens;
@@ -124,7 +123,7 @@ export function computeTurnMetricsFromUsage(
   const ttftMs = safeNonNegInt(timing?.ttft_ms ?? 0);
   const generationMs =
     safeNonNegInt(timing?.generation_ms ?? 0) ||
-    (durationMs > 0 && ttftMs > 0 && durationMs > ttftMs ? durationMs - ttftMs : 0);
+    (durationMs > ttftMs ? durationMs - ttftMs : durationMs);
 
   if (
     inputTokens === 0 &&
@@ -148,6 +147,7 @@ export function computeTurnMetricsFromUsage(
   const { tps, generation_tps } = calculateTps(outputTokens, thoughtTokens, durationMs, generationMs);
 
   return {
+    has_usage: true,
     duration_ms: durationMs,
     ttft_ms: ttftMs,
     generation_ms: generationMs,
@@ -177,6 +177,8 @@ export function parseTurnMetrics(raw: unknown): TurnMetrics | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const o = raw as Record<string, unknown>;
 
+  const rawHasUsage = o.has_usage ?? o.hasUsage;
+  const has_usage = typeof rawHasUsage === 'boolean' ? rawHasUsage : undefined;
   const duration_ms = safeNonNegInt(readNum(o, 'duration_ms', 'durationMs'));
   const ttft_ms = safeNonNegInt(readNum(o, 'ttft_ms', 'ttftMs'));
   const generation_ms = safeNonNegInt(readNum(o, 'generation_ms', 'generationMs'));
@@ -205,8 +207,10 @@ export function parseTurnMetrics(raw: unknown): TurnMetrics | null {
   const uncached_input_tokens =
     rawUncached !== undefined ? safeNonNegInt(rawUncached) : computedCache.uncached_input_tokens;
   const tps = rawTps !== undefined ? round2(safeNonNegNum(rawTps)) : computedTps.tps;
+  const estimatedGenerationTps =
+    has_usage !== undefined && generation_ms === 0 ? 0 : computedTps.generation_tps;
   const generation_tps =
-    rawGenTps !== undefined ? round2(safeNonNegNum(rawGenTps)) : computedTps.generation_tps;
+    rawGenTps !== undefined ? round2(safeNonNegNum(rawGenTps)) : estimatedGenerationTps;
   const cache_hit_percent =
     rawCacheHit !== undefined
       ? round1(clamp(rawCacheHit, 0, 100))
@@ -225,9 +229,10 @@ export function parseTurnMetrics(raw: unknown): TurnMetrics | null {
     tps > 0 ||
     generation_tps > 0;
 
-  if (!hasAny) return null;
+  if (!hasAny && has_usage === undefined) return null;
 
   return {
+    has_usage,
     duration_ms,
     ttft_ms,
     generation_ms,
@@ -287,6 +292,18 @@ export function parseSessionMetrics(raw: unknown): SessionMetrics | null {
   });
   const cache_hit_percent =
     rawCacheHit !== undefined ? round1(clamp(rawCacheHit, 0, 100)) : computedCache.cache_hit_percent;
+  const rawSamples = o.samples;
+  let samples: SessionMetricSamples | undefined;
+  if (rawSamples && typeof rawSamples === 'object' && !Array.isArray(rawSamples)) {
+    const fields = rawSamples as Record<string, unknown>;
+    samples = {
+      overall_tokens: safeNonNegInt(readNum(fields, 'overall_tokens')),
+      overall_ms: safeNonNegInt(readNum(fields, 'overall_ms')),
+      generation_tokens: safeNonNegInt(readNum(fields, 'generation_tokens')),
+      generation_ms: safeNonNegInt(readNum(fields, 'generation_ms')),
+      prompt_tokens: safeNonNegInt(readNum(fields, 'prompt_tokens')),
+    };
+  }
 
   const hasAny =
     turn_count > 0 ||
@@ -315,6 +332,7 @@ export function parseSessionMetrics(raw: unknown): SessionMetrics | null {
     last_ttft_ms,
     last_cache_hit_percent,
     cache_hit_percent,
+    samples,
   };
 }
 
@@ -337,19 +355,42 @@ export function accumulateSessionMetrics(
   const total_duration_ms = (prev?.total_duration_ms ?? 0) + turn.duration_ms;
   const total_generation_ms = (prev?.total_generation_ms ?? 0) + turn.generation_ms;
 
-  const avg = calculateTps(
-    total_output_tokens,
-    total_thought_tokens,
-    total_duration_ms,
-    total_generation_ms
+  const previousGenerated = Math.max(prev?.total_output_tokens ?? 0, prev?.total_thought_tokens ?? 0);
+  const previousPrompt = prev && !prev.samples ? calculateCacheStats({
+    input_tokens: prev.total_input_tokens,
+    output_tokens: prev.total_output_tokens,
+    cached_read_tokens: prev.total_cached_read_tokens,
+    cached_write_tokens: prev.total_cached_write_tokens,
+    total_tokens: prev.total_tokens,
+  }).prompt_total : 0;
+  const samples: SessionMetricSamples = prev?.samples ? { ...prev.samples } : {
+    overall_tokens: previousGenerated,
+    overall_ms: prev?.total_duration_ms ?? 0,
+    generation_tokens: previousGenerated,
+    generation_ms: prev?.total_generation_ms ||
+      ((prev?.avg_generation_tps ?? 0) > 0 ? prev?.total_duration_ms ?? 0 : 0),
+    prompt_tokens: previousPrompt,
+  };
+  const hasUsage = turn.has_usage ?? (
+    turn.input_tokens > 0 || turn.output_tokens > 0 || turn.thought_tokens > 0 ||
+    turn.cached_read_tokens > 0 || turn.cached_write_tokens > 0 || turn.total_tokens > 0
   );
-  const cache = calculateCacheStats({
-    input_tokens: total_input_tokens,
-    output_tokens: total_output_tokens,
-    cached_read_tokens: total_cached_read_tokens,
-    cached_write_tokens: total_cached_write_tokens,
-    total_tokens,
-  });
+  const hasOverallSample = hasUsage && turn.duration_ms > 0;
+  if (hasUsage) {
+    const generated = Math.max(turn.output_tokens, turn.thought_tokens);
+    if (hasOverallSample) {
+      samples.overall_tokens += generated;
+      samples.overall_ms += turn.duration_ms;
+    }
+    const generationMs = turn.generation_ms || (
+      turn.has_usage === undefined && turn.generation_tps > 0 ? turn.duration_ms : 0
+    );
+    if (generationMs > 0) {
+      samples.generation_tokens += generated;
+      samples.generation_ms += generationMs;
+    }
+    samples.prompt_tokens += calculateCacheStats(turn).prompt_total;
+  }
 
   return {
     turn_count,
@@ -362,13 +403,16 @@ export function accumulateSessionMetrics(
     total_tokens,
     total_duration_ms,
     total_generation_ms,
-    last_tps: turn.tps,
-    last_generation_tps: turn.generation_tps,
-    avg_tps: avg.tps,
-    avg_generation_tps: avg.generation_tps,
-    last_ttft_ms: turn.ttft_ms,
-    last_cache_hit_percent: turn.cache_hit_percent,
-    cache_hit_percent: cache.cache_hit_percent,
+    last_tps: hasOverallSample ? turn.tps : prev?.last_tps ?? 0,
+    last_generation_tps: hasOverallSample ? turn.generation_tps : prev?.last_generation_tps ?? 0,
+    avg_tps: calculateTps(samples.overall_tokens, 0, samples.overall_ms).tps,
+    avg_generation_tps: calculateTps(samples.generation_tokens, 0, samples.generation_ms).tps,
+    last_ttft_ms: hasOverallSample ? turn.ttft_ms : prev?.last_ttft_ms ?? 0,
+    last_cache_hit_percent: hasUsage ? turn.cache_hit_percent : prev?.last_cache_hit_percent ?? 0,
+    cache_hit_percent: samples.prompt_tokens > 0
+      ? round1(clamp(total_cached_read_tokens * 100 / samples.prompt_tokens, 0, 100))
+      : 0,
+    samples,
   };
 }
 

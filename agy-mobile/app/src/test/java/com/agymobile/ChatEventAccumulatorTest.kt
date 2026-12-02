@@ -12,6 +12,7 @@ import kotlinx.serialization.json.JsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -19,6 +20,43 @@ class ChatEventAccumulatorTest {
 
     private fun jsonObj(raw: String): JsonObject =
         AgyJson.decodeFromString(JsonObject.serializer(), raw)
+
+    @Test
+    fun `rewind replay removes the discarded range and keeps already cached edit events`() {
+        fun event(seq: Long, type: String, payload: String) = EventEnvelope(
+            seq = seq, sessionId = "s1", type = type, payload = jsonObj(payload)
+        )
+        val retained = listOf(
+            event(10, EventType.TURN_STARTED, """{"turn_id":"keep","user_message":"Retained prompt"}"""),
+            event(11, EventType.TURN_COMPLETED, """{"usage":{"input_tokens":150,"total_tokens":160},"session_metrics":{"turn_count":1}}""")
+        )
+        val discarded = listOf(
+            event(20, EventType.TURN_STARTED, """{"turn_id":"old","user_message":"Discarded prompt"}"""),
+            event(21, EventType.SESSION_UPDATE, """{"kind":"message_chunk","text":"Discarded reply"}"""),
+            event(22, EventType.TURN_COMPLETED, """{"session_metrics":{"turn_count":2}}""")
+        )
+        val marker = event(30, EventType.SESSION_REWOUND, """{"target_seq":20,"usage":null,"session_metrics":null}""")
+        val afterMarker = ChatEventAccumulator.accumulate(retained + discarded + marker)
+        assertNull(afterMarker.latestContextUsage)
+        assertNull(afterMarker.latestSessionMetrics)
+        assertEquals(listOf("Retained prompt"), afterMarker.items.filterIsInstance<ChatItem.UserMessage>().map { it.text })
+
+        val edit = listOf(
+            event(31, EventType.TURN_STARTED, """{"turn_id":"edit","user_message":"Edited prompt"}"""),
+            event(32, EventType.SESSION_UPDATE, """{"kind":"message_chunk","text":"Edited reply"}"""),
+            event(33, EventType.TURN_COMPLETED, """{"usage":{"input_tokens":20,"total_tokens":25},"session_metrics":{"turn_count":2}}""")
+        )
+        val replay = ChatEventAccumulator.accumulate(retained + discarded + edit + marker)
+        assertEquals(listOf("Retained prompt", "Edited prompt"), replay.items.filterIsInstance<ChatItem.UserMessage>().map { it.text })
+        assertEquals(listOf("Edited reply"), replay.items.filterIsInstance<ChatItem.AgentMessage>().map { it.text })
+        assertEquals(25L, replay.latestContextUsage?.totalTokens)
+        assertEquals(2, replay.latestSessionMetrics?.turnCount)
+
+        val legacyMarker = marker.copy(payload = jsonObj("""{"target_seq":20}"""))
+        val legacy = ChatEventAccumulator.accumulate(retained + discarded + legacyMarker)
+        assertNull(legacy.latestContextUsage)
+        assertEquals(1, legacy.latestSessionMetrics?.turnCount)
+    }
 
     @Test
     fun `merges streaming thought and message chunks, updates tool call and plan, and deduplicates seq`() {

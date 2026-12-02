@@ -242,8 +242,8 @@ interface CachedEventDao {
     @Query("DELETE FROM cached_events WHERE server_id = :serverId AND session_id = :sessionId")
     suspend fun deleteBySession(serverId: String, sessionId: String)
 
-    @Query("DELETE FROM cached_events WHERE server_id = :serverId AND session_id = :sessionId AND seq >= :fromSeq")
-    suspend fun deleteFromSeq(serverId: String, sessionId: String, fromSeq: Long)
+    @Query("DELETE FROM cached_events WHERE server_id = :serverId AND session_id = :sessionId AND seq >= :fromSeq AND seq < :beforeSeq")
+    suspend fun deleteSeqRange(serverId: String, sessionId: String, fromSeq: Long, beforeSeq: Long)
 
     @Query("DELETE FROM cached_events WHERE server_id = :serverId")
     suspend fun deleteByServer(serverId: String)

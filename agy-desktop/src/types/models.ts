@@ -230,6 +230,7 @@ export interface ContextUsage {
 }
 
 export interface TurnMetrics {
+  has_usage?: boolean;
   duration_ms: number;
   ttft_ms: number;
   generation_ms: number;
@@ -264,6 +265,15 @@ export interface SessionMetrics {
   last_ttft_ms: number;
   last_cache_hit_percent: number;
   cache_hit_percent: number;
+  samples?: SessionMetricSamples;
+}
+
+export interface SessionMetricSamples {
+  overall_tokens: number;
+  overall_ms: number;
+  generation_tokens: number;
+  generation_ms: number;
+  prompt_tokens: number;
 }
 
 export interface SubagentInfo {
@@ -372,6 +382,7 @@ export interface RewindSessionRequest {
 export interface RewindSessionResponse {
   session?: SessionSummary | null;
   rewound_to_seq: number;
+  rewind_event_seq?: number;
   restored_text: string;
   turn_id?: string;
 }

@@ -30,6 +30,14 @@ data class SessionStatusUpdate(
     val parkedWaitingSubagents: Boolean = false
 )
 
+internal fun EventEnvelope.rewoundSequenceRange(): LongRange? {
+    if (type != EventType.SESSION_REWOUND || seq <= 0L) return null
+    val target = (payload["target_seq"] ?: payload["targetSeq"] ?: payload["rewound_to_seq"])
+        ?.let { (it as? JsonPrimitive)?.contentOrNull?.toLongOrNull() }
+        ?: return null
+    return if (target in 1L..seq) target until seq else null
+}
+
 data class OptimisticUserMessage(
     val localId: String,
     val turnId: String = "",
@@ -103,6 +111,10 @@ class IncrementalChatAccumulator(
             } else {
                 zeroSeqEvents.add(ev)
             }
+        }
+        for (marker in events) {
+            val discarded = marker.rewoundSequenceRange() ?: continue
+            rawBySeq.keys.removeAll { it in discarded }
         }
         rebuildFromRaw()
     }
@@ -641,6 +653,22 @@ class IncrementalChatAccumulator(
                             message = "已中断当前生成"
                         )
                     )
+                }
+            }
+
+            EventType.SESSION_REWOUND -> {
+                if (env.rewoundSequenceRange() != null) {
+                    finalizeStreamingItems()
+                    settleNonTerminalToolCalls(ToolCallStatus.CANCELLED)
+                    currentTurnPlanIndex = null
+                    parkedWaitingSubagents = false
+                    latestStatusOverride = null
+                    // Context belongs to the current ACP binding. Metrics can
+                    // still describe the retained turns on older Bridges.
+                    latestContextUsage = ChatEventAccumulator.extractContextUsage(env.payload, env.ts)
+                    if ("session_metrics" in env.payload || "sessionMetrics" in env.payload) {
+                        latestSessionMetrics = ChatEventAccumulator.extractSessionMetrics(env.payload)
+                    }
                 }
             }
 

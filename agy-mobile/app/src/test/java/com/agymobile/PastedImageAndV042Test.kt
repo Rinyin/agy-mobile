@@ -464,6 +464,40 @@ class PastedImageAndV042Test {
     }
 
     @Test
+    fun `SessionMetrics pairs sampled tokens and durations and normalizes cache per turn`() {
+        val gemini = TurnMetrics.fromUsageFallback(
+            ContextUsage(
+                inputTokens = 1_000L,
+                outputTokens = 100L,
+                cachedReadTokens = 900L,
+                cachedWriteTokens = 500L,
+                totalTokens = 1_100L
+            ),
+            durationMs = 1_000L
+        )
+        val anthropic = TurnMetrics.fromUsageFallback(
+            ContextUsage(
+                inputTokens = 100L,
+                thoughtTokens = 100L,
+                cachedReadTokens = 100L,
+                cachedWriteTokens = 100L,
+                totalTokens = 400L
+            ),
+            durationMs = 1_000L
+        ).copy(generationMs = 0L, generationTps = 0.0)
+        val unknown = TurnMetrics(durationMs = 9_000L, generationMs = 6_000L, hasUsage = false)
+
+        val metrics = SessionMetrics().accumulateTurn(gemini).accumulateTurn(anthropic).accumulateTurn(unknown)
+        assertEquals(3, metrics.turnCount)
+        assertEquals(11_000L, metrics.totalDurationMs)
+        assertEquals(100.0, metrics.avgTps, 0.01)
+        assertEquals(100.0, metrics.avgGenerationTps, 0.01)
+        assertEquals(100.0, metrics.lastTps, 0.01)
+        assertEquals(76.9, metrics.effectiveCacheHitPercent, 0.01)
+        assertEquals(1_300L, metrics.samples!!.promptTokens)
+    }
+
+    @Test
     fun `ChatEventAccumulator attaches turn_metrics to AgentMessage and tracks session_metrics including usage fallback`() {
         val events = listOf(
             EventEnvelope(
@@ -989,7 +1023,7 @@ class PastedImageAndV042Test {
         assertEquals("Fix race", cancelResp.lastUserMessage)
 
         // 3. POST /rewind
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"rewound_to_seq":15,"restored_text":"Original msg","turn_id":"t_edit"}"""))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"rewound_to_seq":15,"rewind_event_seq":24,"restored_text":"Original msg","turn_id":"t_edit"}"""))
         val rewindResp = restClient.rewindSession(
             baseUrl,
             "tok",
@@ -1003,6 +1037,7 @@ class PastedImageAndV042Test {
         assertTrue(r3Body.contains(""""target_seq":15"""))
         assertTrue(r3Body.contains(""""edit_text":"Edited msg""""))
         assertEquals(15L, rewindResp.rewoundToSeq)
+        assertEquals(24L, rewindResp.rewindEventSeq)
         assertEquals("Original msg", rewindResp.restoredText)
 
         // 4. POST /fork

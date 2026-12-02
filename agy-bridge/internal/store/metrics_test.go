@@ -68,6 +68,75 @@ func TestComputeTurnMetrics_GeminiAndAnthropicCacheMath(t *testing.T) {
 	}
 }
 
+func TestAccumulateSessionMetricsPairsMeasuredTokensAndDurations(t *testing.T) {
+	output := ComputeTurnMetricsWithGeneration(&acp.PromptUsage{OutputTokens: 100}, 1000, 0, 1000)
+	thought := ComputeTurnMetricsWithGeneration(&acp.PromptUsage{ThoughtTokens: 100}, 1000, 1000, 0)
+	unknown := ComputeTurnMetricsWithGeneration(nil, 9000, 2000, 6000)
+	measured := AccumulateSessionMetrics(nil, output)
+	measured = AccumulateSessionMetrics(&measured, thought)
+	result := AccumulateSessionMetrics(&measured, unknown)
+
+	if thought.GenerationTPS != 0 || result.TurnCount != 3 || result.TotalDurationMs != 11000 ||
+		result.AvgTPS != 100 || result.AvgGenerationTPS != 100 || result.LastTPS != 100 {
+		t.Fatalf("unknown usage and unmeasured generation must not affect sampled rates: %+v", result)
+	}
+	want := SessionMetricSamples{OverallTokens: 200, OverallMs: 2000, GenerationTokens: 100, GenerationMs: 1000}
+	if result.Samples == nil || *result.Samples != want {
+		t.Fatalf("samples = %+v, want %+v", result.Samples, want)
+	}
+}
+
+func TestAccumulateSessionMetricsNormalizesCachePerTurn(t *testing.T) {
+	gemini := ComputeTurnMetrics(&acp.PromptUsage{
+		InputTokens: 1000, OutputTokens: 100, CachedReadTokens: 900, CachedWriteTokens: 500, TotalTokens: 1100,
+	}, 1000, 0)
+	anthropic := ComputeTurnMetrics(&acp.PromptUsage{
+		InputTokens: 100, OutputTokens: 100, CachedReadTokens: 100, CachedWriteTokens: 100, TotalTokens: 400,
+	}, 1000, 0)
+	first := AccumulateSessionMetrics(nil, gemini)
+	result := AccumulateSessionMetrics(&first, anthropic)
+	if result.CacheHitPercent != 76.9 || result.Samples.PromptTokens != 1300 {
+		t.Fatalf("expected 1000 cached tokens out of 1300 prompt tokens, got %+v", result)
+	}
+}
+
+func TestRecordSessionTurnMetricsReplaysLegacySnapshot(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "legacy-metrics.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctx := context.Background()
+	const id = "legacy-rates"
+	now := time.Now()
+	if err := st.UpsertSession(ctx, Session{SessionID: id, CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx, `UPDATE sessions SET metrics_json = ? WHERE session_id = ?`,
+		`{"turn_count":2,"total_output_tokens":100,"total_thought_tokens":100,"total_duration_ms":2000,"total_generation_ms":2000,"avg_tps":50,"avg_generation_tps":50}`, id); err != nil {
+		t.Fatal(err)
+	}
+	for _, metrics := range []TurnMetrics{
+		{OutputTokens: 100, DurationMs: 1000, GenerationMs: 1000, TPS: 100, GenerationTPS: 100},
+		{ThoughtTokens: 100, DurationMs: 1000, TPS: 100, GenerationTPS: 100},
+	} {
+		// The attached cumulative data may have been copied from a parent session.
+		if _, err := st.AppendEvent(ctx, id, "turn.completed", map[string]any{
+			"turn_metrics":    metrics,
+			"session_metrics": map[string]int64{"turn_count": 50},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	result, err := st.RecordSessionTurnMetrics(ctx, id, ComputeTurnMetrics(&acp.PromptUsage{OutputTokens: 100}, 1000, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.TurnCount != 3 || result.AvgTPS != 100 || result.AvgGenerationTPS != 100 {
+		t.Fatalf("legacy snapshot was not reconstructed from the retained turns: %+v", result)
+	}
+}
+
 func TestAccumulateSessionMetricsAndSQLiteMigration(t *testing.T) {
 	// Accumulate multiple turns and verify cumulative averages & cache hit rate.
 	var acc *SessionMetrics

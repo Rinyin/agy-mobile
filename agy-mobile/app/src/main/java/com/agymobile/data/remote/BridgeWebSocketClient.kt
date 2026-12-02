@@ -5,15 +5,19 @@ import com.agymobile.model.ConnectionState
 import com.agymobile.model.EventEnvelope
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -82,8 +86,13 @@ class BridgeWebSocketClient(
     private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
     val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
 
-    private val _events = MutableSharedFlow<EventEnvelope>(extraBufferCapacity = 256)
-    val events: SharedFlow<EventEnvelope> = _events.asSharedFlow()
+    private data class IncomingEvent(val generation: Int, val envelope: EventEnvelope)
+
+    private val incoming = Channel<IncomingEvent>(capacity = 256)
+    // The repository is the single consumer and persists its cursor in receive order.
+    val events: Flow<EventEnvelope> = incoming.receiveAsFlow()
+        .filter { it.generation == generation.get() }
+        .map { it.envelope }
 
     private val started = AtomicBoolean(false)
     private val generation = AtomicInteger(0)
@@ -94,6 +103,7 @@ class BridgeWebSocketClient(
     @Volatile
     private var reconnectJob: Job? = null
 
+    @Synchronized
     fun start() {
         if (started.compareAndSet(false, true)) {
             connectInternal(immediate = true)
@@ -104,6 +114,7 @@ class BridgeWebSocketClient(
      * Immediately bypasses backoff waiting and establishes a fresh WebSocket connection
      * carrying the latest durable `after_seq`. Called on Wi-Fi <-> 5G / Tailscale VPN changes.
      */
+    @Synchronized
     fun reconnectNow() {
         started.set(true)
         backoff.reset()
@@ -113,6 +124,15 @@ class BridgeWebSocketClient(
         connectInternal(immediate = true)
     }
 
+    @Synchronized
+    fun retryFromDurableCursor() {
+        if (!started.get()) return
+        val socket = activeSocket
+        connectInternal(immediate = false, replaceGeneration = generation.get())
+        socket?.cancel()
+    }
+
+    @Synchronized
     fun stop() {
         started.set(false)
         generation.incrementAndGet()
@@ -122,9 +142,15 @@ class BridgeWebSocketClient(
         _connectionState.value = ConnectionState.DISCONNECTED
     }
 
-    private fun connectInternal(immediate: Boolean) {
+    @Synchronized
+    private fun connectInternal(immediate: Boolean, replaceGeneration: Int? = null) {
         if (!started.get()) return
-        val currentGen = generation.incrementAndGet()
+        val currentGen = if (replaceGeneration == null) {
+            generation.incrementAndGet()
+        } else {
+            if (!generation.compareAndSet(replaceGeneration, replaceGeneration + 1)) return
+            replaceGeneration + 1
+        }
         reconnectJob?.cancel()
 
         reconnectJob = scope.launch {
@@ -142,16 +168,19 @@ class BridgeWebSocketClient(
             }
 
             val afterSeq = runCatching { lastAckedSeqProvider() }.getOrDefault(0L)
+            if (!isActive || !started.get() || generation.get() != currentGen) return@launch
             val request = buildWebSocketRequest(baseUrl = baseUrl, token = token, afterSeq = afterSeq)
 
-            _connectionState.value = if (backoff.currentAttempt() == 0) {
-                ConnectionState.CONNECTING
-            } else {
-                ConnectionState.RECONNECTING
+            synchronized(this@BridgeWebSocketClient) {
+                if (!isActive || !started.get() || generation.get() != currentGen) return@synchronized
+                _connectionState.value = if (backoff.currentAttempt() == 0) {
+                    ConnectionState.CONNECTING
+                } else {
+                    ConnectionState.RECONNECTING
+                }
+                closeSocketQuietly()
+                activeSocket = wsClient.newWebSocket(request, createListener(currentGen))
             }
-
-            closeSocketQuietly()
-            activeSocket = wsClient.newWebSocket(request, createListener(currentGen))
         }
     }
 
@@ -170,7 +199,13 @@ class BridgeWebSocketClient(
             val envelope = runCatching {
                 AgyJson.decodeFromString(EventEnvelope.serializer(), text)
             }.getOrNull() ?: return
-            _events.tryEmit(envelope)
+            val event = IncomingEvent(socketGen, envelope)
+            if (incoming.trySend(event).isFailure && !waitForConsumer(event)) {
+                // Invalidate these queued frames before accepting another socket. The bridge
+                // will replay them, including the rejected frame, from the committed cursor.
+                connectInternal(immediate = false, replaceGeneration = socketGen)
+                webSocket.cancel()
+            }
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -180,7 +215,7 @@ class BridgeWebSocketClient(
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
             if (generation.get() != socketGen) return
             if (started.get()) {
-                connectInternal(immediate = false)
+                connectInternal(immediate = false, replaceGeneration = socketGen)
             } else {
                 _connectionState.value = ConnectionState.DISCONNECTED
             }
@@ -194,11 +229,17 @@ class BridgeWebSocketClient(
                 return
             }
             if (started.get()) {
-                connectInternal(immediate = false)
+                connectInternal(immediate = false, replaceGeneration = socketGen)
             } else {
                 _connectionState.value = ConnectionState.UNREACHABLE
             }
         }
+    }
+
+    private fun waitForConsumer(event: IncomingEvent): Boolean = runBlocking {
+        // Backpressure the socket reader during bursts, but give up on a stalled consumer
+        // so a fresh connection can replay the remaining bytes from the durable cursor.
+        withTimeoutOrNull(1_000L) { incoming.send(event) } != null
     }
 
     private fun closeSocketQuietly() {

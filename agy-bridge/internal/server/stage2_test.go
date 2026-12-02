@@ -366,7 +366,7 @@ func TestHelperStage2MockACP(t *testing.T) {
 	os.Exit(0)
 }
 
-func setupStage2TestServer(t *testing.T) (*httptest.Server, *Server, string, string) {
+func setupStage2TestServer(t *testing.T, factories ...acp.ProcessFactory) (*httptest.Server, *Server, string, string) {
 	t.Helper()
 	tmp := t.TempDir()
 	projDir := filepath.Join(tmp, "proj")
@@ -399,18 +399,20 @@ func setupStage2TestServer(t *testing.T) (*httptest.Server, *Server, string, str
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
-	srv := New(Options{
-		Config: cfg,
-		Store:  st,
-		ProcessFactory: func(pool string, opts acp.RPCOptions) (*acp.RPCClient, error) {
+	var factory acp.ProcessFactory
+	if len(factories) > 0 {
+		factory = factories[0]
+	} else {
+		factory = func(pool string, opts acp.RPCOptions) (*acp.RPCClient, error) {
 			cmd := exec.Command(os.Args[0], "-test.run=TestHelperStage2MockACP")
 			cmd.Env = append(os.Environ(),
 				"GO_WANT_STAGE2_MOCK_ACP=1",
 				"MOCK_STAGE2_CWD="+projDir,
 			)
 			return acp.StartProcessRPC(cmd, opts)
-		},
-	})
+		}
+	}
+	srv := New(Options{Config: cfg, Store: st, ProcessFactory: factory})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := srv.StartACP(ctx); err != nil {

@@ -44,14 +44,15 @@ func (s *Server) bindACPSessionAlias(logicalID, newACPID, oldACPID string) {
 		return
 	}
 	s.acpAliasMu.Lock()
-	if oldACPID != "" && oldACPID != logicalID && oldACPID != newACPID {
+	if oldACPID != "" && oldACPID != newACPID {
 		delete(s.acpToLogical, oldACPID)
 		s.retiredACPIDs[oldACPID] = struct{}{}
 	}
 	if newACPID != logicalID {
+		s.retiredACPIDs[logicalID] = struct{}{}
 		s.acpToLogical[newACPID] = logicalID
-		delete(s.retiredACPIDs, newACPID)
 	}
+	delete(s.retiredACPIDs, newACPID)
 	s.acpAliasMu.Unlock()
 }
 
@@ -321,44 +322,18 @@ func (s *Server) healStaleSessionStatuses(ctx context.Context, sessions []store.
 
 // --- Transcript, Context Seed & Helper Builders ---
 
-func extractRestoredUserMessage(events []store.Event, targetSeq int64) string {
-	var exactIdx = -1
-	for i, ev := range events {
-		if ev.Seq == targetSeq {
-			exactIdx = i
-			break
-		}
-	}
-	if exactIdx >= 0 {
-		if msg := extractUserTextStartingAt(events, exactIdx); msg != "" {
-			return msg
-		}
-	}
-	// Fallback: first user message event at or after targetSeq.
-	for i, ev := range events {
-		if ev.Seq < targetSeq {
-			continue
-		}
-		if msg := extractUserTextStartingAt(events, i); msg != "" {
-			return msg
-		}
-	}
-	return ""
-}
-
-func extractUserTextStartingAt(events []store.Event, idx int) string {
-	if idx < 0 || idx >= len(events) {
-		return ""
-	}
+func extractUserTextStartingAt(events []store.Event, idx int) (string, bool) {
 	ev := events[idx]
 	if ev.Type == "turn.started" {
 		var p struct {
-			UserMessage string `json:"user_message"`
+			UserMessage string            `json:"user_message"`
+			Attachments []json.RawMessage `json:"attachments"`
 		}
 		if json.Unmarshal(ev.Payload, &p) == nil {
-			return strings.TrimSpace(p.UserMessage)
+			text := strings.TrimSpace(p.UserMessage)
+			return text, text != "" || len(p.Attachments) > 0
 		}
-		return ""
+		return "", false
 	}
 	if ev.Type == "session.update" {
 		var p struct {
@@ -381,10 +356,11 @@ func extractUserTextStartingAt(events []store.Event, idx int) string {
 				}
 				b.WriteString(next.Text)
 			}
-			return strings.TrimSpace(b.String())
+			text := strings.TrimSpace(b.String())
+			return text, text != ""
 		}
 	}
-	return ""
+	return "", false
 }
 
 type transcriptTurn struct {
@@ -607,6 +583,11 @@ func (s *Server) handleRewindSession(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
+	release, ok := s.beginSessionOperation(w, sessionID, true)
+	if !ok {
+		return
+	}
+	defer release()
 
 	sess, err := s.store.GetSession(ctx, sessionID)
 	if errors.Is(err, store.ErrNotFound) {
@@ -632,92 +613,116 @@ func (s *Server) handleRewindSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 1. Cancel any active turn, clear queued prompts, and cancel pending permissions cleanly.
-	for _, cleared := range s.promptQueue.ClearSession(sessionID) {
-		s.emitEvent(sessionID, "turn.queue_cancelled", map[string]any{
-			"queue_id": cleared.QueueID,
-		})
-	}
-	s.permQueue.CancelSession(sessionID)
-	oldACPID := effectiveACPSessionID(sess)
-	doneCh := s.cancelActiveTurn(sessionID, true)
-	_ = s.acpMgr.Cancel(ctx, oldACPID)
-	if doneCh != nil {
-		select {
-		case <-doneCh:
-		case <-time.After(5 * time.Second):
-		case <-ctx.Done():
-			writeError(w, http.StatusRequestTimeout, CodeInternalError, "timed out cancelling active turn before rewind")
-			return
-		}
-	}
-
-	// 2. Load full event history, extract restored_text at target_seq, and build context_seed from events < target_seq.
+	// Validate against this session's transcript before cancelling work or changing history.
 	allEvents, err := s.store.ListSessionEventsAll(ctx, sessionID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
 		return
 	}
-	restoredText := extractRestoredUserMessage(allEvents, req.TargetSeq)
-
-	prefixEvents := make([]store.Event, 0, len(allEvents))
-	for _, ev := range allEvents {
-		if ev.Seq < req.TargetSeq {
-			prefixEvents = append(prefixEvents, ev)
-		}
+	target := sort.Search(len(allEvents), func(i int) bool { return allEvents[i].Seq >= req.TargetSeq })
+	if target == len(allEvents) || allEvents[target].Seq != req.TargetSeq {
+		writeError(w, http.StatusBadRequest, CodeBadRequest, "target_seq does not identify a user message in this session")
+		return
 	}
+	restoredText, validTarget := extractUserTextStartingAt(allEvents, target)
+	if !validTarget {
+		writeError(w, http.StatusBadRequest, CodeBadRequest, "target_seq does not identify a user message in this session")
+		return
+	}
+	prefixEvents := allEvents[:target]
 	seed := buildContextSeed(prefixEvents, maxContextSeedRunes)
 
-	// 3. Create a fresh official `agy acp` session in the same cwd/pool and apply inherited config.
+	// Prepare the replacement before interrupting the current session.
 	safeCwd := s.resolveSafeActivateCwd(ctx, sess, "")
 	if safeCwd != "" {
 		_ = os.MkdirAll(safeCwd, 0755)
 	}
+	s.acpDiscoveryMu.Lock()
 	meta, err := s.acpMgr.NewSessionInPool(ctx, safeCwd, sess.Pool)
 	if err != nil {
+		s.acpDiscoveryMu.Unlock()
 		s.writeACPError(w, err)
 		return
 	}
+	oldACPID := effectiveACPSessionID(sess)
+	if meta.SessionID == oldACPID {
+		s.acpDiscoveryMu.Unlock()
+		writeError(w, http.StatusBadGateway, CodeInternalError, "ACP reused the current session ID during rewind")
+		return
+	}
+	s.acpRewindMu.Lock()
+	s.markRetiredACPSession(meta.SessionID)
+	s.acpRewindMu.Unlock()
+	s.acpDiscoveryMu.Unlock()
+	committed := false
+	defer func() {
+		if !committed {
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cleanupCancel()
+			_ = s.acpMgr.CloseSession(cleanupCtx, meta.SessionID)
+		}
+	}()
 	meta = s.applyInheritedSessionConfig(ctx, meta.SessionID, meta, sess.Model, sess.ThinkingLevel, sess.Mode)
 
-	// Close the superseded backing ACP session (best-effort) and bind new alias.
-	if oldACPID != "" && oldACPID != meta.SessionID {
-		_ = s.acpMgr.CloseSession(ctx, oldACPID)
+	if done := s.cancelActiveTurn(sessionID, true); done != nil {
+		s.permQueue.CancelSession(sessionID)
+		cancelCtx, cancelTurn := context.WithTimeout(ctx, 5*time.Second)
+		_ = s.acpMgr.Cancel(cancelCtx, oldACPID)
+		select {
+		case <-done:
+		case <-cancelCtx.Done():
+			cancelTurn()
+			writeError(w, http.StatusRequestTimeout, CodeSessionBusy, "timed out cancelling active turn before rewind")
+			return
+		}
+		cancelTurn()
 	}
-	s.bindACPSessionAlias(sessionID, meta.SessionID, oldACPID)
-	s.acpMgr.RegisterSessionPool(meta.SessionID, sess.Pool)
-	s.acpMgr.MirrorAvailableCommands(meta.SessionID, sessionID)
 
-	// 4. Truncate SQLite events >= target_seq, reset cached activity tracker, and persist new ACP binding + seed.
-	if _, err := s.store.DeleteSessionEventsFromSeq(ctx, sessionID, req.TargetSeq); err != nil {
+	rewound := *sess
+	rewound.ACPSessionID = meta.SessionID
+	rewound.ContextSeed = seed
+	rewound.Model = firstNonEmptyString(meta.CurrentModel, sess.Model)
+	rewound.ThinkingLevel = firstNonEmptyString(meta.CurrentThinkingLevel, sess.ThinkingLevel)
+	rewound.Mode = firstNonEmptyString(meta.CurrentModeID, sess.Mode)
+	rewound.Status = store.StatusIdle
+	rewound.AgentActivityJSON = extractLastActivityJSON(prefixEvents)
+	rewound.ContextUsage = nil
+	rewound.Metrics = store.SessionMetricsFromEvents(prefixEvents)
+
+	s.acpDiscoveryMu.Lock()
+	s.acpRewindMu.Lock()
+	s.eventMu.Lock()
+	ev, err := s.store.RewindSession(ctx, req.TargetSeq, oldACPID, restoredText, rewound)
+	if err != nil {
+		s.eventMu.Unlock()
+		s.acpRewindMu.Unlock()
+		s.acpDiscoveryMu.Unlock()
 		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
 		return
 	}
-	prevActivityJSON := extractLastActivityJSON(prefixEvents)
-	_ = s.store.UpdateSessionAgentActivityJSON(ctx, sessionID, prevActivityJSON)
+	committed = true
+	s.bindACPSessionAlias(sessionID, meta.SessionID, oldACPID)
+	s.acpMgr.MirrorAvailableCommands(meta.SessionID, sessionID)
 	s.activityMu.Lock()
 	delete(s.activityTrackers, sessionID)
 	s.activityMu.Unlock()
-
-	if err := s.store.UpdateSessionACPBinding(ctx, sessionID, meta.SessionID, seed); err != nil {
-		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
-		return
+	s.promptQueue.ClearSession(sessionID)
+	s.hub.Broadcast(ev)
+	s.eventMu.Unlock()
+	s.acpRewindMu.Unlock()
+	s.acpDiscoveryMu.Unlock()
+	s.permQueue.CancelSession(sessionID)
+	if oldACPID != "" {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = s.acpMgr.CloseSession(closeCtx, oldACPID)
+		closeCancel()
 	}
-	_ = s.store.UpdateSessionConfig(ctx, sessionID, meta.CurrentModel, meta.CurrentThinkingLevel, meta.CurrentModeID)
-	_ = s.store.UpdateSessionStatus(ctx, sessionID, store.StatusIdle)
 
-	// 5. Emit session.rewound event so all connected clients truncate & reload cleanly.
-	s.emitEvent(sessionID, "session.rewound", map[string]any{
-		"session_id":    sessionID,
-		"target_seq":    req.TargetSeq,
-		"restored_text": restoredText,
-	})
-
+	sess = &rewound
 	if refreshed, rerr := s.store.GetSession(ctx, sessionID); rerr == nil && refreshed != nil {
 		sess = refreshed
 	}
 
-	// 6. If caller supplied edit_text or attachment_ids, immediately start a new turn.
 	turnID := ""
 	if hasEditSend {
 		turnID = s.startFreshTurnOnIdleSession(ctx, sess, req.EditText, attSummaries, editBlocks)
@@ -727,9 +732,10 @@ func (s *Server) handleRewindSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := map[string]any{
-		"session":        sess,
-		"rewound_to_seq": req.TargetSeq,
-		"restored_text":  restoredText,
+		"session":          sess,
+		"rewound_to_seq":   req.TargetSeq,
+		"rewind_event_seq": ev.Seq,
+		"restored_text":    restoredText,
 	}
 	if turnID != "" {
 		resp["turn_id"] = turnID
@@ -758,6 +764,11 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
+	release, ok := s.beginSessionOperation(w, srcID, false)
+	if !ok {
+		return
+	}
+	defer release()
 
 	src, err := s.store.GetSession(ctx, srcID)
 	if errors.Is(err, store.ErrNotFound) {
@@ -785,11 +796,30 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 	if safeCwd != "" {
 		_ = os.MkdirAll(safeCwd, 0755)
 	}
+	s.acpDiscoveryMu.Lock()
 	meta, err := s.acpMgr.NewSessionInPool(ctx, safeCwd, src.Pool)
 	if err != nil {
+		s.acpDiscoveryMu.Unlock()
 		s.writeACPError(w, err)
 		return
 	}
+	s.acpRewindMu.Lock()
+	s.markRetiredACPSession(meta.SessionID)
+	s.acpRewindMu.Unlock()
+	s.acpDiscoveryMu.Unlock()
+	committed := false
+	defer func() {
+		if !committed {
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer closeCancel()
+			_ = s.acpMgr.CloseSession(closeCtx, meta.SessionID)
+		}
+	}()
+	releaseBranch, ok := s.beginSessionOperation(w, meta.SessionID, true)
+	if !ok {
+		return
+	}
+	defer releaseBranch()
 	meta = s.applyInheritedSessionConfig(ctx, meta.SessionID, meta, src.Model, src.ThinkingLevel, src.Mode)
 
 	branchLabel := req.BranchLabel
@@ -827,24 +857,26 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 		BranchLabel:       branchLabel,
 		ACPSessionID:      meta.SessionID,
 		ContextSeed:       seed,
+		Metrics:           store.SessionMetricsFromEvents(prefixEvents),
 		AgentActivityJSON: extractLastActivityJSON(prefixEvents),
 		CreatedAt:         now,
 		UpdatedAt:         now,
 	}
-	if err := s.store.UpsertSession(ctx, newSess); err != nil {
-		_ = s.acpMgr.CloseSession(ctx, meta.SessionID)
+	s.acpDiscoveryMu.Lock()
+	s.acpRewindMu.Lock()
+	s.eventMu.Lock()
+	ev, err := s.store.CreateSessionBranch(ctx, newSess, prefixEvents)
+	if err == nil {
+		committed = true
+		s.bindACPSessionAlias(newSess.SessionID, newSess.SessionID, "")
+		s.hub.Broadcast(ev)
+	}
+	s.eventMu.Unlock()
+	s.acpRewindMu.Unlock()
+	s.acpDiscoveryMu.Unlock()
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
 		return
-	}
-	s.acpMgr.RegisterSessionPool(newSess.SessionID, newSess.Pool)
-
-	if _, maxCopiedSeq, cerr := s.store.CopySessionEventsUpToSeq(ctx, src.SessionID, newSess.SessionID, req.UpToSeq); cerr != nil {
-		_ = s.store.DeleteSession(ctx, newSess.SessionID)
-		_ = s.acpMgr.CloseSession(ctx, meta.SessionID)
-		writeError(w, http.StatusInternalServerError, CodeInternalError, cerr.Error())
-		return
-	} else if branchFromSeq == 0 && maxCopiedSeq > 0 {
-		branchFromSeq = maxCopiedSeq
 	}
 
 	turnID := ""
@@ -993,8 +1025,10 @@ func (s *Server) handleBtwSession(w http.ResponseWriter, r *http.Request) {
 	if safeCwd != "" {
 		_ = os.MkdirAll(safeCwd, 0755)
 	}
+	s.acpDiscoveryMu.Lock()
 	meta, err := s.acpMgr.NewSessionInPool(ctx, safeCwd, sess.Pool)
 	if err != nil {
+		s.acpDiscoveryMu.Unlock()
 		s.writeACPError(w, err)
 		return
 	}
@@ -1014,8 +1048,11 @@ func (s *Server) handleBtwSession(w http.ResponseWriter, r *http.Request) {
 			ansMu.Unlock()
 		}
 	})
+	s.acpDiscoveryMu.Unlock()
 	defer func() {
+		s.acpRewindMu.Lock()
 		s.unregisterEphemeralACP(ephemeralID)
+		s.acpRewindMu.Unlock()
 		closeCtx, closeCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		_ = s.acpMgr.CloseSession(closeCtx, ephemeralID)
 		closeCancel()
