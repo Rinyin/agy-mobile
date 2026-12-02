@@ -608,10 +608,12 @@ func runDoctor(args []string) error {
 
 	// 5. Official `agy` binary check
 	configuredBin := ""
+	configuredAppDataDir := ""
 	var extraEnv []string
 	disableTelemetry := false
 	if cfg != nil {
 		configuredBin = cfg.Agy.BinaryPath
+		configuredAppDataDir = cfg.Agy.AppDataDir
 		extraEnv = cfg.Agy.ExtraEnv
 		disableTelemetry = cfg.Agy.DisableTelemetry
 	}
@@ -633,7 +635,7 @@ func runDoctor(args []string) error {
 	if *probeFlag && binErr == nil {
 		probeLogger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
 		pCtx, pCancel := context.WithTimeout(context.Background(), 40*time.Second)
-		initRes, authStatus, pErr := acp.ProbeWithProxyEnv(pCtx, agyBin, extraEnv, proxyChildEnv, disableTelemetry, false, probeLogger)
+		initRes, authStatus, pErr := acp.ProbeWithAppDataDir(pCtx, agyBin, configuredAppDataDir, extraEnv, proxyChildEnv, disableTelemetry, false, probeLogger)
 		pCancel()
 		if pErr != nil {
 			fail("agy acp probe", pErr.Error())
@@ -655,7 +657,7 @@ func runDoctor(args []string) error {
 
 		if *probeSandbox {
 			sbxCtx, sbxCancel := context.WithTimeout(context.Background(), 30*time.Second)
-			sbxInit, _, sbxErr := acp.ProbeWithProxyEnv(sbxCtx, agyBin, extraEnv, proxyChildEnv, disableTelemetry, true, probeLogger)
+			sbxInit, _, sbxErr := acp.ProbeWithAppDataDir(sbxCtx, agyBin, configuredAppDataDir, extraEnv, proxyChildEnv, disableTelemetry, true, probeLogger)
 			sbxCancel()
 			if sbxErr != nil {
 				fail("agy acp sandbox", sbxErr.Error())

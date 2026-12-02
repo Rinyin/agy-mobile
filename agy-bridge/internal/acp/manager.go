@@ -8,24 +8,67 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"runtime"
+	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	PoolStandard = "standard"
-	PoolSandbox  = "sandbox"
+	PoolStandard     = "standard"
+	PoolSandbox      = "sandbox"
+	PoolAppDirPrefix = "appdir:"
 
 	AuthStatusUnknown         = "unknown"
 	AuthStatusAuthenticated   = "authenticated"
 	AuthStatusUnauthenticated = "unauthenticated"
 
 	timeoutInitialize = 25 * time.Second
-	timeoutList       = 30 * time.Second
+	timeoutList       = 40 * time.Second
 	timeoutSessionOp  = 30 * time.Second
 	timeoutConfigOp   = 15 * time.Second
 	timeoutCancel     = 10 * time.Second
 )
+
+// PoolForAppDataDir returns the canonical pool name for an extra official `--app-data-dir`.
+func PoolForAppDataDir(appDataDir string) string {
+	dir := strings.TrimSpace(appDataDir)
+	if dir == "" {
+		return PoolStandard
+	}
+	return PoolAppDirPrefix + dir
+}
+
+// AppDataDirFromPool extracts the official `--app-data-dir` identifier from an extra pool name.
+func AppDataDirFromPool(pool string) (string, bool) {
+	if !strings.HasPrefix(pool, PoolAppDirPrefix) {
+		return "", false
+	}
+	dir := strings.TrimSpace(strings.TrimPrefix(pool, PoolAppDirPrefix))
+	if dir == "" {
+		return "", false
+	}
+	return dir, true
+}
+
+// BuildOfficialAgyArgs constructs official unmodified `agy acp` CLI arguments for a pool.
+func BuildOfficialAgyArgs(pool, primaryAppDataDir string, disableTelemetry bool) []string {
+	args := []string{"acp", "--process-per-session"}
+	if pool == PoolSandbox {
+		args = append(args, "--sandbox")
+	}
+	appDataDir := strings.TrimSpace(primaryAppDataDir)
+	if extraDir, ok := AppDataDirFromPool(pool); ok && extraDir != "" {
+		appDataDir = extraDir
+	}
+	if appDataDir != "" {
+		args = append(args, "--app-data-dir", appDataDir)
+	}
+	if disableTelemetry {
+		args = append(args, "--disable-telemetry")
+	}
+	return args
+}
 
 // PermissionCallback handles an inbound `session/request_permission` JSON-RPC request from `agy acp`.
 // CRITICAL: Implementations MUST NOT impose an auto-timeout; wait indefinitely until resolved or ctx cancelled.
@@ -44,6 +87,8 @@ type ProcessFactory func(poolName string, opts RPCOptions) (*RPCClient, error)
 // ManagerOptions configures PoolManager.
 type ManagerOptions struct {
 	BinaryPath       string
+	AppDataDir       string   // Optional official `--app-data-dir` for primary standard/sandbox pools
+	ExtraAppDataDirs []string // Optional additional official `--app-data-dir` pools to discover/resume sessions from
 	ExtraEnv         []string
 	ProxyEnv         []string
 	DisableTelemetry bool
@@ -64,16 +109,20 @@ type poolState struct {
 	init   *InitializeResult
 }
 
-// PoolManager orchestrates the dual `agy acp` process pools:
-// - standard pool (`agy acp --process-per-session`)
-// - lazy sandbox pool (`agy acp --process-per-session --sandbox`)
+// PoolManager orchestrates official `agy acp` process pools:
+// - standard pool (`agy acp --process-per-session [--app-data-dir <dir>]`)
+// - lazy sandbox pool (`agy acp --process-per-session --sandbox [--app-data-dir <dir>]`)
+// - optional extra `--app-data-dir` pools (`appdir:<dir>`) for discovering & resuming sessions from
+//   other official Antigravity app data directories (e.g. `antigravity-cli` alongside `antigravity`),
 // and transparently routes every sessionId to its owning pool.
 type PoolManager struct {
 	opts   ManagerOptions
 	logger *slog.Logger
 
-	standard *poolState
-	sandbox  *poolState
+	standard   *poolState
+	sandbox    *poolState
+	extraMu    sync.Mutex
+	extraPools map[string]*poolState
 
 	envMu    sync.RWMutex
 	proxyEnv []string
@@ -92,11 +141,32 @@ type PoolManager struct {
 	agentName  string
 }
 
-// NewPoolManager creates a new dual-pool ACP manager.
+// NewPoolManager creates a new multi-pool ACP manager.
 func NewPoolManager(opts ManagerOptions) *PoolManager {
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.Default()
+	}
+	opts.AppDataDir = strings.TrimSpace(opts.AppDataDir)
+	if len(opts.ExtraAppDataDirs) > 0 {
+		seen := make(map[string]struct{}, len(opts.ExtraAppDataDirs)+1)
+		if opts.AppDataDir != "" {
+			seen[appDirKey(opts.AppDataDir)] = struct{}{}
+		}
+		clean := make([]string, 0, len(opts.ExtraAppDataDirs))
+		for _, d := range opts.ExtraAppDataDirs {
+			trimmed := strings.TrimSpace(d)
+			if trimmed == "" {
+				continue
+			}
+			k := appDirKey(trimmed)
+			if _, dup := seen[k]; dup {
+				continue
+			}
+			seen[k] = struct{}{}
+			clean = append(clean, trimmed)
+		}
+		opts.ExtraAppDataDirs = clean
 	}
 	var initProxyEnv []string
 	if opts.ProxyEnv != nil {
@@ -108,6 +178,7 @@ func NewPoolManager(opts ManagerOptions) *PoolManager {
 		logger:          logger,
 		standard:        &poolState{name: PoolStandard},
 		sandbox:         &poolState{name: PoolSandbox},
+		extraPools:      make(map[string]*poolState),
 		proxyEnv:        initProxyEnv,
 		sessionPools:    make(map[string]string),
 		sessionMetas:    make(map[string]*SessionMeta),
@@ -117,7 +188,28 @@ func NewPoolManager(opts ManagerOptions) *PoolManager {
 	}
 }
 
-// Start initializes the resident standard pool. The sandbox pool stays lazy until needed.
+func appDirKey(dir string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(strings.TrimSpace(dir))
+	}
+	return strings.TrimSpace(dir)
+}
+
+func (m *PoolManager) normalizePool(pool string) string {
+	p := strings.TrimSpace(pool)
+	if p == PoolSandbox {
+		return PoolSandbox
+	}
+	if dir, ok := AppDataDirFromPool(p); ok {
+		if m.opts.AppDataDir != "" && appDirKey(dir) == appDirKey(m.opts.AppDataDir) {
+			return PoolStandard
+		}
+		return PoolAppDirPrefix + dir
+	}
+	return PoolStandard
+}
+
+// Start initializes the resident standard pool. Sandbox and extra pools stay lazy until needed.
 func (m *PoolManager) Start(ctx context.Context) (*InitializeResult, error) {
 	_, initRes, err := m.ensurePool(ctx, PoolStandard)
 	if err != nil {
@@ -127,10 +219,17 @@ func (m *PoolManager) Start(ctx context.Context) (*InitializeResult, error) {
 	return initRes, nil
 }
 
-// Close shuts down both standard and sandbox pools cleanly.
+// Close shuts down standard, sandbox, and any extra app-data-dir pools cleanly.
 func (m *PoolManager) Close() error {
+	pools := []*poolState{m.standard, m.sandbox}
+	m.extraMu.Lock()
+	for _, ep := range m.extraPools {
+		pools = append(pools, ep)
+	}
+	m.extraMu.Unlock()
+
 	var firstErr error
-	for _, ps := range []*poolState{m.standard, m.sandbox} {
+	for _, ps := range pools {
 		ps.mu.Lock()
 		cl := ps.client
 		ps.client = nil
@@ -180,9 +279,7 @@ func (m *PoolManager) ReloadWithProxy(env []string) error {
 
 // RegisterSessionPool records which pool owns a session (e.g., restored from SQLite on boot).
 func (m *PoolManager) RegisterSessionPool(sessionID, pool string) {
-	if pool != PoolSandbox {
-		pool = PoolStandard
-	}
+	pool = m.normalizePool(pool)
 	m.metaMu.Lock()
 	m.sessionPools[sessionID] = pool
 	m.metaMu.Unlock()
@@ -294,9 +391,72 @@ func (m *PoolManager) AuthStatus() string {
 	return m.authStatus
 }
 
-// ListSessions calls `session/list` on the standard pool and updates auth status.
+// ListSessions calls `session/list` on the standard pool and any configured extra `--app-data-dir`
+// pools in parallel, stamping each returned SessionListItem with its owning pool name.
 func (m *PoolManager) ListSessions(ctx context.Context) ([]SessionListItem, error) {
-	cl, _, err := m.ensurePool(ctx, PoolStandard)
+	if len(m.opts.ExtraAppDataDirs) == 0 {
+		items, err := m.listSessionsInPool(ctx, PoolStandard)
+		if err != nil {
+			return nil, err
+		}
+		m.markAuthenticated()
+		return items, nil
+	}
+
+	poolNames := make([]string, 0, 1+len(m.opts.ExtraAppDataDirs))
+	poolNames = append(poolNames, PoolStandard)
+	for _, dir := range m.opts.ExtraAppDataDirs {
+		poolNames = append(poolNames, PoolForAppDataDir(dir))
+	}
+
+	type outcome struct {
+		pool  string
+		items []SessionListItem
+		err   error
+	}
+	results := make([]outcome, len(poolNames))
+	var wg sync.WaitGroup
+	for i, pn := range poolNames {
+		wg.Add(1)
+		go func(idx int, poolName string) {
+			defer wg.Done()
+			items, err := m.listSessionsInPool(ctx, poolName)
+			results[idx] = outcome{pool: poolName, items: items, err: err}
+		}(i, pn)
+	}
+	wg.Wait()
+
+	anySuccess := false
+	seen := make(map[string]struct{})
+	merged := make([]SessionListItem, 0)
+	for _, res := range results {
+		if res.err != nil {
+			m.logger.Warn("acp session/list failed for pool", "pool", res.pool, "err", res.err)
+			continue
+		}
+		anySuccess = true
+		for _, it := range res.items {
+			if it.SessionID == "" {
+				continue
+			}
+			if _, dup := seen[it.SessionID]; dup {
+				continue
+			}
+			seen[it.SessionID] = struct{}{}
+			merged = append(merged, it)
+		}
+	}
+
+	if !anySuccess {
+		return nil, results[0].err
+	}
+	m.markAuthenticated()
+	return merged, nil
+}
+
+func (m *PoolManager) listSessionsInPool(ctx context.Context, pool string) ([]SessionListItem, error) {
+	pool = m.normalizePool(pool)
+	cl, _, err := m.ensurePool(ctx, pool)
 	if err != nil {
 		return nil, err
 	}
@@ -310,7 +470,9 @@ func (m *PoolManager) ListSessions(ctx context.Context) ([]SessionListItem, erro
 	if err := cl.Call(callCtx, "session/list", map[string]any{}, &raw); err != nil {
 		return nil, m.classifyRPCError(err)
 	}
-	m.markAuthenticated()
+	for i := range raw.Sessions {
+		raw.Sessions[i].Pool = pool
+	}
 	return raw.Sessions, nil
 }
 
@@ -617,8 +779,14 @@ func Probe(ctx context.Context, binaryPath string, extraEnv []string, disableTel
 
 // ProbeWithProxyEnv runs Probe using an explicit resolved child process environment (e.g. from sysproxy).
 func ProbeWithProxyEnv(ctx context.Context, binaryPath string, extraEnv []string, proxyEnv []string, disableTelemetry bool, sandbox bool, logger *slog.Logger) (*InitializeResult, string, error) {
+	return ProbeWithAppDataDir(ctx, binaryPath, "", extraEnv, proxyEnv, disableTelemetry, sandbox, logger)
+}
+
+// ProbeWithAppDataDir runs Probe using an optional official `--app-data-dir` and explicit child environment.
+func ProbeWithAppDataDir(ctx context.Context, binaryPath, appDataDir string, extraEnv []string, proxyEnv []string, disableTelemetry bool, sandbox bool, logger *slog.Logger) (*InitializeResult, string, error) {
 	mgr := NewPoolManager(ManagerOptions{
 		BinaryPath:       binaryPath,
+		AppDataDir:       appDataDir,
 		ExtraEnv:         extraEnv,
 		ProxyEnv:         proxyEnv,
 		DisableTelemetry: disableTelemetry,
@@ -650,13 +818,25 @@ func ProbeWithProxyEnv(ctx context.Context, binaryPath string, extraEnv []string
 }
 
 func (m *PoolManager) getPoolState(pool string) *poolState {
-	if pool == PoolSandbox {
+	norm := m.normalizePool(pool)
+	if norm == PoolSandbox {
 		return m.sandbox
+	}
+	if strings.HasPrefix(norm, PoolAppDirPrefix) {
+		m.extraMu.Lock()
+		defer m.extraMu.Unlock()
+		ps, ok := m.extraPools[norm]
+		if !ok {
+			ps = &poolState{name: norm}
+			m.extraPools[norm] = ps
+		}
+		return ps
 	}
 	return m.standard
 }
 
 func (m *PoolManager) ensurePool(ctx context.Context, pool string) (*RPCClient, *InitializeResult, error) {
+	pool = m.normalizePool(pool)
 	ps := m.getPoolState(pool)
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
@@ -724,18 +904,22 @@ func (m *PoolManager) ensurePool(ctx context.Context, pool string) (*RPCClient, 
 	ps.init = &initRes
 
 	m.statusMu.Lock()
-	m.agyReady = true
-	if initRes.AgentInfo.Version != "" {
+	wasReady := m.agyReady
+	if pool == PoolStandard || pool == PoolSandbox {
+		m.agyReady = true
+	}
+	if initRes.AgentInfo.Version != "" && (pool == PoolStandard || m.agyVersion == "") {
 		m.agyVersion = initRes.AgentInfo.Version
 	}
-	if initRes.AgentInfo.Name != "" {
+	if initRes.AgentInfo.Name != "" && (pool == PoolStandard || m.agentName == "") {
 		m.agentName = initRes.AgentInfo.Name
 	}
 	authSt := m.authStatus
+	nowReady := m.agyReady
 	m.statusMu.Unlock()
 
-	if m.opts.OnServerStatus != nil {
-		m.opts.OnServerStatus(true, authSt)
+	if (pool == PoolStandard || (nowReady && !wasReady)) && m.opts.OnServerStatus != nil {
+		m.opts.OnServerStatus(nowReady, authSt)
 	}
 
 	m.logger.Info("acp pool initialized",
@@ -754,13 +938,7 @@ func (m *PoolManager) spawnOfficialAgy(pool string, opts RPCOptions) (*RPCClient
 	if bin == "" {
 		bin = "agy"
 	}
-	args := []string{"acp", "--process-per-session"}
-	if pool == PoolSandbox {
-		args = append(args, "--sandbox")
-	}
-	if m.opts.DisableTelemetry {
-		args = append(args, "--disable-telemetry")
-	}
+	args := BuildOfficialAgyArgs(pool, m.opts.AppDataDir, m.opts.DisableTelemetry)
 
 	cmd := exec.Command(bin, args...)
 	if opts.Env != nil {

@@ -214,3 +214,102 @@ func TestRejectsGeminiDirectoryInConfig(t *testing.T) {
 		t.Fatalf("expected ErrForbiddenPath, got %v", err)
 	}
 }
+
+func TestNormalizeACPCwd(t *testing.T) {
+	winCases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "uri uppercase drive", in: "/C:/Users/Rinyi/Documents/agy-mobile", want: `C:\Users\Rinyi\Documents\agy-mobile`},
+		{name: "uri lowercase encoded colon", in: "/c%3A/Users/Rinyi/Documents/agy-mobile", want: `C:\Users\Rinyi\Documents\agy-mobile`},
+		{name: "uri utf8 and spaces", in: "/c%3A/Users/Rinyi/Documents/%E6%B5%8B%E8%AF%95%20%E9%A1%B9%E7%9B%AE", want: `C:\Users\Rinyi\Documents\测试 项目`},
+		{name: "file scheme triple slash", in: "file:///c%3A/Users/Rinyi/Documents/agy-mobile/", want: `C:\Users\Rinyi\Documents\agy-mobile`},
+		{name: "file scheme localhost", in: "file://localhost/c:/Users/Rinyi/Documents/agy-mobile", want: `C:\Users\Rinyi\Documents\agy-mobile`},
+		{name: "native preserves literal percent", in: `C:\Users\Rinyi\100%real`, want: `C:\Users\Rinyi\100%real`},
+		{name: "lowercase drive forward slashes", in: "c:/Users/Rinyi/Documents/agy-mobile/", want: `C:\Users\Rinyi\Documents\agy-mobile`},
+		{name: "bare uri drive", in: "/c%3A", want: `C:\`},
+		{name: "empty", in: "   ", want: ""},
+	}
+	for _, tc := range winCases {
+		got := normalizeACPCwdForOS(tc.in, "windows")
+		if got != tc.want {
+			t.Errorf("windows case %q (%q): got %q, want %q", tc.name, tc.in, got, tc.want)
+		}
+	}
+
+	if got := normalizeACPCwdForOS("/home/user/100%real", "linux"); got != "/home/user/100%real" {
+		t.Errorf("linux native percent path mutated: got %q", got)
+	}
+	if got := normalizeACPCwdForOS("file:///home/user/my%20proj/", "linux"); got != "/home/user/my proj" {
+		t.Errorf("linux file:// path failed: got %q", got)
+	}
+}
+
+func TestAppDataDirValidationAndDeduplication(t *testing.T) {
+	_, hash, _ := GenerateToken()
+	cfg := &Config{
+		Server: ServerConfig{
+			Name:        "desktop",
+			Listen:      "127.0.0.1:8787",
+			TokenSHA256: hash,
+		},
+		Agy: AgyConfig{
+			AppDataDir:       " antigravity ",
+			ExtraAppDataDirs: []string{"antigravity-cli", "antigravity", " ", "antigravity-cli"},
+		},
+	}
+	if err := cfg.ApplyDefaults(); err != nil {
+		t.Fatalf("ApplyDefaults error: %v", err)
+	}
+	if cfg.Agy.AppDataDir != "antigravity" {
+		t.Fatalf("expected trimmed app_data_dir, got %q", cfg.Agy.AppDataDir)
+	}
+	if len(cfg.Agy.ExtraAppDataDirs) != 1 || cfg.Agy.ExtraAppDataDirs[0] != "antigravity-cli" {
+		t.Fatalf("expected deduplicated extra_app_data_dirs=[antigravity-cli], got %v", cfg.Agy.ExtraAppDataDirs)
+	}
+	if err := cfg.Validate(false); err != nil {
+		t.Fatalf("expected valid config, got %v", err)
+	}
+
+	for _, bad := range []string{"--sandbox", ".gemini", "../escape", `C:\foo`, "a/b", "has space"} {
+		badCfg := *cfg
+		badCfg.Agy.AppDataDir = bad
+		if err := badCfg.Validate(false); !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("expected ErrInvalidConfig for app_data_dir=%q, got %v", bad, err)
+		}
+		badExtra := *cfg
+		badExtra.Agy.AppDataDir = "antigravity"
+		badExtra.Agy.ExtraAppDataDirs = []string{bad}
+		if err := badExtra.Validate(false); !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("expected ErrInvalidConfig for extra_app_data_dirs=[%q], got %v", bad, err)
+		}
+	}
+}
+
+func TestURIStyleWindowsGeminiAndProjectMatching(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("windows URI path test")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		t.Skip("no home dir")
+	}
+	// Convert C:\Users\... -> /c%3A/Users/.../.gemini/antigravity
+	slashHome := filepath.ToSlash(home)
+	uriHome := "/" + strings.ToLower(slashHome[:1]) + "%3A" + slashHome[2:]
+	uriGemini := uriHome + "/.gemini/antigravity"
+	if !IsGeminiPath(uriGemini) {
+		t.Fatalf("expected URI-style .gemini path %q to be rejected", uriGemini)
+	}
+
+	dir := t.TempDir()
+	slashDir := filepath.ToSlash(dir)
+	uriDir := "/" + strings.ToLower(slashDir[:1]) + "%3A" + slashDir[2:]
+	cfg := &Config{
+		Projects: []ProjectConfig{{ID: "p-uri", Name: "URI Proj", Path: dir}},
+	}
+	if p, ok := cfg.ProjectByPath(uriDir); !ok || p.ID != "p-uri" {
+		t.Fatalf("expected ProjectByPath to match URI-style path %q against %q", uriDir, dir)
+	}
+}

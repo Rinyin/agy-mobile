@@ -27,6 +27,14 @@ agy:
   binary_path: "agy"
   # Optional default working directory for projectless / CLI sessions (defaults to <data_dir>/workspace).
   # default_cwd: "/home/youruser/.local/share/agy-bridge/workspace"
+  # Optional official `--app-data-dir` passed to primary `agy acp` pools (e.g. "antigravity" on local desktop).
+  # Leave empty on remote headless Linux servers to keep default `agy acp` behavior.
+  # app_data_dir: "antigravity"
+  # Optional extra official `--app-data-dir` pools to discover and resume existing sessions from (e.g. ["antigravity-cli"]).
+  # extra_app_data_dirs: []
+  # Automatically register valid local workspace directories discovered from official ACP `session/list`
+  # (default false for hardened remote servers; enabled automatically by Antigravity Desktop local sidecar).
+  auto_discover_workspaces: false
   # Optional extra environment variables passed to `agy` subprocesses.
   # NEVER store Google OAuth credentials here; authenticate directly via `agy acp --login`.
   extra_env: []

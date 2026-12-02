@@ -506,6 +506,29 @@ func (s *Store) UpdateSessionTitle(ctx context.Context, sessionID, title string)
 	return nil
 }
 
+// UpdateSessionDiscoveryMeta updates discovery-managed metadata (project_id, cwd, pool, and
+// empty title) without modifying active turn status, model config, usage, or agent activity.
+func (s *Store) UpdateSessionDiscoveryMeta(ctx context.Context, sessionID, projectID, cwd, pool, title string) error {
+	if pool == "" {
+		pool = PoolStandard
+	}
+	const q = `
+UPDATE sessions SET
+    project_id = ?,
+    cwd        = ?,
+    pool       = CASE WHEN pool = 'sandbox' THEN pool ELSE ? END,
+    title      = CASE WHEN title = '' AND ? != '' THEN ? ELSE title END
+WHERE session_id = ?;`
+	res, err := s.db.ExecContext(ctx, q, projectID, cwd, pool, title, title, sessionID)
+	if err != nil {
+		return fmt.Errorf("update session discovery meta %s: %w", sessionID, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // UpdateSessionContextUsage merges incoming usage_update window metrics and/or prompt token
 // breakdown into a session's persisted ContextUsage and returns the merged snapshot.
 func (s *Store) UpdateSessionContextUsage(ctx context.Context, sessionID string, patch ContextUsage) (*ContextUsage, error) {
