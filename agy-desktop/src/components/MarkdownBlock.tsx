@@ -1,21 +1,97 @@
-import { memo, useMemo, useState } from 'react';
+import { memo, useMemo, useState, type MouseEvent } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Check, Copy } from 'lucide-react';
+import { useAppStore } from '../state/useAppStore';
+import { classifyMarkdownHref, markdownUrlTransform } from '../utils/fileLinkResolver';
 import { tokenizeCode } from '../utils/syntax';
 
 interface MarkdownBlockProps {
   text: string;
+  onOpenFileLink?: (href: string) => void | Promise<unknown>;
 }
 
-export const MarkdownBlock = memo(function MarkdownBlock({ text }: MarkdownBlockProps) {
+export const MarkdownBlock = memo(function MarkdownBlock({
+  text,
+  onOpenFileLink,
+}: MarkdownBlockProps) {
+  const storeOpenFileLink = useAppStore((s) => s.openFileLink);
+  const handleOpenFileLink = onOpenFileLink ?? storeOpenFileLink;
+
   return (
     <div className="agy-prose">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
+        urlTransform={markdownUrlTransform}
         components={{
           pre({ children }) {
             return <>{children}</>;
+          },
+          img({ node: _node, src, alt, ...props }) {
+            if (!src) {
+              return null;
+            }
+            return <img {...props} src={src} alt={alt ?? ''} />;
+          },
+          a({ node: _node, href, children, title, ...props }) {
+            const rawHref = typeof href === 'string' ? href : '';
+            const classified = classifyMarkdownHref(rawHref);
+
+            if (classified.kind === 'external') {
+              return (
+                <a
+                  {...props}
+                  href={classified.href}
+                  title={title || classified.href}
+                  target={classified.externalTargetBlank ? '_blank' : undefined}
+                  rel={classified.externalTargetBlank ? 'noopener noreferrer' : undefined}
+                >
+                  {children}
+                </a>
+              );
+            }
+
+            if (classified.kind === 'anchor') {
+              return (
+                <a {...props} href={classified.href} title={title}>
+                  {children}
+                </a>
+              );
+            }
+
+            if (classified.kind === 'unsafe') {
+              return (
+                <span
+                  title={title || classified.reason}
+                  className="text-[var(--ink-muted)] underline decoration-dotted"
+                >
+                  {children}
+                </span>
+              );
+            }
+
+            const handleActivate = (e: MouseEvent<HTMLAnchorElement>) => {
+              e.preventDefault();
+              e.stopPropagation();
+              void handleOpenFileLink(classified.href);
+            };
+
+            return (
+              <a
+                {...props}
+                href="#file-preview"
+                data-file-href={classified.href}
+                title={title || `Open in Files Inspector: ${classified.href}`}
+                onClick={handleActivate}
+                onAuxClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                }}
+                className="cursor-pointer"
+              >
+                {children}
+              </a>
+            );
           },
           code({ className, children, ...props }) {
             const match = /language-([\w+-]+)/.exec(className || '');

@@ -68,6 +68,42 @@ data class BtwCardState(
 )
 
 /**
+ * In-chat modal preview state for a tapped Markdown file link (`file://` or workspace-relative path),
+ * isolated from the Files tab's `openedFile` so dismissing returns the user to the exact chat scroll offset.
+ */
+@Immutable
+data class FileLinkPreviewState(
+    val projectId: String,
+    val projectName: String,
+    val relativePath: String,
+    val startLine: Int? = null,
+    val endLine: Int? = null,
+    val rawLink: String = "",
+    val isLoading: Boolean = true,
+    val file: FileContentResponse? = null,
+    val error: String? = null
+) {
+    val fileName: String
+        get() = relativePath.substringAfterLast('/').ifBlank { relativePath }
+
+    val parentDir: String
+        get() = if (relativePath.contains('/')) relativePath.substringBeforeLast('/') else ""
+
+    val lineRangeLabel: String?
+        get() = when {
+            startLine == null -> null
+            endLine != null && endLine > startLine -> "L$startLine-L$endLine"
+            else -> "L$startLine"
+        }
+
+    val highlightLineRange: IntRange?
+        get() = startLine?.let { start ->
+            val end = (endLine ?: start).coerceAtLeast(start)
+            start..end
+        }
+}
+
+/**
  * Navigation & deep-link extras shared between MainActivity, NotificationHelper, and UI.
  */
 object AgyIntentExtras {
@@ -118,6 +154,7 @@ data class AgyUiState(
     val stagedAttachments: List<PendingAttachment> = emptyList(),
     val queuedPrompts: List<QueuedPromptItem> = emptyList(),
     val attachmentPreview: AttachmentPreviewState? = null,
+    val fileLinkPreview: FileLinkPreviewState? = null,
     val cachedAttachmentFiles: Map<String, String> = emptyMap(),
 
     // Subagent tracker & Swarm panel

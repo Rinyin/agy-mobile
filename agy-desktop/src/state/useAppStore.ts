@@ -53,6 +53,12 @@ import type {
 } from '../types/models';
 import { inferImageMimeFromName, isImageFile } from '../utils/clipboardPaste';
 import { parseUnifiedDiff } from '../utils/diffParser';
+import {
+  classifyMarkdownHref,
+  findProjectIdForCwd,
+  resolveFileLink,
+  type FileLineRange,
+} from '../utils/fileLinkResolver';
 import { isForbiddenGeminiPath } from '../utils/pairing';
 import { IncrementalChatAccumulator, type OptimisticUserMessage } from './chatAccumulator';
 import {
@@ -391,6 +397,8 @@ export interface AppState {
   workspaceFileIndex: string[];
   currentTreePath: string;
   selectedFile: FileContentResponse | null;
+  selectedFileHighlight: FileLineRange | null;
+  selectedFileFocusNonce: number;
   rightPaneLoading: boolean;
 
   // Ecosystem & Quota
@@ -488,7 +496,11 @@ export interface AppState {
   setDiffViewMode: (mode: 'unified' | 'split') => void;
   selectDiffPath: (path: string) => void;
   loadTreePath: (path: string) => Promise<void>;
-  openProjectFile: (path: string) => Promise<void>;
+  openProjectFile: (
+    path: string,
+    opts?: { projectId?: string; lineRange?: FileLineRange | null; focusPreview?: boolean }
+  ) => Promise<void>;
+  openFileLink: (rawHref: string) => Promise<boolean>;
   ensureWorkspaceFileIndex: () => Promise<void>;
 
   // Proxy, Quota, Ecosystem
@@ -553,6 +565,7 @@ const EMPTY_RIGHT_PANE_STATE = {
   workspaceFileIndex: [] as string[],
   currentTreePath: '',
   selectedFile: null as FileContentResponse | null,
+  selectedFileHighlight: null as FileLineRange | null,
 };
 
 function syncTrayFromState(state: Pick<AppState, 'sessionsByServer' | 'pendingPermissions'>) {
@@ -1146,6 +1159,8 @@ export const useAppStore = create<AppState>((set, get) => {
     workspaceFileIndex: [],
     currentTreePath: '',
     selectedFile: null,
+    selectedFileHighlight: null,
+    selectedFileFocusNonce: 0,
     rightPaneLoading: false,
 
     quota: null,
@@ -1933,6 +1948,7 @@ export const useAppStore = create<AppState>((set, get) => {
               workspaceFileIndex: [],
               currentTreePath: '',
               selectedFile: null,
+              selectedFileHighlight: null,
             }),
       });
       if (!get().demoMode && get().rightPaneOpen) {
@@ -2077,6 +2093,7 @@ export const useAppStore = create<AppState>((set, get) => {
               workspaceFileIndex: [],
               currentTreePath: '',
               selectedFile: null,
+              selectedFileHighlight: null,
             }),
       }));
 
@@ -2097,6 +2114,7 @@ export const useAppStore = create<AppState>((set, get) => {
               workspaceFileIndex: [],
               currentTreePath: '',
               selectedFile: null,
+              selectedFileHighlight: null,
             }),
       }));
       if (!get().demoMode && get().rightPaneOpen) {
@@ -3929,12 +3947,14 @@ export const useAppStore = create<AppState>((set, get) => {
       }));
     },
 
-    openProjectFile: async (path) => {
+    openProjectFile: async (path, opts) => {
+      const lineRange = opts?.lineRange ?? null;
       if (get().demoMode) {
         const found = DEMO_FILES_BY_PATH[path];
-        set({
+        const projectId = opts?.projectId || resolveActiveProjectId(get()) || 'proj_agy';
+        set((s) => ({
           selectedFile: found ?? {
-            project_id: 'proj_agy',
+            project_id: projectId,
             path,
             language: '',
             is_binary: false,
@@ -3943,14 +3963,143 @@ export const useAppStore = create<AppState>((set, get) => {
             message: '',
             content: `// Preview of ${path}\nexport const demoFile = true;\n`,
           },
-        });
+          selectedFileHighlight: lineRange,
+          ...(opts?.focusPreview
+            ? {
+                rightPaneOpen: true,
+                rightPaneTab: 'files' as const,
+                selectedFileFocusNonce: s.selectedFileFocusNonce + 1,
+              }
+            : {}),
+        }));
         return;
       }
       const target = getTarget(get().servers, get().activeServerId);
-      const projectId = resolveActiveProjectId(get());
+      const projectId = opts?.projectId || resolveActiveProjectId(get());
       if (!target || !projectId) return;
       const file = await bridgeClient.getProjectFile(target, projectId, path);
-      set({ selectedFile: file });
+      set((s) => ({
+        selectedFile: file,
+        selectedFileHighlight: lineRange,
+        ...(opts?.focusPreview
+          ? {
+              rightPaneOpen: true,
+              rightPaneTab: 'files' as const,
+              selectedFileFocusNonce: s.selectedFileFocusNonce + 1,
+            }
+          : {}),
+      }));
+    },
+
+    openFileLink: async (rawHref) => {
+      const classified = classifyMarkdownHref(rawHref);
+      if (classified.kind !== 'file') {
+        if (classified.kind === 'unsafe') {
+          get().pushToast({
+            kind: 'warning',
+            title: 'Blocked unsupported link',
+            detail: classified.reason,
+          });
+        }
+        return false;
+      }
+
+      const state = get();
+      const projects = state.projectsByServer[state.activeServerId] ?? [];
+      const sessions = state.sessionsByServer[state.activeServerId] ?? [];
+      const activeSession = sessions.find((s) => s.session_id === state.activeSessionId) ?? null;
+
+      let activeProjectId: string | null = null;
+      if (activeSession) {
+        if (activeSession.project_id) {
+          activeProjectId = activeSession.project_id;
+        } else if (activeSession.cwd) {
+          activeProjectId = findProjectIdForCwd(activeSession.cwd, projects);
+        }
+      } else {
+        activeProjectId = normalizeProjectTarget(state.draftProjectId) || null;
+      }
+
+      const resolved = resolveFileLink(classified.href, { projects, activeProjectId });
+
+      if (resolved.kind === 'blocked') {
+        get().pushToast({
+          kind: resolved.reason === 'invalid_uri' ? 'warning' : 'error',
+          title:
+            resolved.reason === 'forbidden_gemini'
+              ? 'File link blocked (agy ToS)'
+              : resolved.reason === 'path_traversal'
+                ? 'Blocked unsafe file path'
+                : 'Invalid file link',
+          detail: resolved.message,
+        });
+        return false;
+      }
+
+      if (resolved.kind === 'outside_workspace') {
+        get().pushToast({
+          kind: 'warning',
+          title:
+            resolved.reason === 'no_active_project'
+              ? 'No active workspace'
+              : resolved.reason === 'directory_path'
+                ? 'Cannot preview directory'
+                : 'File outside authorized workspaces',
+          detail: resolved.message,
+        });
+        return false;
+      }
+
+      if (!state.demoMode) {
+        const target = getTarget(state.servers, state.activeServerId);
+        if (!target) {
+          get().pushToast({
+            kind: 'warning',
+            title: 'Bridge unavailable',
+            detail: 'Connect to a bridge server to preview workspace files.',
+          });
+          return false;
+        }
+        set({
+          rightPaneOpen: true,
+          rightPaneTab: 'files',
+          rightPaneLoading: true,
+        });
+      }
+
+      try {
+        await get().openProjectFile(resolved.relativePath, {
+          projectId: resolved.projectId,
+          lineRange: resolved.lineRange,
+          focusPreview: true,
+        });
+        if (!get().demoMode) {
+          set({ rightPaneLoading: false });
+          // Lazily populate the Files tree when opening a link in the active right-pane project
+          const currentActiveProj = resolveActiveProjectId(get());
+          if (currentActiveProj === resolved.projectId) {
+            const parentDir = resolved.relativePath.includes('/')
+              ? resolved.relativePath.slice(0, resolved.relativePath.lastIndexOf('/'))
+              : '';
+            if (!get().fileTreeByPath[parentDir]) {
+              void get()
+                .loadTreePath(parentDir)
+                .catch(() => {});
+            } else if (get().currentTreePath !== parentDir) {
+              set({ currentTreePath: parentDir });
+            }
+          }
+        }
+        return true;
+      } catch (err) {
+        set({ rightPaneLoading: false });
+        get().pushToast({
+          kind: 'error',
+          title: 'Failed to open file',
+          detail: (err as Error).message || resolved.relativePath,
+        });
+        return false;
+      }
     },
 
     ensureWorkspaceFileIndex: async () => {

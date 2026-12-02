@@ -45,6 +45,7 @@ export function ChatCanvas() {
   const allowAllInSession = useAppStore((s) => s.allowAllInSession);
   const setRightPaneTab = useAppStore((s) => s.setRightPaneTab);
   const setPreviewAttachment = useAppStore((s) => s.setPreviewAttachment);
+  const openFileLink = useAppStore((s) => s.openFileLink);
   const rewindSession = useAppStore((s) => s.rewindSession);
   const forkSession = useAppStore((s) => s.forkSession);
 
@@ -286,6 +287,7 @@ export function ChatCanvas() {
                     size: att.size,
                   })
                 }
+                onOpenFileLink={openFileLink}
                 onRewind={(seq) => void rewindSession(seq)}
                 onEditAndResend={(seq, nextText) => void rewindSession(seq, nextText)}
                 onFork={(seq) => void forkSession({ upToSeq: seq })}

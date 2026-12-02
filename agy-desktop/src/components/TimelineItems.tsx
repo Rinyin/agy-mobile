@@ -44,6 +44,7 @@ const MAX_CONFIRMED_SEQ = Number.MAX_SAFE_INTEGER - 10_000;
 interface TimelineEntryProps {
   entry: ChatTimelineEntry;
   onPreviewAttachment?: (att: AttachmentSummary) => void;
+  onOpenFileLink?: (href: string) => void | Promise<unknown>;
   onRewind?: (seq: number) => void;
   onEditAndResend?: (seq: number, nextText: string) => void;
   onFork?: (seq: number) => void;
@@ -52,6 +53,7 @@ interface TimelineEntryProps {
 export const TimelineEntryView = memo(function TimelineEntryView({
   entry,
   onPreviewAttachment,
+  onOpenFileLink,
   onRewind,
   onEditAndResend,
   onFork,
@@ -63,6 +65,7 @@ export const TimelineEntryView = memo(function TimelineEntryView({
     <SingleChatItem
       item={entry.item}
       onPreviewAttachment={onPreviewAttachment}
+      onOpenFileLink={onOpenFileLink}
       onRewind={onRewind}
       onEditAndResend={onEditAndResend}
       onFork={onFork}
@@ -73,12 +76,14 @@ export const TimelineEntryView = memo(function TimelineEntryView({
 const SingleChatItem = memo(function SingleChatItem({
   item,
   onPreviewAttachment,
+  onOpenFileLink,
   onRewind,
   onEditAndResend,
   onFork,
 }: {
   item: ChatItem;
   onPreviewAttachment?: (att: AttachmentSummary) => void;
+  onOpenFileLink?: (href: string) => void | Promise<unknown>;
   onRewind?: (seq: number) => void;
   onEditAndResend?: (seq: number, nextText: string) => void;
   onFork?: (seq: number) => void;
@@ -95,7 +100,7 @@ const SingleChatItem = memo(function SingleChatItem({
         />
       );
     case 'agent_message':
-      return <AgentMessageRow item={item} onFork={onFork} />;
+      return <AgentMessageRow item={item} onOpenFileLink={onOpenFileLink} onFork={onFork} />;
     case 'thought_block':
       return <ThoughtRow item={item} />;
     case 'tool_call':
@@ -295,9 +300,11 @@ function buildTurnMetricsTooltip(m: TurnMetrics): string {
 
 const AgentMessageRow = memo(function AgentMessageRow({
   item,
+  onOpenFileLink,
   onFork,
 }: {
   item: Extract<ChatItem, { kind: 'agent_message' }>;
+  onOpenFileLink?: (href: string) => void | Promise<unknown>;
   onFork?: (seq: number) => void;
 }) {
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -344,7 +351,7 @@ const AgentMessageRow = memo(function AgentMessageRow({
 
   return (
     <div className="group py-2.5">
-      <MarkdownBlock text={item.text} />
+      <MarkdownBlock text={item.text} onOpenFileLink={onOpenFileLink} />
       {item.isStreaming && (
         <div className="mt-1.5 flex items-center gap-2">
           <span

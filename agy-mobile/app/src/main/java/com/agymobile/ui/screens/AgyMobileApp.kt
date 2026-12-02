@@ -111,6 +111,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -134,6 +135,7 @@ import com.agymobile.ui.components.AgentSwarmPanelSheet
 import com.agymobile.ui.components.AttachmentPreviewDialog
 import com.agymobile.ui.components.ContextUsageSheet
 import com.agymobile.ui.components.EcosystemSheet
+import com.agymobile.ui.components.FileLinkPreviewSheet
 import com.agymobile.ui.components.PermissionApprovalSheet
 import com.agymobile.ui.components.ProxyStatusInlineCard
 import com.agymobile.ui.components.ProxyStatusSheet
@@ -164,6 +166,21 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
     AgyMobileTheme(dynamicColor = useDynamicColor) {
         val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
         val scope = rememberCoroutineScope()
+        val uriHandler = LocalUriHandler.current
+
+        val onHandleMarkdownLink: (String, String?) -> Unit = remember(viewModel, uriHandler) {
+            { rawLink, contextProjectId ->
+                viewModel.handleMarkdownLink(
+                    rawLink = rawLink,
+                    overrideContextProjectId = contextProjectId
+                ) { externalUrl ->
+                    runCatching { uriHandler.openUri(externalUrl) }
+                        .onFailure {
+                            viewModel.showSnackbarMessage("无法打开外部链接")
+                        }
+                }
+            }
+        }
 
         var activeToastMessage by remember { mutableStateOf<String?>(null) }
         var toastVersion by remember { mutableLongStateOf(0L) }
@@ -223,6 +240,7 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
             !showProxySheet &&
             !drawerState.isOpen &&
             uiState.attachmentPreview == null &&
+            uiState.fileLinkPreview == null &&
             uiState.activePermissionSheet == null &&
             uiState.selectedTab != WorkspaceTab.CHAT &&
             uiState.openedFile == null &&
@@ -237,6 +255,7 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
             !showProxySheet &&
             !drawerState.isOpen &&
             uiState.attachmentPreview == null &&
+            uiState.fileLinkPreview == null &&
             uiState.activePermissionSheet == null &&
             uiState.selectedTab == WorkspaceTab.CHAT &&
             uiState.parentSessionBreadcrumb != null
@@ -376,6 +395,9 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                                 onInspectDiffPath = { path ->
                                     viewModel.selectTab(WorkspaceTab.DIFF)
                                     viewModel.loadDiff(path = path, staged = false)
+                                },
+                                onLinkClick = { rawLink ->
+                                    onHandleMarkdownLink(rawLink, null)
                                 },
                                 onSelectDraftProject = viewModel::selectDraftProject,
                                 onSwitchProjectForNewDraft = { projectId ->
@@ -613,6 +635,19 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                 state = activeAttachmentPreview,
                 onCreateShareableUri = viewModel::createShareableUriForFile,
                 onDismiss = viewModel::dismissAttachmentPreview
+            )
+        }
+
+        // In-chat Markdown File Link Preview Sheet (preserves ChatScreen scroll position on dismiss)
+        val activeFileLinkPreview = uiState.fileLinkPreview
+        if (activeFileLinkPreview != null) {
+            FileLinkPreviewSheet(
+                state = activeFileLinkPreview,
+                onLinkClick = { rawLink, ctxProjectId ->
+                    onHandleMarkdownLink(rawLink, ctxProjectId)
+                },
+                onRetry = viewModel::retryFileLinkPreview,
+                onDismiss = viewModel::dismissFileLinkPreview
             )
         }
 
@@ -2469,6 +2504,7 @@ private fun isToastWarningOrError(message: String): Boolean {
     return message.contains("失败") ||
         message.contains("错误") ||
         message.contains("无法") ||
+        message.contains("禁止") ||
         message.contains("超过") ||
         message.contains("缺失") ||
         message.contains("不支持") ||

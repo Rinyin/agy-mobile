@@ -8,6 +8,7 @@ import com.agymobile.data.repository.AgyRepositoryContract
 import com.agymobile.data.repository.ChatEventAccumulator
 import com.agymobile.data.repository.RecentSessionConfigHelper
 import com.agymobile.model.AddMcpServerRequest
+import com.agymobile.model.ApiErrorCode
 import com.agymobile.model.AttachmentPreviewState
 import com.agymobile.model.AttachmentSummary
 import com.agymobile.model.AttachmentUploadState
@@ -22,6 +23,8 @@ import com.agymobile.model.SessionConfigOptions
 import com.agymobile.model.SessionStatus
 import com.agymobile.model.SlashCommandMatcher
 import com.agymobile.model.UpdateProxyRequest
+import com.agymobile.ui.components.FileLinkResolution
+import com.agymobile.ui.components.FileLinkResolver
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -51,6 +54,7 @@ class AgyMainViewModel(
     private var activityJob: Job? = null
     private var queueJob: Job? = null
     private var previewJob: Job? = null
+    private var fileLinkPreviewJob: Job? = null
     private var sessionSyncJob: Job? = null
     private var subagentOpenJob: Job? = null
     private var quotaJob: Job? = null
@@ -340,6 +344,8 @@ class AgyMainViewModel(
         queueJob?.cancel()
         previewJob?.cancel()
         previewJob = null
+        fileLinkPreviewJob?.cancel()
+        fileLinkPreviewJob = null
         sessionSyncJob?.cancel()
         sessionSyncJob = null
         subagentOpenJob?.cancel()
@@ -378,6 +384,7 @@ class AgyMainViewModel(
                 chatItems = emptyList(),
                 queuedPrompts = emptyList(),
                 attachmentPreview = null,
+                fileLinkPreview = null,
                 activeAgentActivity = null,
                 diffFiles = emptyList(),
                 rawUnifiedDiff = "",
@@ -430,6 +437,8 @@ class AgyMainViewModel(
         queueJob?.cancel()
         previewJob?.cancel()
         previewJob = null
+        fileLinkPreviewJob?.cancel()
+        fileLinkPreviewJob = null
         sessionSyncJob?.cancel()
         branchesJob?.cancel()
         branchesJob = null
@@ -442,6 +451,7 @@ class AgyMainViewModel(
         _uiState.update {
             it.copy(
                 attachmentPreview = null,
+                fileLinkPreview = null,
                 availableCommands = emptyList(),
                 sessionBranches = emptyList(),
                 rootBranchSessionId = "",
@@ -519,6 +529,8 @@ class AgyMainViewModel(
         inExplicitDraftMode = false
         previewJob?.cancel()
         previewJob = null
+        fileLinkPreviewJob?.cancel()
+        fileLinkPreviewJob = null
         sessionSyncJob?.cancel()
         sessionSyncJob = null
         subagentOpenJob?.cancel()
@@ -555,6 +567,7 @@ class AgyMainViewModel(
                 btwCard = null,
                 chatItems = emptyList(),
                 attachmentPreview = null,
+                fileLinkPreview = null,
                 diffFiles = emptyList(),
                 rawUnifiedDiff = "",
                 openedFile = null,
@@ -732,6 +745,8 @@ class AgyMainViewModel(
         queueJob?.cancel()
         previewJob?.cancel()
         previewJob = null
+        fileLinkPreviewJob?.cancel()
+        fileLinkPreviewJob = null
         sessionSyncJob?.cancel()
         sessionSyncJob = null
         subagentOpenJob?.cancel()
@@ -754,6 +769,7 @@ class AgyMainViewModel(
                 activeAgentActivity = null,
                 queuedPrompts = emptyList(),
                 stagedAttachments = emptyList(),
+                fileLinkPreview = null,
                 openedFile = null
             )
         }
@@ -1225,6 +1241,140 @@ class AgyMainViewModel(
         previewJob?.cancel()
         previewJob = null
         _uiState.update { it.copy(attachmentPreview = null) }
+    }
+
+    /**
+     * Resolves a tapped Markdown link safely on the client before routing:
+     * - Safe external URLs (`http://`, `https://`, `mailto:`, `tel:`) invoke [onOpenExternalUrl].
+     * - Authorized workspace file links (`file://` inside a whitelisted server project, or
+     *   workspace-relative file paths) open [FileLinkPreviewSheet] via Bridge's authorized
+     *   `GET /api/v1/projects/{projectId}/file?path=...` endpoint.
+     * - Blocked paths (`.gemini`, `..`, NUL) and out-of-workspace file links are rejected
+     *   fail-closed with a friendly toast and NEVER forwarded to Bridge or Android `LocalUriHandler`.
+     */
+    fun handleMarkdownLink(
+        rawLink: String,
+        overrideContextProjectId: String? = null,
+        onOpenExternalUrl: (String) -> Unit
+    ) {
+        val state = _uiState.value
+        val contextProjectId = overrideContextProjectId?.trim()?.ifBlank { null }
+            ?: FileLinkResolver.resolveContextProjectId(
+                activeSession = state.activeSession,
+                effectiveDraftProjectId = state.effectiveDraftProjectId
+            )
+
+        when (val resolved = FileLinkResolver.resolve(rawLink, state.projects, contextProjectId)) {
+            is FileLinkResolution.ExternalUrl -> onOpenExternalUrl(resolved.url)
+            is FileLinkResolution.ProjectFile -> openFileLinkPreview(resolved)
+            is FileLinkResolution.Blocked -> showSnackbarMessage(resolved.reason)
+            is FileLinkResolution.OutsideWorkspace -> showSnackbarMessage(resolved.message)
+            is FileLinkResolution.Unsupported -> showSnackbarMessage(resolved.message)
+        }
+    }
+
+    /**
+     * Fetches a whitelisted project file into the in-chat [FileLinkPreviewState] overlay without
+     * switching tabs or disturbing ChatScreen's scroll state.
+     */
+    fun openFileLinkPreview(target: FileLinkResolution.ProjectFile) {
+        if (!FileLinkResolver.isSafeRelativePath(target.relativePath)) {
+            showSnackbarMessage("禁止访问受保护或不安全的文件路径")
+            return
+        }
+        val serverId = _uiState.value.activeServerId
+        if (serverId.isNullOrBlank()) {
+            showSnackbarMessage("当前未连接服务器，无法远程查看文件")
+            return
+        }
+
+        val initialState = FileLinkPreviewState(
+            projectId = target.projectId,
+            projectName = target.projectName,
+            relativePath = target.relativePath,
+            startLine = target.startLine,
+            endLine = target.endLine,
+            rawLink = target.rawLink,
+            isLoading = true,
+            file = null,
+            error = null
+        )
+
+        fileLinkPreviewJob?.cancel()
+        _uiState.update { it.copy(fileLinkPreview = initialState) }
+
+        fileLinkPreviewJob = viewModelScope.launch {
+            val result = repository.fetchProjectFile(serverId, target.projectId, target.relativePath)
+            if (!isActive || _uiState.value.activeServerId != serverId) return@launch
+            result.onSuccess { fileResp ->
+                _uiState.update { current ->
+                    val activePreview = current.fileLinkPreview
+                    if (activePreview == null ||
+                        activePreview.projectId != target.projectId ||
+                        activePreview.relativePath != target.relativePath
+                    ) {
+                        current
+                    } else {
+                        current.copy(
+                            fileLinkPreview = activePreview.copy(
+                                isLoading = false,
+                                file = fileResp,
+                                error = null
+                            )
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                val friendlyError = when {
+                    err is BridgeApiException && err.errorCode == ApiErrorCode.PATH_OUT_OF_BOUNDS ->
+                        "该路径超出工作区白名单范围，服务端已拒绝访问"
+                    err is BridgeApiException &&
+                        (err.errorCode == ApiErrorCode.NOT_FOUND || err.httpStatus == 404) ->
+                        "远程工作区中未找到该文件（可能已移动或删除）"
+                    err is BridgeApiException &&
+                        (err.errorCode == ApiErrorCode.UNAUTHORIZED || err.httpStatus == 401) ->
+                        "服务器认证已失效，请重新配对或检查访问令牌"
+                    else -> err.message?.ifBlank { null } ?: "读取远程文件失败"
+                }
+                _uiState.update { current ->
+                    val activePreview = current.fileLinkPreview
+                    if (activePreview == null ||
+                        activePreview.projectId != target.projectId ||
+                        activePreview.relativePath != target.relativePath
+                    ) {
+                        current
+                    } else {
+                        current.copy(
+                            fileLinkPreview = activePreview.copy(
+                                isLoading = false,
+                                file = null,
+                                error = friendlyError
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun retryFileLinkPreview() {
+        val current = _uiState.value.fileLinkPreview ?: return
+        openFileLinkPreview(
+            FileLinkResolution.ProjectFile(
+                projectId = current.projectId,
+                projectName = current.projectName,
+                relativePath = current.relativePath,
+                startLine = current.startLine,
+                endLine = current.endLine,
+                rawLink = current.rawLink
+            )
+        )
+    }
+
+    fun dismissFileLinkPreview() {
+        fileLinkPreviewJob?.cancel()
+        fileLinkPreviewJob = null
+        _uiState.update { it.copy(fileLinkPreview = null) }
     }
 
     fun createShareableUriForFile(filePath: String): Uri? =

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bot,
   ChevronRight,
@@ -345,6 +345,8 @@ function FilesGitTabView() {
   const fileTreeByPath = useAppStore((s) => s.fileTreeByPath);
   const currentTreePath = useAppStore((s) => s.currentTreePath);
   const selectedFile = useAppStore((s) => s.selectedFile);
+  const selectedFileHighlight = useAppStore((s) => s.selectedFileHighlight);
+  const selectedFileFocusNonce = useAppStore((s) => s.selectedFileFocusNonce);
   const gitStatus = useAppStore((s) => s.gitStatus);
   const gitLog = useAppStore((s) => s.gitLog);
 
@@ -352,6 +354,43 @@ function FilesGitTabView() {
   const openProjectFile = useAppStore((s) => s.openProjectFile);
 
   const [subTab, setSubTab] = useState<'files' | 'git'>('files');
+  const previewContainerRef = useRef<HTMLDivElement>(null);
+  const lastFocusNonceRef = useRef(selectedFileFocusNonce);
+
+  useEffect(() => {
+    if (selectedFileFocusNonce !== lastFocusNonceRef.current) {
+      lastFocusNonceRef.current = selectedFileFocusNonce;
+      setSubTab('files');
+    }
+  }, [selectedFileFocusNonce]);
+
+  const selectedFileLines = useMemo(
+    () => (selectedFile && !selectedFile.is_binary ? selectedFile.content.replace(/\r\n/g, '\n').split('\n') : []),
+    [selectedFile]
+  );
+
+  useEffect(() => {
+    if (subTab !== 'files' || !selectedFile || selectedFile.is_binary) return;
+    const container = previewContainerRef.current;
+    if (!container) return;
+    if (selectedFileHighlight) {
+      const totalLines = Math.max(1, selectedFileLines.length);
+      const targetLine = Math.min(Math.max(1, selectedFileHighlight.startLine), totalLines);
+      const lineEl = container.querySelector<HTMLElement>(`[data-line-number="${targetLine}"]`);
+      lineEl?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    } else if (selectedFileFocusNonce > 0) {
+      container.scrollTop = 0;
+    }
+  }, [
+    subTab,
+    selectedFile?.project_id,
+    selectedFile?.path,
+    selectedFile?.is_binary,
+    selectedFileLines.length,
+    selectedFileHighlight?.startLine,
+    selectedFileHighlight?.endLine,
+    selectedFileFocusNonce,
+  ]);
 
   const activeServer = servers.find((s) => s.id === activeServerId);
   const activeSession = sessions.find((s) => s.session_id === activeSessionId) ?? null;
@@ -366,6 +405,18 @@ function FilesGitTabView() {
     }
     return projects.find((p) => p.id === selectedProjectFilter) ?? projects[0] ?? null;
   }, [activeSession, draftProjectId, projects, selectedProjectFilter]);
+
+  const selectedFileProject = useMemo(() => {
+    if (!selectedFile?.project_id) return null;
+    return projects.find((p) => p.id === selectedFile.project_id) ?? null;
+  }, [projects, selectedFile?.project_id]);
+
+  const highlightBadge = useMemo(() => {
+    if (!selectedFileHighlight) return null;
+    return selectedFileHighlight.startLine === selectedFileHighlight.endLine
+      ? `L${selectedFileHighlight.startLine}`
+      : `L${selectedFileHighlight.startLine}-L${selectedFileHighlight.endLine}`;
+  }, [selectedFileHighlight]);
 
   const entries = fileTreeByPath[currentTreePath] ?? [];
   const breadcrumbs = currentTreePath ? currentTreePath.split('/').filter(Boolean) : [];
@@ -487,32 +538,80 @@ function FilesGitTabView() {
           </div>
 
           {/* Read-only syntax-highlighted file preview */}
-          <div className="min-h-0 flex-1 overflow-auto bg-[var(--bg-canvas)]">
+          <div
+            ref={previewContainerRef}
+            data-testid="file-preview-pane"
+            className="min-h-0 flex-1 overflow-auto bg-[var(--bg-canvas)]"
+          >
             {selectedFile ? (
               <div>
-                <div className="sticky top-0 flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1 text-[11px] font-mono text-[var(--ink-muted)]">
-                  <span className="truncate">{selectedFile.path}</span>
-                  <span>{selectedFile.language || detectLanguageFromPath(selectedFile.path) || 'text'}</span>
+                <div
+                  data-testid="file-preview-header"
+                  className="sticky top-0 z-10 flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1 text-[11px] font-mono text-[var(--ink-muted)]"
+                >
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    {selectedFileProject && selectedFileProject.id !== activeProject?.id && (
+                      <span className="shrink-0 rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-sans font-medium text-[var(--ink-secondary)] ring-1 ring-[var(--border-subtle)]">
+                        {selectedFileProject.name}
+                      </span>
+                    )}
+                    <span className="truncate" title={selectedFile.path}>
+                      {selectedFile.path}
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {highlightBadge && (
+                      <span
+                        data-testid="file-preview-line-badge"
+                        className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent-ink)]"
+                      >
+                        {highlightBadge}
+                      </span>
+                    )}
+                    <span>{selectedFile.language || detectLanguageFromPath(selectedFile.path) || 'text'}</span>
+                  </div>
                 </div>
                 {selectedFile.is_binary ? (
                   <div className="p-4 text-[12px] text-[var(--ink-muted)]">
                     Binary file ({selectedFile.size} bytes) — preview unavailable.
                   </div>
                 ) : (
-                  <pre className="m-0 p-3 font-mono text-[11.5px] leading-[1.55] text-[var(--ink-primary)]">
-                    {selectedFile.content.split('\n').map((line, i) => (
-                      <div key={i} className="flex">
-                        <span className="w-8 shrink-0 select-none pr-2 text-right text-[10.5px] text-[var(--ink-faint)]">
-                          {i + 1}
-                        </span>
-                        <span className="min-w-0 flex-1 whitespace-pre-wrap break-all">
-                          <SyntaxLine
-                            code={line}
-                            language={selectedFile.language || detectLanguageFromPath(selectedFile.path)}
-                          />
-                        </span>
-                      </div>
-                    ))}
+                  <pre className="m-0 py-3 font-mono text-[11.5px] leading-[1.55] text-[var(--ink-primary)]">
+                    {selectedFileLines.map((line, i) => {
+                      const lineNum = i + 1;
+                      const isHighlighted =
+                        selectedFileHighlight !== null &&
+                        lineNum >= selectedFileHighlight.startLine &&
+                        lineNum <= selectedFileHighlight.endLine;
+                      return (
+                        <div
+                          key={i}
+                          data-line-number={lineNum}
+                          data-highlighted={isHighlighted ? 'true' : undefined}
+                          className={`flex border-l-2 pr-3 pl-2.5 ${
+                            isHighlighted
+                              ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                              : 'border-transparent'
+                          }`}
+                        >
+                          <span
+                            className={`w-8 shrink-0 select-none pr-2 text-right text-[10.5px] ${
+                              isHighlighted
+                                ? 'font-semibold text-[var(--accent-ink)]'
+                                : 'text-[var(--ink-faint)]'
+                            }`}
+                          >
+                            {lineNum}
+                          </span>
+                          <span className="min-w-0 flex-1 whitespace-pre-wrap break-all">
+                            <SyntaxLine
+                              code={line}
+                              language={selectedFile.language || detectLanguageFromPath(selectedFile.path)}
+                            />
+                          </span>
+                        </div>
+                      );
+                    })}
                   </pre>
                 )}
               </div>

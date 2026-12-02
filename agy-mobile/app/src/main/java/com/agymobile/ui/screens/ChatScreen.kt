@@ -190,6 +190,7 @@ fun ChatScreen(
     onQuickRespondPermission: (reqId: String, optionId: String) -> Unit,
     onAllowAllInSession: () -> Unit = {},
     onInspectDiffPath: (String) -> Unit,
+    onLinkClick: (String) -> Unit = {},
     onSelectDraftProject: (String?) -> Unit = {},
     onSwitchProjectForNewDraft: (String?) -> Unit = {},
     onOpenNewSessionDialog: () -> Unit,
@@ -351,6 +352,7 @@ fun ChatScreen(
                     },
                     onAttachmentClick = onAttachmentClick,
                     onInspectDiffPath = onInspectDiffPath,
+                    onLinkClick = onLinkClick,
                     onRequestEditMessage = { editingUserMessage = it },
                     onRewindToInput = onRewindToInput,
                     onForkFromSeq = onForkFromSeq
@@ -419,6 +421,7 @@ fun ChatScreen(
         if (btwCard != null) {
             BtwFloatingCard(
                 state = btwCard,
+                onLinkClick = onLinkClick,
                 onPromoteToMain = onPromoteBtwToMain,
                 onDismiss = onDismissBtwCard,
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
@@ -538,6 +541,7 @@ private fun ChatTimelineList(
     onToggleOperationGroup: (groupId: String, defaultExpanded: Boolean) -> Unit,
     onAttachmentClick: (AttachmentSummary) -> Unit,
     onInspectDiffPath: (String) -> Unit,
+    onLinkClick: (String) -> Unit,
     onRequestEditMessage: (ChatItem.UserMessage) -> Unit,
     onRewindToInput: (Long) -> Unit,
     onForkFromSeq: (Long) -> Unit
@@ -575,6 +579,7 @@ private fun ChatTimelineList(
                         cachedAttachmentFiles = cachedAttachmentFiles,
                         onAttachmentClick = onAttachmentClick,
                         onInspectDiffPath = onInspectDiffPath,
+                        onLinkClick = onLinkClick,
                         onRequestEditMessage = onRequestEditMessage,
                         onRewindToInput = onRewindToInput,
                         onForkFromSeq = onForkFromSeq
@@ -770,6 +775,7 @@ private fun ChatTimelineItem(
     cachedAttachmentFiles: Map<String, String>,
     onAttachmentClick: (AttachmentSummary) -> Unit,
     onInspectDiffPath: (String) -> Unit,
+    onLinkClick: (String) -> Unit,
     onRequestEditMessage: (ChatItem.UserMessage) -> Unit,
     onRewindToInput: (Long) -> Unit,
     onForkFromSeq: (Long) -> Unit
@@ -787,6 +793,7 @@ private fun ChatTimelineItem(
         is ChatItem.AgentMessage -> AgentMessageView(
             item = item,
             isMutatingSessionBranch = isMutatingSessionBranch,
+            onLinkClick = onLinkClick,
             onForkFromHere = { onForkFromSeq(item.seq) }
         )
         is ChatItem.ThoughtBlock -> ThoughtCard(item = item, forceSettled = forceSettled)
@@ -1006,6 +1013,7 @@ private fun UserAttachmentsStrip(
 private fun AgentMessageView(
     item: ChatItem.AgentMessage,
     isMutatingSessionBranch: Boolean,
+    onLinkClick: (String) -> Unit,
     onForkFromHere: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
@@ -1037,7 +1045,8 @@ private fun AgentMessageView(
     ) {
         MarkdownRenderer(
             markdown = item.text,
-            isStreaming = item.isStreaming
+            isStreaming = item.isStreaming,
+            onLinkClick = onLinkClick
         )
 
         if (item.isStreaming && item.text.isNotBlank()) {
@@ -1319,6 +1328,7 @@ private fun QueuedPromptsStrip(
 @Composable
 private fun BtwFloatingCard(
     state: BtwCardState,
+    onLinkClick: (String) -> Unit,
     onPromoteToMain: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
@@ -1430,7 +1440,8 @@ private fun BtwFloatingCard(
                     ) {
                         MarkdownRenderer(
                             markdown = state.answer,
-                            isStreaming = false
+                            isStreaming = false,
+                            onLinkClick = onLinkClick
                         )
                     }
 

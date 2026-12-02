@@ -30,6 +30,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -65,13 +66,20 @@ import kotlinx.coroutines.delay
 fun MarkdownRenderer(
     markdown: String,
     modifier: Modifier = Modifier,
-    isStreaming: Boolean = false
+    isStreaming: Boolean = false,
+    onLinkClick: ((String) -> Unit)? = null
 ) {
     val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
     val uriHandler = LocalUriHandler.current
+    val currentOnLinkClick by rememberUpdatedState(onLinkClick)
     val onOpenUrl = remember(uriHandler) {
         { url: String ->
-            runCatching { uriHandler.openUri(url) }
+            val customHandler = currentOnLinkClick
+            if (customHandler != null) {
+                customHandler(url)
+            } else if (FileLinkResolver.isSafeExternalUrl(url)) {
+                runCatching { uriHandler.openUri(url.trim()) }
+            }
             Unit
         }
     }
@@ -656,35 +664,50 @@ private fun AnnotatedString.Builder.appendInlineMarkdown(
         if (text[i] == '[') {
             val closeBracket = text.indexOf(']', i + 1)
             if (closeBracket > i && closeBracket + 1 < len && text[closeBracket + 1] == '(') {
-                val closeParen = text.indexOf(')', closeBracket + 2)
+                val closeParen = findClosingLinkParen(text, closeBracket + 2)
                 if (closeParen > closeBracket + 2) {
                     val label = text.substring(i + 1, closeBracket)
-                    val url = text.substring(closeBracket + 2, closeParen).trim()
-                    val link = LinkAnnotation.Url(
-                        url = url,
-                        styles = TextLinkStyles(
+                    val rawDest = text.substring(closeBracket + 2, closeParen).trim()
+                    val url = extractMarkdownLinkDestination(rawDest)
+                    if (url.isNotEmpty()) {
+                        val linkStyles = TextLinkStyles(
                             style = SpanStyle(
                                 color = linkColor,
                                 textDecoration = TextDecoration.Underline,
                                 fontWeight = FontWeight.Medium
                             )
-                        ),
-                        linkInteractionListener = LinkInteractionListener {
+                        )
+                        val listener = LinkInteractionListener {
                             onOpenUrl(url)
                         }
-                    )
-                    pushLink(link)
-                    appendInlineMarkdown(
-                        text = label,
-                        linkColor = linkColor,
-                        inlineCodeBg = inlineCodeBg,
-                        inlineCodeFg = inlineCodeFg,
-                        onOpenUrl = onOpenUrl,
-                        depth = depth + 1
-                    )
-                    pop()
-                    i = closeParen + 1
-                    continue
+                        val link: LinkAnnotation = if (FileLinkResolver.isSafeExternalUrl(url)) {
+                            LinkAnnotation.Url(
+                                url = url,
+                                styles = linkStyles,
+                                linkInteractionListener = listener
+                            )
+                        } else {
+                            // Non-external links (file://, relative paths, etc.) use Clickable so
+                            // Compose never falls through to Android LocalUriHandler.
+                            LinkAnnotation.Clickable(
+                                tag = url,
+                                styles = linkStyles,
+                                linkInteractionListener = listener
+                            )
+                        }
+                        pushLink(link)
+                        appendInlineMarkdown(
+                            text = label,
+                            linkColor = linkColor,
+                            inlineCodeBg = inlineCodeBg,
+                            inlineCodeFg = inlineCodeFg,
+                            onOpenUrl = onOpenUrl,
+                            depth = depth + 1
+                        )
+                        pop()
+                        i = closeParen + 1
+                        continue
+                    }
                 }
             }
         }
@@ -746,5 +769,62 @@ private fun AnnotatedString.Builder.appendInlineMarkdown(
 
         append(text[i])
         i++
+    }
+}
+
+private val markdownTitleSuffixRegex = Regex("""^(.+?)\s+(?:"[^"]*"|'[^']*')$""")
+
+/**
+ * Finds the matching `)` for a Markdown link destination starting at [startIndex] (right after `(`),
+ * supporting `<...>` angle-bracket destinations and balanced parentheses such as `(x86)` in Windows paths.
+ */
+internal fun findClosingLinkParen(text: String, startIndex: Int): Int {
+    val len = text.length
+    var i = startIndex
+    while (i < len && text[i] == ' ') i++
+    val firstNonSpace = i
+    var inAngle = false
+    var parenDepth = 0
+    while (i < len) {
+        val ch = text[i]
+        if (ch == '\\' && i + 1 < len) {
+            i += 2
+            continue
+        }
+        when {
+            ch == '<' && i == firstNonSpace -> inAngle = true
+            ch == '>' && inAngle -> inAngle = false
+            !inAngle && ch == '(' -> parenDepth++
+            !inAngle && ch == ')' -> {
+                if (parenDepth == 0) return i
+                parenDepth--
+            }
+            ch == '\n' -> return -1
+        }
+        i++
+    }
+    return -1
+}
+
+/**
+ * Extracts the clean link destination from inside `[label](...)`, stripping optional CommonMark
+ * `<...>` angle brackets and optional trailing `"title"` / `'title'` metadata while preserving
+ * spaces in unencoded file paths.
+ */
+internal fun extractMarkdownLinkDestination(rawDestination: String): String {
+    val trimmed = rawDestination.trim()
+    if (trimmed.isEmpty()) return ""
+    if (trimmed.startsWith("<")) {
+        val closeAngle = trimmed.indexOf('>')
+        if (closeAngle > 1) {
+            return trimmed.substring(1, closeAngle).trim()
+        }
+    }
+    val withoutTitle = markdownTitleSuffixRegex.matchEntire(trimmed)?.groupValues?.get(1)?.trim()
+        ?: trimmed
+    return if (withoutTitle.length >= 2 && withoutTitle.startsWith('<') && withoutTitle.endsWith('>')) {
+        withoutTitle.substring(1, withoutTitle.length - 1).trim()
+    } else {
+        withoutTitle
     }
 }
