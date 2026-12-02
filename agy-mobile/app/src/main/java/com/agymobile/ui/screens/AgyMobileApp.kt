@@ -348,6 +348,7 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                                     viewModel.selectTab(WorkspaceTab.DIFF)
                                     viewModel.loadDiff(path = path, staged = false)
                                 },
+                                onSelectDraftProject = viewModel::selectDraftProject,
                                 onOpenNewSessionDialog = { showNewSessionDialog = true },
                                 onOpenDrawer = { scope.launch { drawerState.open() } },
                                 modifier = Modifier.fillMaxSize()
@@ -411,6 +412,7 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                             when {
                                 uiState.servers.isEmpty() -> showPairingScreen = true
                                 uiState.selectedTab != WorkspaceTab.CHAT -> viewModel.selectTab(WorkspaceTab.CHAT)
+                                uiState.activeSessionId != null -> viewModel.startNewDraft()
                                 else -> showNewSessionDialog = true
                             }
                         },
@@ -567,11 +569,11 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
             )
         }
 
-        // New Session Dialog (supports projectless CLI default session + whitelisted projects + --sandbox)
+        // New Session Dialog (supports No Project session + whitelisted projects + --sandbox)
         if (showNewSessionDialog) {
             NewSessionDialog(
                 projects = uiState.projects,
-                defaultProjectId = uiState.selectedProjectId?.takeUnless { it == PROJECT_FILTER_NONE },
+                defaultProjectId = uiState.effectiveDraftProjectId.takeUnless { it == PROJECT_FILTER_NONE },
                 onConfirm = { projectId, sandbox, title ->
                     showNewSessionDialog = false
                     viewModel.createSession(projectId = projectId, sandbox = sandbox, title = title)
@@ -1264,7 +1266,7 @@ private fun AgyDrawerContent(
                             onClick = { onSelectProjectFilter(null) }
                         )
                         ProjectFilterChip(
-                            name = "无项目 (CLI)",
+                            name = "无项目 / No Project",
                             branch = null,
                             dirtyCount = 0,
                             selected = uiState.selectedProjectId == PROJECT_FILTER_NONE,
@@ -1683,7 +1685,7 @@ private fun DrawerSessionRow(
                             color = MaterialTheme.colorScheme.surfaceContainer
                         ) {
                             Text(
-                                text = "CLI",
+                                text = "No Project",
                                 style = AgyTheme.codeTypography.badgeMono,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
@@ -1866,14 +1868,14 @@ private fun NewSessionDialog(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "无项目（CLI 默认会话）",
+                                    text = "无项目 / No Project",
                                     style = MaterialTheme.typography.bodyMedium.copy(
                                         fontWeight = if (projectlessSelected) FontWeight.SemiBold else FontWeight.Normal
                                     ),
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = "通用对话 / 使用服务器默认 CLI 工作区",
+                                    text = "通用对话 · 不绑定代码仓库",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,

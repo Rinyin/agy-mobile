@@ -43,7 +43,7 @@ export function App() {
       }
       if (mod && e.key.toLowerCase() === 'n') {
         e.preventDefault();
-        void useAppStore.getState().createSession({ sandbox: false });
+        useAppStore.getState().startNewDraft();
         return;
       }
       if (mod && e.key === '`') {

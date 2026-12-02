@@ -633,6 +633,62 @@ class EcosystemProxyAndCommandsTest {
         }
     }
 
+    @Test
+    fun `AgyMainViewModel auto-creates session on zero-session sendPrompt defaulting to last project or No Project`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            val fakeRepo = FakeAgyRepository()
+            val srv = ServerProfile(id = "srv_1", name = "Work PC", baseUrl = "http://127.0.0.1:8787", isOnline = true)
+            fakeRepo.serversFlow.value = listOf(srv)
+            fakeRepo.projectsByServer["srv_1"] = MutableStateFlow(
+                listOf(
+                    ProjectSummary(id = "proj_a", name = "Alpha", path = "C:\\dev\\alpha"),
+                    ProjectSummary(id = "proj_b", name = "Beta", path = "C:\\dev\\beta")
+                )
+            )
+            fakeRepo.sessionsByServer["srv_1"] = MutableStateFlow(emptyList())
+
+            val vm = AgyMainViewModel(fakeRepo)
+            advanceUntilIdle()
+
+            // Zero sessions -> activeSessionId is null, defaults to first project (proj_a)
+            assertNull(vm.uiState.value.activeSessionId)
+            assertEquals("proj_a", vm.uiState.value.effectiveDraftProjectId)
+
+            // Switch draft target to proj_b and send directly without calling createSession first
+            vm.selectDraftProject("proj_b")
+            assertEquals("proj_b", vm.uiState.value.effectiveDraftProjectId)
+
+            vm.sendPrompt("Fix login bug")
+            advanceUntilIdle()
+
+            assertEquals(listOf("proj_b"), fakeRepo.createdSessionProjects)
+            assertEquals(listOf("Fix login bug"), fakeRepo.sentPromptTexts)
+            assertNotNull(vm.uiState.value.activeSessionId)
+            assertEquals("proj_b", vm.uiState.value.lastProjectByServer["srv_1"])
+
+            // Enter draft mode -> remembers last conversation's project (proj_b)
+            vm.startNewDraft()
+            advanceUntilIdle()
+            assertNull(vm.uiState.value.activeSessionId)
+            assertEquals("proj_b", vm.uiState.value.effectiveDraftProjectId)
+
+            // Switch to No Project -> auto-creates session with projectId = null
+            vm.selectDraftProject(com.agymobile.state.PROJECT_FILTER_NONE)
+            assertEquals(com.agymobile.state.PROJECT_FILTER_NONE, vm.uiState.value.effectiveDraftProjectId)
+
+            vm.sendPrompt("General question")
+            advanceUntilIdle()
+
+            assertEquals(listOf("proj_b", null), fakeRepo.createdSessionProjects)
+            assertEquals(listOf("Fix login bug", "General question"), fakeRepo.sentPromptTexts)
+            assertEquals(com.agymobile.state.PROJECT_FILTER_NONE, vm.uiState.value.lastProjectByServer["srv_1"])
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Fake Repository for deterministic JVM ViewModel testing
     // -------------------------------------------------------------------------
@@ -647,10 +703,14 @@ class EcosystemProxyAndCommandsTest {
         val proxyStatusesFlow = MutableStateFlow<Map<String, ProxyStatus?>>(emptyMap())
         val serverPlatformsFlow = MutableStateFlow<Map<String, String>>(emptyMap())
 
+        val projectsByServer = mutableMapOf<String, MutableStateFlow<List<ProjectSummary>>>()
         val sessionsByServer = mutableMapOf<String, MutableStateFlow<List<SessionSummary>>>()
         val commandsFlows = mutableMapOf<String, MutableStateFlow<List<SlashCommandItem>>>()
         val commandsResponseBySession = mutableMapOf<String, List<SlashCommandItem>>()
         val simulate404Servers = mutableSetOf<String>()
+        val createdSessionProjects = mutableListOf<String?>()
+        val sentPromptTexts = mutableListOf<String>()
+        private var createdCounter = 0
 
         private val mcpItems = mutableListOf(
             McpServerItem(name = "filesystem", transport = "stdio", commandOrUrl = "npx -y @mcp/fs", enabled = true)
@@ -681,7 +741,8 @@ class EcosystemProxyAndCommandsTest {
             }
         }
 
-        override fun observeProjects(serverId: String): Flow<List<ProjectSummary>> = MutableStateFlow(emptyList())
+        override fun observeProjects(serverId: String): Flow<List<ProjectSummary>> =
+            projectsByServer.getOrPut(serverId) { MutableStateFlow(emptyList()) }
         override fun observeSessions(serverId: String): Flow<List<SessionSummary>> =
             sessionsByServer.getOrPut(serverId) { MutableStateFlow(emptyList()) }
 
@@ -712,7 +773,19 @@ class EcosystemProxyAndCommandsTest {
             projectId: String?,
             sandbox: Boolean,
             title: String?
-        ): Result<SessionSummary> = Result.failure(UnsupportedOperationException())
+        ): Result<SessionSummary> {
+            createdSessionProjects.add(projectId)
+            createdCounter += 1
+            val sess = SessionSummary(
+                sessionId = "sess_created_$createdCounter",
+                projectId = projectId.orEmpty(),
+                title = title ?: "Created $createdCounter",
+                status = "idle"
+            )
+            val flow = sessionsByServer.getOrPut(serverId) { MutableStateFlow(emptyList()) }
+            flow.value = listOf(sess) + flow.value
+            return Result.success(sess)
+        }
 
         override suspend fun activateSession(serverId: String, sessionId: String): Result<SessionConfigOptions> =
             Result.success(SessionConfigOptions())
@@ -772,7 +845,10 @@ class EcosystemProxyAndCommandsTest {
             attachmentIds: List<String>,
             mode: String,
             attachments: List<AttachmentSummary>
-        ): Result<PromptResponse> = Result.success(PromptResponse())
+        ): Result<PromptResponse> {
+            sentPromptTexts.add(text)
+            return Result.success(PromptResponse())
+        }
 
         override suspend fun cancelQueuedPrompt(serverId: String, sessionId: String, queueId: String): Result<Unit> = Result.success(Unit)
         override suspend fun cancelTurn(serverId: String, sessionId: String): Result<Unit> = Result.success(Unit)

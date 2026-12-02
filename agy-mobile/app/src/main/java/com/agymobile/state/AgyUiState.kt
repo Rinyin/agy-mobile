@@ -80,6 +80,8 @@ data class AgyUiState(
     // Projects & sessions on active server
     val projects: List<ProjectSummary> = emptyList(),
     val selectedProjectId: String? = null,
+    val draftProjectId: String? = null,
+    val lastProjectByServer: Map<String, String> = emptyMap(),
     val sessions: List<SessionSummary> = emptyList(),
     val activeSessionId: String? = null,
     val activeSessionConfig: SessionConfigOptions = SessionConfigOptions(),
@@ -193,6 +195,46 @@ data class AgyUiState(
             val filterId = selectedProjectId?.takeUnless { it == PROJECT_FILTER_NONE }
             return projects.firstOrNull { it.id == filterId }
         }
+
+    /**
+     * Resolves the target workspace for starting a zero-session draft conversation:
+     * 1. Explicit draft selection (`No Project` or existing project)
+     * 2. Last active conversation's project on this server
+     * 3. Most recently updated session's project (or `No Project`)
+     * 4. Active sidebar filter (if explicit project or `No Project`)
+     * 5. First workspace if any, else `No Project`.
+     */
+    val effectiveDraftProjectId: String
+        get() {
+            val explicit = draftProjectId
+            if (explicit != null) {
+                if (explicit == PROJECT_FILTER_NONE) return PROJECT_FILTER_NONE
+                if (projects.any { it.id == explicit }) return explicit
+            }
+
+            val lastForServer = activeServerId?.let { lastProjectByServer[it] }
+            if (lastForServer != null) {
+                if (lastForServer == PROJECT_FILTER_NONE) return PROJECT_FILTER_NONE
+                if (projects.any { it.id == lastForServer }) return lastForServer
+            }
+
+            val latestSession = sessions.maxByOrNull { it.safeUpdatedAt }
+            if (latestSession != null) {
+                if (latestSession.isProjectless) return PROJECT_FILTER_NONE
+                if (projects.any { it.id == latestSession.projectId }) return latestSession.projectId
+            }
+
+            val filter = selectedProjectId
+            if (filter == PROJECT_FILTER_NONE) return PROJECT_FILTER_NONE
+            if (filter != null && projects.any { it.id == filter }) return filter
+
+            return projects.firstOrNull()?.id ?: PROJECT_FILTER_NONE
+        }
+
+    val effectiveDraftProject: ProjectSummary?
+        get() = effectiveDraftProjectId
+            .takeUnless { it == PROJECT_FILTER_NONE }
+            ?.let { pid -> projects.firstOrNull { it.id == pid } }
 
     val filteredSessions: List<SessionSummary>
         get() {

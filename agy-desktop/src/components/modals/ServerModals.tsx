@@ -13,7 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import * as tauri from '../../api/tauri';
-import { useAppStore } from '../../state/useAppStore';
+import { normalizeProjectTarget, useAppStore } from '../../state/useAppStore';
 import {
   buildPairingUri,
   classifyEndpointKind,
@@ -393,6 +393,7 @@ export function NewSessionModal() {
   const servers = useAppStore((s) => s.servers);
   const activeServerId = useAppStore((s) => s.activeServerId);
   const projects = useAppStore((s) => s.projectsByServer[s.activeServerId]) ?? EMPTY_PROJECTS;
+  const draftProjectId = useAppStore((s) => s.draftProjectId);
   const selectedProjectFilter = useAppStore((s) => s.selectedProjectFilter);
   const createSession = useAppStore((s) => s.createSession);
   const setActiveModal = useAppStore((s) => s.setActiveModal);
@@ -400,9 +401,7 @@ export function NewSessionModal() {
   const activeServer = servers.find((s) => s.id === activeServerId);
 
   const [projectId, setProjectId] = useState(
-    selectedProjectFilter === '__all__' || selectedProjectFilter === '__cli__'
-      ? ''
-      : selectedProjectFilter
+    normalizeProjectTarget(draftProjectId) || normalizeProjectTarget(selectedProjectFilter)
   );
   const [title, setTitle] = useState('');
   const [sandbox, setSandbox] = useState(false);
@@ -453,7 +452,7 @@ export function NewSessionModal() {
             onChange={(e) => setProjectId(e.target.value)}
             className="mt-1 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2 text-[12.5px] text-[var(--ink-primary)] focus:outline-none"
           >
-            <option value="">CLI (Projectless default workspace)</option>
+            <option value="">No Project (General / projectless conversation)</option>
             {projects.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.name} ({p.path})

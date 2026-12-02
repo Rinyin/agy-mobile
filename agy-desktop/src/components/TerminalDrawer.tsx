@@ -3,7 +3,7 @@ import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
 import { Eraser, Plus, RotateCw, Server, TerminalSquare, X } from 'lucide-react';
 import * as tauri from '../api/tauri';
-import { useAppStore } from '../state/useAppStore';
+import { PROJECT_FILTER_NONE, useAppStore } from '../state/useAppStore';
 import type { ProjectSummary, SessionSummary } from '../types/models';
 
 const EMPTY_SESSIONS: SessionSummary[] = [];
@@ -28,6 +28,7 @@ export function TerminalDrawer() {
   const sessions = useAppStore((s) => s.sessionsByServer[s.activeServerId]) ?? EMPTY_SESSIONS;
   const projects = useAppStore((s) => s.projectsByServer[s.activeServerId]) ?? EMPTY_PROJECTS;
   const selectedProjectFilter = useAppStore((s) => s.selectedProjectFilter);
+  const draftProjectId = useAppStore((s) => s.draftProjectId);
 
   const activeServer = servers.find((s) => s.id === activeServerId);
   const isLocal = activeServer?.isLocal ?? true;
@@ -35,9 +36,13 @@ export function TerminalDrawer() {
   const cwd = useMemo(() => {
     const sess = sessions.find((s) => s.session_id === activeSessionId);
     if (sess?.cwd) return sess.cwd;
+    if (!activeSessionId && draftProjectId && draftProjectId !== PROJECT_FILTER_NONE) {
+      const draftProj = projects.find((p) => p.id === draftProjectId);
+      if (draftProj?.path) return draftProj.path;
+    }
     const proj = projects.find((p) => p.id === selectedProjectFilter) ?? projects[0];
     return proj?.path || 'C:\\';
-  }, [sessions, activeSessionId, projects, selectedProjectFilter]);
+  }, [sessions, activeSessionId, draftProjectId, projects, selectedProjectFilter]);
 
   const [tabs, setTabs] = useState<TermTab[]>([
     { id: 'tab_1', label: 'PowerShell', shell: 'powershell', ptyId: null, exited: false },

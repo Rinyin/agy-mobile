@@ -570,21 +570,23 @@ class AgyRepository(
             }
             .onFailure { handleAuthErrorIfNeeded(serverId, it) }
 
-        runCatching { restClient.listProjects(server.baseUrl, token) }
-            .onSuccess { projects ->
-                projectDao.replaceForServer(
-                    serverId = serverId,
-                    projects = projects.map { ProjectEntity.fromDomain(serverId, it) }
-                )
-            }
-            .onFailure { handleAuthErrorIfNeeded(serverId, it) }
-
+        // Fetch sessions BEFORE projects so bridge ACP session/list auto-discovery finishes
+        // registering newly discovered workspaces before GET /api/v1/projects runs.
         runCatching { restClient.listSessions(server.baseUrl, token) }
             .onSuccess { sessions ->
                 val merged = mergeSessionsWithCachedMetadata(serverId, sessions)
                 sessionDao.replaceForServer(
                     serverId = serverId,
                     sessions = merged
+                )
+            }
+            .onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+        runCatching { restClient.listProjects(server.baseUrl, token) }
+            .onSuccess { projects ->
+                projectDao.replaceForServer(
+                    serverId = serverId,
+                    projects = projects.map { ProjectEntity.fromDomain(serverId, it) }
                 )
             }
             .onFailure { handleAuthErrorIfNeeded(serverId, it) }

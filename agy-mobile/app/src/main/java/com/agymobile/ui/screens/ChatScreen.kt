@@ -96,6 +96,7 @@ import com.agymobile.model.AttachmentUploadState
 import com.agymobile.model.ChatItem
 import com.agymobile.model.PendingAttachment
 import com.agymobile.model.PendingPermission
+import com.agymobile.model.ProjectSummary
 import com.agymobile.model.PromptMode
 import com.agymobile.model.QueuedPromptItem
 import com.agymobile.model.SessionConfigOptions
@@ -103,6 +104,7 @@ import com.agymobile.model.SessionSummary
 import com.agymobile.model.SlashCommandItem
 import com.agymobile.model.SlashCommandMatcher
 import com.agymobile.state.AgyUiState
+import com.agymobile.state.PROJECT_FILTER_NONE
 import com.agymobile.state.WorkspaceTab
 import com.agymobile.ui.components.AgentActivityChip
 import com.agymobile.ui.components.ChatTimelineEntry
@@ -146,6 +148,7 @@ fun ChatScreen(
     onOpenPermissionSheet: (PendingPermission) -> Unit,
     onQuickRespondPermission: (reqId: String, optionId: String) -> Unit,
     onInspectDiffPath: (String) -> Unit,
+    onSelectDraftProject: (String?) -> Unit = {},
     onOpenNewSessionDialog: () -> Unit,
     onOpenDrawer: () -> Unit,
     modifier: Modifier = Modifier
@@ -269,6 +272,9 @@ fun ChatScreen(
         ) {
             if (activeSession == null) {
                 EmptySessionPlaceholder(
+                    projects = uiState.projects,
+                    selectedDraftProjectId = uiState.effectiveDraftProjectId,
+                    onSelectDraftProject = onSelectDraftProject,
                     onCreateSession = onOpenNewSessionDialog,
                     onOpenDrawer = onOpenDrawer
                 )
@@ -381,6 +387,8 @@ fun ChatScreen(
             isSending = uiState.isSendingPrompt,
             isRunning = isTurnActive,
             hasSession = activeSession != null,
+            hasServer = uiState.activeServer != null,
+            draftProjectName = uiState.effectiveDraftProject?.name,
             onPickImage = {
                 imagePickerLauncher.launch(
                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -1012,6 +1020,8 @@ private fun ChatComposerBar(
     isSending: Boolean,
     isRunning: Boolean,
     hasSession: Boolean,
+    hasServer: Boolean,
+    draftProjectName: String?,
     onPickImage: () -> Unit,
     onPickFile: () -> Unit,
     onRemoveAttachment: (String) -> Unit,
@@ -1059,8 +1069,9 @@ private fun ChatComposerBar(
         }
     }
 
+    val canCompose = hasSession || hasServer
     val hasInput = draftText.isNotBlank() || stagedAttachments.isNotEmpty()
-    val canSend = hasSession && !isSending && hasInput
+    val canSend = canCompose && !isSending && hasInput
 
     Column(
         modifier = Modifier
@@ -1172,6 +1183,7 @@ private fun ChatComposerBar(
                         ComposerPlusMenuPopup(
                             initialPage = plusMenuPage,
                             hasSession = hasSession,
+                            canAttach = canCompose,
                             activeSession = activeSession,
                             sessionConfig = sessionConfig,
                             onPickImage = onPickImage,
@@ -1186,7 +1198,7 @@ private fun ChatComposerBar(
                     }
                 }
 
-                // Borderless input (NEVER disabled while running so user can interject freely!)
+                // Borderless input (NEVER disabled while running, and immediately usable in zero-session draft mode!)
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -1195,7 +1207,9 @@ private fun ChatComposerBar(
                     if (draftText.isEmpty()) {
                         Text(
                             text = when {
-                                !hasSession -> "请先选择或新建会话"
+                                !canCompose -> "请先连接服务器"
+                                !hasSession && !draftProjectName.isNullOrBlank() -> "在 $draftProjectName 中输入消息直接开始…"
+                                !hasSession -> "无项目 (No Project) · 输入消息直接开始…"
                                 isRunning -> "运行中，输入以插话或补充指令…"
                                 else -> "向 Agent 发送指令…"
                             },
@@ -1213,7 +1227,7 @@ private fun ChatComposerBar(
                             }
                             draftValue = next
                         },
-                        enabled = hasSession,
+                        enabled = canCompose,
                         maxLines = 5,
                         textStyle = MaterialTheme.typography.bodyLarge.copy(
                             color = MaterialTheme.colorScheme.onSurface
@@ -1465,13 +1479,16 @@ private fun StagedAttachmentChip(
 
 @Composable
 private fun EmptySessionPlaceholder(
+    projects: List<ProjectSummary>,
+    selectedDraftProjectId: String,
+    onSelectDraftProject: (String?) -> Unit,
     onCreateSession: () -> Unit,
     onOpenDrawer: () -> Unit
 ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 32.dp),
+            .padding(horizontal = 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
@@ -1482,13 +1499,34 @@ private fun EmptySessionPlaceholder(
         )
         Spacer(modifier = Modifier.height(8.dp))
         Text(
-            text = "新建项目会话或无项目 CLI 对话，或从侧边栏恢复历史会话。",
+            text = "直接下方输入即可开始对话，或先切换目标工作区 / 无项目 (No Project)。",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        Spacer(modifier = Modifier.height(22.dp))
+        Spacer(modifier = Modifier.height(16.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            DraftWorkspaceChip(
+                label = "无项目 / No Project",
+                selected = selectedDraftProjectId == PROJECT_FILTER_NONE,
+                onClick = { onSelectDraftProject(PROJECT_FILTER_NONE) }
+            )
+            projects.forEach { proj ->
+                DraftWorkspaceChip(
+                    label = proj.name,
+                    selected = selectedDraftProjectId == proj.id,
+                    onClick = { onSelectDraftProject(proj.id) }
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(18.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Button(
+            OutlinedButton(
                 onClick = onCreateSession,
                 shape = RoundedCornerShape(999.dp)
             ) {
@@ -1498,7 +1536,7 @@ private fun EmptySessionPlaceholder(
                     modifier = Modifier.size(16.dp)
                 )
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("新建会话")
+                Text("高级选项")
             }
             OutlinedButton(
                 onClick = onOpenDrawer,
@@ -1507,6 +1545,48 @@ private fun EmptySessionPlaceholder(
                 Text("会话列表")
             }
         }
+    }
+}
+
+@Composable
+private fun DraftWorkspaceChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = if (selected) {
+            MaterialTheme.colorScheme.onSurface
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerLow
+        },
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (selected) {
+                MaterialTheme.colorScheme.onSurface
+            } else {
+                MaterialTheme.colorScheme.outlineVariant
+            }
+        ),
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+            ),
+            color = if (selected) {
+                MaterialTheme.colorScheme.surface
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            },
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+        )
     }
 }
 
@@ -1530,7 +1610,7 @@ private fun EmptyConversationPlaceholder(
         Spacer(modifier = Modifier.height(8.dp))
         val subtitle = buildList {
             if (session.isProjectless) {
-                add("无项目（CLI 默认会话）")
+                add("无项目 / No Project")
             } else if (!projectName.isNullOrBlank()) {
                 add(projectName)
             }
