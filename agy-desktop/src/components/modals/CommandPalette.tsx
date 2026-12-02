@@ -16,6 +16,7 @@ import {
   Sun,
   TerminalSquare,
 } from 'lucide-react';
+import { collectChildSessionIds } from '../../state/childSessions';
 import { useAppStore } from '../../state/useAppStore';
 
 interface PaletteAction {
@@ -31,6 +32,8 @@ export function CommandPalette() {
   const servers = useAppStore((s) => s.servers);
   const projectsByServer = useAppStore((s) => s.projectsByServer);
   const sessionsByServer = useAppStore((s) => s.sessionsByServer);
+  const activityBySession = useAppStore((s) => s.activityBySession);
+  const childSessionRegistry = useAppStore((s) => s.childSessionRegistry);
   const activeServerId = useAppStore((s) => s.activeServerId);
   const rightPaneOpen = useAppStore((s) => s.rightPaneOpen);
   const terminalOpen = useAppStore((s) => s.terminalOpen);
@@ -173,7 +176,10 @@ export function CommandPalette() {
     }
 
     for (const srv of servers) {
-      for (const sess of sessionsByServer[srv.id] ?? []) {
+      const list = sessionsByServer[srv.id] ?? [];
+      const childIds = collectChildSessionIds(srv.id, list, activityBySession, childSessionRegistry);
+      for (const sess of list) {
+        if (childIds.has(sess.session_id)) continue;
         out.push({
           id: `sess_${srv.id}_${sess.session_id}`,
           group: 'Threads',
@@ -193,6 +199,8 @@ export function CommandPalette() {
     servers,
     projectsByServer,
     sessionsByServer,
+    activityBySession,
+    childSessionRegistry,
     activeServerId,
     rightPaneOpen,
     terminalOpen,

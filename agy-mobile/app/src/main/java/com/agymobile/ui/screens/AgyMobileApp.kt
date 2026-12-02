@@ -550,17 +550,27 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                 isLoading = uiState.isLoadingActivity,
                 isSessionRunning = uiState.isActiveSessionRunning,
                 activeSessionId = uiState.activeSessionId,
-                onOpenSubagentSession = { childId, displayName, role ->
-                    showAgentActivitySheet = false
-                    viewModel.openSubagentSession(
+                childInspector = uiState.childInspector,
+                isChildInspectorRunning = uiState.isChildInspectorRunning,
+                onInspectChild = { childId, displayName, role ->
+                    // View the child's transcript inside the panel; the main chat stays on the parent.
+                    viewModel.inspectChildSession(
                         childSessionId = childId,
                         displayName = displayName,
                         role = role
                     )
                 },
+                onCloseChildInspector = viewModel::closeChildInspector,
+                onRefreshChildInspector = viewModel::refreshChildInspector,
+                onLinkClick = { rawLink -> onHandleMarkdownLink(rawLink, null) },
                 onRefresh = viewModel::refreshSessionActivity,
                 onDismiss = { showAgentActivitySheet = false }
             )
+        }
+        val sheetShowingInspector = showAgentActivitySheet && uiState.activeSession != null
+        if (!sheetShowingInspector && uiState.childInspector != null) {
+            // Panel closed by any path: stop the in-panel child transcript loader.
+            LaunchedEffect(Unit) { viewModel.closeChildInspector() }
         }
 
         // Session Branch Tree Switcher BottomSheet

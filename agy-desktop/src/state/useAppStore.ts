@@ -81,6 +81,23 @@ import {
   DEMO_UNIFIED_DIFF,
 } from './demoFixtures';
 import { StreamBatcher } from './streamBatcher';
+import {
+  type ChildSessionRegistry,
+  loadChildSessionRegistry,
+  registerChildSession,
+  saveChildSessionRegistry,
+} from './childSessions';
+
+/** Subagent / Swarm-worker transcript shown inside the right Swarm panel (no main-canvas navigation). */
+export interface ChildInspectorState {
+  serverId: string;
+  parentSessionId: string;
+  sessionId: string;
+  title: string;
+  role?: string;
+  loading: boolean;
+  error: string | null;
+}
 
 export const PROJECT_FILTER_ALL = '__all__';
 export const PROJECT_FILTER_NONE = '__none__';
@@ -421,6 +438,8 @@ export interface AppState {
   activeSessionId: string | null;
   sessionSearchQuery: string;
   parentBreadcrumb: ParentSessionBreadcrumb | null;
+  childInspector: ChildInspectorState | null;
+  childSessionRegistry: ChildSessionRegistry;
 
   // Zero-session draft canvas state & persisted last conversation project / model config
   lastProjectByServer: Record<string, string>;
@@ -527,6 +546,14 @@ export interface AppState {
   removeDraftAdditionalDir: (dirPath: string) => void;
   setSessionSearchQuery: (q: string) => void;
   selectSession: (serverId: string, sessionId: string, opts?: { asChildOf?: ParentSessionBreadcrumb; role?: string; title?: string }) => Promise<void>;
+  openChildInspector: (
+    serverId: string,
+    parentSessionId: string,
+    childSessionId: string,
+    opts?: { title?: string; role?: string }
+  ) => Promise<void>;
+  refreshChildInspector: () => Promise<void>;
+  closeChildInspector: () => void;
   returnToParentSession: () => Promise<void>;
   createSession: (opts: { projectId?: string; sandbox?: boolean; title?: string; additionalDirs?: string[] }) => Promise<SessionSummary | null>;
   renameSessionLocal: (serverId: string, sessionId: string, title: string) => void;
@@ -1269,6 +1296,8 @@ export const useAppStore = create<AppState>((set, get) => {
     activeSessionId: null,
     sessionSearchQuery: '',
     parentBreadcrumb: null,
+    childInspector: null,
+    childSessionRegistry: loadChildSessionRegistry(),
 
     lastProjectByServer: loadLastProjectByServer(),
     lastModelConfigByServer: loadLastModelConfigByServer(),
@@ -2310,6 +2339,114 @@ export const useAppStore = create<AppState>((set, get) => {
       })),
 
     setSessionSearchQuery: (q) => set({ sessionSearchQuery: q }),
+
+    openChildInspector: async (serverId, parentSessionId, childSessionId, opts) => {
+      const childId = childSessionId.trim();
+      if (!childId || childId === parentSessionId) return;
+      const key = sessionKey(serverId, childId);
+      const nextRegistry = registerChildSession(get().childSessionRegistry, serverId, childId, parentSessionId);
+      if (nextRegistry !== get().childSessionRegistry) saveChildSessionRegistry(nextRegistry);
+      set({
+        childSessionRegistry: nextRegistry,
+        childInspector: {
+          serverId,
+          parentSessionId,
+          sessionId: childId,
+          title: opts?.title || `Worker ${childId.slice(0, 8)}`,
+          role: opts?.role,
+          loading: !get().chatItemsBySession[key],
+          error: null,
+        },
+        rightPaneOpen: true,
+        rightPaneTab: 'swarm',
+      });
+
+      const isCurrent = () => {
+        const ci = get().childInspector;
+        return Boolean(ci && ci.serverId === serverId && ci.sessionId === childId);
+      };
+      const patchInspector = (patch: Partial<ChildInspectorState>) => {
+        if (!isCurrent()) return;
+        set((s) => (s.childInspector ? { childInspector: { ...s.childInspector, ...patch } } : {}));
+      };
+
+      if (get().demoMode) {
+        if (!get().chatItemsBySession[key]) {
+          const now = new Date().toISOString();
+          set((s) => ({
+            chatItemsBySession: {
+              ...s.chatItemsBySession,
+              [key]: [
+                {
+                  kind: 'system_notice',
+                  id: `sys_child_${childId}`,
+                  seq: 1,
+                  timestamp: now,
+                  message: `Inspecting worker thread ${opts?.title || childId}`,
+                },
+                {
+                  kind: 'agent_message',
+                  id: `asst_child_${childId}`,
+                  seq: 2,
+                  timestamp: now,
+                  text: `**${opts?.title || 'Worker'}** is working on its assigned slice. Its transcript stays in the Swarm panel so the parent thread keeps focus.`,
+                  isStreaming: false,
+                },
+              ],
+            },
+          }));
+        }
+        patchInspector({ loading: false, error: null });
+        return;
+      }
+
+      const target = getTarget(get().servers, serverId);
+      if (!target) {
+        patchInspector({ loading: false, error: 'Server is not connected.' });
+        return;
+      }
+      const historyLoad = beginSessionHistoryLoad(key);
+      try {
+        // Same authorization path as the legacy drill-in, but we never switch the active
+        // session nor upsert the child into the visible thread list.
+        const activated = await bridgeClient.activateSession(target, childId, {
+          parentSessionId,
+          title: opts?.title,
+          role: opts?.role,
+        });
+        if (sessionHistoryLoads.get(key) !== historyLoad) return;
+        const history = await getSessionHistory(target, childId);
+        if (sessionHistoryLoads.get(key) !== historyLoad) return;
+        const acc = getOrCreateAccumulator(key, activated.config);
+        acc.replaceHistory(history, activated.config, historyLoad.liveAfterSeq);
+        const accStatus = acc.latestSessionStatus;
+        const status = accStatus?.status ?? activated.session?.status ?? 'idle';
+        const isIdle = status === 'idle' || status === 'error' || Boolean(accStatus?.parkedWaitingSubagents);
+        const snap = acc.snapshot([], isIdle);
+        set((s) => ({
+          chatItemsBySession: { ...s.chatItemsBySession, [key]: snap.items },
+          configBySession: { ...s.configBySession, [key]: snap.latestConfig ?? activated.config },
+        }));
+        patchInspector({ loading: false, error: null });
+      } catch (err) {
+        patchInspector({
+          loading: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+
+    refreshChildInspector: async () => {
+      const ci = get().childInspector;
+      if (!ci) return;
+      set((s) => (s.childInspector ? { childInspector: { ...s.childInspector, loading: true, error: null } } : {}));
+      await get().openChildInspector(ci.serverId, ci.parentSessionId, ci.sessionId, {
+        title: ci.title,
+        role: ci.role,
+      });
+    },
+
+    closeChildInspector: () => set({ childInspector: null }),
 
     selectSession: async (serverId, sessionId, opts) => {
       const key = sessionKey(serverId, sessionId);

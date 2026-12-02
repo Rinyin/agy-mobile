@@ -39,7 +39,13 @@ import com.agymobile.model.SlashCommandItem
 import com.agymobile.model.SystemPermissionsStatus
 import com.agymobile.model.UpdateProxyRequest
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/** Shared empty registry used by the default [AgyRepositoryContract.childSessionRegistry] getter. */
+private val EMPTY_CHILD_SESSION_REGISTRY: StateFlow<Map<String, Map<String, String>>> =
+    MutableStateFlow<Map<String, Map<String, String>>>(emptyMap()).asStateFlow()
 
 /**
  * Contract between ViewModel/Service layer and the data/network/storage orchestration layer.
@@ -55,6 +61,16 @@ interface AgyRepositoryContract {
     val serverPlatforms: StateFlow<Map<String, String>>
     val lastConnectedServerId: StateFlow<String?>
     val recentSessionConfigs: StateFlow<Map<String, RecentSessionConfig>>
+
+    /**
+     * Locally persisted registry of inspected child Subagent / Swarm worker sessions, keyed by
+     * serverId → (childSessionId → parentSessionId). Used only to hide children from the drawer.
+     */
+    val childSessionRegistry: StateFlow<Map<String, Map<String, String>>>
+        get() = EMPTY_CHILD_SESSION_REGISTRY
+
+    /** Records (additively) that [childSessionId] is a child of [parentSessionId] on [serverId]. */
+    fun registerChildSession(serverId: String, childSessionId: String, parentSessionId: String) {}
 
     fun observeProjects(serverId: String): Flow<List<ProjectSummary>>
     fun observeSessions(serverId: String): Flow<List<SessionSummary>>

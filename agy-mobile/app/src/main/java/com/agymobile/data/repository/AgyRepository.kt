@@ -181,6 +181,11 @@ class AgyRepository(
     override val recentSessionConfigs: StateFlow<Map<String, RecentSessionConfig>> =
         _recentSessionConfigs.asStateFlow()
 
+    private val childRegistryLock = Any()
+    private val _childSessionRegistry = MutableStateFlow(loadChildSessionRegistryFromPrefs())
+    override val childSessionRegistry: StateFlow<Map<String, Map<String, String>>> =
+        _childSessionRegistry.asStateFlow()
+
     private val networkMonitor = NetworkMonitor(
         context = appContext,
         scope = repoScope,
@@ -266,6 +271,42 @@ class AgyRepository(
         sessionStreams.computeIfAbsent(sessionKey(serverId, sessionId)) {
             SessionStreamController(serverId = serverId, sessionId = sessionId)
         }
+
+    private fun loadChildSessionRegistryFromPrefs(): Map<String, Map<String, String>> {
+        val raw = runCatching { appPrefs.getStringSet(KEY_CHILD_SESSION_REGISTRY, emptySet()) }
+            .getOrNull()
+            .orEmpty()
+        if (raw.isEmpty()) return emptyMap()
+        val result = mutableMapOf<String, MutableMap<String, String>>()
+        for (entry in raw) {
+            val parts = entry.split(CHILD_REGISTRY_SEPARATOR)
+            if (parts.size != 3) continue
+            val (srvId, childId, parentId) = parts.map { it.trim() }
+            if (srvId.isEmpty() || childId.isEmpty() || parentId.isEmpty()) continue
+            result.getOrPut(srvId) { mutableMapOf() }[childId] = parentId
+        }
+        return result
+    }
+
+    override fun registerChildSession(serverId: String, childSessionId: String, parentSessionId: String) {
+        val srvId = serverId.trim()
+        val childId = childSessionId.trim()
+        val parentId = parentSessionId.trim()
+        if (srvId.isEmpty() || childId.isEmpty() || parentId.isEmpty() || childId == parentId) return
+        synchronized(childRegistryLock) {
+            val current = _childSessionRegistry.value
+            if (current[srvId]?.get(childId) == parentId) return
+            val serverMap = current[srvId].orEmpty() + (childId to parentId)
+            val next = current + (srvId to serverMap)
+            _childSessionRegistry.value = next
+            val encoded = next.flatMap { (sid, children) ->
+                children.map { (cid, pid) ->
+                    listOf(sid, cid, pid).joinToString(CHILD_REGISTRY_SEPARATOR)
+                }
+            }.toSet()
+            appPrefs.edit().putStringSet(KEY_CHILD_SESSION_REGISTRY, encoded).apply()
+        }
+    }
 
     private fun loadAllRecentSessionConfigsFromPrefs(): Map<String, RecentSessionConfig> {
         val all = appPrefs.all.orEmpty()
@@ -2495,6 +2536,8 @@ class AgyRepository(
         private const val KEY_LAST_CONNECTED_SERVER_ID = "last_connected_server_id"
         private const val KEY_RECENT_MODEL_PREFIX = "recent_model_"
         private const val KEY_RECENT_THINKING_PREFIX = "recent_thinking_"
+        private const val KEY_CHILD_SESSION_REGISTRY = "child_session_registry_v1"
+        private const val CHILD_REGISTRY_SEPARATOR = "\u001F"
         private const val ATTACHMENT_PREVIEW_CACHE_DIR = "attachment_previews"
         private const val MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
         internal const val STREAM_UI_THROTTLE_MS = 40L

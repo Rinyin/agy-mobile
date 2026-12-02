@@ -26,10 +26,14 @@ import com.agymobile.model.UpdateProxyRequest
 import com.agymobile.ui.components.FileLinkResolution
 import com.agymobile.ui.components.FileLinkResolver
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -57,6 +61,8 @@ class AgyMainViewModel(
     private var fileLinkPreviewJob: Job? = null
     private var sessionSyncJob: Job? = null
     private var subagentOpenJob: Job? = null
+    private var childInspectorJob: Job? = null
+    private var childInspectorItemsJob: Job? = null
     private var quotaJob: Job? = null
     private var proxyJob: Job? = null
     private var mcpJob: Job? = null
@@ -188,6 +194,16 @@ class AgyMainViewModel(
                 _uiState.update { it.copy(activeServerPlatform = map[srvId].orEmpty()) }
             }
         }
+
+        viewModelScope.launch {
+            repository.childSessionRegistry.collectLatest { registry ->
+                _uiState.update { state ->
+                    state.copy(
+                        childSessionRegistry = state.activeServerId?.let { registry[it] }.orEmpty()
+                    )
+                }
+            }
+        }
     }
 
     private fun bindActiveServer(serverId: String) {
@@ -208,10 +224,13 @@ class AgyMainViewModel(
         pluginsJob = null
         agentsJob?.cancel()
         agentsJob = null
+        cancelChildInspectorJobs()
         _uiState.update {
             it.copy(
                 activeSessionConfig = repository.observeServerDraftConfig(serverId).value,
                 recentSessionConfig = repository.recentSessionConfigs.value[serverId],
+                childInspector = null,
+                childSessionRegistry = repository.childSessionRegistry.value[serverId].orEmpty(),
                 availableCommands = emptyList(),
                 quotaSnapshot = null,
                 isLoadingQuota = false,
@@ -265,7 +284,14 @@ class AgyMainViewModel(
                 val nextSession = when {
                     inExplicitDraftMode && currentSession == null -> null
                     currentSession != null && sessions.any { it.sessionId == currentSession } -> currentSession
-                    sessions.isNotEmpty() -> sessions.first().sessionId
+                    sessions.isNotEmpty() -> {
+                        // Prefer a top-level conversation over Subagent / Swarm worker sessions.
+                        val childIds = ChildSessionDetector.detectChildSessionIds(
+                            sessions = sessions,
+                            registry = _uiState.value.childSessionRegistry
+                        )
+                        (sessions.firstOrNull { it.sessionId !in childIds } ?: sessions.first()).sessionId
+                    }
                     else -> null
                 }
                 val nextSessionObj = sessions.firstOrNull { it.sessionId == nextSession }
@@ -335,6 +361,7 @@ class AgyMainViewModel(
     }
 
     private fun clearServerBindings() {
+        closeChildInspector()
         projectsJob?.cancel()
         sessionsJob?.cancel()
         chatJob?.cancel()
@@ -430,6 +457,7 @@ class AgyMainViewModel(
         sessionId: String,
         skipActivate: Boolean = false
     ) {
+        closeChildInspector()
         chatJob?.cancel()
         configJob?.cancel()
         commandsJob?.cancel()
@@ -527,6 +555,7 @@ class AgyMainViewModel(
     fun selectServer(serverId: String) {
         if (_uiState.value.activeServerId == serverId) return
         inExplicitDraftMode = false
+        closeChildInspector()
         previewJob?.cancel()
         previewJob = null
         fileLinkPreviewJob?.cancel()
@@ -738,6 +767,7 @@ class AgyMainViewModel(
 
     fun startNewDraft() {
         inExplicitDraftMode = true
+        closeChildInspector()
         chatJob?.cancel()
         configJob?.cancel()
         commandsJob?.cancel()
@@ -872,6 +902,152 @@ class AgyMainViewModel(
             }
         }
         bindActiveSession(breadcrumb.serverId, breadcrumb.sessionId)
+    }
+
+    // -------------------------------------------------------------------------
+    // In-panel child (Subagent / Swarm worker) transcript inspector
+    // -------------------------------------------------------------------------
+
+    /**
+     * Opens a read-only transcript of a child Subagent / Swarm worker INSIDE the Swarm panel.
+     * Activates the child on the bridge exactly like the legacy drill-in (same endpoint with the
+     * parent session id / title / role), then syncs its history into a separate [ChildInspectorState].
+     * Never touches `activeSessionId`, the composer, or the parent breadcrumb.
+     */
+    fun inspectChildSession(childSessionId: String, displayName: String, role: String = "") {
+        val cleanChildId = childSessionId.trim()
+        if (cleanChildId.isBlank()) return
+        val state = _uiState.value
+        val serverId = state.activeServerId ?: return
+        val parentSessionId = state.activeSessionId ?: return
+        if (cleanChildId == parentSessionId) return
+        val existing = state.childInspector
+        if (existing != null && existing.serverId == serverId && existing.sessionId == cleanChildId) return
+
+        cancelChildInspectorJobs()
+        repository.registerChildSession(serverId, cleanChildId, parentSessionId)
+        _uiState.update {
+            it.copy(
+                childInspector = ChildInspectorState(
+                    serverId = serverId,
+                    sessionId = cleanChildId,
+                    parentSessionId = parentSessionId,
+                    title = displayName.ifBlank { role.ifBlank { "子代理 ${cleanChildId.take(8)}" } },
+                    role = role,
+                    isLoading = true
+                )
+            )
+        }
+        startChildInspectorItems(serverId, cleanChildId)
+        launchChildInspectorLoad(serverId, cleanChildId, activate = true)
+    }
+
+    /** Manual refresh / retry from the in-panel transcript page. */
+    fun refreshChildInspector() {
+        val inspector = _uiState.value.childInspector ?: return
+        if (childInspectorItemsJob?.isActive != true) {
+            startChildInspectorItems(inspector.serverId, inspector.sessionId)
+        }
+        launchChildInspectorLoad(inspector.serverId, inspector.sessionId, activate = !inspector.isActivated)
+        refreshSessionActivity()
+    }
+
+    /** Leaves the in-panel transcript page and returns to the Swarm roster. */
+    fun closeChildInspector() {
+        cancelChildInspectorJobs()
+        if (_uiState.value.childInspector != null) {
+            _uiState.update { it.copy(childInspector = null) }
+        }
+    }
+
+    private fun cancelChildInspectorJobs() {
+        childInspectorJob?.cancel()
+        childInspectorJob = null
+        childInspectorItemsJob?.cancel()
+        childInspectorItemsJob = null
+    }
+
+    private inline fun updateChildInspector(
+        serverId: String,
+        childSessionId: String,
+        crossinline transform: (ChildInspectorState) -> ChildInspectorState
+    ) {
+        _uiState.update { state ->
+            val inspector = state.childInspector
+            if (inspector == null || inspector.serverId != serverId || inspector.sessionId != childSessionId) {
+                state
+            } else {
+                state.copy(childInspector = transform(inspector))
+            }
+        }
+    }
+
+    private fun startChildInspectorItems(serverId: String, childSessionId: String) {
+        childInspectorItemsJob?.cancel()
+        childInspectorItemsJob = viewModelScope.launch {
+            combine(
+                repository.observeChatItems(serverId, childSessionId),
+                uiState.map { it.isChildInspectorRunning }.distinctUntilChanged()
+            ) { items, running ->
+                if (running) items else ChatEventAccumulator.reconcileItemsForIdle(items)
+            }.collectLatest { resolved ->
+                updateChildInspector(serverId, childSessionId) { it.copy(items = resolved) }
+            }
+        }
+    }
+
+    private fun launchChildInspectorLoad(serverId: String, childSessionId: String, activate: Boolean) {
+        childInspectorJob?.cancel()
+        childInspectorJob = viewModelScope.launch {
+            loadChildInspector(serverId, childSessionId, activate)
+            // WebSocket events for the child stream into its timeline live; this light re-sync is a
+            // safety net while the child is still working.
+            while (isActive) {
+                delay(CHILD_INSPECTOR_POLL_MS)
+                val current = _uiState.value
+                val inspector = current.childInspector ?: break
+                if (inspector.serverId != serverId || inspector.sessionId != childSessionId) break
+                if (!inspector.isActivated || inspector.isLoading) continue
+                if (current.isChildInspectorRunning) {
+                    repository.syncSessionEvents(serverId, childSessionId)
+                }
+            }
+        }
+    }
+
+    private suspend fun loadChildInspector(serverId: String, childSessionId: String, activate: Boolean) {
+        val inspector = _uiState.value.childInspector ?: return
+        if (inspector.serverId != serverId || inspector.sessionId != childSessionId) return
+        updateChildInspector(serverId, childSessionId) { it.copy(isLoading = true, error = null) }
+
+        if (activate || !inspector.isActivated) {
+            val opened = repository.openSubagentSession(
+                serverId = serverId,
+                parentSessionId = inspector.parentSessionId,
+                childSessionId = childSessionId,
+                displayName = inspector.title,
+                role = inspector.role
+            )
+            val openError = opened.exceptionOrNull()
+            if (openError != null) {
+                updateChildInspector(serverId, childSessionId) {
+                    it.copy(
+                        isLoading = false,
+                        error = "无法加载子代理会话：${openError.message ?: "请稍后重试"}"
+                    )
+                }
+                return
+            }
+            updateChildInspector(serverId, childSessionId) { it.copy(isActivated = true) }
+        }
+
+        val syncError = repository.syncSessionEvents(serverId, childSessionId).exceptionOrNull()
+        updateChildInspector(serverId, childSessionId) {
+            it.copy(
+                isLoading = false,
+                error = syncError?.let { err -> "同步会话记录失败：${err.message ?: "请稍后重试"}" }
+            )
+        }
     }
 
     /**
@@ -2712,6 +2888,9 @@ class AgyMainViewModel(
     }
 
     companion object {
+        /** Safety-net re-sync interval for the in-panel child transcript while the child is working. */
+        private const val CHILD_INSPECTOR_POLL_MS = 4_000L
+
         fun provideFactory(repository: AgyRepositoryContract): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")

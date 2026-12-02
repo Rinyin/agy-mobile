@@ -55,6 +55,23 @@ data class ParentSessionBreadcrumb(
 )
 
 /**
+ * Read-only transcript of a child Subagent / Swarm worker session shown INSIDE the Swarm panel.
+ * Kept separate from the main chat so the active session, composer and breadcrumb stay untouched.
+ */
+@Immutable
+data class ChildInspectorState(
+    val serverId: String,
+    val sessionId: String,
+    val parentSessionId: String,
+    val title: String,
+    val role: String = "",
+    val items: List<ChatItem> = emptyList(),
+    val isLoading: Boolean = true,
+    val isActivated: Boolean = false,
+    val error: String? = null
+)
+
+/**
  * Floating ephemeral `/btw` side-question state rendered above the chat composer without
  * mutating the main conversation timeline or interrupting active turns.
  */
@@ -160,6 +177,9 @@ data class AgyUiState(
     // Subagent tracker & Swarm panel
     val activeAgentActivity: AgentActivity? = null,
     val isLoadingActivity: Boolean = false,
+    val childInspector: ChildInspectorState? = null,
+    /** Locally persisted childId → parentId registry for the active server. */
+    val childSessionRegistry: Map<String, String> = emptyMap(),
 
     // Permission approval sheet
     val activePermissionSheet: PendingPermission? = null,
@@ -304,12 +324,35 @@ data class AgyUiState(
             .takeUnless { it == PROJECT_FILTER_NONE }
             ?.let { pid -> projects.firstOrNull { it.id == pid } }
 
+    /** Subagent / Swarm worker session ids that must not appear as top-level drawer entries. */
+    val childSessionIds: Set<String>
+        get() = ChildSessionDetector.detectChildSessionIds(
+            sessions = sessions,
+            extraActivities = listOf(activeAgentActivity),
+            registry = childSessionRegistry
+        )
+
+    val isChildInspectorRunning: Boolean
+        get() {
+            val inspector = childInspector ?: return false
+            return ChildSessionDetector.isChildRunning(
+                childSessionId = inspector.sessionId,
+                sessions = sessions,
+                parentActivity = effectiveActiveAgentActivity
+            )
+        }
+
     val filteredSessions: List<SessionSummary>
         get() {
+            val topLevel = ChildSessionDetector.visibleTopLevelSessions(
+                sessions = sessions,
+                childIds = childSessionIds,
+                activeSessionId = activeSessionId
+            )
             val base = when (selectedProjectId) {
-                null -> sessions
-                PROJECT_FILTER_NONE -> sessions.filter { it.isProjectless }
-                else -> sessions.filter { it.projectId == selectedProjectId }
+                null -> topLevel
+                PROJECT_FILTER_NONE -> topLevel.filter { it.isProjectless }
+                else -> topLevel.filter { it.projectId == selectedProjectId }
             }
             return base.sortedWith(
                 compareBy<SessionSummary> {

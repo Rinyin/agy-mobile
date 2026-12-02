@@ -37,6 +37,7 @@ import {
   sessionKey,
   useAppStore,
 } from '../state/useAppStore';
+import { collectChildSessionIds } from '../state/childSessions';
 import type { ManagedServer, ProjectSummary, SessionSummary, ThemeMode } from '../types/models';
 import { downloadTextFile, exportSessionAsMarkdown } from '../utils/format';
 import { AnchoredMenu, MenuItem, MenuLabel, MenuSeparator } from './Menu';
@@ -77,6 +78,8 @@ export function Sidebar() {
   const parkedBySession = useAppStore((s) => s.parkedBySession);
   const draftProjectId = useAppStore((s) => s.draftProjectId);
   const themeMode = useAppStore((s) => s.preferences.theme);
+  const activityBySession = useAppStore((s) => s.activityBySession);
+  const childSessionRegistry = useAppStore((s) => s.childSessionRegistry);
 
   const selectServer = useAppStore((s) => s.selectServer);
   const setProjectFilter = useAppStore((s) => s.setProjectFilter);
@@ -120,6 +123,12 @@ export function Sidebar() {
   );
 
   const searchQuery = sessionSearchQuery.trim().toLowerCase();
+
+  // Subagent / Swarm-worker sessions live in the right Swarm panel, never as top-level threads.
+  const childSessionIds = useMemo(
+    () => collectChildSessionIds(activeServerId, allSessions, activityBySession, childSessionRegistry),
+    [activeServerId, allSessions, activityBySession, childSessionRegistry]
+  );
 
   useEffect(() => {
     if (searchOpen) requestAnimationFrame(() => searchInputRef.current?.focus());
@@ -177,6 +186,7 @@ export function Sidebar() {
     };
 
     for (const sess of allSessions) {
+      if (childSessionIds.has(sess.session_id) && sess.session_id !== activeSessionId) continue;
       if (!matchesSearch(sess)) continue;
       if (sess.project_id && projectIds.has(sess.project_id)) {
         byProject[sess.project_id].push(sess);
@@ -192,7 +202,7 @@ export function Sidebar() {
       sessionsByProject: byProject,
       projectlessSessions: sortSessions(projectless),
     };
-  }, [projects, allSessions, searchQuery]);
+  }, [projects, allSessions, searchQuery, childSessionIds, activeSessionId]);
 
   const proxyBadge = useMemo(() => {
     const p = activeServer?.proxyStatus;

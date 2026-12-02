@@ -1,5 +1,6 @@
 package com.agymobile.ui.components
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -74,6 +75,7 @@ import com.agymobile.model.SwarmBoardMessage
 import com.agymobile.model.SwarmMember
 import com.agymobile.model.SwarmState
 import com.agymobile.model.SwarmThread
+import com.agymobile.state.ChildInspectorState
 import com.agymobile.ui.theme.AgyTheme
 import kotlinx.coroutines.launch
 
@@ -198,6 +200,8 @@ fun AgentActivityChip(
  * Monochrome minimalist ModalBottomSheet (~85% height) displaying:
  * - Tab 1: Overview (Swarm title/goal, threads, member roster, and subagent tracker)
  * - Tab 2: Swarm Board (#seq-ordered live message feed with @mention highlight & jump-to-latest)
+ * - In-sheet transcript page: tapping a member / subagent shows its conversation read-only right
+ *   here (the main chat stays on the parent session; back returns to the roster).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -206,7 +210,12 @@ fun AgentSwarmPanelSheet(
     isLoading: Boolean,
     isSessionRunning: Boolean = false,
     activeSessionId: String? = null,
-    onOpenSubagentSession: (childSessionId: String, displayName: String, role: String) -> Unit = { _, _, _ -> },
+    childInspector: ChildInspectorState? = null,
+    isChildInspectorRunning: Boolean = false,
+    onInspectChild: (childSessionId: String, displayName: String, role: String) -> Unit = { _, _, _ -> },
+    onCloseChildInspector: () -> Unit = {},
+    onRefreshChildInspector: () -> Unit = {},
+    onLinkClick: (String) -> Unit = {},
     onRefresh: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -240,10 +249,37 @@ fun AgentSwarmPanelSheet(
     }.joinToString(" · ")
 
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            onCloseChildInspector()
+            onDismiss()
+        },
         sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surface
     ) {
+        // System back inside the sheet returns to the roster before dismissing the panel.
+        BackHandler(enabled = childInspector != null) {
+            onCloseChildInspector()
+        }
+
+        if (childInspector != null) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight(0.85f)
+                    .navigationBarsPadding()
+            ) {
+                ChildTranscriptPage(
+                    inspector = childInspector,
+                    activity = effectiveActivity,
+                    isRunning = isChildInspectorRunning,
+                    onBack = onCloseChildInspector,
+                    onRefresh = onRefreshChildInspector,
+                    onLinkClick = onLinkClick
+                )
+            }
+            return@ModalBottomSheet
+        }
+
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -345,7 +381,7 @@ fun AgentSwarmPanelSheet(
                         swarm = swarm,
                         subagents = subagents,
                         activeSessionId = activeSessionId,
-                        onOpenSubagentSession = onOpenSubagentSession
+                        onOpenSubagentSession = onInspectChild
                     )
                     AgentPanelTab.BOARD -> SwarmBoardTab(
                         messages = messages
@@ -836,13 +872,13 @@ private fun OpenSessionActionPill(onClick: () -> Unit) {
             horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             Text(
-                text = "打开会话",
+                text = "查看对话",
                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
                 color = MaterialTheme.colorScheme.onSurface
             )
             Icon(
                 imageVector = Icons.Filled.ChevronRight,
-                contentDescription = "打开子代理会话",
+                contentDescription = "在面板中查看子代理对话",
                 modifier = Modifier.size(14.dp),
                 tint = MaterialTheme.colorScheme.onSurfaceVariant
             )

@@ -331,10 +331,21 @@ describe('Desktop UI Components & Store Transitions', () => {
     expect(within(killedCard).getByText('killed')).toBeInTheDocument();
     fireEvent.click(killedCard);
 
-    await waitFor(() => {
-      expect(useAppStore.getState().activeSessionId).toBe('sess_worker_audit');
-      expect(useAppStore.getState().parentBreadcrumb?.sessionId).toBe('sess_proxy_01');
-    });
+    // Subagent transcript opens INSIDE the Swarm panel; main canvas stays on the parent thread
+    const panel = await screen.findByTestId('child-transcript-panel');
+    expect(within(panel).getAllByText('@proxy-audit').length).toBeGreaterThan(0);
+    expect(useAppStore.getState().activeSessionId).toBe('sess_proxy_01');
+    expect(useAppStore.getState().parentBreadcrumb).toBeNull();
+    expect(useAppStore.getState().childInspector?.sessionId).toBe('sess_worker_audit');
+    expect(useAppStore.getState().childSessionRegistry.local?.sess_worker_audit).toBe('sess_proxy_01');
+
+    // Child never appears as a top-level thread in the left sidebar
+    const sidebar = screen.getByRole('complementary', { name: 'Threads sidebar' });
+    expect(within(sidebar).queryByText('@proxy-audit')).toBeNull();
+
+    // Back returns to the roster
+    fireEvent.click(within(panel).getByRole('button', { name: 'Back to Swarm roster' }));
+    expect(await screen.findByTestId('swarm-member-proxy-audit')).toBeInTheDocument();
   });
 
   it('enforces single-row Codex composer with unified Model+Thinking picker, zero native selects, and 1-click queued send', async () => {

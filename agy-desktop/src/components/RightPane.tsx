@@ -1,16 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   Bot,
   ChevronRight,
   Code2,
   Columns2,
-  ExternalLink,
   FileCode2,
   FileDiff,
   Folder,
   FolderOpen,
   GitBranch,
   GitCommitHorizontal,
+  Loader2,
   MessageSquare,
   RefreshCw,
   Rows2,
@@ -19,9 +20,11 @@ import {
 } from 'lucide-react';
 import * as tauri from '../api/tauri';
 import { PROJECT_FILTER_NONE, sessionKey, useAppStore } from '../state/useAppStore';
-import type { GitDiffFile, ProjectSummary, RightPaneTab, SessionSummary } from '../types/models';
+import type { ChatItem, GitDiffFile, ProjectSummary, RightPaneTab, SessionSummary } from '../types/models';
+import { buildChatTimelineEntries } from '../state/chatAccumulator';
 import { buildSplitDiffRows } from '../utils/diffParser';
 import { detectLanguageFromPath, tokenizeCode } from '../utils/syntax';
+import { TimelineEntryView } from './TimelineItems';
 
 const EMPTY_PROJECTS: ProjectSummary[] = [];
 const EMPTY_SESSIONS: SessionSummary[] = [];
@@ -678,25 +681,25 @@ function FilesGitTabView() {
 function SwarmTabView() {
   const activeServerId = useAppStore((s) => s.activeServerId);
   const activeSessionId = useAppStore((s) => s.activeSessionId);
-  const sessions = useAppStore((s) => s.sessionsByServer[s.activeServerId]) ?? EMPTY_SESSIONS;
   const key = activeSessionId ? sessionKey(activeServerId, activeSessionId) : '';
   const activity = useAppStore((s) => (key ? s.activityBySession[key] : undefined)) ?? null;
-  const selectSession = useAppStore((s) => s.selectSession);
+  const openChildInspector = useAppStore((s) => s.openChildInspector);
+  const childInspector = useAppStore((s) => s.childInspector);
 
-  const activeSession = sessions.find((s) => s.session_id === activeSessionId);
-
+  // Subagent transcripts open INSIDE this panel; the main canvas stays on the parent thread.
   const openWorker = (childId: string, title: string, role?: string) => {
     if (!activeSessionId || !childId) return;
-    void selectSession(activeServerId, childId, {
-      asChildOf: {
-        serverId: activeServerId,
-        sessionId: activeSessionId,
-        title: activeSession?.title || 'Parent Thread',
-      },
-      title,
-      role,
-    });
+    void openChildInspector(activeServerId, activeSessionId, childId, { title, role });
   };
+
+  if (
+    childInspector &&
+    activeSessionId &&
+    childInspector.serverId === activeServerId &&
+    childInspector.parentSessionId === activeSessionId
+  ) {
+    return <ChildTranscriptPanel />;
+  }
 
   if (!activity || (activity.subagents.length === 0 && !activity.swarm)) {
     return (
@@ -809,8 +812,8 @@ function SwarmTabView() {
                         }}
                         className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--bg-surface-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-ink)] transition hover:bg-[var(--accent-soft)]"
                       >
-                        <span>Open</span>
-                        <ExternalLink className="h-3 w-3" />
+                        <span>查看</span>
+                        <ChevronRight className="h-3 w-3" />
                       </button>
                     ) : (
                       <span className="shrink-0 text-[10.5px] text-[var(--ink-faint)]">
@@ -917,8 +920,8 @@ function SwarmTabView() {
                       }}
                       className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--bg-surface-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-soft)]"
                     >
-                      <span>Inspect</span>
-                      <ExternalLink className="h-3 w-3" />
+                      <span>查看</span>
+                      <ChevronRight className="h-3 w-3" />
                     </button>
                   ) : (
                     <span className="shrink-0 text-[10.5px] text-[var(--ink-faint)]">
@@ -957,3 +960,144 @@ function SyntaxLine({ code, language }: { code: string; language: string }) {
     </>
   );
 }
+
+const EMPTY_CHILD_ITEMS: ChatItem[] = [];
+
+/**
+ * Read-only subagent / Swarm-worker transcript rendered inside the right panel.
+ * Live events keep flowing into the same per-session accumulator, so this view
+ * updates in place while the parent thread stays in the main canvas.
+ */
+function ChildTranscriptPanel() {
+  const inspector = useAppStore((s) => s.childInspector);
+  const closeChildInspector = useAppStore((s) => s.closeChildInspector);
+  const refreshChildInspector = useAppStore((s) => s.refreshChildInspector);
+  const setPreviewAttachment = useAppStore((s) => s.setPreviewAttachment);
+  const openFileLink = useAppStore((s) => s.openFileLink);
+  const key = inspector ? sessionKey(inspector.serverId, inspector.sessionId) : '';
+  const items = useAppStore((s) => (key ? s.chatItemsBySession[key] : undefined)) ?? EMPTY_CHILD_ITEMS;
+  const childSummary = useAppStore((s) =>
+    inspector ? (s.sessionsByServer[inspector.serverId] ?? []).find((x) => x.session_id === inspector.sessionId) : undefined
+  );
+  const parentActivity = useAppStore((s) =>
+    inspector ? s.activityBySession[sessionKey(inspector.serverId, inspector.parentSessionId)] : undefined
+  );
+
+  const memberState = useMemo(() => {
+    if (!inspector) return '';
+    const m = parentActivity?.swarm?.members.find((x) => (x.conversation_id || '').trim() === inspector.sessionId);
+    if (m) return m.state;
+    const sub = parentActivity?.subagents.find((x) => (x.id || '').trim() === inspector.sessionId);
+    return sub?.status ?? '';
+  }, [inspector, parentActivity]);
+
+  const isRunning =
+    childSummary?.status === 'running' ||
+    childSummary?.status === 'waiting_permission' ||
+    memberState === 'working' ||
+    memberState === 'running';
+
+  const entries = useMemo(() => buildChatTimelineEntries(items, isRunning, false), [items, isRunning]);
+
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [stickToBottom, setStickToBottom] = useState(true);
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el && stickToBottom) el.scrollTop = el.scrollHeight;
+  }, [entries, stickToBottom]);
+
+  if (!inspector) return null;
+
+  return (
+    <div data-testid="child-transcript-panel" className="flex h-full flex-col">
+      <div className="flex h-10 shrink-0 items-center gap-1.5 border-b border-[var(--border-subtle)] px-2">
+        <button
+          type="button"
+          onClick={closeChildInspector}
+          aria-label="Back to Swarm roster"
+          title="返回 Swarm 列表"
+          className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
+        >
+          <ArrowLeft className="h-3.5 w-3.5" />
+        </button>
+        <span
+          className={`h-2 w-2 shrink-0 rounded-full ${
+            isRunning ? 'agy-pulse bg-[var(--accent)]' : memberState === 'killed' || memberState === 'stopped' ? 'bg-[var(--ink-faint)]' : 'bg-[var(--ok)]'
+          }`}
+        />
+        <div className="min-w-0 flex-1">
+          <div className="truncate font-mono text-[12.5px] font-semibold text-[var(--ink-primary)]">{inspector.title}</div>
+          {(inspector.role || memberState) && (
+            <div className="truncate text-[10.5px] text-[var(--ink-faint)]">
+              {[inspector.role, memberState].filter(Boolean).join(' · ')}
+            </div>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={() => void refreshChildInspector()}
+          aria-label="Reload subagent transcript"
+          title="重新加载"
+          className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${inspector.loading ? 'animate-spin' : ''}`} />
+        </button>
+      </div>
+
+      <div
+        ref={scrollRef}
+        onScroll={() => {
+          const el = scrollRef.current;
+          if (!el) return;
+          setStickToBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 60);
+        }}
+        className="min-h-0 flex-1 overflow-y-auto px-3 py-3 [&_.agy-prose]:text-[13px]"
+      >
+        {inspector.error ? (
+          <div className="rounded-xl border border-[var(--danger)]/30 bg-[var(--danger-soft)] px-3 py-2.5 text-[12px] text-[var(--danger)]">
+            <div className="font-medium">无法加载子代理对话</div>
+            <div className="mt-0.5 break-words opacity-90">{inspector.error}</div>
+            <button
+              type="button"
+              onClick={() => void refreshChildInspector()}
+              className="mt-2 rounded-md bg-[var(--bg-surface)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--ink-primary)] ring-1 ring-[var(--border-subtle)] hover:bg-[var(--bg-surface-hover)]"
+            >
+              重试
+            </button>
+          </div>
+        ) : inspector.loading && entries.length === 0 ? (
+          <div className="flex h-full items-center justify-center gap-2 text-[12px] text-[var(--ink-muted)]">
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            <span>正在加载子代理对话…</span>
+          </div>
+        ) : entries.length === 0 ? (
+          <div className="flex h-full items-center justify-center text-[12px] text-[var(--ink-faint)]">
+            子代理还没有输出
+          </div>
+        ) : (
+          <div className="space-y-1.5">
+            {entries.map((entry) => (
+              <TimelineEntryView
+                key={entry.stableKey}
+                entry={entry}
+                onPreviewAttachment={(att) =>
+                  setPreviewAttachment({
+                    filename: att.filename,
+                    url: att.local_preview_url,
+                    mimeType: att.mime_type,
+                    size: att.size,
+                  })
+                }
+                onOpenFileLink={openFileLink}
+              />
+            ))}
+          </div>
+        )}
+      </div>
+      <div className="shrink-0 border-t border-[var(--border-subtle)] px-3 py-1.5 text-[10.5px] text-[var(--ink-faint)]">
+        只读预览 · 主对话保持在父会话
+      </div>
+    </div>
+  );
+}
+

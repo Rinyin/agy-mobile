@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import * as tauri from '../api/tauri';
+import { collectChildSessionIds } from '../state/childSessions';
 import { useAppStore } from '../state/useAppStore';
 import { APP_NAME, BrandMark } from './BrandMark';
 
@@ -24,6 +25,8 @@ export function Titlebar() {
   const sessionsByServer = useAppStore((s) => s.sessionsByServer);
   const parkedBySession = useAppStore((s) => s.parkedBySession);
   const pendingPermissions = useAppStore((s) => s.pendingPermissions);
+  const activityBySession = useAppStore((s) => s.activityBySession);
+  const childSessionRegistry = useAppStore((s) => s.childSessionRegistry);
   const sidebarCollapsed = useAppStore((s) => s.sidebarCollapsed);
   const rightPaneOpen = useAppStore((s) => s.rightPaneOpen);
   const terminalOpen = useAppStore((s) => s.terminalOpen);
@@ -67,7 +70,9 @@ export function Titlebar() {
 
     for (const srv of servers) {
       const list = sessionsByServer[srv.id] ?? [];
+      const childIds = collectChildSessionIds(srv.id, list, activityBySession, childSessionRegistry);
       for (const sess of list) {
+        if (childIds.has(sess.session_id)) continue;
         const key = `${srv.id}::${sess.session_id}`;
         const isParked = Boolean(sess.parked_waiting_subagents || parkedBySession[key]);
         if (!isParked && (sess.status === 'running' || sess.status === 'waiting_permission')) {
@@ -83,7 +88,7 @@ export function Titlebar() {
       }
     }
     return { runningCount, activeItems };
-  }, [servers, sessionsByServer, parkedBySession]);
+  }, [servers, sessionsByServer, parkedBySession, activityBySession, childSessionRegistry]);
 
   const showLiveActivityPill =
     aggregate.runningCount > 0 || pendingPermissions.length > 0 || missionControlOpen;
