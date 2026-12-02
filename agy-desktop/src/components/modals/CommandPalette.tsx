@@ -39,7 +39,7 @@ export function CommandPalette() {
   const selectServer = useAppStore((s) => s.selectServer);
   const setProjectFilter = useAppStore((s) => s.setProjectFilter);
   const selectSession = useAppStore((s) => s.selectSession);
-  const createSession = useAppStore((s) => s.createSession);
+  const startNewDraft = useAppStore((s) => s.startNewDraft);
   const openLocalFolder = useAppStore((s) => s.openLocalFolder);
   const setTheme = useAppStore((s) => s.setTheme);
   const setRightPaneOpen = useAppStore((s) => s.setRightPaneOpen);
@@ -58,7 +58,7 @@ export function CommandPalette() {
         icon: Plus,
         run: () => {
           setActiveModal(null);
-          void createSession({ sandbox: false });
+          startNewDraft();
         },
       },
       {
@@ -197,7 +197,7 @@ export function CommandPalette() {
     rightPaneOpen,
     terminalOpen,
     setActiveModal,
-    createSession,
+    startNewDraft,
     openLocalFolder,
     setTheme,
     setTerminalOpen,

@@ -21,7 +21,12 @@ import {
   Trash2,
 } from 'lucide-react';
 import * as tauri from '../api/tauri';
-import { sessionKey, useAppStore } from '../state/useAppStore';
+import {
+  PROJECT_FILTER_ALL,
+  PROJECT_FILTER_NONE,
+  sessionKey,
+  useAppStore,
+} from '../state/useAppStore';
 import type { ManagedServer, SessionSummary } from '../types/models';
 import { downloadTextFile, exportSessionAsMarkdown, formatRelativeTime } from '../utils/format';
 
@@ -42,7 +47,7 @@ export function Sidebar() {
   const removeProject = useAppStore((s) => s.removeProject);
   const setSessionSearchQuery = useAppStore((s) => s.setSessionSearchQuery);
   const selectSession = useAppStore((s) => s.selectSession);
-  const createSession = useAppStore((s) => s.createSession);
+  const startNewDraft = useAppStore((s) => s.startNewDraft);
   const renameSessionLocal = useAppStore((s) => s.renameSessionLocal);
   const deleteSession = useAppStore((s) => s.deleteSession);
   const setActiveModal = useAppStore((s) => s.setActiveModal);
@@ -61,10 +66,10 @@ export function Sidebar() {
   const filteredSessions = useMemo(() => {
     const q = sessionSearchQuery.trim().toLowerCase();
     const list = allSessions.filter((sess) => {
-      if (selectedProjectFilter === '__cli__' && sess.project_id) return false;
+      if (selectedProjectFilter === PROJECT_FILTER_NONE && sess.project_id) return false;
       if (
-        selectedProjectFilter !== '__all__' &&
-        selectedProjectFilter !== '__cli__' &&
+        selectedProjectFilter !== PROJECT_FILTER_ALL &&
+        selectedProjectFilter !== PROJECT_FILTER_NONE &&
         sess.project_id !== selectedProjectFilter
       ) {
         return false;
@@ -99,11 +104,7 @@ export function Sidebar() {
   }, [activeServer]);
 
   const handleQuickNewThread = () => {
-    const projId =
-      selectedProjectFilter === '__all__' || selectedProjectFilter === '__cli__'
-        ? ''
-        : selectedProjectFilter;
-    void createSession({ projectId: projId, sandbox: false });
+    startNewDraft();
   };
 
   const handleExportSession = (sess: SessionSummary, format: 'md' | 'json') => {
@@ -189,9 +190,9 @@ export function Sidebar() {
         <div className="mb-1.5 flex items-center gap-1 px-0.5">
           <button
             type="button"
-            onClick={() => setProjectFilter('__all__')}
+            onClick={() => setProjectFilter(PROJECT_FILTER_ALL)}
             className={`rounded-md px-2 py-0.5 text-[11.5px] font-medium transition ${
-              selectedProjectFilter === '__all__'
+              selectedProjectFilter === PROJECT_FILTER_ALL
                 ? 'bg-[var(--bg-surface-active)] text-[var(--ink-primary)]'
                 : 'text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)]'
             }`}
@@ -200,14 +201,15 @@ export function Sidebar() {
           </button>
           <button
             type="button"
-            onClick={() => setProjectFilter('__cli__')}
+            onClick={() => setProjectFilter(PROJECT_FILTER_NONE)}
+            title="Projectless / general conversations without a bound workspace"
             className={`rounded-md px-2 py-0.5 text-[11.5px] font-medium transition ${
-              selectedProjectFilter === '__cli__'
+              selectedProjectFilter === PROJECT_FILTER_NONE
                 ? 'bg-[var(--bg-surface-active)] text-[var(--ink-primary)]'
                 : 'text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)]'
             }`}
           >
-            CLI
+            No Project
           </button>
         </div>
 
@@ -401,6 +403,11 @@ export function Sidebar() {
                     </div>
                     <div className="mt-0.5 flex items-center gap-1.5 text-[10.5px] text-[var(--ink-faint)]">
                       <span>{formatRelativeTime(sess.updated_at) || 'active'}</span>
+                      {!sess.project_id && (
+                        <span className="rounded bg-[var(--bg-surface-subtle)] px-1 text-[9.5px] font-medium text-[var(--ink-muted)]">
+                          No Project
+                        </span>
+                      )}
                       {sess.has_swarm && (
                         <span className="rounded bg-[var(--accent-soft)] px-1 text-[9.5px] font-medium text-[var(--accent-ink)]">
                           Swarm

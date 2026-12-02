@@ -57,6 +57,7 @@ class AgyMainViewModel(
     private var agentsJob: Job? = null
     private val inFlightThumbnailIds = mutableSetOf<String>()
     private val failedThumbnailIds = mutableSetOf<String>()
+    private var inExplicitDraftMode = false
 
     init {
         observeGlobalState()
@@ -228,16 +229,23 @@ class AgyMainViewModel(
             repository.observeSessions(serverId).collectLatest { sessions ->
                 val currentSession = _uiState.value.activeSessionId
                 val nextSession = when {
+                    inExplicitDraftMode && currentSession == null -> null
                     currentSession != null && sessions.any { it.sessionId == currentSession } -> currentSession
                     sessions.isNotEmpty() -> sessions.first().sessionId
                     else -> null
                 }
-                val nextActiveStatus = sessions.firstOrNull { it.sessionId == nextSession }?.parsedStatus
-                    ?: SessionStatus.IDLE
+                val nextSessionObj = sessions.firstOrNull { it.sessionId == nextSession }
+                val nextActiveStatus = nextSessionObj?.parsedStatus ?: SessionStatus.IDLE
                 _uiState.update { state ->
+                    val updatedLastProject = if (nextSessionObj != null && state.parentSessionBreadcrumb == null) {
+                        state.lastProjectByServer + (serverId to nextSessionObj.projectId.ifBlank { PROJECT_FILTER_NONE })
+                    } else {
+                        state.lastProjectByServer
+                    }
                     state.copy(
                         sessions = sessions,
                         activeSessionId = nextSession,
+                        lastProjectByServer = updatedLastProject,
                         chatItems = if (nextSession == currentSession && !nextActiveStatus.isActive) {
                             ChatEventAccumulator.reconcileItemsForIdle(state.chatItems)
                         } else {
@@ -433,6 +441,7 @@ class AgyMainViewModel(
 
     fun selectServer(serverId: String) {
         if (_uiState.value.activeServerId == serverId) return
+        inExplicitDraftMode = false
         previewJob?.cancel()
         previewJob = null
         sessionSyncJob?.cancel()
@@ -590,6 +599,11 @@ class AgyMainViewModel(
         _uiState.update {
             it.copy(
                 selectedProjectId = projectId,
+                draftProjectId = if (it.activeSessionId == null && projectId != null) {
+                    projectId
+                } else {
+                    it.draftProjectId
+                },
                 currentTreePath = "",
                 openedFile = null
             )
@@ -604,15 +618,56 @@ class AgyMainViewModel(
         }
     }
 
+    fun selectDraftProject(projectId: String?) {
+        val normalized = projectId?.trim()?.ifBlank { PROJECT_FILTER_NONE } ?: PROJECT_FILTER_NONE
+        _uiState.update { it.copy(draftProjectId = normalized) }
+    }
+
+    fun startNewDraft() {
+        inExplicitDraftMode = true
+        chatJob?.cancel()
+        configJob?.cancel()
+        commandsJob?.cancel()
+        activityJob?.cancel()
+        queueJob?.cancel()
+        previewJob?.cancel()
+        previewJob = null
+        sessionSyncJob?.cancel()
+        sessionSyncJob = null
+        subagentOpenJob?.cancel()
+        subagentOpenJob = null
+        _uiState.update {
+            it.copy(
+                activeSessionId = null,
+                parentSessionBreadcrumb = null,
+                selectedTab = WorkspaceTab.CHAT,
+                draftProjectId = null,
+                chatItems = emptyList(),
+                availableCommands = emptyList(),
+                activeAgentActivity = null,
+                queuedPrompts = emptyList(),
+                stagedAttachments = emptyList(),
+                openedFile = null
+            )
+        }
+    }
+
     fun selectSession(sessionId: String) {
         val serverId = _uiState.value.activeServerId ?: return
+        inExplicitDraftMode = false
         if (_uiState.value.activeSessionId == sessionId) return
+        val selectedSession = _uiState.value.sessions.firstOrNull { it.sessionId == sessionId }
         _uiState.update {
             it.copy(
                 activeSessionId = sessionId,
                 parentSessionBreadcrumb = null,
                 selectedTab = WorkspaceTab.CHAT,
-                openedFile = null
+                openedFile = null,
+                lastProjectByServer = if (selectedSession != null) {
+                    it.lastProjectByServer + (serverId to selectedSession.projectId.ifBlank { PROJECT_FILTER_NONE })
+                } else {
+                    it.lastProjectByServer
+                }
             )
         }
         bindActiveSession(serverId, sessionId)
@@ -729,10 +784,11 @@ class AgyMainViewModel(
                 sandbox = sandbox,
                 title = title.ifBlank { null }
             ).onSuccess { session ->
+                inExplicitDraftMode = false
                 val label = when {
                     sandbox && session.isProjectless -> "已创建无项目沙箱会话"
                     sandbox -> "已创建沙箱会话"
-                    session.isProjectless -> "已创建无项目 (CLI) 会话"
+                    session.isProjectless -> "已创建无项目 (No Project) 会话"
                     else -> "已创建新会话"
                 }
                 _uiState.update {
@@ -740,6 +796,10 @@ class AgyMainViewModel(
                         activeSessionId = session.sessionId,
                         parentSessionBreadcrumb = null,
                         selectedTab = WorkspaceTab.CHAT,
+                        draftProjectId = null,
+                        lastProjectByServer = it.lastProjectByServer + (
+                            serverId to session.projectId.ifBlank { PROJECT_FILTER_NONE }
+                            ),
                         diffFiles = emptyList(),
                         rawUnifiedDiff = "",
                         treeEntries = emptyList(),
@@ -991,16 +1051,67 @@ class AgyMainViewModel(
     fun sendPrompt(text: String, mode: String = PromptMode.AUTO) {
         val state = _uiState.value
         val serverId = state.activeServerId ?: return
-        val sessionId = state.activeSessionId ?: run {
-            _uiState.update { it.copy(snackbarMessage = "请先选择或新建一个会话") }
-            return
-        }
         val cleanText = text.trim()
         val attachments = state.stagedAttachments
         if (cleanText.isBlank() && attachments.isEmpty()) return
 
         viewModelScope.launch {
             _uiState.update { it.copy(isSendingPrompt = true) }
+
+            val sessionId = state.activeSessionId ?: run {
+                val targetProjectId = state.effectiveDraftProjectId.takeUnless {
+                    it == PROJECT_FILTER_NONE
+                }
+                val createRes = repository.createSession(
+                    serverId = serverId,
+                    projectId = targetProjectId,
+                    sandbox = false,
+                    title = null
+                )
+                if (createRes.isFailure) {
+                    val errMsg = createRes.exceptionOrNull()?.message ?: "请稍后重试"
+                    _uiState.update {
+                        it.copy(
+                            isSendingPrompt = false,
+                            composerText = it.composerText.ifBlank { cleanText },
+                            snackbarMessage = "自动创建会话失败：$errMsg"
+                        )
+                    }
+                    return@launch
+                }
+                val created = createRes.getOrThrow()
+                inExplicitDraftMode = false
+                _uiState.update {
+                    it.copy(
+                        activeSessionId = created.sessionId,
+                        parentSessionBreadcrumb = null,
+                        selectedTab = WorkspaceTab.CHAT,
+                        draftProjectId = null,
+                        lastProjectByServer = it.lastProjectByServer + (
+                            serverId to created.projectId.ifBlank { PROJECT_FILTER_NONE }
+                            ),
+                        diffFiles = emptyList(),
+                        rawUnifiedDiff = "",
+                        treeEntries = emptyList(),
+                        openedFile = null,
+                        gitStatus = null,
+                        gitLog = emptyList()
+                    )
+                }
+                bindActiveSession(serverId, created.sessionId, skipActivate = true)
+                created.sessionId
+            }
+
+            val currentActiveSession = _uiState.value.sessions.firstOrNull { it.sessionId == sessionId }
+            if (currentActiveSession != null && _uiState.value.parentSessionBreadcrumb == null) {
+                _uiState.update {
+                    it.copy(
+                        lastProjectByServer = it.lastProjectByServer + (
+                            serverId to currentActiveSession.projectId.ifBlank { PROJECT_FILTER_NONE }
+                            )
+                    )
+                }
+            }
             val uploadedIds = mutableListOf<String>()
             val uploadedSummaries = mutableListOf<AttachmentSummary>()
 

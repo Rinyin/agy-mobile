@@ -2,7 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { bridgeClient } from '../api/bridgeClient';
 import * as tauri from '../api/tauri';
 import type { ManagedServer, ProjectSummary, SessionSummary } from '../types/models';
-import { useAppStore } from './useAppStore';
+import {
+  LAST_PROJECT_STORAGE_KEY,
+  PROJECT_FILTER_ALL,
+  PROJECT_FILTER_NONE,
+  resolveDefaultDraftProjectId,
+  useAppStore,
+} from './useAppStore';
 
 function makeServer(id: string, name: string, url: string): ManagedServer {
   return {
@@ -48,6 +54,7 @@ function makeSession(sessionId: string, projectId: string): SessionSummary {
 describe('useAppStore Live Bridge Behavior', () => {
   beforeEach(() => {
     useAppStore.getState().dispose();
+    window.localStorage.clear();
     vi.spyOn(tauri, 'bridgeWsConnect').mockResolvedValue(undefined);
     vi.spyOn(tauri, 'updateTrayBadge').mockResolvedValue(undefined);
     useAppStore.setState({
@@ -59,7 +66,14 @@ describe('useAppStore Live Bridge Behavior', () => {
       ],
       activeServerId: 'local',
       activeSessionId: null,
-      selectedProjectFilter: '__all__',
+      selectedProjectFilter: PROJECT_FILTER_ALL,
+      lastProjectByServer: {},
+      draftProjectId: PROJECT_FILTER_NONE,
+      draftProjectManuallySelected: false,
+      draftSandbox: false,
+      draftAdditionalDirs: [],
+      stagedAttachments: [],
+      isSendingPrompt: false,
       projectsByServer: {},
       sessionsByServer: {},
       chatItemsBySession: {},
@@ -372,5 +386,264 @@ describe('useAppStore Live Bridge Behavior', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('auto-creates a session with draft workspace/sandbox/additional_dirs, uploads deferred attachments, and sends prompt when activeSessionId is null', async () => {
+    const projects: ProjectSummary[] = [
+      { id: 'proj_a', name: 'alpha', path: 'C:\\dev\\alpha', git_branch: 'main', dirty_count: 0, active_sessions: 0 },
+      { id: 'proj_b', name: 'beta', path: 'C:\\dev\\beta', git_branch: 'dev', dirty_count: 1, active_sessions: 0 },
+    ];
+    useAppStore.setState({
+      projectsByServer: { local: projects },
+      activeSessionId: null,
+      draftProjectId: 'proj_b',
+      draftSandbox: true,
+      draftAdditionalDirs: ['C:\\dev\\shared-lib'],
+    });
+
+    const createdSess = makeSession('sess_auto_1', 'proj_b');
+    createdSess.pool = 'sandbox';
+
+    const callOrder: string[] = [];
+    const createSpy = vi.spyOn(bridgeClient, 'createSession').mockImplementation(async (_t, input) => {
+      callOrder.push(`create:${input.project_id}:${input.sandbox}:${(input.additional_dirs ?? []).join(',')}`);
+      return {
+        session: createdSess,
+        session_id: 'sess_auto_1',
+        config: { config_options: [], modes: [], current_mode_id: 'default' },
+        available_commands: [],
+      };
+    });
+    const uploadSpy = vi.spyOn(bridgeClient, 'uploadAttachment').mockImplementation(async (_t, sid, input) => {
+      callOrder.push(`upload:${sid}:${input.filename}`);
+      return {
+        attachment_id: 'att_server_1',
+        kind: 'file',
+        filename: input.filename,
+        mime_type: input.mimeType,
+        size: 12,
+      };
+    });
+    const sendSpy = vi.spyOn(bridgeClient, 'sendPrompt').mockImplementation(async (_t, sid, input) => {
+      callOrder.push(`send:${sid}:${input.text}:${(input.attachment_ids ?? []).join(',')}`);
+      return { turn_id: 'turn_auto_1', queue_id: '', accepted: true, queued: false, position: 0 };
+    });
+
+    // Stage file in zero-session draft mode -> deferred without uploading yet
+    const sampleFile = new File(['hello world!'], 'notes.txt', { type: 'text/plain' });
+    await useAppStore.getState().stageFiles([sampleFile]);
+    expect(uploadSpy).not.toHaveBeenCalled();
+    expect(useAppStore.getState().stagedAttachments).toHaveLength(1);
+    expect(useAppStore.getState().stagedAttachments[0].uploadState).toBe('staged');
+
+    // Sending prompt auto-creates session -> uploads staged file -> sends prompt
+    const ok = await useAppStore.getState().sendPrompt('Ship it!');
+    expect(ok).toBe(true);
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(uploadSpy).toHaveBeenCalledTimes(1);
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(callOrder).toEqual([
+      'create:proj_b:true:C:\\dev\\shared-lib',
+      'upload:sess_auto_1:notes.txt',
+      'send:sess_auto_1:Ship it!:att_server_1',
+    ]);
+    expect(useAppStore.getState().activeSessionId).toBe('sess_auto_1');
+    expect(useAppStore.getState().stagedAttachments).toHaveLength(0);
+    expect(useAppStore.getState().lastProjectByServer['local']).toBe('proj_b');
+    expect(JSON.parse(window.localStorage.getItem(LAST_PROJECT_STORAGE_KEY) || '{}')).toEqual({
+      local: 'proj_b',
+    });
+
+    // Switch to draft + No Project -> creates projectless session with project_id: ""
+    useAppStore.getState().startNewDraft();
+    expect(useAppStore.getState().activeSessionId).toBeNull();
+    expect(useAppStore.getState().draftProjectId).toBe('proj_b');
+
+    useAppStore.getState().setDraftProjectId(PROJECT_FILTER_NONE);
+    const noProjSess = makeSession('sess_noproj_2', '');
+    createSpy.mockResolvedValueOnce({
+      session: noProjSess,
+      session_id: 'sess_noproj_2',
+      config: { config_options: [], modes: [], current_mode_id: 'default' },
+      available_commands: [],
+    });
+
+    const okNoProj = await useAppStore.getState().sendPrompt('Quick general question');
+    expect(okNoProj).toBe(true);
+    expect(createSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: 'local' }),
+      expect.objectContaining({ project_id: '', sandbox: false })
+    );
+    expect(useAppStore.getState().lastProjectByServer['local']).toBe(PROJECT_FILTER_NONE);
+    expect(JSON.parse(window.localStorage.getItem(LAST_PROJECT_STORAGE_KEY) || '{}')).toEqual({
+      local: PROJECT_FILTER_NONE,
+    });
+  });
+
+  it('persists and restores last active conversation project (including No Project) across reloads', () => {
+    const projects: ProjectSummary[] = [
+      { id: 'proj_1', name: 'one', path: 'C:\\dev\\one', git_branch: 'main', dirty_count: 0, active_sessions: 0 },
+      { id: 'proj_2', name: 'two', path: 'C:\\dev\\two', git_branch: 'main', dirty_count: 0, active_sessions: 0 },
+    ];
+    const older = { ...makeSession('s_old', 'proj_1'), updated_at: '2026-12-01T08:00:00Z' };
+    const newer = { ...makeSession('s_new', 'proj_2'), updated_at: '2026-12-01T12:00:00Z' };
+
+    // 1. Persisted project wins if it still exists
+    expect(resolveDefaultDraftProjectId('local', projects, [older, newer], { local: 'proj_1' })).toBe('proj_1');
+    // 2. Persisted No Project is respected even when workspaces & sessions exist
+    expect(
+      resolveDefaultDraftProjectId('local', projects, [older, newer], { local: PROJECT_FILTER_NONE })
+    ).toBe(PROJECT_FILTER_NONE);
+    // 3. Stale/deleted persisted project falls back to most recently updated session
+    expect(resolveDefaultDraftProjectId('local', projects, [older, newer], { local: 'deleted_proj' })).toBe(
+      'proj_2'
+    );
+    // 4. Most recent projectless session resolves to No Project
+    const newestNoProj = { ...makeSession('s_np', ''), updated_at: '2026-12-01T15:00:00Z' };
+    expect(resolveDefaultDraftProjectId('local', projects, [older, newestNoProj], {})).toBe(
+      PROJECT_FILTER_NONE
+    );
+    // 5. No sessions -> first workspace; no workspaces -> No Project
+    expect(resolveDefaultDraftProjectId('local', projects, [], {})).toBe('proj_1');
+    expect(resolveDefaultDraftProjectId('local', [], [], {})).toBe(PROJECT_FILTER_NONE);
+  });
+
+  it('fetches listProjects strictly after listSessions on refreshServer and re-syncs when agy_ready turns true or snapshot references new project_id', async () => {
+    const order: string[] = [];
+    let discoveredProjects: ProjectSummary[] = [];
+
+    vi.spyOn(bridgeClient, 'getInfo').mockResolvedValue({
+      info: {
+        server_name: 'PC',
+        bridge_version: '1.1.0',
+        agy_version: '1.5.21',
+        auth_status: 'authenticated',
+        agy_ready: false,
+        latest_seq: 1,
+        active_task_count: 0,
+        pending_permission_count: 0,
+      },
+      latencyMs: 3,
+    });
+    vi.spyOn(bridgeClient, 'listPendingPermissions').mockResolvedValue([]);
+    vi.spyOn(bridgeClient, 'getSystemProxy').mockResolvedValue(null as never);
+
+    vi.spyOn(bridgeClient, 'listSessions').mockImplementation(async (_t, opts) => {
+      order.push(opts?.sync ? 'listSessions:sync' : 'listSessions');
+      if (opts?.sync) {
+        discoveredProjects = [
+          {
+            id: 'proj_discovered',
+            name: 'agy-mobile',
+            path: 'C:\\Users\\Rinyi\\Documents\\agy-mobile',
+            git_branch: 'main',
+            dirty_count: 0,
+            active_sessions: 1,
+          },
+        ];
+        return [makeSession('sess_discovered_1', 'proj_discovered')];
+      }
+      // Initial refresh while agy_ready=false returns empty
+      return [];
+    });
+
+    vi.spyOn(bridgeClient, 'listProjects').mockImplementation(async () => {
+      order.push('listProjects');
+      return discoveredProjects;
+    });
+
+    let wsEventHandler: ((p: tauri.BridgeWsEventPayload) => void) | undefined;
+    vi.spyOn(tauri, 'onBridgeWsEvent').mockImplementation(async (cb) => {
+      wsEventHandler = cb;
+      return () => {};
+    });
+    vi.spyOn(tauri, 'onBridgeWsState').mockResolvedValue(() => {});
+    vi.spyOn(tauri, 'onWindowsProxyChanged').mockResolvedValue(() => {});
+    vi.spyOn(tauri, 'onTrayOpenPairing').mockResolvedValue(() => {});
+    vi.spyOn(tauri, 'getAppPreferences').mockResolvedValue({
+      close_to_tray: true,
+      launch_at_login: false,
+      theme: 'light',
+    });
+    vi.spyOn(tauri, 'getLocalBridgeInfo').mockResolvedValue({
+      status: 'running',
+      local_url: 'http://127.0.0.1:18787',
+      remote_url: 'http://100.64.18.42:8787',
+      token: 'tok_local',
+      server_name: 'PC',
+      pairing_uri: '',
+    });
+    vi.spyOn(tauri, 'listRemoteServers').mockResolvedValue([]);
+    vi.spyOn(tauri, 'getWindowsProxyStatus').mockResolvedValue({
+      enabled: false,
+      server: '',
+      override_list: '',
+      auto_config_url: '',
+      resolved_http: '',
+      resolved_https: '',
+      resolved_no_proxy: '',
+      source: 'direct',
+    });
+
+    window.history.replaceState({}, '', '/');
+    await useAppStore.getState().initialize();
+
+    // 1. Initial refreshServer ran listSessions BEFORE listProjects
+    expect(order).toEqual(['listSessions', 'listProjects']);
+    expect(useAppStore.getState().projectsByServer['local']).toEqual([]);
+    expect(useAppStore.getState().activeSessionId).toBeNull();
+    expect(useAppStore.getState().draftProjectId).toBe(PROJECT_FILTER_NONE);
+
+    // 2. When server.status transitions agy_ready false -> true, store auto-syncs sessions -> projects
+    wsEventHandler?.({
+      server_id: 'local',
+      data: JSON.stringify({
+        seq: 2,
+        ts: '2026-12-01T10:00:05Z',
+        session_id: '',
+        type: 'server.status',
+        payload: { agy_ready: true, auth_status: 'authenticated' },
+      }),
+    });
+
+    await vi.waitFor(() => {
+      expect(useAppStore.getState().projectsByServer['local']).toHaveLength(1);
+    });
+    expect(order).toEqual(['listSessions', 'listProjects', 'listSessions:sync', 'listProjects']);
+    expect(useAppStore.getState().sessionsByServer['local']).toHaveLength(1);
+    expect(useAppStore.getState().draftProjectId).toBe('proj_discovered');
+
+    // 3. When sync.snapshot introduces a session with an unknown project_id, store refreshes projects automatically
+    discoveredProjects = [
+      ...discoveredProjects,
+      {
+        id: 'proj_brand_new',
+        name: 'new-repo',
+        path: 'C:\\dev\\new-repo',
+        git_branch: 'main',
+        dirty_count: 0,
+        active_sessions: 0,
+      },
+    ];
+    wsEventHandler?.({
+      server_id: 'local',
+      data: JSON.stringify({
+        seq: 3,
+        ts: '2026-12-01T10:00:10Z',
+        session_id: '',
+        type: 'sync.snapshot',
+        payload: {
+          latest_seq: 3,
+          sessions_summary: [
+            makeSession('sess_discovered_1', 'proj_discovered'),
+            makeSession('sess_new_2', 'proj_brand_new'),
+          ],
+        },
+      }),
+    });
+
+    await vi.waitFor(() => {
+      expect(useAppStore.getState().projectsByServer['local']).toHaveLength(2);
+    });
   });
 });

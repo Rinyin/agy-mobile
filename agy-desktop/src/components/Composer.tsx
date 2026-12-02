@@ -11,18 +11,22 @@ import {
   ArrowUp,
   AtSign,
   FileText,
+  FolderPlus,
   Image as ImageIcon,
   Loader2,
   Paperclip,
+  Plus,
   Shield,
   Slash,
   Sparkles,
   Square,
   X,
 } from 'lucide-react';
-import { sessionKey, useAppStore } from '../state/useAppStore';
+import * as tauri from '../api/tauri';
+import { PROJECT_FILTER_NONE, sessionKey, useAppStore } from '../state/useAppStore';
 import type {
   ContextUsage,
+  ProjectSummary,
   PromptMode,
   QueuedPromptItem,
   SessionConfigOptions,
@@ -36,15 +40,23 @@ import {
   filterMentionPaths,
   filterSlashCommands,
 } from '../utils/mentionFilter';
+import { WorkspaceTargetPicker } from './WorkspaceTargetPicker';
 
 const EMPTY_SESSIONS: SessionSummary[] = [];
+const EMPTY_PROJECTS: ProjectSummary[] = [];
 const EMPTY_COMMANDS: SlashCommandItem[] = [];
 const EMPTY_QUEUED: QueuedPromptItem[] = [];
 
 export function Composer() {
+  const servers = useAppStore((s) => s.servers);
   const activeServerId = useAppStore((s) => s.activeServerId);
   const activeSessionId = useAppStore((s) => s.activeSessionId);
   const sessions = useAppStore((s) => s.sessionsByServer[s.activeServerId]) ?? EMPTY_SESSIONS;
+  const projects = useAppStore((s) => s.projectsByServer[s.activeServerId]) ?? EMPTY_PROJECTS;
+  const draftProjectId = useAppStore((s) => s.draftProjectId);
+  const draftSandbox = useAppStore((s) => s.draftSandbox);
+  const draftAdditionalDirs = useAppStore((s) => s.draftAdditionalDirs);
+  const composerFocusNonce = useAppStore((s) => s.composerFocusNonce);
   const stagedAttachments = useAppStore((s) => s.stagedAttachments);
   const isSendingPrompt = useAppStore((s) => s.isSendingPrompt);
   const workspaceFileIndex = useAppStore((s) => s.workspaceFileIndex);
@@ -55,6 +67,9 @@ export function Composer() {
   const contextUsage = useAppStore((s) => (key ? s.contextUsageBySession[key] : undefined)) ?? null;
   const queuedPrompts = useAppStore((s) => (key ? s.queuedPromptsBySession[key] : undefined)) ?? EMPTY_QUEUED;
 
+  const setDraftSandbox = useAppStore((s) => s.setDraftSandbox);
+  const addDraftAdditionalDir = useAppStore((s) => s.addDraftAdditionalDir);
+  const removeDraftAdditionalDir = useAppStore((s) => s.removeDraftAdditionalDir);
   const stageFiles = useAppStore((s) => s.stageFiles);
   const removeStagedAttachment = useAppStore((s) => s.removeStagedAttachment);
   const sendPrompt = useAppStore((s) => s.sendPrompt);
@@ -64,10 +79,18 @@ export function Composer() {
   const ensureWorkspaceFileIndex = useAppStore((s) => s.ensureWorkspaceFileIndex);
   const setPreviewAttachment = useAppStore((s) => s.setPreviewAttachment);
 
+  const activeServer = useMemo(
+    () => servers.find((s) => s.id === activeServerId) ?? null,
+    [servers, activeServerId]
+  );
   const activeSession = useMemo(
     () => sessions.find((s) => s.session_id === activeSessionId) ?? null,
     [sessions, activeSessionId]
   );
+  const draftProject = useMemo(() => {
+    if (!draftProjectId || draftProjectId === PROJECT_FILTER_NONE) return null;
+    return projects.find((p) => p.id === draftProjectId) ?? null;
+  }, [draftProjectId, projects]);
 
   const [text, setText] = useState('');
   const [cursorPos, setCursorPos] = useState(0);
@@ -75,13 +98,23 @@ export function Composer() {
   const [interjectionMode, setInterjectionMode] = useState<PromptMode>('queue');
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [contextPopoverOpen, setContextPopoverOpen] = useState(false);
+  const [addDirOpen, setAddDirOpen] = useState(false);
+  const [extraDirInput, setExtraDirInput] = useState('');
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const contextRef = useRef<HTMLDivElement>(null);
+  const addDirRef = useRef<HTMLDivElement>(null);
 
   const isRunning =
     activeSession?.status === 'running' || activeSession?.status === 'waiting_permission';
+
+  // Auto-focus composer when user triggers "+ New" or Ctrl+N
+  useEffect(() => {
+    if (composerFocusNonce > 0) {
+      textareaRef.current?.focus();
+    }
+  }, [composerFocusNonce]);
 
   // Auto-resize textarea smoothly without layout thrash
   useEffect(() => {
@@ -92,15 +125,18 @@ export function Composer() {
   }, [text]);
 
   useEffect(() => {
-    if (!contextPopoverOpen) return;
+    if (!contextPopoverOpen && !addDirOpen) return;
     const onDown = (e: MouseEvent) => {
-      if (contextRef.current && !contextRef.current.contains(e.target as Node)) {
+      if (contextPopoverOpen && contextRef.current && !contextRef.current.contains(e.target as Node)) {
         setContextPopoverOpen(false);
+      }
+      if (addDirOpen && addDirRef.current && !addDirRef.current.contains(e.target as Node)) {
+        setAddDirOpen(false);
       }
     };
     document.addEventListener('mousedown', onDown);
     return () => document.removeEventListener('mousedown', onDown);
-  }, [contextPopoverOpen]);
+  }, [contextPopoverOpen, addDirOpen]);
 
   const slashTrigger = useMemo(() => detectSlashTrigger(text, cursorPos), [text, cursorPos]);
   const mentionTrigger = useMemo(
@@ -161,13 +197,18 @@ export function Composer() {
   };
 
   const handleSubmit = async () => {
-    if (!activeSessionId) return;
-    const hasUploaded = stagedAttachments.some((a) => a.uploadState === 'uploaded');
-    if (!text.trim() && !hasUploaded) return;
+    if (isSendingPrompt) return;
+    const hasReadyAttachment = stagedAttachments.some(
+      (a) => a.uploadState === 'uploaded' || (!activeSessionId && a.uploadState === 'staged')
+    );
+    if (!text.trim() && !hasReadyAttachment) return;
     const toSend = text;
     setText('');
     setCursorPos(0);
-    await sendPrompt(toSend, isRunning ? interjectionMode : 'auto');
+    const ok = await sendPrompt(toSend, isRunning ? interjectionMode : 'auto');
+    if (!ok) {
+      setText((prev) => (prev ? prev : toSend));
+    }
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -245,11 +286,26 @@ export function Composer() {
   const currentModeId = config?.current_mode_id || activeSession?.mode || 'default';
 
   const hasUploading = stagedAttachments.some((a) => a.uploadState === 'uploading');
+  const hasReadyAttachment = stagedAttachments.some(
+    (a) => a.uploadState === 'uploaded' || (!activeSessionId && a.uploadState === 'staged')
+  );
   const canSend =
-    Boolean(activeSessionId) &&
     !isSendingPrompt &&
     !hasUploading &&
-    (text.trim().length > 0 || stagedAttachments.some((a) => a.uploadState === 'uploaded'));
+    (text.trim().length > 0 || hasReadyAttachment);
+
+  const handleAddExtraDir = () => {
+    if (addDraftAdditionalDir(extraDirInput)) {
+      setExtraDirInput('');
+    }
+  };
+
+  const handleBrowseExtraDir = async () => {
+    const picked = await tauri.pickFolderDialog('Add Additional Directory');
+    if (picked) {
+      addDraftAdditionalDir(picked);
+    }
+  };
 
   return (
     <div className="mx-auto w-full max-w-[780px] px-4 pb-3 pt-1">
@@ -364,9 +420,29 @@ export function Composer() {
               : 'border-[var(--border-subtle)] focus-within:border-[var(--border-strong)]'
           }`}
         >
-          {/* Staged Attachments Strip */}
-          {stagedAttachments.length > 0 && (
+          {/* Staged Attachments & Draft Additional Directories Strip */}
+          {(stagedAttachments.length > 0 || (!activeSessionId && draftAdditionalDirs.length > 0)) && (
             <div className="flex flex-wrap gap-1.5 border-b border-[var(--border-subtle)] px-3 pt-2.5 pb-2">
+              {!activeSessionId &&
+                draftAdditionalDirs.map((dir) => (
+                  <div
+                    key={dir}
+                    className="flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2 py-1 font-mono text-[11px] text-[var(--ink-secondary)]"
+                  >
+                    <FolderPlus className="h-3 w-3 shrink-0 text-[var(--accent)]" />
+                    <span className="max-w-[180px] truncate" title={dir}>
+                      {dir}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => removeDraftAdditionalDir(dir)}
+                      aria-label={`Remove additional directory ${dir}`}
+                      className="rounded p-0.5 text-[var(--ink-faint)] hover:text-[var(--danger)]"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                ))}
               {stagedAttachments.map((att) => (
                 <div
                   key={att.localId}
@@ -426,7 +502,9 @@ export function Composer() {
               placeholder={
                 activeSessionId
                   ? 'Ask Antigravity anything… Type / for commands or @ for files (Ctrl+V to paste images)'
-                  : 'Create or select a thread to start…'
+                  : draftProject
+                    ? `Ask Antigravity anything in ${draftProject.name}… (Enter to start, Ctrl+V to paste images)`
+                    : 'Ask Antigravity anything… (Enter to start a No Project conversation, Ctrl+V to paste images)'
               }
               className="max-h-[180px] min-h-[40px] w-full resize-none bg-transparent text-[13.5px] leading-[1.55] text-[var(--ink-primary)] placeholder:text-[var(--ink-faint)] focus:outline-none"
             />
@@ -455,6 +533,94 @@ export function Composer() {
               >
                 <Paperclip className="h-3.5 w-3.5" strokeWidth={1.75} />
               </button>
+
+              {/* Workspace Target Selector (editable in draft mode, read-only badge in active session) */}
+              <WorkspaceTargetPicker placement="up" />
+
+              {/* Draft-mode quick options: --sandbox & + Add Dir */}
+              {!activeSessionId && (
+                <>
+                  <button
+                    type="button"
+                    aria-pressed={draftSandbox}
+                    onClick={() => setDraftSandbox(!draftSandbox)}
+                    title="Toggle --sandbox isolated execution pool for this new conversation"
+                    className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11.5px] font-medium transition ${
+                      draftSandbox
+                        ? 'border-[var(--ok)]/35 bg-[var(--ok-soft)] text-[var(--ok)]'
+                        : 'border-transparent bg-[var(--bg-surface-subtle)] text-[var(--ink-muted)] hover:border-[var(--border-subtle)] hover:text-[var(--ink-primary)]'
+                    }`}
+                  >
+                    <Shield className="h-3 w-3" strokeWidth={1.8} />
+                    <span>Sandbox</span>
+                  </button>
+
+                  <div className="relative" ref={addDirRef}>
+                    <button
+                      type="button"
+                      aria-label="Additional directories"
+                      aria-expanded={addDirOpen}
+                      onClick={() => setAddDirOpen((v) => !v)}
+                      title="Include additional directories (--add-dir) in this new conversation"
+                      className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11.5px] font-medium transition ${
+                        draftAdditionalDirs.length > 0
+                          ? 'border-[var(--accent)]/30 bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                          : 'border-transparent bg-[var(--bg-surface-subtle)] text-[var(--ink-muted)] hover:border-[var(--border-subtle)] hover:text-[var(--ink-primary)]'
+                      }`}
+                    >
+                      <FolderPlus className="h-3 w-3" strokeWidth={1.8} />
+                      <span>
+                        + Add Dir{draftAdditionalDirs.length > 0 ? ` (${draftAdditionalDirs.length})` : ''}
+                      </span>
+                    </button>
+
+                    {addDirOpen && (
+                      <div className="absolute bottom-full left-0 z-40 mb-1.5 w-80 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 shadow-[var(--shadow-popover)]">
+                        <div className="mb-1.5 flex items-center justify-between">
+                          <span className="text-[11px] font-semibold text-[var(--ink-primary)]">
+                            Additional Directories
+                          </span>
+                          {activeServer?.isLocal && (
+                            <button
+                              type="button"
+                              onClick={() => void handleBrowseExtraDir()}
+                              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-soft)]"
+                            >
+                              <FolderPlus className="h-3 w-3" />
+                              Browse…
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex gap-1.5">
+                          <input
+                            value={extraDirInput}
+                            onChange={(e) => setExtraDirInput(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                handleAddExtraDir();
+                              }
+                            }}
+                            placeholder="Add extra repository path…"
+                            className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2 py-1 font-mono text-[11px] text-[var(--ink-primary)] placeholder:text-[var(--ink-faint)] focus:border-[var(--border-focus)] focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={handleAddExtraDir}
+                            aria-label="Add directory"
+                            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--ink-primary)] hover:bg-[var(--bg-surface-hover)]"
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                        <p className="mt-1.5 mb-0 text-[10.5px] text-[var(--ink-faint)]">
+                          Passed via official <code className="font-mono">--add-dir</code> when the conversation starts.
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
 
               {/* Dynamic Model Selector */}
               {modelOption && modelOption.options.length > 0 && (
@@ -597,11 +763,15 @@ export function Composer() {
                 type="button"
                 disabled={!canSend}
                 onClick={() => void handleSubmit()}
-                title="Send prompt (Enter)"
+                title={activeSessionId ? 'Send prompt (Enter)' : 'Start conversation & send (Enter)'}
                 aria-label="Send prompt"
                 className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--ink-primary)] text-[var(--bg-surface)] transition hover:opacity-90 disabled:opacity-30"
               >
-                <ArrowUp className="h-4 w-4" strokeWidth={2.2} />
+                {isSendingPrompt ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <ArrowUp className="h-4 w-4" strokeWidth={2.2} />
+                )}
               </button>
             </div>
           </div>

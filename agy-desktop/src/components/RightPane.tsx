@@ -18,7 +18,7 @@ import {
   Users,
 } from 'lucide-react';
 import * as tauri from '../api/tauri';
-import { sessionKey, useAppStore } from '../state/useAppStore';
+import { PROJECT_FILTER_NONE, sessionKey, useAppStore } from '../state/useAppStore';
 import type { GitDiffFile, ProjectSummary, RightPaneTab, SessionSummary } from '../types/models';
 import { buildSplitDiffRows } from '../utils/diffParser';
 import { detectLanguageFromPath, tokenizeCode } from '../utils/syntax';
@@ -337,8 +337,11 @@ function DiffFileViewer({ file, mode }: { file: GitDiffFile; mode: 'unified' | '
 function FilesGitTabView() {
   const servers = useAppStore((s) => s.servers);
   const activeServerId = useAppStore((s) => s.activeServerId);
+  const activeSessionId = useAppStore((s) => s.activeSessionId);
+  const sessions = useAppStore((s) => s.sessionsByServer[s.activeServerId]) ?? EMPTY_SESSIONS;
   const projects = useAppStore((s) => s.projectsByServer[s.activeServerId]) ?? EMPTY_PROJECTS;
   const selectedProjectFilter = useAppStore((s) => s.selectedProjectFilter);
+  const draftProjectId = useAppStore((s) => s.draftProjectId);
   const fileTreeByPath = useAppStore((s) => s.fileTreeByPath);
   const currentTreePath = useAppStore((s) => s.currentTreePath);
   const selectedFile = useAppStore((s) => s.selectedFile);
@@ -351,8 +354,18 @@ function FilesGitTabView() {
   const [subTab, setSubTab] = useState<'files' | 'git'>('files');
 
   const activeServer = servers.find((s) => s.id === activeServerId);
-  const activeProject =
-    projects.find((p) => p.id === selectedProjectFilter) ?? projects[0] ?? null;
+  const activeSession = sessions.find((s) => s.session_id === activeSessionId) ?? null;
+  const activeProject = useMemo(() => {
+    if (activeSession?.project_id) {
+      return projects.find((p) => p.id === activeSession.project_id) ?? null;
+    }
+    if (!activeSession) {
+      if (draftProjectId === PROJECT_FILTER_NONE) return null;
+      const draftMatch = projects.find((p) => p.id === draftProjectId);
+      if (draftMatch) return draftMatch;
+    }
+    return projects.find((p) => p.id === selectedProjectFilter) ?? projects[0] ?? null;
+  }, [activeSession, draftProjectId, projects, selectedProjectFilter]);
 
   const entries = fileTreeByPath[currentTreePath] ?? [];
   const breadcrumbs = currentTreePath ? currentTreePath.split('/').filter(Boolean) : [];

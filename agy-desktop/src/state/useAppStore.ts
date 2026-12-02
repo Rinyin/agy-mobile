@@ -70,8 +70,99 @@ import {
 } from './demoFixtures';
 import { StreamBatcher } from './streamBatcher';
 
+export const PROJECT_FILTER_ALL = '__all__';
+export const PROJECT_FILTER_NONE = '__none__';
+export const LAST_PROJECT_STORAGE_KEY = 'agy-desktop-last-project-v1';
+
 export function sessionKey(serverId: string, sessionId: string): string {
   return `${serverId}::${sessionId}`;
+}
+
+export function normalizeProjectTarget(projectId: string | undefined | null): string {
+  if (
+    !projectId ||
+    projectId === PROJECT_FILTER_ALL ||
+    projectId === PROJECT_FILTER_NONE ||
+    projectId === '__cli__'
+  ) {
+    return '';
+  }
+  return projectId;
+}
+
+export function toDraftProjectValue(projectId: string | undefined | null): string {
+  const norm = normalizeProjectTarget(projectId);
+  return norm || PROJECT_FILTER_NONE;
+}
+
+export function loadLastProjectByServer(): Record<string, string> {
+  if (typeof window === 'undefined' || !window.localStorage) return {};
+  try {
+    const raw = window.localStorage.getItem(LAST_PROJECT_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof k === 'string' && typeof v === 'string' && k.trim()) {
+        out[k] = toDraftProjectValue(v);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveLastProjectByServer(map: Record<string, string>): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(LAST_PROJECT_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota / privacy errors
+  }
+}
+
+export function resolveDefaultDraftProjectId(
+  serverId: string,
+  projects: ProjectSummary[],
+  sessions: SessionSummary[],
+  lastProjectByServer: Record<string, string>
+): string {
+  // 1. Persisted last conversation's project (if it still exists or is No Project)
+  const persisted = lastProjectByServer[serverId];
+  if (persisted) {
+    if (persisted === PROJECT_FILTER_NONE || persisted === '__cli__') {
+      return PROJECT_FILTER_NONE;
+    }
+    if (projects.some((p) => p.id === persisted)) {
+      return persisted;
+    }
+  }
+
+  // 2. Most recently updated existing conversation's project (or No Project)
+  if (sessions.length > 0) {
+    const sorted = [...sessions].sort((a, b) =>
+      (b.updated_at || b.created_at || '').localeCompare(a.updated_at || a.created_at || '')
+    );
+    const mostRecent = sorted[0];
+    if (mostRecent) {
+      if (!mostRecent.project_id) {
+        return PROJECT_FILTER_NONE;
+      }
+      if (projects.some((p) => p.id === mostRecent.project_id)) {
+        return mostRecent.project_id;
+      }
+    }
+  }
+
+  // 3. First workspace if any
+  if (projects.length > 0 && projects[0]?.id) {
+    return projects[0].id;
+  }
+
+  // 4. Fallback to No Project
+  return PROJECT_FILTER_NONE;
 }
 
 export function resolveTheme(mode: ThemeMode): ResolvedTheme {
@@ -126,11 +217,19 @@ export interface AppState {
   servers: ManagedServer[];
   activeServerId: string;
   projectsByServer: Record<string, ProjectSummary[]>;
-  selectedProjectFilter: string; // '__all__' | '__cli__' | projectId
+  selectedProjectFilter: string; // '__all__' | '__none__' | projectId
   sessionsByServer: Record<string, SessionSummary[]>;
   activeSessionId: string | null;
   sessionSearchQuery: string;
   parentBreadcrumb: ParentSessionBreadcrumb | null;
+
+  // Zero-session draft canvas state & persisted last conversation project
+  lastProjectByServer: Record<string, string>;
+  draftProjectId: string; // '__none__' | projectId
+  draftProjectManuallySelected: boolean;
+  draftSandbox: boolean;
+  draftAdditionalDirs: string[];
+  composerFocusNonce: number;
 
   // Active session & cached timelines
   chatItemsBySession: Record<string, ChatItem[]>;
@@ -195,6 +294,8 @@ export interface AppState {
   // Server & workspace actions
   selectServer: (serverId: string) => Promise<void>;
   refreshServer: (serverId: string) => Promise<void>;
+  syncServerProjectsAndSessions: (serverId: string, opts?: { forceSync?: boolean }) => Promise<void>;
+  refreshProjectsOnly: (serverId: string) => Promise<void>;
   addRemoteServer: (input: SaveRemoteServerInput) => Promise<void>;
   removeRemoteServer: (serverId: string) => Promise<void>;
   restartLocalBridge: () => Promise<void>;
@@ -204,11 +305,16 @@ export interface AppState {
   addProjectPath: (path: string, name?: string) => Promise<void>;
   removeProject: (projectId: string) => Promise<void>;
 
-  // Session actions
+  // Draft canvas & session actions
+  startNewDraft: (opts?: { projectId?: string; focusComposer?: boolean }) => void;
+  setDraftProjectId: (projectId: string) => void;
+  setDraftSandbox: (sandbox: boolean) => void;
+  addDraftAdditionalDir: (dirPath: string) => boolean;
+  removeDraftAdditionalDir: (dirPath: string) => void;
   setSessionSearchQuery: (q: string) => void;
   selectSession: (serverId: string, sessionId: string, opts?: { asChildOf?: ParentSessionBreadcrumb; role?: string; title?: string }) => Promise<void>;
   returnToParentSession: () => Promise<void>;
-  createSession: (opts: { projectId?: string; sandbox?: boolean; title?: string; additionalDirs?: string[] }) => Promise<void>;
+  createSession: (opts: { projectId?: string; sandbox?: boolean; title?: string; additionalDirs?: string[] }) => Promise<SessionSummary | null>;
   renameSessionLocal: (serverId: string, sessionId: string, title: string) => void;
   deleteSession: (serverId: string, sessionId: string) => Promise<void>;
   patchActiveSessionConfig: (patch: { model?: string; thinking_level?: string; mode?: string }) => Promise<void>;
@@ -216,7 +322,7 @@ export interface AppState {
   // Prompt, attachments, permissions
   stageFiles: (files: File[]) => Promise<void>;
   removeStagedAttachment: (localId: string) => void;
-  sendPrompt: (text: string, mode?: PromptMode) => Promise<void>;
+  sendPrompt: (text: string, mode?: PromptMode) => Promise<boolean>;
   cancelActiveTurn: () => Promise<void>;
   cancelQueuedPrompt: (queueId: string) => Promise<void>;
   respondPermission: (perm: PendingPermission, optionId: string) => Promise<void>;
@@ -259,19 +365,26 @@ function getTarget(servers: ManagedServer[], serverId: string): BridgeTarget | n
 function resolveActiveProjectId(
   state: Pick<
     AppState,
-    'activeServerId' | 'activeSessionId' | 'sessionsByServer' | 'projectsByServer' | 'selectedProjectFilter'
+    | 'activeServerId'
+    | 'activeSessionId'
+    | 'sessionsByServer'
+    | 'projectsByServer'
+    | 'selectedProjectFilter'
+    | 'draftProjectId'
   >
 ): string | undefined {
   const activeSess = (state.sessionsByServer[state.activeServerId] ?? []).find(
     (s) => s.session_id === state.activeSessionId
   );
   if (activeSess?.project_id) return activeSess.project_id;
-  if (
-    state.selectedProjectFilter &&
-    state.selectedProjectFilter !== '__all__' &&
-    state.selectedProjectFilter !== '__cli__'
-  ) {
-    return state.selectedProjectFilter;
+  if (!state.activeSessionId) {
+    if (state.draftProjectId === PROJECT_FILTER_NONE) return undefined;
+    const draftNorm = normalizeProjectTarget(state.draftProjectId);
+    if (draftNorm) return draftNorm;
+  }
+  const filterNorm = normalizeProjectTarget(state.selectedProjectFilter);
+  if (filterNorm) {
+    return filterNorm;
   }
   return state.projectsByServer[state.activeServerId]?.[0]?.id;
 }
@@ -309,6 +422,15 @@ function applyDocumentTheme(resolved: ResolvedTheme) {
 }
 
 export const useAppStore = create<AppState>((set, get) => {
+  const persistLastProject = (serverId: string, projectId: string | undefined | null) => {
+    const nextVal = toDraftProjectValue(projectId);
+    const prev = get().lastProjectByServer;
+    if (prev[serverId] === nextVal) return prev;
+    const next = { ...prev, [serverId]: nextVal };
+    saveLastProjectByServer(next);
+    return next;
+  };
+
   const processWsBatch = (batch: { serverId: string; envelope: EventEnvelope }[]) => {
     const state = get();
     let servers = state.servers;
@@ -317,6 +439,8 @@ export const useAppStore = create<AppState>((set, get) => {
     let queuedPromptsBySession = state.queuedPromptsBySession;
     const touchedSessionKeys = new Set<string>();
     const newServerInfoPatches = new Map<string, Partial<ManagedServer>>();
+    const serversReadyTransition = new Set<string>();
+    const serversMissingProjects = new Set<string>();
     let sessionsChanged = false;
     let permsChanged = false;
     let queueChanged = false;
@@ -341,6 +465,10 @@ export const useAppStore = create<AppState>((set, get) => {
         if (snapSessions) {
           sessionsByServer = { ...sessionsByServer, [serverId]: snapSessions };
           sessionsChanged = true;
+          const knownProjectIds = new Set((state.projectsByServer[serverId] ?? []).map((p) => p.id));
+          if (snapSessions.some((s) => s.project_id && !knownProjectIds.has(s.project_id))) {
+            serversMissingProjects.add(serverId);
+          }
         }
         const snapPerms = Array.isArray(payload.pending_permissions)
           ? (payload.pending_permissions as Record<string, unknown>[]).map((p) =>
@@ -382,17 +510,43 @@ export const useAppStore = create<AppState>((set, get) => {
       if (envelope.type === 'server.status') {
         const srv = servers.find((s) => s.id === serverId);
         if (srv) {
-          const nextInfo = srv.info
+          const priorInfo = newServerInfoPatches.get(serverId)?.info ?? srv.info;
+          const prevReady = Boolean(priorInfo?.agy_ready);
+          const prevAuth = priorInfo?.auth_status ?? 'unknown';
+          const nextReady =
+            payload.agy_ready !== undefined ? Boolean(payload.agy_ready) : prevReady;
+          const nextAuth =
+            payload.auth_status !== undefined
+              ? String(payload.auth_status)
+              : prevAuth;
+          const nextInfo = priorInfo
             ? {
-                ...srv.info,
-                agy_ready: Boolean(payload.agy_ready ?? srv.info.agy_ready),
-                auth_status: String(payload.auth_status ?? srv.info.auth_status),
+                ...priorInfo,
+                agy_ready: nextReady,
+                auth_status: nextAuth,
               }
-            : null;
+            : {
+                server_name: srv.name,
+                bridge_version: '',
+                agy_version: '',
+                auth_status: nextAuth,
+                agy_ready: nextReady,
+                latest_seq: srv.lastAckedSeq,
+                active_task_count: 0,
+                pending_permission_count: 0,
+              };
           newServerInfoPatches.set(serverId, {
             ...(newServerInfoPatches.get(serverId) ?? {}),
             info: nextInfo,
           });
+          const readyJustTurnedOn = !prevReady && nextReady;
+          const authJustVerified = prevAuth !== 'authenticated' && nextAuth === 'authenticated';
+          const hasEmptyData =
+            (sessionsByServer[serverId] ?? []).length === 0 ||
+            (state.projectsByServer[serverId] ?? []).length === 0;
+          if (readyJustTurnedOn || (authJustVerified && hasEmptyData)) {
+            serversReadyTransition.add(serverId);
+          }
         }
         continue;
       }
@@ -563,12 +717,34 @@ export const useAppStore = create<AppState>((set, get) => {
     }
 
     if (Object.keys(patch).length > 0) {
+      if (
+        sessionsChanged &&
+        !state.activeSessionId &&
+        !state.draftProjectManuallySelected &&
+        (patch.sessionsByServer?.[state.activeServerId] ?? null) !== null
+      ) {
+        patch.draftProjectId = resolveDefaultDraftProjectId(
+          state.activeServerId,
+          state.projectsByServer[state.activeServerId] ?? [],
+          patch.sessionsByServer?.[state.activeServerId] ?? [],
+          state.lastProjectByServer
+        );
+      }
       set(patch);
       if (sessionsChanged || permsChanged) {
         syncTrayFromState({
           sessionsByServer: patch.sessionsByServer ?? state.sessionsByServer,
           pendingPermissions: patch.pendingPermissions ?? state.pendingPermissions,
         });
+      }
+    }
+
+    for (const srvId of serversReadyTransition) {
+      void get().syncServerProjectsAndSessions(srvId, { forceSync: true });
+    }
+    for (const srvId of serversMissingProjects) {
+      if (!serversReadyTransition.has(srvId)) {
+        void get().refreshProjectsOnly(srvId);
       }
     }
   };
@@ -593,11 +769,18 @@ export const useAppStore = create<AppState>((set, get) => {
     servers: [],
     activeServerId: 'local',
     projectsByServer: {},
-    selectedProjectFilter: '__all__',
+    selectedProjectFilter: PROJECT_FILTER_ALL,
     sessionsByServer: {},
     activeSessionId: null,
     sessionSearchQuery: '',
     parentBreadcrumb: null,
+
+    lastProjectByServer: loadLastProjectByServer(),
+    draftProjectId: PROJECT_FILTER_NONE,
+    draftProjectManuallySelected: false,
+    draftSandbox: false,
+    draftAdditionalDirs: [],
+    composerFocusNonce: 0,
 
     chatItemsBySession: {},
     configBySession: {},
@@ -642,6 +825,7 @@ export const useAppStore = create<AppState>((set, get) => {
       initialized = true;
 
       const demo = tauri.isDemoMode();
+      const persistedLastProject = loadLastProjectByServer();
       const prefs = await tauri.getAppPreferences();
       const urlTheme =
         typeof window !== 'undefined'
@@ -659,6 +843,7 @@ export const useAppStore = create<AppState>((set, get) => {
         isTauriEnv: tauri.isTauri(),
         preferences: { ...prefs, theme: effectiveMode },
         resolvedTheme: resolved,
+        lastProjectByServer: persistedLastProject,
       });
 
       // Listen for system color-scheme changes
@@ -709,15 +894,26 @@ export const useAppStore = create<AppState>((set, get) => {
         const urlParams =
           typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
         const openTerm = urlParams?.get('terminal') === '1';
+        const openDraft = urlParams?.get('draft') === '1';
+        const defaultDraftProject = resolveDefaultDraftProjectId(
+          'local',
+          DEMO_PROJECTS_BY_SERVER.local ?? [],
+          DEMO_SESSIONS_BY_SERVER.local ?? [],
+          persistedLastProject
+        );
 
         set({
           windowsProxy: winProxy,
           servers: DEMO_SERVERS,
           activeServerId: 'local',
           projectsByServer: DEMO_PROJECTS_BY_SERVER,
-          selectedProjectFilter: 'proj_agy',
+          selectedProjectFilter: openDraft ? PROJECT_FILTER_ALL : 'proj_agy',
           sessionsByServer: DEMO_SESSIONS_BY_SERVER,
-          activeSessionId: 'sess_proxy_01',
+          activeSessionId: openDraft ? null : 'sess_proxy_01',
+          draftProjectId: defaultDraftProject,
+          draftProjectManuallySelected: false,
+          draftSandbox: false,
+          draftAdditionalDirs: [],
           chatItemsBySession,
           configBySession,
           commandsBySession,
@@ -848,10 +1044,20 @@ export const useAppStore = create<AppState>((set, get) => {
       // Bootstrap all servers concurrently
       await Promise.allSettled(allServers.map((srv) => get().refreshServer(srv.id)));
 
-      // Auto-select first session on active server
+      // Auto-select first session on active server, or prepare zero-session Ready-to-Type Draft Canvas
       const localSessions = get().sessionsByServer['local'] ?? [];
+      const localProjects = get().projectsByServer['local'] ?? [];
       if (localSessions.length > 0 && !get().activeSessionId) {
         await get().selectSession('local', localSessions[0].session_id);
+      } else if (!get().activeSessionId && !get().draftProjectManuallySelected) {
+        set({
+          draftProjectId: resolveDefaultDraftProjectId(
+            'local',
+            localProjects,
+            localSessions,
+            get().lastProjectByServer
+          ),
+        });
       }
     },
 
@@ -958,14 +1164,25 @@ export const useAppStore = create<AppState>((set, get) => {
     dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
 
     selectServer: async (serverId) => {
+      const cachedProjects = get().projectsByServer[serverId] ?? [];
+      const cachedSessions = get().sessionsByServer[serverId] ?? [];
+      const nextDraftProject = resolveDefaultDraftProjectId(
+        serverId,
+        cachedProjects,
+        cachedSessions,
+        get().lastProjectByServer
+      );
       set({
         activeServerId: serverId,
-        selectedProjectFilter: '__all__',
+        selectedProjectFilter: PROJECT_FILTER_ALL,
         parentBreadcrumb: null,
         stagedAttachments: [],
+        draftProjectId: nextDraftProject,
+        draftProjectManuallySelected: false,
+        draftSandbox: false,
+        draftAdditionalDirs: [],
         ...EMPTY_RIGHT_PANE_STATE,
       });
-      const cachedSessions = get().sessionsByServer[serverId] ?? [];
       if (cachedSessions.length > 0) {
         await get().selectSession(serverId, cachedSessions[0].session_id);
       } else {
@@ -975,10 +1192,23 @@ export const useAppStore = create<AppState>((set, get) => {
         await get().refreshServer(serverId);
         if (get().activeServerId !== serverId) return;
         const freshSessions = get().sessionsByServer[serverId] ?? [];
+        const freshProjects = get().projectsByServer[serverId] ?? [];
         if (!get().activeSessionId && freshSessions.length > 0) {
           await get().selectSession(serverId, freshSessions[0].session_id);
-        } else if (get().rightPaneOpen) {
-          await get().refreshRightPane();
+        } else {
+          if (!get().activeSessionId && !get().draftProjectManuallySelected) {
+            set({
+              draftProjectId: resolveDefaultDraftProjectId(
+                serverId,
+                freshProjects,
+                freshSessions,
+                get().lastProjectByServer
+              ),
+            });
+          }
+          if (get().rightPaneOpen) {
+            await get().refreshRightPane();
+          }
         }
       }
     },
@@ -989,37 +1219,55 @@ export const useAppStore = create<AppState>((set, get) => {
       if (!target) return;
 
       try {
-        const [{ info, latencyMs }, projects, sessions, perms] = await Promise.all([
+        // Fetch info, sessions, and permissions first so bridge ACP session/list auto-discovery
+        // finishes registering newly discovered Antigravity workspaces before listProjects runs.
+        const [{ info, latencyMs }, sessions, perms] = await Promise.all([
           bridgeClient.getInfo(target),
-          bridgeClient.listProjects(target).catch(() => []),
           bridgeClient.listSessions(target).catch(() => []),
           bridgeClient.listPendingPermissions(target).catch(() => []),
         ]);
+        const projects = await bridgeClient.listProjects(target).catch(() => []);
         const proxyStatus =
           info.proxy ?? (await bridgeClient.getSystemProxy(target).catch(() => null));
 
-        set((s) => ({
-          servers: s.servers.map((srv) =>
-            srv.id === serverId
+        set((s) => {
+          const shouldResolveDraft =
+            s.activeServerId === serverId &&
+            !s.activeSessionId &&
+            !s.draftProjectManuallySelected;
+          return {
+            servers: s.servers.map((srv) =>
+              srv.id === serverId
+                ? {
+                    ...srv,
+                    connectionState: 'connected',
+                    latencyMs,
+                    platform: info.platform || srv.platform,
+                    info,
+                    proxyStatus,
+                    lastAckedSeq: Math.max(srv.lastAckedSeq, info.latest_seq || 0),
+                    error: null,
+                  }
+                : srv
+            ),
+            projectsByServer: { ...s.projectsByServer, [serverId]: projects },
+            sessionsByServer: { ...s.sessionsByServer, [serverId]: sessions },
+            pendingPermissions: [
+              ...s.pendingPermissions.filter((p) => p.server_id !== serverId),
+              ...perms,
+            ],
+            ...(shouldResolveDraft
               ? {
-                  ...srv,
-                  connectionState: 'connected',
-                  latencyMs,
-                  platform: info.platform || srv.platform,
-                  info,
-                  proxyStatus,
-                  lastAckedSeq: Math.max(srv.lastAckedSeq, info.latest_seq || 0),
-                  error: null,
+                  draftProjectId: resolveDefaultDraftProjectId(
+                    serverId,
+                    projects,
+                    sessions,
+                    s.lastProjectByServer
+                  ),
                 }
-              : srv
-          ),
-          projectsByServer: { ...s.projectsByServer, [serverId]: projects },
-          sessionsByServer: { ...s.sessionsByServer, [serverId]: sessions },
-          pendingPermissions: [
-            ...s.pendingPermissions.filter((p) => p.server_id !== serverId),
-            ...perms,
-          ],
-        }));
+              : {}),
+          };
+        });
 
         syncTrayFromState(get());
 
@@ -1054,6 +1302,74 @@ export const useAppStore = create<AppState>((set, get) => {
         if (!isAuth) {
           scheduleReconnect(serverId, get);
         }
+      }
+    },
+
+    syncServerProjectsAndSessions: async (serverId, opts) => {
+      if (get().demoMode) return;
+      const target = getTarget(get().servers, serverId);
+      if (!target) return;
+      try {
+        const sessions = await bridgeClient.listSessions(
+          target,
+          opts?.forceSync ? { sync: true } : undefined
+        );
+        const projects = await bridgeClient.listProjects(target).catch(
+          () => get().projectsByServer[serverId] ?? []
+        );
+        set((s) => {
+          const shouldResolveDraft =
+            s.activeServerId === serverId &&
+            !s.activeSessionId &&
+            !s.draftProjectManuallySelected;
+          return {
+            sessionsByServer: { ...s.sessionsByServer, [serverId]: sessions },
+            projectsByServer: { ...s.projectsByServer, [serverId]: projects },
+            ...(shouldResolveDraft
+              ? {
+                  draftProjectId: resolveDefaultDraftProjectId(
+                    serverId,
+                    projects,
+                    sessions,
+                    s.lastProjectByServer
+                  ),
+                }
+              : {}),
+          };
+        });
+        syncTrayFromState(get());
+      } catch {
+        // non-fatal background sync
+      }
+    },
+
+    refreshProjectsOnly: async (serverId) => {
+      if (get().demoMode) return;
+      const target = getTarget(get().servers, serverId);
+      if (!target) return;
+      try {
+        const projects = await bridgeClient.listProjects(target);
+        set((s) => {
+          const shouldResolveDraft =
+            s.activeServerId === serverId &&
+            !s.activeSessionId &&
+            !s.draftProjectManuallySelected;
+          return {
+            projectsByServer: { ...s.projectsByServer, [serverId]: projects },
+            ...(shouldResolveDraft
+              ? {
+                  draftProjectId: resolveDefaultDraftProjectId(
+                    serverId,
+                    projects,
+                    s.sessionsByServer[serverId] ?? [],
+                    s.lastProjectByServer
+                  ),
+                }
+              : {}),
+          };
+        });
+      } catch {
+        // non-fatal background refresh
       }
     },
 
@@ -1198,8 +1514,20 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     setProjectFilter: (filter) => {
+      const normalizedFilter = filter === '__cli__' ? PROJECT_FILTER_NONE : filter;
+      const syncDraft =
+        !get().activeSessionId && normalizedFilter !== PROJECT_FILTER_ALL;
       set({
-        selectedProjectFilter: filter,
+        selectedProjectFilter: normalizedFilter,
+        ...(syncDraft
+          ? {
+              draftProjectId:
+                normalizedFilter === PROJECT_FILTER_NONE
+                  ? PROJECT_FILTER_NONE
+                  : normalizedFilter,
+              draftProjectManuallySelected: true,
+            }
+          : {}),
         ...(get().demoMode
           ? {}
           : {
@@ -1248,6 +1576,9 @@ export const useAppStore = create<AppState>((set, get) => {
             [serverId]: [...(s.projectsByServer[serverId] ?? []), proj],
           },
           selectedProjectFilter: proj.id,
+          ...(!s.activeSessionId
+            ? { draftProjectId: proj.id, draftProjectManuallySelected: true }
+            : {}),
         }));
         get().pushToast({ kind: 'success', title: `Opened ${cleanName}` });
         return;
@@ -1263,7 +1594,13 @@ export const useAppStore = create<AppState>((set, get) => {
             [serverId]: [...(s.projectsByServer[serverId] ?? []).filter((p) => p.id !== proj.id), proj],
           },
           selectedProjectFilter: proj.id,
+          ...(!s.activeSessionId
+            ? { draftProjectId: proj.id, draftProjectManuallySelected: true }
+            : {}),
         }));
+        if (get().rightPaneOpen) {
+          void get().refreshRightPane();
+        }
         get().pushToast({ kind: 'success', title: `Added workspace "${proj.name}"` });
       } catch (err) {
         get().pushToast({
@@ -1281,31 +1618,146 @@ export const useAppStore = create<AppState>((set, get) => {
         if (!target) return;
         await bridgeClient.deleteProject(target, projectId);
       }
-      set((s) => ({
-        projectsByServer: {
-          ...s.projectsByServer,
-          [serverId]: (s.projectsByServer[serverId] ?? []).filter((p) => p.id !== projectId),
-        },
-        selectedProjectFilter: s.selectedProjectFilter === projectId ? '__all__' : s.selectedProjectFilter,
-      }));
+      set((s) => {
+        const remainingProjects = (s.projectsByServer[serverId] ?? []).filter(
+          (p) => p.id !== projectId
+        );
+        let nextLastMap = s.lastProjectByServer;
+        if (s.lastProjectByServer[serverId] === projectId) {
+          nextLastMap = { ...s.lastProjectByServer };
+          delete nextLastMap[serverId];
+          saveLastProjectByServer(nextLastMap);
+        }
+        const nextDraft =
+          s.draftProjectId === projectId
+            ? resolveDefaultDraftProjectId(
+                serverId,
+                remainingProjects,
+                s.sessionsByServer[serverId] ?? [],
+                nextLastMap
+              )
+            : s.draftProjectId;
+        return {
+          projectsByServer: {
+            ...s.projectsByServer,
+            [serverId]: remainingProjects,
+          },
+          selectedProjectFilter:
+            s.selectedProjectFilter === projectId ? PROJECT_FILTER_ALL : s.selectedProjectFilter,
+          lastProjectByServer: nextLastMap,
+          draftProjectId: nextDraft,
+        };
+      });
       get().pushToast({ kind: 'info', title: 'Workspace removed from list (files untouched)' });
     },
+
+    startNewDraft: (opts) => {
+      const state = get();
+      const serverId = state.activeServerId;
+      const projects = state.projectsByServer[serverId] ?? [];
+      const sessions = state.sessionsByServer[serverId] ?? [];
+      const nextDraftProject =
+        opts?.projectId !== undefined
+          ? toDraftProjectValue(opts.projectId)
+          : resolveDefaultDraftProjectId(serverId, projects, sessions, state.lastProjectByServer);
+
+      set((s) => ({
+        activeSessionId: null,
+        parentBreadcrumb: null,
+        activeModal: null,
+        stagedAttachments: [],
+        draftProjectId: nextDraftProject,
+        draftProjectManuallySelected: opts?.projectId !== undefined,
+        draftSandbox: false,
+        draftAdditionalDirs: [],
+        composerFocusNonce: opts?.focusComposer === false ? s.composerFocusNonce : s.composerFocusNonce + 1,
+        ...(s.demoMode
+          ? {}
+          : {
+              fileTreeByPath: {},
+              workspaceFileIndex: [],
+              currentTreePath: '',
+              selectedFile: null,
+            }),
+      }));
+
+      if (!get().demoMode && get().rightPaneOpen) {
+        void get().refreshRightPane();
+      }
+    },
+
+    setDraftProjectId: (projectId) => {
+      const nextVal = toDraftProjectValue(projectId);
+      set((s) => ({
+        draftProjectId: nextVal,
+        draftProjectManuallySelected: true,
+        ...(s.demoMode
+          ? {}
+          : {
+              fileTreeByPath: {},
+              workspaceFileIndex: [],
+              currentTreePath: '',
+              selectedFile: null,
+            }),
+      }));
+      if (!get().demoMode && get().rightPaneOpen) {
+        void get().refreshRightPane();
+      }
+    },
+
+    setDraftSandbox: (sandbox) => set({ draftSandbox: sandbox }),
+
+    addDraftAdditionalDir: (dirPath) => {
+      const clean = dirPath.trim();
+      if (!clean) return false;
+      if (isForbiddenGeminiPath(clean)) {
+        get().pushToast({
+          kind: 'error',
+          title: 'Path blocked (agy ToS)',
+          detail: 'Additional directories cannot include .gemini.',
+        });
+        return false;
+      }
+      set((s) => ({
+        draftAdditionalDirs: s.draftAdditionalDirs.includes(clean)
+          ? s.draftAdditionalDirs
+          : [...s.draftAdditionalDirs, clean],
+      }));
+      return true;
+    },
+
+    removeDraftAdditionalDir: (dirPath) =>
+      set((s) => ({
+        draftAdditionalDirs: s.draftAdditionalDirs.filter((d) => d !== dirPath),
+      })),
 
     setSessionSearchQuery: (q) => set({ sessionSearchQuery: q }),
 
     selectSession: async (serverId, sessionId, opts) => {
       const key = sessionKey(serverId, sessionId);
+      const existingSess = (get().sessionsByServer[serverId] ?? []).find(
+        (s) => s.session_id === sessionId
+      );
+      const nextLastFromCache =
+        !opts?.asChildOf && existingSess
+          ? persistLastProject(serverId, existingSess.project_id)
+          : get().lastProjectByServer;
       set({
         activeServerId: serverId,
         activeSessionId: sessionId,
         parentBreadcrumb: opts?.asChildOf ?? null,
         stagedAttachments: [],
+        lastProjectByServer: nextLastFromCache,
+        ...(!opts?.asChildOf && existingSess
+          ? {
+              draftProjectId: toDraftProjectValue(existingSess.project_id),
+              draftProjectManuallySelected: false,
+            }
+          : {}),
       });
 
       if (get().demoMode) {
-        const existsInList = (get().sessionsByServer[serverId] ?? []).some(
-          (s) => s.session_id === sessionId
-        );
+        const existsInList = Boolean(existingSess);
         if (!existsInList && opts?.asChildOf) {
           const now = new Date().toISOString();
           const workerSess: SessionSummary = {
@@ -1389,7 +1841,19 @@ export const useAppStore = create<AppState>((set, get) => {
               ? snap.latestCommands
               : cmds;
 
+        const nextLast =
+          !opts?.asChildOf && sess
+            ? persistLastProject(serverId, sess.project_id)
+            : get().lastProjectByServer;
+
         set((s) => ({
+          lastProjectByServer: nextLast,
+          ...(!opts?.asChildOf && sess
+            ? {
+                draftProjectId: toDraftProjectValue(sess.project_id),
+                draftProjectManuallySelected: false,
+              }
+            : {}),
           sessionsByServer: sess
             ? {
                 ...s.sessionsByServer,
@@ -1451,12 +1915,16 @@ export const useAppStore = create<AppState>((set, get) => {
           title: 'Blocked .gemini path',
           detail: 'Additional directories cannot include .gemini.',
         });
-        return;
+        return null;
       }
+
+      const normalizedProjectId = normalizeProjectTarget(projectId);
 
       if (get().demoMode) {
         const sid = `sess_${Date.now().toString(36)}`;
-        const proj = (get().projectsByServer[serverId] ?? []).find((p) => p.id === projectId);
+        const proj = normalizedProjectId
+          ? (get().projectsByServer[serverId] ?? []).find((p) => p.id === normalizedProjectId)
+          : undefined;
         const now = new Date().toISOString();
         const newSess: SessionSummary = {
           session_id: sid,
@@ -1477,7 +1945,13 @@ export const useAppStore = create<AppState>((set, get) => {
           updated_at: now,
         };
         const key = sessionKey(serverId, sid);
+        const nextLast = persistLastProject(serverId, newSess.project_id);
         set((s) => ({
+          lastProjectByServer: nextLast,
+          draftProjectId: toDraftProjectValue(newSess.project_id),
+          draftProjectManuallySelected: false,
+          draftSandbox: false,
+          draftAdditionalDirs: [],
           sessionsByServer: {
             ...s.sessionsByServer,
             [serverId]: [newSess, ...(s.sessionsByServer[serverId] ?? [])],
@@ -1489,20 +1963,26 @@ export const useAppStore = create<AppState>((set, get) => {
           configBySession: { ...s.configBySession, [key]: DEMO_CONFIG_OPTIONS },
           commandsBySession: { ...s.commandsBySession, [key]: DEMO_SLASH_COMMANDS },
         }));
-        return;
+        return newSess;
       }
 
       const target = getTarget(get().servers, serverId);
-      if (!target) return;
+      if (!target) return null;
       try {
         const res = await bridgeClient.createSession(target, {
-          project_id: projectId === '__all__' || projectId === '__cli__' ? '' : projectId,
+          project_id: normalizedProjectId,
           sandbox,
           title,
           additional_dirs: additionalDirs,
         });
         const key = sessionKey(serverId, res.session_id);
+        const nextLast = persistLastProject(serverId, res.session?.project_id ?? normalizedProjectId);
         set((s) => ({
+          lastProjectByServer: nextLast,
+          draftProjectId: toDraftProjectValue(res.session?.project_id ?? normalizedProjectId),
+          draftProjectManuallySelected: false,
+          draftSandbox: false,
+          draftAdditionalDirs: [],
           sessionsByServer: {
             ...s.sessionsByServer,
             [serverId]: [res.session, ...(s.sessionsByServer[serverId] ?? [])],
@@ -1515,12 +1995,14 @@ export const useAppStore = create<AppState>((set, get) => {
           commandsBySession: { ...s.commandsBySession, [key]: res.available_commands },
         }));
         if (get().rightPaneOpen) void get().refreshRightPane();
+        return res.session;
       } catch (err) {
         get().pushToast({
           kind: 'error',
           title: 'Failed to create thread',
           detail: (err as Error).message,
         });
+        return null;
       }
     },
 
@@ -1538,6 +2020,9 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     deleteSession: async (serverId, sessionId) => {
+      const deletedSess = (get().sessionsByServer[serverId] ?? []).find(
+        (sess) => sess.session_id === sessionId
+      );
       if (!get().demoMode) {
         const target = getTarget(get().servers, serverId);
         if (target) await bridgeClient.deleteSession(target, sessionId);
@@ -1549,13 +2034,23 @@ export const useAppStore = create<AppState>((set, get) => {
         const remaining = (s.sessionsByServer[serverId] ?? []).filter(
           (sess) => sess.session_id !== sessionId
         );
-        const nextActive =
-          s.activeServerId === serverId && s.activeSessionId === sessionId
-            ? (remaining[0]?.session_id ?? null)
-            : s.activeSessionId;
+        const wasActive = s.activeServerId === serverId && s.activeSessionId === sessionId;
+        const nextActive = wasActive ? (remaining[0]?.session_id ?? null) : s.activeSessionId;
+        const nextDraft =
+          wasActive && nextActive === null
+            ? deletedSess
+              ? toDraftProjectValue(deletedSess.project_id)
+              : resolveDefaultDraftProjectId(
+                  serverId,
+                  s.projectsByServer[serverId] ?? [],
+                  remaining,
+                  s.lastProjectByServer
+                )
+            : s.draftProjectId;
         return {
           sessionsByServer: { ...s.sessionsByServer, [serverId]: remaining },
           activeSessionId: nextActive,
+          draftProjectId: nextDraft,
           pendingPermissions: s.pendingPermissions.filter(
             (p) => !(p.server_id === serverId && p.session_id === sessionId)
           ),
@@ -1632,8 +2127,9 @@ export const useAppStore = create<AppState>((set, get) => {
 
     stageFiles: async (files) => {
       const { activeServerId, activeSessionId, demoMode } = get();
-      if (!activeSessionId || files.length === 0) return;
+      if (files.length === 0) return;
 
+      const isDraftMode = !activeSessionId;
       const staged: StagedAttachment[] = files.map((file) => {
         const isImg = file.type.startsWith('image/');
         return {
@@ -1644,11 +2140,16 @@ export const useAppStore = create<AppState>((set, get) => {
           kind: isImg ? 'image' : 'file',
           previewUrl: isImg ? URL.createObjectURL(file) : undefined,
           file,
-          uploadState: 'uploading',
+          uploadState: isDraftMode && !demoMode ? 'staged' : 'uploading',
         };
       });
 
       set((s) => ({ stagedAttachments: [...s.stagedAttachments, ...staged] }));
+
+      // In zero-session live draft mode, defer upload until the session is auto-created on first send.
+      if (isDraftMode && !demoMode) {
+        return;
+      }
 
       for (const item of staged) {
         if (demoMode) {
@@ -1669,7 +2170,7 @@ export const useAppStore = create<AppState>((set, get) => {
         }
 
         const target = getTarget(get().servers, activeServerId);
-        if (!target) continue;
+        if (!target || !activeSessionId) continue;
         try {
           const uploaded = await bridgeClient.uploadAttachment(target, activeSessionId, {
             file: item.file,
@@ -1706,24 +2207,127 @@ export const useAppStore = create<AppState>((set, get) => {
 
     sendPrompt: async (rawText, mode = 'auto') => {
       const text = rawText.trim();
-      const { activeServerId, activeSessionId, stagedAttachments, demoMode } = get();
-      if (!activeSessionId) return;
-      const uploadedAtts = stagedAttachments
-        .filter((a) => a.uploadState === 'uploaded' && a.uploaded)
-        .map((a) => a.uploaded!);
-      if (!text && uploadedAtts.length === 0) return;
+      const initial = get();
+      if (initial.isSendingPrompt) return false;
+      const { activeServerId, demoMode } = initial;
+      const hasAnyAttachment = initial.stagedAttachments.some(
+        (a) => a.uploadState === 'uploaded' || a.uploadState === 'staged'
+      );
+      if (!text && !hasAnyAttachment) return false;
 
-      const key = sessionKey(activeServerId, activeSessionId);
+      let resolvedSessionId = initial.activeSessionId;
+
+      if (!resolvedSessionId) {
+        set({ isSendingPrompt: true });
+        const draftProject = normalizeProjectTarget(initial.draftProjectId);
+        const created = await get().createSession({
+          projectId: draftProject,
+          sandbox: initial.draftSandbox,
+          additionalDirs: initial.draftAdditionalDirs,
+        });
+        if (!created) {
+          set({ isSendingPrompt: false });
+          return false;
+        }
+        resolvedSessionId = created.session_id;
+      } else {
+        const activeSess = (get().sessionsByServer[activeServerId] ?? []).find(
+          (s) => s.session_id === resolvedSessionId
+        );
+        if (activeSess && !get().parentBreadcrumb) {
+          const nextLast = persistLastProject(activeServerId, activeSess.project_id);
+          if (nextLast !== get().lastProjectByServer) {
+            set({ lastProjectByServer: nextLast });
+          }
+        }
+      }
+
+      // Upload any deferred draft attachments against the now-active session
+      const pendingUploads = get().stagedAttachments.filter((a) => a.uploadState === 'staged');
+      if (pendingUploads.length > 0) {
+        set({ isSendingPrompt: true });
+        for (const item of pendingUploads) {
+          if (demoMode) {
+            const uploaded = {
+              attachment_id: `demo_${item.localId}`,
+              kind: item.kind,
+              filename: item.filename,
+              mime_type: item.mimeType,
+              size: item.sizeBytes,
+              local_preview_url: item.previewUrl,
+            };
+            set((s) => ({
+              stagedAttachments: s.stagedAttachments.map((a) =>
+                a.localId === item.localId ? { ...a, uploadState: 'uploaded', uploaded } : a
+              ),
+            }));
+            continue;
+          }
+          const uploadTarget = getTarget(get().servers, activeServerId);
+          if (!uploadTarget) {
+            set({ isSendingPrompt: false });
+            return false;
+          }
+          set((s) => ({
+            stagedAttachments: s.stagedAttachments.map((a) =>
+              a.localId === item.localId ? { ...a, uploadState: 'uploading', error: undefined } : a
+            ),
+          }));
+          try {
+            const uploaded = await bridgeClient.uploadAttachment(uploadTarget, resolvedSessionId, {
+              file: item.file,
+              filename: item.filename,
+              mimeType: item.mimeType,
+            });
+            set((s) => ({
+              stagedAttachments: s.stagedAttachments.map((a) =>
+                a.localId === item.localId
+                  ? {
+                      ...a,
+                      uploadState: 'uploaded',
+                      uploaded: { ...uploaded, local_preview_url: item.previewUrl },
+                    }
+                  : a
+              ),
+            }));
+          } catch (err) {
+            set((s) => ({
+              isSendingPrompt: false,
+              stagedAttachments: s.stagedAttachments.map((a) =>
+                a.localId === item.localId
+                  ? { ...a, uploadState: 'failed', error: (err as Error).message }
+                  : a
+              ),
+            }));
+            get().pushToast({
+              kind: 'error',
+              title: `Failed to upload ${item.filename}`,
+              detail: (err as Error).message,
+            });
+            return false;
+          }
+        }
+      }
+
+      const uploadedAtts = get()
+        .stagedAttachments.filter((a) => a.uploadState === 'uploaded' && a.uploaded)
+        .map((a) => a.uploaded!);
+      if (!text && uploadedAtts.length === 0) {
+        set({ isSendingPrompt: false });
+        return false;
+      }
+
+      const key = sessionKey(activeServerId, resolvedSessionId);
 
       if (demoMode) {
         const sess = (get().sessionsByServer[activeServerId] ?? []).find(
-          (s) => s.session_id === activeSessionId
+          (s) => s.session_id === resolvedSessionId
         );
         const isRunning = sess?.status === 'running' || sess?.status === 'waiting_permission';
         if (isRunning && mode === 'queue') {
           const q: QueuedPromptItem = {
             queue_id: `q_${Date.now().toString(36)}`,
-            session_id: activeSessionId,
+            session_id: resolvedSessionId,
             text,
             attachments: uploadedAtts,
             position: (get().queuedPromptsBySession[key]?.length ?? 0) + 1,
@@ -1731,12 +2335,13 @@ export const useAppStore = create<AppState>((set, get) => {
           };
           set((s) => ({
             stagedAttachments: [],
+            isSendingPrompt: false,
             queuedPromptsBySession: {
               ...s.queuedPromptsBySession,
               [key]: [...(s.queuedPromptsBySession[key] ?? []), q],
             },
           }));
-          return;
+          return true;
         }
 
         const acc = getOrCreateAccumulator(key, get().configBySession[key] ?? DEMO_CONFIG_OPTIONS);
@@ -1745,17 +2350,18 @@ export const useAppStore = create<AppState>((set, get) => {
         acc.append({
           seq: baseSeq,
           ts: now,
-          session_id: activeSessionId,
+          session_id: resolvedSessionId,
           type: 'turn.started',
           payload: { turn_id: `turn_${baseSeq}`, user_message: text, attachments: uploadedAtts },
         });
         set((s) => ({
           stagedAttachments: [],
+          isSendingPrompt: false,
           chatItemsBySession: { ...s.chatItemsBySession, [key]: acc.snapshot([], false).items },
           sessionsByServer: updateSessionStatusInMap(
             s.sessionsByServer,
             activeServerId,
-            activeSessionId,
+            resolvedSessionId,
             'running'
           ),
         }));
@@ -1769,14 +2375,14 @@ export const useAppStore = create<AppState>((set, get) => {
           acc.append({
             seq: baseSeq + 1,
             ts: new Date().toISOString(),
-            session_id: activeSessionId,
+            session_id: resolvedSessionId,
             type: 'session.update',
             payload: { kind: 'message_chunk', text: reply },
           });
           acc.append({
             seq: baseSeq + 2,
             ts: new Date().toISOString(),
-            session_id: activeSessionId,
+            session_id: resolvedSessionId,
             type: 'turn.completed',
             payload: { turn_id: `turn_${baseSeq}`, stop_reason: 'end_turn' },
           });
@@ -1785,16 +2391,19 @@ export const useAppStore = create<AppState>((set, get) => {
             sessionsByServer: updateSessionStatusInMap(
               s.sessionsByServer,
               activeServerId,
-              activeSessionId,
+              resolvedSessionId,
               'idle'
             ),
           }));
         }, 280);
-        return;
+        return true;
       }
 
       const target = getTarget(get().servers, activeServerId);
-      if (!target) return;
+      if (!target) {
+        set({ isSendingPrompt: false });
+        return false;
+      }
       set({ isSendingPrompt: true });
 
       const acc = getOrCreateAccumulator(key, get().configBySession[key] ?? null);
@@ -1808,7 +2417,7 @@ export const useAppStore = create<AppState>((set, get) => {
       };
 
       try {
-        const res = await bridgeClient.sendPrompt(target, activeSessionId, {
+        const res = await bridgeClient.sendPrompt(target, resolvedSessionId, {
           text,
           attachment_ids: uploadedAtts.map((a) => a.attachment_id),
           mode,
@@ -1817,7 +2426,7 @@ export const useAppStore = create<AppState>((set, get) => {
         if (res.queued && res.queue_id) {
           const item: QueuedPromptItem = {
             queue_id: res.queue_id,
-            session_id: activeSessionId,
+            session_id: resolvedSessionId,
             text,
             attachments: uploadedAtts,
             position: res.position || 1,
@@ -1840,6 +2449,7 @@ export const useAppStore = create<AppState>((set, get) => {
             },
           }));
         }
+        return true;
       } catch (err) {
         set({ isSendingPrompt: false });
         get().pushToast({
@@ -1847,6 +2457,7 @@ export const useAppStore = create<AppState>((set, get) => {
           title: 'Failed to send prompt',
           detail: (err as Error).message,
         });
+        return false;
       }
     },
 

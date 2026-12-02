@@ -83,6 +83,7 @@ enum class ComposerPlusMenuPage {
 fun ComposerPlusMenuPopup(
     initialPage: ComposerPlusMenuPage = ComposerPlusMenuPage.ROOT,
     hasSession: Boolean,
+    canAttach: Boolean = hasSession,
     activeSession: SessionSummary?,
     sessionConfig: SessionConfigOptions,
     onPickImage: () -> Unit,
@@ -180,7 +181,7 @@ fun ComposerPlusMenuPopup(
                                 label = "照片",
                                 trailingValue = null,
                                 showChevron = false,
-                                enabled = hasSession,
+                                enabled = canAttach,
                                 onClick = {
                                     onDismiss()
                                     onPickImage()
@@ -191,7 +192,7 @@ fun ComposerPlusMenuPopup(
                                 label = "文件",
                                 trailingValue = null,
                                 showChevron = false,
-                                enabled = hasSession,
+                                enabled = canAttach,
                                 onClick = {
                                     onDismiss()
                                     onPickFile()

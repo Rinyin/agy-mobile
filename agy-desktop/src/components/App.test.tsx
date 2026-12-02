@@ -1,12 +1,17 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { PermissionBar } from './PermissionBar';
-import { useAppStore } from '../state/useAppStore';
+import {
+  LAST_PROJECT_STORAGE_KEY,
+  PROJECT_FILTER_NONE,
+  useAppStore,
+} from '../state/useAppStore';
 
 describe('Desktop UI Components & Store Transitions', () => {
   beforeEach(() => {
     useAppStore.getState().dispose();
+    window.localStorage.clear();
     window.history.replaceState({}, '', '/?demo=1&theme=light');
   });
 
@@ -132,5 +137,73 @@ describe('Desktop UI Components & Store Transitions', () => {
     });
     expect(useAppStore.getState().activeSessionId).toBe('sess_proxy_01');
     expect(useAppStore.getState().parentBreadcrumb).toBeNull();
+  });
+
+  it('renders Ready-to-Type Draft Canvas with No Project + workspace picker and auto-creates thread on Enter', async () => {
+    // Seed persisted last project as cloud-gateway (proj_api)
+    window.localStorage.setItem(
+      LAST_PROJECT_STORAGE_KEY,
+      JSON.stringify({ local: 'proj_api' })
+    );
+    window.history.replaceState({}, '', '/?demo=1&theme=light&draft=1');
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('draft-canvas')).toBeInTheDocument();
+    });
+
+    // Sidebar chip is renamed to "No Project" (never "CLI")
+    expect(screen.getByRole('button', { name: 'No Project' })).toBeInTheDocument();
+
+    // Workspace Target Selector pill restores persisted last project ("cloud-gateway")
+    const targetBtn = screen.getByRole('button', { name: 'Workspace target' });
+    expect(targetBtn).toHaveTextContent('cloud-gateway');
+
+    // Composer textarea is immediately enabled and usable in zero-session draft state
+    const textarea = screen.getByPlaceholderText(/Ask Antigravity anything/i) as HTMLTextAreaElement;
+    expect(textarea).not.toBeDisabled();
+
+    // Switch Workspace Target to "No Project" via the picker popover
+    fireEvent.click(targetBtn);
+    const listbox = screen.getByRole('listbox', { name: 'Select workspace target' });
+    expect(within(listbox).getByText('+ Open Local Folder…')).toBeInTheDocument();
+    fireEvent.click(within(listbox).getByRole('option', { name: /No Project/i }));
+
+    expect(targetBtn).toHaveTextContent('No Project');
+    expect(useAppStore.getState().draftProjectId).toBe(PROJECT_FILTER_NONE);
+
+    // Toggle --sandbox pill on and type prompt + press Enter -> auto-creates No Project sandbox session!
+    const sandboxBtn = screen.getByRole('button', { name: /^Sandbox$/i });
+    fireEvent.click(sandboxBtn);
+    expect(sandboxBtn).toHaveAttribute('aria-pressed', 'true');
+
+    fireEvent.change(textarea, { target: { value: 'Hello from zero-session draft!' } });
+    fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: false });
+
+    await waitFor(() => {
+      expect(useAppStore.getState().activeSessionId).not.toBeNull();
+    });
+
+    const newSid = useAppStore.getState().activeSessionId!;
+    const created = (useAppStore.getState().sessionsByServer['local'] ?? []).find(
+      (s) => s.session_id === newSid
+    );
+    expect(created).toBeDefined();
+    expect(created?.project_id).toBe('');
+    expect(created?.pool).toBe('sandbox');
+    expect(useAppStore.getState().lastProjectByServer['local']).toBe(PROJECT_FILTER_NONE);
+
+    // Active session shows read-only workspace badge ("No Project")
+    expect(screen.getByTestId('active-workspace-badge')).toHaveTextContent('No Project');
+
+    // Clicking "+ New" enters Draft Canvas immediately (no blocking modal) & focuses textarea
+    fireEvent.click(screen.getByRole('button', { name: /^New$/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('draft-canvas')).toBeInTheDocument();
+    });
+    expect(useAppStore.getState().activeSessionId).toBeNull();
+    expect(useAppStore.getState().draftProjectId).toBe(PROJECT_FILTER_NONE);
+    expect(document.activeElement).toBe(textarea);
   });
 });

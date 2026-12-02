@@ -255,7 +255,7 @@ fun DiffScreen(
             when {
                 isProjectlessSession -> {
                     DiffEmptyState(
-                        title = "当前为无项目（CLI）会话",
+                        title = "当前为无项目 (No Project) 会话",
                         subtitle = "未绑定代码仓库；如需查看 Diff 与文件树，请在新建会话时选择项目。",
                         onRefresh = null
                     )

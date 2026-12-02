@@ -148,7 +148,7 @@ export function exportSessionAsMarkdown(session: SessionSummary, items: ChatItem
     `# ${session.title || `Session ${session.session_id.slice(0, 8)}`}`,
     '',
     `- **Session ID**: \`${session.session_id}\``,
-    `- **Workspace**: \`${session.cwd || 'CLI'}\``,
+    `- **Workspace**: \`${session.cwd || 'No Project'}\``,
     `- **Model**: \`${session.model || 'default'}\``,
     '',
     '---',
