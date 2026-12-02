@@ -100,6 +100,7 @@ type SessionListItem struct {
 	Cwd       string
 	Title     string
 	UpdatedAt time.Time
+	Pool      string // owning ACP pool ("standard" or "appdir:<dir>")
 }
 
 func (s *SessionListItem) UnmarshalJSON(data []byte) error {

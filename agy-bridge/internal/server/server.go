@@ -46,6 +46,11 @@ type sessionTurnState struct {
 	done            chan struct{}
 }
 
+type sessionSyncFlight struct {
+	done chan struct{}
+	err  error
+}
+
 // Server wires HTTP REST endpoints, WebSocket Hub, SQLite Store, ACP PoolManager,
 // permission queue, system proxy lifecycle, official ecosystem CLI, and read-only fsgit inspection.
 type Server struct {
@@ -75,9 +80,11 @@ type Server struct {
 	activityMu       sync.Mutex
 	activityTrackers map[string]*agentviz.Tracker
 
-	syncMu       sync.Mutex
-	lastListSync time.Time
-	shuttingDown atomic.Bool
+	syncMu        sync.Mutex
+	lastListSync  time.Time
+	hasSyncedOnce bool
+	syncInFlight  *sessionSyncFlight
+	shuttingDown  atomic.Bool
 
 	proxyMgr            *sysproxy.Manager
 	proxyMu             sync.Mutex
@@ -174,6 +181,9 @@ func New(opts Options) *Server {
 
 	s.acpMgr = acp.NewPoolManager(acp.ManagerOptions{
 		BinaryPath:       binPath,
+		DefaultCwd:       opts.Config.DefaultWorkspaceDir(),
+		AppDataDir:       opts.Config.Agy.AppDataDir,
+		ExtraAppDataDirs: opts.Config.Agy.ExtraAppDataDirs,
 		ExtraEnv:         opts.Config.Agy.ExtraEnv,
 		ProxyEnv:         initialEnv,
 		DisableTelemetry: opts.Config.Agy.DisableTelemetry,
@@ -315,6 +325,7 @@ func (s *Server) ReloadFromConfig(reloaded *config.Config) {
 	s.cfg.Server.Name = reloaded.Server.Name
 	s.cfg.Server.TokenSHA256 = reloaded.Server.TokenSHA256
 	s.cfg.Projects = append([]config.ProjectConfig(nil), reloaded.Projects...)
+	s.cfg.Agy.AutoDiscoverWorkspaces = reloaded.Agy.AutoDiscoverWorkspaces
 	prevProxy := s.cfg.Proxy
 	s.cfg.Proxy = reloaded.Proxy
 	s.cfgMu.Unlock()
@@ -341,7 +352,7 @@ func (s *Server) StartACP(ctx context.Context) error {
 		return err
 	}
 	go func() {
-		syncCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+		syncCtx, cancel := context.WithTimeout(s.rootCtx, 45*time.Second)
 		defer cancel()
 		_ = s.syncSessionsFromACP(syncCtx, true)
 	}()
@@ -774,9 +785,37 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) autoDiscoverWorkspaces() bool {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return s.cfg != nil && s.cfg.Agy.AutoDiscoverWorkspaces
+}
+
+func (s *Server) hasCompletedInitialSync() bool {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+	return s.hasSyncedOnce
+}
+
+func (s *Server) isSyncInFlight() bool {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+	return s.syncInFlight != nil
+}
+
 func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	forceSync := r.URL.Query().Get("sync") == "true"
+	needSync := s.autoDiscoverWorkspaces() && (!s.hasCompletedInitialSync() || s.isSyncInFlight() || forceSync)
+	timeout := 15 * time.Second
+	if needSync {
+		timeout = 45 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
+
+	if needSync {
+		_ = s.syncSessionsFromACP(ctx, forceSync)
+	}
 
 	activeByProj, _ := s.store.CountActiveSessionsByProject(ctx)
 	projects := s.snapshotProjects()
@@ -790,28 +829,36 @@ func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 		ActiveSessions int    `json:"active_sessions"`
 	}
 
-	items := make([]projectSummary, 0, len(projects))
-	for _, p := range projects {
-		item := projectSummary{
+	items := make([]projectSummary, len(projects))
+	sem := make(chan struct{}, 6)
+	var wg sync.WaitGroup
+	for i, p := range projects {
+		items[i] = projectSummary{
 			ID:             p.ID,
 			Name:           p.Name,
 			Path:           p.Path,
 			ActiveSessions: activeByProj[p.ID],
 		}
-		gitCtx, gitCancel := context.WithTimeout(ctx, 3*time.Second)
-		if st, err := fsgit.GitStatus(gitCtx, p.Path); err == nil && st != nil {
-			item.GitBranch = st.Branch
-			item.DirtyCount = st.DirtyCount
-		}
-		gitCancel()
-		items = append(items, item)
+		wg.Add(1)
+		go func(idx int, projPath string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			gitCtx, gitCancel := context.WithTimeout(ctx, 3*time.Second)
+			if st, err := fsgit.GitStatus(gitCtx, projPath); err == nil && st != nil {
+				items[idx].GitBranch = st.Branch
+				items[idx].DirtyCount = st.DirtyCount
+			}
+			gitCancel()
+		}(i, p.Path)
 	}
+	wg.Wait()
 
 	writeJSON(w, http.StatusOK, map[string]any{"projects": items})
 }
 
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 
 	forceSync := r.URL.Query().Get("sync") == "true"
@@ -828,61 +875,266 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) syncSessionsFromACP(ctx context.Context, force bool) error {
 	s.syncMu.Lock()
-	if !force && time.Since(s.lastListSync) < sessionListSyncMinGap {
+	if fl := s.syncInFlight; fl != nil {
+		s.syncMu.Unlock()
+		select {
+		case <-fl.done:
+			return fl.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if !force && s.hasSyncedOnce && time.Since(s.lastListSync) < sessionListSyncMinGap {
 		s.syncMu.Unlock()
 		return nil
 	}
-	s.lastListSync = time.Now()
+	fl := &sessionSyncFlight{done: make(chan struct{})}
+	s.syncInFlight = fl
 	s.syncMu.Unlock()
 
+	go func() {
+		runCtx, cancel := context.WithTimeout(s.rootCtx, 45*time.Second)
+		defer cancel()
+
+		changed, err := s.runSyncSessionsFromACP(runCtx)
+
+		s.syncMu.Lock()
+		if err == nil {
+			s.lastListSync = time.Now()
+			s.hasSyncedOnce = true
+		}
+		fl.err = err
+		if s.syncInFlight == fl {
+			s.syncInFlight = nil
+		}
+		close(fl.done)
+		s.syncMu.Unlock()
+
+		if err == nil && changed && !s.shuttingDown.Load() {
+			s.broadcastSyncSnapshot()
+		}
+	}()
+
+	select {
+	case <-fl.done:
+		return fl.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Server) runSyncSessionsFromACP(ctx context.Context) (bool, error) {
 	items, err := s.acpMgr.ListSessions(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 
+	autoDiscover := s.autoDiscoverWorkspaces()
+	defaultWorkspace := s.cfg.DefaultWorkspaceDir()
+	projectsAdded := false
+	sessionsChanged := false
+
 	for _, it := range items {
-		if it.SessionID == "" {
+		sessionID := strings.TrimSpace(it.SessionID)
+		if sessionID == "" {
 			continue
 		}
-		// Security: only import sessions whose cwd belongs to a configured whitelisted project
-		// or the bridge's configured default CLI workspace (project_id = "").
+		pool := strings.TrimSpace(it.Pool)
+		if pool == "" {
+			pool = store.PoolStandard
+		}
+
+		normCwd := config.NormalizeACPCwd(it.Cwd)
+
 		var (
 			projectID string
 			cwd       string
 		)
-		if proj, ok := s.projectByPath(it.Cwd); ok {
-			projectID = proj.ID
-			cwd = proj.Path
-		} else if s.cfg.IsDefaultWorkspacePath(it.Cwd) {
-			projectID = ""
-			cwd = s.cfg.DefaultWorkspaceDir()
-		} else {
-			continue
-		}
-		existing, err := s.store.GetSession(ctx, it.SessionID)
-		if err == nil && existing != nil {
-			if it.Title != "" && existing.Title == "" {
-				_ = s.store.UpdateSessionTitle(ctx, it.SessionID, it.Title)
+		if !autoDiscover {
+			// Hardened remote server mode: strictly import only sessions matching a configured
+			// whitelisted project or the configured default CLI workspace (project_id = "").
+			if normCwd == "" || config.IsGeminiPath(normCwd) {
+				continue
 			}
+			if proj, ok := s.projectByPath(normCwd); ok {
+				projectID = proj.ID
+				cwd = proj.Path
+			} else if s.cfg.IsDefaultWorkspacePath(normCwd) {
+				projectID = ""
+				cwd = defaultWorkspace
+			} else {
+				continue
+			}
+		} else {
+			// Local auto-discovery mode: import every session from official ACP `session/list`,
+			// automatically registering valid existing non-.gemini workspace directories and
+			// mapping empty/missing/default/.gemini cwds safely to No Project (`project_id = ""`).
+			if normCwd != "" && !config.IsGeminiPath(normCwd) {
+				if proj, ok := s.projectByPath(normCwd); ok {
+					projectID = proj.ID
+					cwd = proj.Path
+				} else if s.cfg.IsDefaultWorkspacePath(normCwd) || !filepath.IsAbs(normCwd) {
+					projectID = ""
+					cwd = defaultWorkspace
+				} else if isValidAutoDiscoverDir(normCwd) {
+					proj, added := s.registerAutoDiscoveredProject(normCwd)
+					if added {
+						projectsAdded = true
+					}
+					projectID = proj.ID
+					cwd = proj.Path
+				} else {
+					projectID = ""
+					cwd = defaultWorkspace
+				}
+			} else {
+				projectID = ""
+				cwd = defaultWorkspace
+			}
+		}
+
+		if cwd == defaultWorkspace && defaultWorkspace != "" {
+			_ = os.MkdirAll(defaultWorkspace, 0755)
+		}
+
+		existing, err := s.store.GetSession(ctx, sessionID)
+		if err == nil && existing != nil {
+			desiredPool := pool
+			if existing.Pool == store.PoolSandbox {
+				desiredPool = store.PoolSandbox
+			}
+			targetProjectID := existing.ProjectID
+			targetCwd := existing.Cwd
+			if existing.ProjectID != projectID {
+				_, stillValid := s.projectByID(existing.ProjectID)
+				if existing.ProjectID == "" || projectID != "" || !stillValid {
+					targetProjectID = projectID
+					targetCwd = cwd
+				}
+			} else if !config.PathsEqual(existing.Cwd, cwd) {
+				targetCwd = cwd
+			}
+			needMetaUpdate := (it.Title != "" && existing.Title == "") ||
+				existing.Pool != desiredPool ||
+				existing.ProjectID != targetProjectID ||
+				!config.PathsEqual(existing.Cwd, targetCwd)
+			if needMetaUpdate {
+				if uerr := s.store.UpdateSessionDiscoveryMeta(ctx, sessionID, targetProjectID, targetCwd, desiredPool, it.Title); uerr == nil {
+					sessionsChanged = true
+				}
+			}
+			s.acpMgr.RegisterSessionPool(sessionID, desiredPool)
 			continue
 		}
+
 		updated := it.UpdatedAt
 		if updated.IsZero() {
 			updated = time.Now().UTC()
 		}
-		_ = s.store.UpsertSession(ctx, store.Session{
-			SessionID: it.SessionID,
+		if uerr := s.store.UpsertSession(ctx, store.Session{
+			SessionID: sessionID,
 			ProjectID: projectID,
 			Cwd:       cwd,
-			Pool:      store.PoolStandard,
+			Pool:      pool,
 			Title:     it.Title,
 			Status:    store.StatusIdle,
 			CreatedAt: updated,
 			UpdatedAt: updated,
-		})
-		s.acpMgr.RegisterSessionPool(it.SessionID, store.PoolStandard)
+		}); uerr == nil {
+			sessionsChanged = true
+		}
+		s.acpMgr.RegisterSessionPool(sessionID, pool)
 	}
-	return nil
+
+	if projectsAdded && !s.shuttingDown.Load() {
+		s.cfgMu.Lock()
+		if err := s.saveConfigLocked(); err != nil {
+			s.logger.Warn("persist auto-discovered workspaces to config failed", "err", err)
+		}
+		s.cfgMu.Unlock()
+	}
+
+	return projectsAdded || sessionsChanged, nil
+}
+
+// isValidAutoDiscoverDir verifies that dirPath is an existing local directory outside ~/.gemini
+// (including after resolving symlinks/NTFS junctions).
+func isValidAutoDiscoverDir(dirPath string) bool {
+	if strings.TrimSpace(dirPath) == "" || !filepath.IsAbs(dirPath) || config.IsGeminiPath(dirPath) {
+		return false
+	}
+	info, err := os.Stat(dirPath)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	if resolved, rerr := filepath.EvalSymlinks(dirPath); rerr == nil {
+		if config.IsGeminiPath(resolved) {
+			return false
+		}
+	}
+	return true
+}
+
+// registerAutoDiscoveredProject thread-safely registers dirPath in s.cfg.Projects (deduplicating
+// case-insensitively on Windows and across symlinks). Caller persists via saveConfigLocked().
+func (s *Server) registerAutoDiscoveredProject(dirPath string) (config.ProjectConfig, bool) {
+	cleanPath := filepath.Clean(dirPath)
+
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+
+	if existing, ok := s.cfg.ProjectByPath(cleanPath); ok {
+		return *existing, false
+	}
+
+	name := filepath.Base(cleanPath)
+	if name == "" || name == "." || name == string(os.PathSeparator) || name == "/" {
+		if vol := filepath.VolumeName(cleanPath); vol != "" {
+			name = strings.TrimSuffix(vol, ":")
+		} else {
+			name = "workspace"
+		}
+	}
+
+	baseSlug := slugifyProjectID(name)
+	pid := baseSlug
+	for n := 2; ; n++ {
+		if _, dup := s.cfg.ProjectByID(pid); !dup && !isProjectlessID(pid) {
+			break
+		}
+		pid = fmt.Sprintf("%s-%d", baseSlug, n)
+	}
+
+	proj := config.ProjectConfig{
+		ID:   pid,
+		Name: name,
+		Path: cleanPath,
+	}
+	s.cfg.Projects = append(s.cfg.Projects, proj)
+	return proj, true
+}
+
+func (s *Server) broadcastSyncSnapshot() {
+	if s.hub == nil || s.shuttingDown.Load() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.rootCtx, 5*time.Second)
+	defer cancel()
+	snap, err := s.buildSnapshot(ctx)
+	if err != nil {
+		return
+	}
+	payload, err := json.Marshal(snap)
+	if err != nil {
+		return
+	}
+	s.hub.Broadcast(store.Event{
+		Seq:       0,
+		Ts:        time.Now().UTC().Format(time.RFC3339Nano),
+		SessionID: "",
+		Type:      "sync.snapshot",
+		Payload:   payload,
+	})
 }
 
 func isProjectlessID(id string) bool {
@@ -1154,7 +1406,7 @@ func (s *Server) cwdMatchesParent(itemCwd string, parent *store.Session) bool {
 	if parent == nil {
 		return false
 	}
-	itemCwd = strings.TrimSpace(itemCwd)
+	itemCwd = config.NormalizeACPCwd(itemCwd)
 	if itemCwd == "" {
 		return false
 	}

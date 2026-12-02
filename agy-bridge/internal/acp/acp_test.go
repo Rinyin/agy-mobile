@@ -861,3 +861,216 @@ func TestPoolManagerReloadWithProxyPassesNewEnv(t *testing.T) {
 		t.Fatalf("unexpected reloaded proxy env: %v", spawnedEnv[1])
 	}
 }
+
+func TestBuildOfficialAgyArgs(t *testing.T) {
+	cases := []struct {
+		pool    string
+		primary string
+		noTel   bool
+		want    []string
+	}{
+		{
+			pool: PoolStandard, primary: "", noTel: false,
+			want: []string{"acp", "--process-per-session"},
+		},
+		{
+			pool: PoolStandard, primary: "antigravity", noTel: false,
+			want: []string{"acp", "--process-per-session", "--app-data-dir", "antigravity"},
+		},
+		{
+			pool: PoolSandbox, primary: "antigravity", noTel: true,
+			want: []string{"acp", "--process-per-session", "--sandbox", "--app-data-dir", "antigravity", "--disable-telemetry"},
+		},
+		{
+			pool: PoolForAppDataDir("antigravity-cli"), primary: "antigravity", noTel: false,
+			want: []string{"acp", "--process-per-session", "--app-data-dir", "antigravity-cli"},
+		},
+	}
+	for _, tc := range cases {
+		got := BuildOfficialAgyArgs(tc.pool, tc.primary, tc.noTel)
+		if strings.Join(got, "|") != strings.Join(tc.want, "|") {
+			t.Errorf("BuildOfficialAgyArgs(%q, %q, %v) = %v, want %v", tc.pool, tc.primary, tc.noTel, got, tc.want)
+		}
+	}
+}
+
+func TestHelperMultiPoolMockACP(t *testing.T) {
+	if os.Getenv("GO_WANT_MULTI_POOL_MOCK_ACP") != "1" {
+		return
+	}
+	pool := os.Getenv("MOCK_ACP_POOL")
+	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	send := func(v any) {
+		b, _ := json.Marshal(v)
+		fmt.Fprintln(os.Stdout, string(b))
+	}
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var env rpcEnvelope
+		if err := json.Unmarshal([]byte(line), &env); err != nil {
+			continue
+		}
+		switch env.Method {
+		case "initialize":
+			send(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      env.ID,
+				"result": map[string]any{
+					"protocolVersion": 1,
+					"agentInfo":       map[string]any{"name": "MultiMock", "version": "1.5.21"},
+					"agentCapabilities": map[string]any{
+						"loadSession": true,
+					},
+				},
+			})
+		case "session/list":
+			sessions := []map[string]any{}
+			if pool == PoolStandard {
+				sessions = append(sessions, map[string]any{"sessionId": "app-sess-1", "cwd": "/tmp/app", "title": "App Session"})
+			} else if pool == PoolForAppDataDir("antigravity-cli") {
+				sessions = append(sessions, map[string]any{"sessionId": "cli-sess-1", "cwd": "/tmp/cli", "title": "CLI Session"})
+			}
+			send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": map[string]any{"sessions": sessions}})
+		case "session/load", "session/resume":
+			var p struct {
+				SessionID string `json:"sessionId"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			// Enforce strict pool ownership just like real agy.exe!
+			if (p.SessionID == "app-sess-1" && pool != PoolStandard) ||
+				(p.SessionID == "cli-sess-1" && pool != PoolForAppDataDir("antigravity-cli")) {
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      env.ID,
+					"error":   map[string]any{"code": -32002, "message": "Session belongs to another app data dir"},
+				})
+				continue
+			}
+			send(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      env.ID,
+				"result": map[string]any{
+					"sessionId": p.SessionID,
+					"modes":     map[string]any{"currentModeId": "default", "availableModes": []any{}},
+				},
+			})
+		}
+	}
+	os.Exit(0)
+}
+
+func TestPoolManagerMultiAppDataDirDiscoveryAndRouting(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var (
+		mu      sync.Mutex
+		spawned []string
+	)
+	mgr := NewPoolManager(ManagerOptions{
+		AppDataDir:       "antigravity",
+		ExtraAppDataDirs: []string{"antigravity-cli", "antigravity"}, // duplicate primary must be ignored
+		ProcessFactory: func(poolName string, opts RPCOptions) (*RPCClient, error) {
+			mu.Lock()
+			spawned = append(spawned, poolName)
+			mu.Unlock()
+			cmd := exec.Command(os.Args[0], "-test.run=TestHelperMultiPoolMockACP")
+			cmd.Env = append(os.Environ(), "GO_WANT_MULTI_POOL_MOCK_ACP=1", "MOCK_ACP_POOL="+poolName)
+			return StartProcessRPC(cmd, opts)
+		},
+	})
+	defer mgr.Close()
+
+	items, err := mgr.ListSessions(ctx)
+	if err != nil {
+		t.Fatalf("ListSessions failed: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("expected 2 merged sessions across both pools, got %+v", items)
+	}
+	byID := map[string]SessionListItem{}
+	for _, it := range items {
+		byID[it.SessionID] = it
+	}
+	if byID["app-sess-1"].Pool != PoolStandard {
+		t.Fatalf("expected app-sess-1 in standard pool, got %q", byID["app-sess-1"].Pool)
+	}
+	if byID["cli-sess-1"].Pool != PoolForAppDataDir("antigravity-cli") {
+		t.Fatalf("expected cli-sess-1 in appdir:antigravity-cli pool, got %q", byID["cli-sess-1"].Pool)
+	}
+
+	// Activate both sessions via their owning pools -> both MUST succeed without -32002 cross-pool errors!
+	if _, err := mgr.ActivateSession(ctx, "app-sess-1", "/tmp/app", byID["app-sess-1"].Pool, false); err != nil {
+		t.Fatalf("ActivateSession app-sess-1 failed: %v", err)
+	}
+	if _, err := mgr.ActivateSession(ctx, "cli-sess-1", "/tmp/cli", byID["cli-sess-1"].Pool, false); err != nil {
+		t.Fatalf("ActivateSession cli-sess-1 failed: %v", err)
+	}
+	if got := mgr.SessionPool("cli-sess-1"); got != PoolForAppDataDir("antigravity-cli") {
+		t.Fatalf("expected SessionPool(cli-sess-1)=appdir:antigravity-cli, got %q", got)
+	}
+
+	// Pool matching primary AppDataDir should normalize back to standard (no duplicate pool spawned).
+	mgr.RegisterSessionPool("norm-check", PoolForAppDataDir("antigravity"))
+	if got := mgr.SessionPool("norm-check"); got != PoolStandard {
+		t.Fatalf("expected appdir matching primary to normalize to standard, got %q", got)
+	}
+}
+
+func TestBuildOfficialAgyCommandCreatesAndSetsDefaultCwd(t *testing.T) {
+	defaultCwd := t.TempDir() + string(os.PathSeparator) + "nested-default-workspace"
+	if _, err := os.Stat(defaultCwd); !os.IsNotExist(err) {
+		t.Fatalf("expected %q not to exist before BuildOfficialAgyCommand", defaultCwd)
+	}
+
+	cmd, err := BuildOfficialAgyCommand("agy", PoolStandard, "antigravity", defaultCwd, false, []string{"FOO=bar"})
+	if err != nil {
+		t.Fatalf("BuildOfficialAgyCommand failed: %v", err)
+	}
+	if cmd.Dir != defaultCwd {
+		t.Fatalf("expected cmd.Dir=%q, got %q", defaultCwd, cmd.Dir)
+	}
+	info, err := os.Stat(defaultCwd)
+	if err != nil || !info.IsDir() {
+		t.Fatalf("expected BuildOfficialAgyCommand to create defaultCwd directory %q", defaultCwd)
+	}
+
+	// Verify PoolManager forwards DefaultCwd to RPCOptions.Dir for every spawned pool.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var gotDirs []string
+	var mu sync.Mutex
+	mgr := NewPoolManager(ManagerOptions{
+		DefaultCwd:       defaultCwd,
+		AppDataDir:       "antigravity",
+		ExtraAppDataDirs: []string{"antigravity-cli"},
+		ProcessFactory: func(poolName string, opts RPCOptions) (*RPCClient, error) {
+			mu.Lock()
+			gotDirs = append(gotDirs, opts.Dir)
+			mu.Unlock()
+			c := exec.Command(os.Args[0], "-test.run=TestHelperMultiPoolMockACP")
+			c.Dir = opts.Dir
+			c.Env = append(os.Environ(), "GO_WANT_MULTI_POOL_MOCK_ACP=1", "MOCK_ACP_POOL="+poolName)
+			return StartProcessRPC(c, opts)
+		},
+	})
+	defer mgr.Close()
+
+	if _, err := mgr.ListSessions(ctx); err != nil {
+		t.Fatalf("ListSessions failed: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotDirs) != 2 {
+		t.Fatalf("expected 2 spawned pools with DefaultCwd, got %v", gotDirs)
+	}
+	for _, d := range gotDirs {
+		if d != defaultCwd {
+			t.Fatalf("expected opts.Dir=%q, got %q", defaultCwd, d)
+		}
+	}
+}

@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -64,10 +66,13 @@ func DefaultProxyMode() string {
 }
 
 type AgyConfig struct {
-	BinaryPath       string   `yaml:"binary_path"`
-	DefaultCwd       string   `yaml:"default_cwd,omitempty"`
-	ExtraEnv         []string `yaml:"extra_env"`
-	DisableTelemetry bool     `yaml:"disable_telemetry"`
+	BinaryPath             string   `yaml:"binary_path"`
+	DefaultCwd             string   `yaml:"default_cwd,omitempty"`
+	AppDataDir             string   `yaml:"app_data_dir,omitempty"`
+	ExtraAppDataDirs       []string `yaml:"extra_app_data_dirs,omitempty"`
+	AutoDiscoverWorkspaces bool     `yaml:"auto_discover_workspaces,omitempty"`
+	ExtraEnv               []string `yaml:"extra_env"`
+	DisableTelemetry       bool     `yaml:"disable_telemetry"`
 }
 
 type StorageConfig struct {
@@ -264,6 +269,33 @@ func (c *Config) ApplyDefaults() error {
 	} else {
 		c.Agy.BinaryPath = expandPath(c.Agy.BinaryPath)
 	}
+	c.Agy.AppDataDir = strings.TrimSpace(c.Agy.AppDataDir)
+	if len(c.Agy.ExtraAppDataDirs) > 0 {
+		seenDirs := make(map[string]struct{}, len(c.Agy.ExtraAppDataDirs)+1)
+		normKey := func(s string) string {
+			if runtime.GOOS == "windows" {
+				return strings.ToLower(s)
+			}
+			return s
+		}
+		if c.Agy.AppDataDir != "" {
+			seenDirs[normKey(c.Agy.AppDataDir)] = struct{}{}
+		}
+		cleanExtra := make([]string, 0, len(c.Agy.ExtraAppDataDirs))
+		for _, d := range c.Agy.ExtraAppDataDirs {
+			trimmed := strings.TrimSpace(d)
+			if trimmed == "" {
+				continue
+			}
+			key := normKey(trimmed)
+			if _, dup := seenDirs[key]; dup {
+				continue
+			}
+			seenDirs[key] = struct{}{}
+			cleanExtra = append(cleanExtra, trimmed)
+		}
+		c.Agy.ExtraAppDataDirs = cleanExtra
+	}
 
 	if strings.TrimSpace(c.Storage.DataDir) == "" {
 		home, _ := os.UserHomeDir()
@@ -342,6 +374,14 @@ func (c *Config) Validate(allowAllInterfaces bool) error {
 	}
 	if c.Agy.DefaultCwd != "" && !filepath.IsAbs(c.Agy.DefaultCwd) {
 		return fmt.Errorf("%w: agy.default_cwd must be an absolute path", ErrInvalidConfig)
+	}
+	if c.Agy.AppDataDir != "" && !IsValidAppDataDir(c.Agy.AppDataDir) {
+		return fmt.Errorf("%w: agy.app_data_dir %q must be a safe official identifier (letters, digits, '-' or '_')", ErrInvalidConfig, c.Agy.AppDataDir)
+	}
+	for _, extraDir := range c.Agy.ExtraAppDataDirs {
+		if !IsValidAppDataDir(extraDir) {
+			return fmt.Errorf("%w: agy.extra_app_data_dirs entry %q must be a safe official identifier (letters, digits, '-' or '_')", ErrInvalidConfig, extraDir)
+		}
 	}
 
 	seenIDs := make(map[string]struct{}, len(c.Projects))
@@ -444,13 +484,15 @@ func (c *Config) ProjectByID(id string) (*ProjectConfig, bool) {
 	return nil, false
 }
 
-// ProjectByPath matches a directory path against whitelisted projects, resolving symlinks when possible.
+// ProjectByPath matches a directory path against whitelisted projects, normalizing
+// ACP URI-style Windows paths and resolving symlinks when possible.
 // On Windows, path comparisons are case-insensitive.
 func (c *Config) ProjectByPath(dirPath string) (*ProjectConfig, bool) {
-	if strings.TrimSpace(dirPath) == "" {
+	normalized := NormalizeACPCwd(dirPath)
+	if normalized == "" {
 		return nil, false
 	}
-	target := resolveBestEffort(dirPath)
+	target := resolveBestEffort(normalized)
 	for i := range c.Projects {
 		projPath := resolveBestEffort(c.Projects[i].Path)
 		if PathsEqual(projPath, target) {
@@ -492,10 +534,124 @@ func (c *Config) DefaultWorkspaceDir() string {
 
 // IsDefaultWorkspacePath reports whether dirPath resolves to the configured default CLI workspace.
 func (c *Config) IsDefaultWorkspacePath(dirPath string) bool {
-	if strings.TrimSpace(dirPath) == "" {
+	normalized := NormalizeACPCwd(dirPath)
+	if normalized == "" {
 		return false
 	}
-	return PathsEqual(resolveBestEffort(dirPath), resolveBestEffort(c.DefaultWorkspaceDir()))
+	return PathsEqual(resolveBestEffort(normalized), resolveBestEffort(c.DefaultWorkspaceDir()))
+}
+
+// IsValidAppDataDir checks that an official `--app-data-dir` identifier is a safe,
+// non-flag single directory name (e.g. "antigravity", "antigravity-cli"), never a filesystem path.
+func IsValidAppDataDir(name string) bool {
+	name = strings.TrimSpace(name)
+	if name == "" || len(name) > 64 {
+		return false
+	}
+	for i, r := range name {
+		if i == 0 {
+			if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')) {
+				return false
+			}
+			continue
+		}
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// NormalizeACPCwd normalizes working directory strings returned by official `agy acp`
+// `session/list` (including Windows URI-style `/C:/...`, `/c%3A/...`, `file:///c%3A/...`,
+// percent-encoded UTF-8/space segments, mixed slashes, and drive-letter casing) into a clean
+// OS-native filesystem path. Plain native Windows paths (`C:\...`) are never percent-unescaped
+// so literal `%` characters in directory names are preserved.
+func NormalizeACPCwd(raw string) string {
+	return normalizeACPCwdForOS(raw, runtime.GOOS)
+}
+
+func normalizeACPCwdForOS(raw, goos string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+
+	isURIStyle := false
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "file://") {
+		isURIStyle = true
+		s = s[len("file://"):]
+		if strings.HasPrefix(strings.ToLower(s), "localhost/") {
+			s = s[len("localhost"):]
+		}
+	}
+
+	if goos == "windows" {
+		// Official `agy acp` on Windows frequently returns URI-style paths such as
+		// `/C:/Users/...` or `/c%3A/Users/.../%E6%B5%8B%E8%AF%95`.
+		// Single leading `/` (not UNC `//server/share`) indicates URI-style encoding.
+		if isURIStyle || (strings.HasPrefix(s, "/") && !strings.HasPrefix(s, "//")) {
+			if unescaped, err := url.PathUnescape(s); err == nil {
+				s = unescaped
+			} else {
+				// Preserve unescaped literal `%` while still fixing `%3A`/`%3a` drive colon.
+				s = strings.ReplaceAll(s, "%3A", ":")
+				s = strings.ReplaceAll(s, "%3a", ":")
+			}
+			if len(s) >= 3 && s[0] == '/' && isASCIIAlpha(s[1]) && s[2] == ':' && (len(s) == 3 || s[3] == '/' || s[3] == '\\') {
+				s = s[1:]
+			}
+		}
+		s = expandPath(s)
+		s = strings.ReplaceAll(s, "/", `\`)
+		if len(s) == 2 && isASCIIAlpha(s[0]) && s[1] == ':' {
+			s += `\`
+		}
+		if runtime.GOOS == "windows" {
+			s = filepath.Clean(s)
+		} else {
+			s = cleanWindowsPathCrossPlatform(s)
+		}
+		if len(s) >= 2 && isASCIIAlpha(s[0]) && s[1] == ':' {
+			s = strings.ToUpper(s[:1]) + s[1:]
+		}
+		return s
+	}
+
+	if isURIStyle {
+		if unescaped, err := url.PathUnescape(s); err == nil {
+			s = unescaped
+		}
+	}
+	if runtime.GOOS != "windows" {
+		return filepath.Clean(expandPath(s))
+	}
+	return path.Clean(expandPath(s))
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func cleanWindowsPathCrossPlatform(s string) string {
+	isUNC := strings.HasPrefix(s, `\\`)
+	raw := strings.ReplaceAll(s, `\`, "/")
+	if isUNC {
+		raw = strings.TrimPrefix(raw, "//")
+		cleaned := filepath.ToSlash(filepath.Clean("/" + raw))
+		return `\\` + strings.ReplaceAll(strings.TrimPrefix(cleaned, "/"), "/", `\`)
+	}
+	if len(raw) >= 2 && isASCIIAlpha(raw[0]) && raw[1] == ':' {
+		drive := raw[:2]
+		rest := raw[2:]
+		if rest == "" || rest == "/" {
+			return drive + `\`
+		}
+		cleanedRest := filepath.ToSlash(filepath.Clean("/" + rest))
+		return drive + strings.ReplaceAll(cleanedRest, "/", `\`)
+	}
+	return strings.ReplaceAll(filepath.ToSlash(filepath.Clean(raw)), "/", `\`)
 }
 
 // ResolveAgyBinary locates the unmodified official `agy` executable, checking
@@ -656,6 +812,15 @@ func isGeminiPath(p string) bool {
 	if trimmed == "" {
 		return false
 	}
+	if norm := NormalizeACPCwd(trimmed); norm != "" && norm != trimmed {
+		if isGeminiPathSingle(norm) {
+			return true
+		}
+	}
+	return isGeminiPathSingle(trimmed)
+}
+
+func isGeminiPathSingle(trimmed string) bool {
 	cleaned := filepath.Clean(expandPath(trimmed))
 	if abs, err := filepath.Abs(cleaned); err == nil {
 		cleaned = filepath.Clean(abs)

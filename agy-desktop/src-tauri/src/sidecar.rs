@@ -16,6 +16,8 @@ use crate::vault::{atomic_write, load_vault, save_vault};
 const DEFAULT_REMOTE_PORT: u16 = 8787;
 const MIN_REAL_SIDECAR_BYTES: u64 = 1024;
 const CONFIG_FILE_NAME: &str = "bridge-config.yaml";
+const DEFAULT_PRIMARY_APP_DATA_DIR: &str = "antigravity";
+const DEFAULT_EXTRA_APP_DATA_DIR: &str = "antigravity-cli";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalBridgeInfo {
@@ -99,6 +101,12 @@ struct BridgeAgyYaml {
     binary_path: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     default_cwd: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    app_data_dir: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extra_app_data_dirs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_discover_workspaces: Option<bool>,
     #[serde(default)]
     extra_env: Vec<String>,
     #[serde(default)]
@@ -366,19 +374,7 @@ impl SidecarManager {
         };
 
         let stderr_ring: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let mut cmd = Command::new(&bin_path);
-        cmd.args(["serve", "--config"])
-            .arg(&setup.config_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
+        let mut cmd = build_sidecar_command(&bin_path, &setup.config_path, &setup.default_cwd);
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -663,12 +659,32 @@ impl Drop for SidecarManager {
 
 struct PreparedSidecarSetup {
     config_path: PathBuf,
+    default_cwd: PathBuf,
     local_url: String,
     remote_url: String,
     remote_urls: Vec<String>,
     raw_token: String,
     server_name: String,
     pairing_uri: String,
+}
+
+fn build_sidecar_command(bin_path: &Path, config_path: &Path, working_dir: &Path) -> Command {
+    let mut cmd = Command::new(bin_path);
+    cmd.current_dir(working_dir)
+        .args(["serve", "--config"])
+        .arg(config_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    cmd
 }
 
 fn prepare_config_and_token() -> Result<PreparedSidecarSetup, String> {
@@ -739,18 +755,67 @@ fn prepare_config_and_token() -> Result<PreparedSidecarSetup, String> {
     let local_listen = format!("127.0.0.1:{local_port}");
     validate_listen_addr(&local_listen)?;
 
+    let cfg = build_or_migrate_bridge_config(
+        existing_cfg,
+        &remote_listen,
+        extra_listen,
+        &local_listen,
+        &token_sha256,
+        &data_dir,
+        &upload_dir,
+        &default_cwd,
+    );
+
+    let effective_default_cwd = PathBuf::from(&cfg.agy.default_cwd);
+    fs::create_dir_all(&effective_default_cwd)
+        .map_err(|e| format!("Create effective default_cwd failed: {e}"))?;
+
+    let yaml_str =
+        serde_yaml::to_string(&cfg).map_err(|e| format!("Serialize bridge-config.yaml: {e}"))?;
+    atomic_write(&config_path, yaml_str.as_bytes())?;
+
+    let local_url = format!("http://{local_listen}");
+    let remote_url = format!("http://{remote_listen}");
+    let pairing_uri = build_pairing_uri(&cfg.server.name, &remote_url, &raw_token);
+
+    Ok(PreparedSidecarSetup {
+        config_path,
+        default_cwd: effective_default_cwd,
+        local_url,
+        remote_url,
+        remote_urls,
+        raw_token,
+        server_name: cfg.server.name,
+        pairing_uri,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_or_migrate_bridge_config(
+    existing_cfg: Option<BridgeConfigYaml>,
+    remote_listen: &str,
+    extra_listen: Vec<String>,
+    local_listen: &str,
+    token_sha256: &str,
+    data_dir: &Path,
+    upload_dir: &Path,
+    default_cwd: &Path,
+) -> BridgeConfigYaml {
     let mut cfg = existing_cfg.unwrap_or_else(|| BridgeConfigYaml {
         server: BridgeServerYaml {
             name: default_hostname(),
-            listen: remote_listen.clone(),
+            listen: remote_listen.to_string(),
             extra_listen: extra_listen.clone(),
-            local_listen: local_listen.clone(),
-            token_sha256: token_sha256.clone(),
+            local_listen: local_listen.to_string(),
+            token_sha256: token_sha256.to_string(),
         },
         proxy: BridgeProxyYaml::default(),
         agy: BridgeAgyYaml {
             binary_path: String::new(),
             default_cwd: default_cwd.to_string_lossy().into_owned(),
+            app_data_dir: DEFAULT_PRIMARY_APP_DATA_DIR.to_string(),
+            extra_app_data_dirs: vec![DEFAULT_EXTRA_APP_DATA_DIR.to_string()],
+            auto_discover_workspaces: Some(true),
             extra_env: Vec::new(),
             disable_telemetry: false,
         },
@@ -766,10 +831,10 @@ fn prepare_config_and_token() -> Result<PreparedSidecarSetup, String> {
     if cfg.server.name.trim().is_empty() {
         cfg.server.name = default_hostname();
     }
-    cfg.server.listen = remote_listen.clone();
+    cfg.server.listen = remote_listen.to_string();
     cfg.server.extra_listen = extra_listen;
-    cfg.server.local_listen = local_listen.clone();
-    cfg.server.token_sha256 = token_sha256;
+    cfg.server.local_listen = local_listen.to_string();
+    cfg.server.token_sha256 = token_sha256.to_string();
 
     if cfg.proxy.mode.trim().is_empty() {
         cfg.proxy.mode = "system".to_string();
@@ -783,24 +848,20 @@ fn prepare_config_and_token() -> Result<PreparedSidecarSetup, String> {
     if cfg.agy.default_cwd.trim().is_empty() {
         cfg.agy.default_cwd = default_cwd.to_string_lossy().into_owned();
     }
+    // v0.4.0 -> v0.4.1 migration: automatically enable official ACP workspace discovery and
+    // Antigravity Desktop App + CLI app-data-dir discovery on local desktop configs unless
+    // the user explicitly configured custom values.
+    if cfg.agy.auto_discover_workspaces.is_none() {
+        cfg.agy.auto_discover_workspaces = Some(true);
+    }
+    if cfg.agy.app_data_dir.trim().is_empty() {
+        cfg.agy.app_data_dir = DEFAULT_PRIMARY_APP_DATA_DIR.to_string();
+        if cfg.agy.extra_app_data_dirs.is_empty() {
+            cfg.agy.extra_app_data_dirs = vec![DEFAULT_EXTRA_APP_DATA_DIR.to_string()];
+        }
+    }
 
-    let yaml_str =
-        serde_yaml::to_string(&cfg).map_err(|e| format!("Serialize bridge-config.yaml: {e}"))?;
-    atomic_write(&config_path, yaml_str.as_bytes())?;
-
-    let local_url = format!("http://{local_listen}");
-    let remote_url = format!("http://{remote_listen}");
-    let pairing_uri = build_pairing_uri(&cfg.server.name, &remote_url, &raw_token);
-
-    Ok(PreparedSidecarSetup {
-        config_path,
-        local_url,
-        remote_url,
-        remote_urls,
-        raw_token,
-        server_name: cfg.server.name,
-        pairing_uri,
-    })
+    cfg
 }
 
 fn pick_available_port_for_hosts(hosts: &[String], preferred: u16) -> Result<u16, String> {
@@ -1025,5 +1086,140 @@ mod tests {
         assert_ne!(chosen, busy_port);
         assert!(chosen > 0);
         drop(occupied);
+    }
+
+    #[test]
+    fn creates_fresh_config_with_auto_discover_and_app_data_dirs() {
+        let cfg = build_or_migrate_bridge_config(
+            None,
+            "100.64.0.5:8787",
+            vec!["192.168.1.5:8787".to_string()],
+            "127.0.0.1:8788",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            Path::new("C:\\AppData\\agy-desktop\\bridge-data"),
+            Path::new("C:\\AppData\\agy-desktop\\bridge-uploads"),
+            Path::new("C:\\AppData\\agy-desktop\\workspace"),
+        );
+
+        assert_eq!(cfg.agy.auto_discover_workspaces, Some(true));
+        assert_eq!(cfg.agy.app_data_dir, "antigravity");
+        assert_eq!(
+            cfg.agy.extra_app_data_dirs,
+            vec!["antigravity-cli".to_string()]
+        );
+
+        let yaml = serde_yaml::to_string(&cfg).expect("serialize yaml");
+        assert!(yaml.contains("auto_discover_workspaces: true"));
+        assert!(yaml.contains("app_data_dir: antigravity"));
+        assert!(yaml.contains("antigravity-cli"));
+    }
+
+    #[test]
+    fn migrates_v040_config_enabling_auto_discover_and_preserving_token_and_projects() {
+        let legacy_v040_yaml = r#"
+server:
+  name: "My-Win-PC"
+  listen: "192.168.1.10:8787"
+  local_listen: "127.0.0.1:51234"
+  token_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+proxy:
+  mode: "manual"
+  manual_url: "http://127.0.0.1:7897"
+agy:
+  binary_path: ""
+  default_cwd: "C:\\Users\\Alice\\AppData\\Roaming\\agy-desktop\\workspace"
+  extra_env:
+    - "CUSTOM_FLAG=1"
+  disable_telemetry: true
+storage:
+  data_dir: "C:\\Users\\Alice\\AppData\\Roaming\\agy-desktop\\bridge-data"
+  upload_dir: "C:\\Users\\Alice\\AppData\\Roaming\\agy-desktop\\bridge-uploads"
+  max_upload_mb: 25
+  attachment_ttl_hours: 72
+projects:
+  - id: "existing-repo"
+    name: "Existing Repo"
+    path: "C:\\Users\\Alice\\Projects\\existing-repo"
+"#;
+
+        let parsed: BridgeConfigYaml =
+            serde_yaml::from_str(legacy_v040_yaml).expect("parse v0.4.0 bridge-config.yaml");
+        assert_eq!(parsed.agy.auto_discover_workspaces, None);
+        assert!(parsed.agy.app_data_dir.is_empty());
+
+        let migrated = build_or_migrate_bridge_config(
+            Some(parsed),
+            "192.168.1.10:8787",
+            Vec::new(),
+            "127.0.0.1:51235",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            Path::new("C:\\Users\\Alice\\AppData\\Roaming\\agy-desktop\\bridge-data"),
+            Path::new("C:\\Users\\Alice\\AppData\\Roaming\\agy-desktop\\bridge-uploads"),
+            Path::new("C:\\Users\\Alice\\AppData\\Roaming\\agy-desktop\\workspace"),
+        );
+
+        assert_eq!(migrated.agy.auto_discover_workspaces, Some(true));
+        assert_eq!(migrated.agy.app_data_dir, "antigravity");
+        assert_eq!(
+            migrated.agy.extra_app_data_dirs,
+            vec!["antigravity-cli".to_string()]
+        );
+        // Existing token, server name, proxy, extra_env, telemetry, and projects MUST be preserved.
+        assert_eq!(migrated.server.name, "My-Win-PC");
+        assert_eq!(
+            migrated.server.token_sha256,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(migrated.proxy.mode, "manual");
+        assert_eq!(migrated.proxy.manual_url, "http://127.0.0.1:7897");
+        assert_eq!(migrated.agy.extra_env, vec!["CUSTOM_FLAG=1".to_string()]);
+        assert!(migrated.agy.disable_telemetry);
+        assert_eq!(migrated.projects.len(), 1);
+        assert_eq!(migrated.projects[0]["id"], "existing-repo");
+    }
+
+    #[test]
+    fn respects_explicit_user_overrides_on_existing_config() {
+        let custom_yaml = r#"
+server:
+  name: "Hardened-PC"
+  listen: "127.0.0.1:8787"
+  token_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+agy:
+  app_data_dir: "custom-app-dir"
+  auto_discover_workspaces: false
+"#;
+        let parsed: BridgeConfigYaml =
+            serde_yaml::from_str(custom_yaml).expect("parse custom config");
+
+        let migrated = build_or_migrate_bridge_config(
+            Some(parsed),
+            "127.0.0.1:8787",
+            Vec::new(),
+            "127.0.0.1:8788",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            Path::new("C:\\data"),
+            Path::new("C:\\uploads"),
+            Path::new("C:\\workspace"),
+        );
+
+        assert_eq!(migrated.agy.auto_discover_workspaces, Some(false));
+        assert_eq!(migrated.agy.app_data_dir, "custom-app-dir");
+        assert!(migrated.agy.extra_app_data_dirs.is_empty());
+    }
+
+    #[test]
+    fn sidecar_command_sets_current_dir_to_default_cwd() {
+        let bin = Path::new("C:\\Program Files\\Antigravity\\agy-bridge.exe");
+        let cfg = Path::new("C:\\Users\\Alice\\AppData\\Roaming\\agy-desktop\\bridge-config.yaml");
+        let cwd = Path::new("C:\\Users\\Alice\\AppData\\Roaming\\agy-desktop\\workspace");
+
+        let cmd = build_sidecar_command(bin, cfg, cwd);
+        assert_eq!(cmd.get_current_dir(), Some(cwd));
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(args.len(), 3);
+        assert_eq!(args[0], "serve");
+        assert_eq!(args[1], "--config");
+        assert_eq!(args[2], cfg.as_os_str());
     }
 }
