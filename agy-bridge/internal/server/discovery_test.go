@@ -103,9 +103,15 @@ func TestHelperDiscoveryMockACP(t *testing.T) {
 				if spPool != pool {
 					continue
 				}
+				cwdVal := sp.Cwd
+				if cwdVal == "__PROCESS_WD__" {
+					if wd, err := os.Getwd(); err == nil {
+						cwdVal = wd
+					}
+				}
 				out = append(out, map[string]any{
 					"sessionId": sp.SessionID,
-					"cwd":       sp.Cwd,
+					"cwd":       cwdVal,
 					"title":     sp.Title,
 					"updatedAt": sp.UpdatedAt,
 				})
@@ -240,6 +246,9 @@ func setupDiscoveryTestServer(
 		Store:      st,
 		ProcessFactory: func(pool string, opts acp.RPCOptions) (*acp.RPCClient, error) {
 			cmd := exec.Command(os.Args[0], "-test.run=TestHelperDiscoveryMockACP")
+			if opts.Dir != "" {
+				cmd.Dir = opts.Dir
+			}
 			cmd.Env = append(os.Environ(),
 				"GO_WANT_DISCOVERY_MOCK_ACP=1",
 				"MOCK_ACP_POOL="+pool,
@@ -540,5 +549,69 @@ func TestBackgroundSyncBroadcastsSyncSnapshotOverWebSocket(t *testing.T) {
 	}
 	if !foundDiscovered {
 		t.Fatalf("expected WS client to receive sync.snapshot containing discovered session s-ws-1")
+	}
+}
+
+func TestProjectlessACPSessionsUsingProcessCwdMapToNoProject(t *testing.T) {
+	base := t.TempDir()
+	realWorkspace := filepath.Join(base, "real-repo")
+	if err := os.MkdirAll(realWorkspace, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate real `agy.exe acp --app-data-dir antigravity`: projectless Antigravity App sessions
+	// report the ACP process's own os.Getwd() as `cwd`. Because Server passes DefaultWorkspaceDir()
+	// as PoolManager.DefaultCwd, these sessions MUST map to No Project (`project_id: ""`) instead of
+	// falsely auto-registering the bridge's launch directory!
+	specs := []discoveryMockSession{
+		{SessionID: "s-proj-real", Cwd: toACPURIStylePath(realWorkspace), Title: "Real Repo Session", UpdatedAt: "2026-12-01T13:00:00Z"},
+		{SessionID: "s-projectless-1", Cwd: "__PROCESS_WD__", Title: "Projectless App Chat 1", UpdatedAt: "2026-12-01T13:01:00Z"},
+		{SessionID: "s-projectless-2", Cwd: "__PROCESS_WD__", Title: "Projectless App Chat 2", UpdatedAt: "2026-12-01T13:02:00Z"},
+	}
+
+	ts, _, token, _, defaultCwd := setupDiscoveryTestServer(t, true, nil, nil, specs, 0)
+
+	rProj := doReq(t, "GET", ts.URL+"/api/v1/projects", token, nil, "")
+	rawProj, _ := io.ReadAll(rProj.Body)
+	_ = rProj.Body.Close()
+	if rProj.StatusCode != http.StatusOK {
+		t.Fatalf("GET /projects status=%d: %s", rProj.StatusCode, string(rawProj))
+	}
+	var projResp struct {
+		Projects []struct {
+			ID   string `json:"id"`
+			Path string `json:"path"`
+		} `json:"projects"`
+	}
+	if err := json.Unmarshal(rawProj, &projResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(projResp.Projects) != 1 || !config.PathsEqual(projResp.Projects[0].Path, realWorkspace) {
+		t.Fatalf("expected only real-repo to be discovered (never default_cwd or launch dir), got %+v", projResp.Projects)
+	}
+
+	rSess := doReq(t, "GET", ts.URL+"/api/v1/sessions", token, nil, "")
+	rawSess, _ := io.ReadAll(rSess.Body)
+	_ = rSess.Body.Close()
+	if rSess.StatusCode != http.StatusOK {
+		t.Fatalf("GET /sessions status=%d: %s", rSess.StatusCode, string(rawSess))
+	}
+	var sessResp struct {
+		Sessions []store.Session `json:"sessions"`
+	}
+	if err := json.Unmarshal(rawSess, &sessResp); err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]store.Session{}
+	for _, s := range sessResp.Sessions {
+		byID[s.SessionID] = s
+	}
+	if byID["s-proj-real"].ProjectID != projResp.Projects[0].ID {
+		t.Fatalf("expected s-proj-real under %q, got %+v", projResp.Projects[0].ID, byID["s-proj-real"])
+	}
+	for _, id := range []string{"s-projectless-1", "s-projectless-2"} {
+		if byID[id].ProjectID != "" || !config.PathsEqual(byID[id].Cwd, defaultCwd) {
+			t.Fatalf("expected %s to map to No Project with default_cwd %q, got %+v", id, defaultCwd, byID[id])
+		}
 	}
 }

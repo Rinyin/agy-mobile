@@ -374,19 +374,7 @@ impl SidecarManager {
         };
 
         let stderr_ring: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let mut cmd = Command::new(&bin_path);
-        cmd.args(["serve", "--config"])
-            .arg(&setup.config_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
+        let mut cmd = build_sidecar_command(&bin_path, &setup.config_path, &setup.default_cwd);
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -671,12 +659,32 @@ impl Drop for SidecarManager {
 
 struct PreparedSidecarSetup {
     config_path: PathBuf,
+    default_cwd: PathBuf,
     local_url: String,
     remote_url: String,
     remote_urls: Vec<String>,
     raw_token: String,
     server_name: String,
     pairing_uri: String,
+}
+
+fn build_sidecar_command(bin_path: &Path, config_path: &Path, working_dir: &Path) -> Command {
+    let mut cmd = Command::new(bin_path);
+    cmd.current_dir(working_dir)
+        .args(["serve", "--config"])
+        .arg(config_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    cmd
 }
 
 fn prepare_config_and_token() -> Result<PreparedSidecarSetup, String> {
@@ -758,6 +766,10 @@ fn prepare_config_and_token() -> Result<PreparedSidecarSetup, String> {
         &default_cwd,
     );
 
+    let effective_default_cwd = PathBuf::from(&cfg.agy.default_cwd);
+    fs::create_dir_all(&effective_default_cwd)
+        .map_err(|e| format!("Create effective default_cwd failed: {e}"))?;
+
     let yaml_str =
         serde_yaml::to_string(&cfg).map_err(|e| format!("Serialize bridge-config.yaml: {e}"))?;
     atomic_write(&config_path, yaml_str.as_bytes())?;
@@ -768,6 +780,7 @@ fn prepare_config_and_token() -> Result<PreparedSidecarSetup, String> {
 
     Ok(PreparedSidecarSetup {
         config_path,
+        default_cwd: effective_default_cwd,
         local_url,
         remote_url,
         remote_urls,
@@ -1193,5 +1206,20 @@ agy:
         assert_eq!(migrated.agy.auto_discover_workspaces, Some(false));
         assert_eq!(migrated.agy.app_data_dir, "custom-app-dir");
         assert!(migrated.agy.extra_app_data_dirs.is_empty());
+    }
+
+    #[test]
+    fn sidecar_command_sets_current_dir_to_default_cwd() {
+        let bin = Path::new("C:\\Program Files\\Antigravity\\agy-bridge.exe");
+        let cfg = Path::new("C:\\Users\\Alice\\AppData\\Roaming\\agy-desktop\\bridge-config.yaml");
+        let cwd = Path::new("C:\\Users\\Alice\\AppData\\Roaming\\agy-desktop\\workspace");
+
+        let cmd = build_sidecar_command(bin, cfg, cwd);
+        assert_eq!(cmd.get_current_dir(), Some(cwd));
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(args.len(), 3);
+        assert_eq!(args[0], "serve");
+        assert_eq!(args[1], "--config");
+        assert_eq!(args[2], cfg.as_os_str());
     }
 }

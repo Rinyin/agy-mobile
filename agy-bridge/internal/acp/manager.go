@@ -87,6 +87,7 @@ type ProcessFactory func(poolName string, opts RPCOptions) (*RPCClient, error)
 // ManagerOptions configures PoolManager.
 type ManagerOptions struct {
 	BinaryPath       string
+	DefaultCwd       string   // Working directory for spawned `agy acp` processes (ensures projectless sessions map to default_cwd)
 	AppDataDir       string   // Optional official `--app-data-dir` for primary standard/sandbox pools
 	ExtraAppDataDirs []string // Optional additional official `--app-data-dir` pools to discover/resume sessions from
 	ExtraEnv         []string
@@ -147,6 +148,7 @@ func NewPoolManager(opts ManagerOptions) *PoolManager {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	opts.DefaultCwd = strings.TrimSpace(opts.DefaultCwd)
 	opts.AppDataDir = strings.TrimSpace(opts.AppDataDir)
 	if len(opts.ExtraAppDataDirs) > 0 {
 		seen := make(map[string]struct{}, len(opts.ExtraAppDataDirs)+1)
@@ -848,6 +850,7 @@ func (m *PoolManager) ensurePool(ctx context.Context, pool string) (*RPCClient, 
 	rpcOpts := RPCOptions{
 		Label:  pool,
 		Logger: m.logger,
+		Dir:    m.opts.DefaultCwd,
 		Env:    m.currentProxyEnv(),
 		OnNotify: func(method string, params json.RawMessage) {
 			m.handleNotification(pool, method, params)
@@ -932,21 +935,44 @@ func (m *PoolManager) ensurePool(ctx context.Context, pool string) (*RPCClient, 
 	return cl, &initRes, nil
 }
 
-// spawnOfficialAgy launches ONLY the unmodified official `agy acp` binary.
-func (m *PoolManager) spawnOfficialAgy(pool string, opts RPCOptions) (*RPCClient, error) {
-	bin := m.opts.BinaryPath
-	if bin == "" {
+// BuildOfficialAgyCommand builds the exec.Cmd for spawning an official unmodified `agy acp` pool,
+// ensuring defaultCwd exists and setting cmd.Dir so projectless ACP sessions always report defaultCwd
+// instead of inheriting the bridge's launch directory.
+func BuildOfficialAgyCommand(bin, pool, primaryAppDataDir, defaultCwd string, disableTelemetry bool, env []string) (*exec.Cmd, error) {
+	if strings.TrimSpace(bin) == "" {
 		bin = "agy"
 	}
-	args := BuildOfficialAgyArgs(pool, m.opts.AppDataDir, m.opts.DisableTelemetry)
-
+	args := BuildOfficialAgyArgs(pool, primaryAppDataDir, disableTelemetry)
 	cmd := exec.Command(bin, args...)
-	if opts.Env != nil {
-		envCopy := make([]string, len(opts.Env))
-		copy(envCopy, opts.Env)
+	if dir := strings.TrimSpace(defaultCwd); dir != "" {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return nil, fmt.Errorf("prepare acp default_cwd %q: %w", dir, err)
+		}
+		cmd.Dir = dir
+	}
+	if env != nil {
+		envCopy := make([]string, len(env))
+		copy(envCopy, env)
 		cmd.Env = envCopy
+	}
+	return cmd, nil
+}
+
+// spawnOfficialAgy launches ONLY the unmodified official `agy acp` binary.
+func (m *PoolManager) spawnOfficialAgy(pool string, opts RPCOptions) (*RPCClient, error) {
+	var env []string
+	if opts.Env != nil {
+		env = opts.Env
 	} else if len(m.opts.ExtraEnv) > 0 {
-		cmd.Env = append(os.Environ(), m.opts.ExtraEnv...)
+		env = append(os.Environ(), m.opts.ExtraEnv...)
+	}
+	defaultCwd := strings.TrimSpace(opts.Dir)
+	if defaultCwd == "" {
+		defaultCwd = m.opts.DefaultCwd
+	}
+	cmd, err := BuildOfficialAgyCommand(m.opts.BinaryPath, pool, m.opts.AppDataDir, defaultCwd, m.opts.DisableTelemetry, env)
+	if err != nil {
+		return nil, err
 	}
 	return StartProcessRPC(cmd, opts)
 }

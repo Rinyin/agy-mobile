@@ -1020,3 +1020,57 @@ func TestPoolManagerMultiAppDataDirDiscoveryAndRouting(t *testing.T) {
 		t.Fatalf("expected appdir matching primary to normalize to standard, got %q", got)
 	}
 }
+
+func TestBuildOfficialAgyCommandCreatesAndSetsDefaultCwd(t *testing.T) {
+	defaultCwd := t.TempDir() + string(os.PathSeparator) + "nested-default-workspace"
+	if _, err := os.Stat(defaultCwd); !os.IsNotExist(err) {
+		t.Fatalf("expected %q not to exist before BuildOfficialAgyCommand", defaultCwd)
+	}
+
+	cmd, err := BuildOfficialAgyCommand("agy", PoolStandard, "antigravity", defaultCwd, false, []string{"FOO=bar"})
+	if err != nil {
+		t.Fatalf("BuildOfficialAgyCommand failed: %v", err)
+	}
+	if cmd.Dir != defaultCwd {
+		t.Fatalf("expected cmd.Dir=%q, got %q", defaultCwd, cmd.Dir)
+	}
+	info, err := os.Stat(defaultCwd)
+	if err != nil || !info.IsDir() {
+		t.Fatalf("expected BuildOfficialAgyCommand to create defaultCwd directory %q", defaultCwd)
+	}
+
+	// Verify PoolManager forwards DefaultCwd to RPCOptions.Dir for every spawned pool.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var gotDirs []string
+	var mu sync.Mutex
+	mgr := NewPoolManager(ManagerOptions{
+		DefaultCwd:       defaultCwd,
+		AppDataDir:       "antigravity",
+		ExtraAppDataDirs: []string{"antigravity-cli"},
+		ProcessFactory: func(poolName string, opts RPCOptions) (*RPCClient, error) {
+			mu.Lock()
+			gotDirs = append(gotDirs, opts.Dir)
+			mu.Unlock()
+			c := exec.Command(os.Args[0], "-test.run=TestHelperMultiPoolMockACP")
+			c.Dir = opts.Dir
+			c.Env = append(os.Environ(), "GO_WANT_MULTI_POOL_MOCK_ACP=1", "MOCK_ACP_POOL="+poolName)
+			return StartProcessRPC(c, opts)
+		},
+	})
+	defer mgr.Close()
+
+	if _, err := mgr.ListSessions(ctx); err != nil {
+		t.Fatalf("ListSessions failed: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotDirs) != 2 {
+		t.Fatalf("expected 2 spawned pools with DefaultCwd, got %v", gotDirs)
+	}
+	for _, d := range gotDirs {
+		if d != defaultCwd {
+			t.Fatalf("expected opts.Dir=%q, got %q", defaultCwd, d)
+		}
+	}
+}

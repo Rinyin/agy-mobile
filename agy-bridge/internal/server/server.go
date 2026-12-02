@@ -181,6 +181,7 @@ func New(opts Options) *Server {
 
 	s.acpMgr = acp.NewPoolManager(acp.ManagerOptions{
 		BinaryPath:       binPath,
+		DefaultCwd:       opts.Config.DefaultWorkspaceDir(),
 		AppDataDir:       opts.Config.Agy.AppDataDir,
 		ExtraAppDataDirs: opts.Config.Agy.ExtraAppDataDirs,
 		ExtraEnv:         opts.Config.Agy.ExtraEnv,

@@ -111,6 +111,7 @@ type RPCClient struct {
 type RPCOptions struct {
 	Label     string
 	Logger    *slog.Logger
+	Dir       string
 	Env       []string
 	OnNotify  NotificationHandler
 	OnRequest RequestHandler
