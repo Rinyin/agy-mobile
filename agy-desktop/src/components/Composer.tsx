@@ -675,83 +675,8 @@ export function Composer() {
           </div>
         )}
 
-        {/* LAYER 1: Top Docked Context Strip (tucked seamlessly behind top edge of main card) */}
-        <div
-          data-testid="composer-context-strip"
-          className="mx-2.5 -mb-3 flex items-center justify-between gap-2 rounded-t-[16px] border border-b-0 border-[var(--border-card)] bg-[var(--bg-surface-subtle)] px-3.5 pt-2 pb-4 text-[12.5px]"
-        >
-          <div className="flex min-w-0 items-center gap-2.5">
-            <span className="inline-flex shrink-0 items-center gap-1.5 text-[var(--ink-secondary)]">
-              {activeServer?.isLocal !== false ? (
-                <Monitor className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.65} />
-              ) : (
-                <Server className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.65} />
-              )}
-              <span className="max-w-[110px] truncate">{serverLabel}</span>
-            </span>
 
-            <WorkspaceTargetPicker placement="up" variant="strip" />
-
-            <BranchSwitcher placement="up" />
-
-            {(activeSession?.pool === 'sandbox' || (!activeSessionId && draftSandbox)) && (
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--ok-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--ok)]">
-                <Shield className="h-3 w-3" />
-                <span>Sandbox</span>
-              </span>
-            )}
-          </div>
-
-          <div className="flex shrink-0 items-center gap-2">
-            {(contextUsage || resolvedMetrics) && (
-              <div className="relative" ref={contextRef}>
-                <button
-                  type="button"
-                  aria-label="Context and performance analytics"
-                  onClick={() => setContextPopoverOpen((v) => !v)}
-                  title="上下文占用、TPS 与缓存统计"
-                  className="flex h-6 items-center gap-1.5 rounded-full px-2 text-[11.5px] text-[var(--ink-muted)] transition hover:bg-black/[0.04] hover:text-[var(--ink-primary)] dark:hover:bg-white/[0.06]"
-                >
-                  {contextUsage ? (
-                    <>
-                      <ContextRing percent={contextUsage.usage_percent} />
-                      <span className="font-mono text-[11px]">
-                        {Math.round(contextUsage.usage_percent)}%
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <Gauge className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
-                      <span className="font-mono text-[11px]">
-                        {resolvedMetrics &&
-                        (resolvedMetrics.last_generation_tps > 0 || resolvedMetrics.last_tps > 0)
-                          ? formatTps(
-                              resolvedMetrics.last_generation_tps > 0
-                                ? resolvedMetrics.last_generation_tps
-                                : resolvedMetrics.last_tps
-                            )
-                          : '统计'}
-                      </span>
-                    </>
-                  )}
-                </button>
-
-                {contextPopoverOpen && (
-                  <ContextPopover
-                    usage={contextUsage}
-                    metrics={resolvedMetrics}
-                    onCompact={() => {
-                      setContextPopoverOpen(false);
-                      void sendPrompt('/compact', 'auto');
-                    }}
-                  />
-                )}
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* LAYER 2: Main Soft-Rounded Composer Card */}
+        {/* Main Soft-Rounded Composer Card */}
         <div
           onDragOver={(e) => {
             e.preventDefault();
@@ -1327,6 +1252,81 @@ export function Composer() {
                 </div>
               )}
             </div>
+          </div>
+        </div>
+        {/* Codex-style context footer BELOW the composer: machine · workspace · branch · sandbox | context ring */}
+        <div
+          data-testid="composer-context-strip"
+          className="mt-1.5 flex items-center justify-between gap-2 px-2.5 text-[12px] text-[var(--ink-muted)]"
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            <span className="inline-flex shrink-0 items-center gap-1.5 text-[var(--ink-secondary)]">
+              {activeServer?.isLocal !== false ? (
+                <Monitor className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.65} />
+              ) : (
+                <Server className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.65} />
+              )}
+              <span className="max-w-[110px] truncate">{serverLabel}</span>
+            </span>
+
+            <WorkspaceTargetPicker placement="up" variant="strip" />
+
+            <BranchSwitcher placement="up" />
+
+            {(activeSession?.pool === 'sandbox' || (!activeSessionId && draftSandbox)) && (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--ok-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--ok)]">
+                <Shield className="h-3 w-3" />
+                <span>Sandbox</span>
+              </span>
+            )}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            {(contextUsage || resolvedMetrics) && (
+              <div className="relative" ref={contextRef}>
+                <button
+                  type="button"
+                  aria-label="Context and performance analytics"
+                  onClick={() => setContextPopoverOpen((v) => !v)}
+                  title="上下文占用、TPS 与缓存统计"
+                  className="flex h-6 items-center gap-1.5 rounded-full px-2 text-[11.5px] text-[var(--ink-muted)] transition hover:bg-black/[0.04] hover:text-[var(--ink-primary)] dark:hover:bg-white/[0.06]"
+                >
+                  {contextUsage ? (
+                    <>
+                      <ContextRing percent={contextUsage.usage_percent} />
+                      <span className="font-mono text-[11px]">
+                        {Math.round(contextUsage.usage_percent)}%
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <Gauge className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
+                      <span className="font-mono text-[11px]">
+                        {resolvedMetrics &&
+                        (resolvedMetrics.last_generation_tps > 0 || resolvedMetrics.last_tps > 0)
+                          ? formatTps(
+                              resolvedMetrics.last_generation_tps > 0
+                                ? resolvedMetrics.last_generation_tps
+                                : resolvedMetrics.last_tps
+                            )
+                          : '统计'}
+                      </span>
+                    </>
+                  )}
+                </button>
+
+                {contextPopoverOpen && (
+                  <ContextPopover
+                    usage={contextUsage}
+                    metrics={resolvedMetrics}
+                    onCompact={() => {
+                      setContextPopoverOpen(false);
+                      void sendPrompt('/compact', 'auto');
+                    }}
+                  />
+                )}
+              </div>
+            )}
           </div>
         </div>
       </div>

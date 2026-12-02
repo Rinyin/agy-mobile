@@ -110,7 +110,7 @@ export function EcosystemModal() {
 
   return (
     <ModalShell
-      title="Antigravity Ecosystem"
+      title="MCP & Extensions"
       subtitle="Managed exclusively through official agy mcp, agy plugin, and agy agents commands"
       onClose={() => setActiveModal(null)}
       headerExtra={

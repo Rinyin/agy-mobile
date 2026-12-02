@@ -6,19 +6,18 @@ import {
   Copy,
   Minus,
   Monitor,
-  Moon,
   PanelLeft,
   PanelRight,
   Server,
   ShieldAlert,
   Square,
-  Sun,
+  SquarePen,
   TerminalSquare,
   X,
 } from 'lucide-react';
 import * as tauri from '../api/tauri';
 import { useAppStore } from '../state/useAppStore';
-import { BrandMark } from './BrandMark';
+import { APP_NAME, BrandMark } from './BrandMark';
 
 export function Titlebar() {
   const servers = useAppStore((s) => s.servers);
@@ -29,15 +28,13 @@ export function Titlebar() {
   const rightPaneOpen = useAppStore((s) => s.rightPaneOpen);
   const terminalOpen = useAppStore((s) => s.terminalOpen);
   const missionControlOpen = useAppStore((s) => s.missionControlOpen);
-  const themeMode = useAppStore((s) => s.preferences.theme);
-  const resolvedTheme = useAppStore((s) => s.resolvedTheme);
 
   const setSidebarCollapsed = useAppStore((s) => s.setSidebarCollapsed);
   const setRightPaneOpen = useAppStore((s) => s.setRightPaneOpen);
   const setTerminalOpen = useAppStore((s) => s.setTerminalOpen);
   const setActiveModal = useAppStore((s) => s.setActiveModal);
   const setMissionControlOpen = useAppStore((s) => s.setMissionControlOpen);
-  const setTheme = useAppStore((s) => s.setTheme);
+  const startNewDraft = useAppStore((s) => s.startNewDraft);
   const selectSession = useAppStore((s) => s.selectSession);
 
   const [maximized, setMaximized] = useState(false);
@@ -91,11 +88,6 @@ export function Titlebar() {
   const showLiveActivityPill =
     aggregate.runningCount > 0 || pendingPermissions.length > 0 || missionControlOpen;
 
-  const cycleTheme = () => {
-    const next = resolvedTheme === 'dark' ? 'light' : 'dark';
-    void setTheme(next);
-  };
-
   return (
     <header
       data-tauri-drag-region
@@ -114,10 +106,23 @@ export function Titlebar() {
           <PanelLeft className="h-[15px] w-[15px]" strokeWidth={1.65} />
         </button>
 
-        <div className="flex items-center gap-1.5 pl-0.5">
+        {sidebarCollapsed && (
+          <button
+            type="button"
+            data-no-drag
+            onClick={() => startNewDraft()}
+            title="新聊天 (Ctrl+N)"
+            aria-label="New chat"
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
+          >
+            <SquarePen className="h-[15px] w-[15px]" strokeWidth={1.65} />
+          </button>
+        )}
+
+        <div className="flex items-center gap-1.5 pl-0.5" data-tauri-drag-region>
           <BrandMark size={16} />
-          <span className="text-[12.5px] font-medium tracking-[-0.01em] text-[var(--ink-secondary)]">
-            Antigravity
+          <span className="text-[12.5px] font-semibold tracking-[-0.01em] text-[var(--ink-secondary)]">
+            {APP_NAME}
           </span>
         </div>
       </div>
@@ -278,20 +283,6 @@ export function Titlebar() {
 
       {/* Right: Quiet toggles & crisp window controls */}
       <div className="flex items-center gap-0.5" data-no-drag>
-        <button
-          type="button"
-          onClick={cycleTheme}
-          title={`切换主题 (当前: ${themeMode})`}
-          aria-label="Toggle theme"
-          className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
-        >
-          {resolvedTheme === 'dark' ? (
-            <Sun className="h-[15px] w-[15px]" strokeWidth={1.65} />
-          ) : (
-            <Moon className="h-[15px] w-[15px]" strokeWidth={1.65} />
-          )}
-        </button>
-
         <button
           type="button"
           onClick={() => setTerminalOpen(!terminalOpen)}

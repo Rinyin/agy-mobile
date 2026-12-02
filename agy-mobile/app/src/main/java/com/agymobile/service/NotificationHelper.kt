@@ -174,7 +174,7 @@ object NotificationHelper {
 
         return NotificationCompat.Builder(context, PermissionNotificationPolicy.CHANNEL_MONITOR)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("Antigravity 远程任务监控")
+            .setContentTitle("Tern 远程任务监控")
             .setContentText(contentText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -200,7 +200,7 @@ object NotificationHelper {
 
         val publicFallback = NotificationCompat.Builder(context, plan.channelId)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(if (plan.isHighRisk) "Antigravity 高危操作待审阅" else "Antigravity 权限待审批")
+            .setContentTitle(if (plan.isHighRisk) "Tern 高危操作待审阅" else "Tern 权限待审批")
             .setContentText("解锁手机以查看详情并审批")
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .build()

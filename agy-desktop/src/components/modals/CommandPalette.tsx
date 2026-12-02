@@ -54,7 +54,7 @@ export function CommandPalette() {
         id: 'act_new_thread',
         group: 'Actions',
         label: 'New Thread',
-        detail: 'Start a fresh Antigravity conversation',
+        detail: 'Start a fresh conversation',
         icon: Plus,
         run: () => {
           setActiveModal(null);

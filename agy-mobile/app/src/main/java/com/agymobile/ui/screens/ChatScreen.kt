@@ -68,6 +68,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -102,6 +103,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -112,11 +114,13 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.agymobile.R
 import com.agymobile.data.repository.ClipboardInspectionHint
 import com.agymobile.data.repository.PastedImageHelper
 import com.agymobile.model.AttachmentSummary
 import com.agymobile.model.AttachmentUploadState
 import com.agymobile.model.ChatItem
+import com.agymobile.model.ContextUsage
 import com.agymobile.model.PendingAttachment
 import com.agymobile.model.PendingPermission
 import com.agymobile.model.ProjectSummary
@@ -137,6 +141,7 @@ import com.agymobile.ui.components.ComposerPlusMenuPage
 import com.agymobile.ui.components.ComposerPlusMenuPopup
 import com.agymobile.ui.components.ComposerProjectSelectorPill
 import com.agymobile.ui.components.ContextUsageChip
+import com.agymobile.ui.components.resolveComposerModelSummary
 import com.agymobile.ui.components.MarkdownRenderer
 import com.agymobile.ui.components.OperationGroupCard
 import com.agymobile.ui.components.PermissionApprovalBanner
@@ -329,8 +334,7 @@ fun ChatScreen(
                     projects = uiState.projects,
                     selectedDraftProjectId = uiState.effectiveDraftProjectId,
                     onSelectDraftProject = onSelectDraftProject,
-                    onCreateSession = onOpenNewSessionDialog,
-                    onOpenDrawer = onOpenDrawer
+                    onCreateSession = onOpenNewSessionDialog
                 )
             } else if (uiState.chatItems.isEmpty() && !uiState.isLoadingHistory) {
                 EmptyConversationPlaceholder(
@@ -428,17 +432,22 @@ fun ChatScreen(
             )
         }
 
-        // Super-slim thumb-reachable micro-strip above composer (shrinks to 0dp when nothing applies)
-        if (activeSession != null) {
-            ComposerQuickMicroStrip(
-                session = activeSession,
-                uiState = uiState,
-                onOpenAgentActivity = onOpenAgentActivitySheet,
-                onOpenBranches = onOpenBranchesSheet,
-                onSelectTab = onSelectTab,
-                onOpenContextUsage = onOpenContextUsageSheet
+        // Codex-style composer: live status chips share the row with the project pill above the card,
+        // context ring + model chip live inside the card's toolbar, and rarely used session/workspace
+        // utilities (变更 / 文件 / 分支 / 上下文详情) are folded into the `+` popover.
+        val contextUsage = uiState.activeContextUsage
+        val hasContextUsage = activeSession != null && (
+            (contextUsage != null && (contextUsage.hasWindowData || contextUsage.effectiveUsedTokens > 0L)) ||
+                uiState.activeSessionMetrics?.hasAnyData == true
             )
+        val contextLabel = contextUsage?.let { usage ->
+            when {
+                usage.hasWindowData -> ContextUsage.formatPercent(usage.computedPercent)
+                usage.effectiveUsedTokens > 0L -> ContextUsage.formatTokenCount(usage.effectiveUsedTokens)
+                else -> null
+            }
         }
+        val sessionHasProject = activeSession?.projectId?.isNotBlank() == true
 
         // Signature ChatGPT-style floating pill composer (isolated TextField state + floating `+` popover + `/` slash autocomplete + mid-run interjection)
         ChatComposerBar(
@@ -464,6 +473,28 @@ fun ChatScreen(
             draftProjectName = uiState.effectiveDraftProject?.name,
             projectSelectorTarget = projectSelectorTarget,
             onOpenProjectPicker = { showProjectPickerSheet = true },
+            statusContent = if (activeSession != null) {
+                {
+                    ComposerStatusChips(
+                        session = activeSession,
+                        uiState = uiState,
+                        onOpenAgentActivity = onOpenAgentActivitySheet
+                    )
+                }
+            } else {
+                null
+            },
+            contextUsage = contextUsage,
+            showContextChip = hasContextUsage,
+            contextLabel = contextLabel,
+            onOpenContextUsage = onOpenContextUsageSheet,
+            hasProject = sessionHasProject,
+            dirtyCount = uiState.activeProject?.dirtyCount ?: 0,
+            hasBranches = uiState.hasBranchTree,
+            branchCount = uiState.sessionBranches.size,
+            onOpenDiff = { onSelectTab(WorkspaceTab.DIFF) },
+            onOpenFiles = { onSelectTab(WorkspaceTab.FILES) },
+            onOpenBranches = onOpenBranchesSheet,
             onPickImage = {
                 imagePickerLauncher.launch(
                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -604,165 +635,120 @@ private fun ChatTimelineList(
 }
 
 /**
- * Super-slim thumb-reachable 1-line micro-strip placed right above the floating pill composer.
- * Only renders items that genuinely apply; shrinks to 0dp on a fresh projectless single-agent session.
+ * Live status chips rendered on the same row as the project pill, right above the composer card.
+ * Only genuinely live/safety-relevant state stays here (agent swarm activity, sandbox, allow-all);
+ * navigation utilities (变更 / 文件 / 分支 / 上下文详情) live in the composer's `+` popover instead.
  */
 @Composable
-private fun ComposerQuickMicroStrip(
+private fun ComposerStatusChips(
     session: SessionSummary,
     uiState: AgyUiState,
-    onOpenAgentActivity: () -> Unit,
-    onOpenBranches: () -> Unit,
-    onSelectTab: (WorkspaceTab) -> Unit,
-    onOpenContextUsage: () -> Unit
+    onOpenAgentActivity: () -> Unit
 ) {
     val effectiveActivity = uiState.effectiveActiveAgentActivity
     val hasSwarmOrSubagents = effectiveActivity?.hasAnyActivity == true ||
         session.hasSwarm ||
         session.subagentCount > 0
-    val hasBranches = uiState.hasBranchTree
-    val hasProject = session.projectId.isNotBlank()
-    val dirtyCount = uiState.activeProject?.dirtyCount ?: 0
     val isSandbox = session.isSandbox
     val isAutoApproveAll = session.autoApproveAll
-    val usage = uiState.activeContextUsage
-    val hasContextUsage = (usage != null && (usage.hasWindowData || usage.effectiveUsedTokens > 0L)) ||
-        uiState.activeSessionMetrics?.hasAnyData == true
 
-    if (!hasSwarmOrSubagents && !hasBranches && !hasProject && !isSandbox && !isAutoApproveAll && !hasContextUsage) return
+    if (!hasSwarmOrSubagents && !isSandbox && !isAutoApproveAll) return
 
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(max = 26.dp)
-            .padding(horizontal = 14.dp),
+        modifier = Modifier.horizontalScroll(rememberScrollState()),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Row(
-            modifier = Modifier
-                .weight(1f)
-                .horizontalScroll(rememberScrollState()),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            if (hasSwarmOrSubagents) {
-                AgentActivityChip(
-                    activity = effectiveActivity,
-                    session = session,
-                    onClick = onOpenAgentActivity
-                )
-            }
-            if (hasBranches) {
-                val branchCount = uiState.sessionBranches.size
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .clickable(onClick = onOpenBranches)
+        if (hasSwarmOrSubagents) {
+            AgentActivityChip(
+                activity = effectiveActivity,
+                session = session,
+                onClick = onOpenAgentActivity
+            )
+        }
+        if (isSandbox) {
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = AgyTheme.colors.sandboxContainer
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.AccountTree,
-                            contentDescription = "切换会话分支",
-                            modifier = Modifier.size(11.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = if (branchCount > 1) "分支 ($branchCount)" else "分支",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1
-                        )
-                    }
-                }
-            }
-            if (hasProject) {
-                MicroNavPill(
-                    label = if (dirtyCount > 0) "变更 $dirtyCount" else "变更",
-                    onClick = { onSelectTab(WorkspaceTab.DIFF) }
-                )
-                MicroNavPill(
-                    label = "文件",
-                    onClick = { onSelectTab(WorkspaceTab.FILES) }
-                )
-            }
-            if (isSandbox) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = AgyTheme.colors.sandboxContainer
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Shield,
-                            contentDescription = "沙箱模式",
-                            modifier = Modifier.size(10.dp),
-                            tint = AgyTheme.colors.sandbox
-                        )
-                        Text(
-                            text = "Sandbox",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = AgyTheme.colors.sandbox
-                        )
-                    }
-                }
-            }
-            if (isAutoApproveAll) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = AgyTheme.colors.warningContainer,
-                    border = BorderStroke(1.dp, AgyTheme.colors.warning.copy(alpha = 0.35f))
-                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Shield,
+                        contentDescription = "沙箱模式",
+                        modifier = Modifier.size(11.dp),
+                        tint = AgyTheme.colors.sandbox
+                    )
                     Text(
-                        text = "全部允许",
+                        text = "Sandbox",
                         style = MaterialTheme.typography.labelSmall,
-                        color = AgyTheme.colors.onWarningContainer,
-                        maxLines = 1,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                        color = AgyTheme.colors.sandbox
                     )
                 }
             }
         }
-
-        if (hasContextUsage) {
-            ContextUsageChip(
-                usage = usage,
-                onClick = onOpenContextUsage,
-                compact = true
-            )
+        if (isAutoApproveAll) {
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = AgyTheme.colors.warningContainer,
+                border = BorderStroke(1.dp, AgyTheme.colors.warning.copy(alpha = 0.35f))
+            ) {
+                Text(
+                    text = "全部允许",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AgyTheme.colors.onWarningContainer,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                )
+            }
         }
     }
 }
 
+/**
+ * Codex-style inline model chip inside the composer toolbar: shows `模型 · 思考深度` and opens the
+ * `+` popover directly on the model page (thinking / mode stay one tap away via its back arrow).
+ */
 @Composable
-private fun MicroNavPill(
-    label: String,
-    onClick: () -> Unit
+private fun ComposerModelChip(
+    modelLabel: String?,
+    thinkingLabel: String?,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    Surface(
-        shape = RoundedCornerShape(999.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier
+    Row(
+        modifier = modifier
             .clip(RoundedCornerShape(999.dp))
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(start = 8.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            text = modelLabel ?: "模型",
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+            color = MaterialTheme.colorScheme.onSurface,
             maxLines = 1,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.5.dp)
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false)
+        )
+        if (!thinkingLabel.isNullOrBlank()) {
+            Text(
+                text = " · $thinkingLabel",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1
+            )
+        }
+        Icon(
+            imageVector = Icons.Filled.KeyboardArrowDown,
+            contentDescription = "切换模型与思考深度",
+            modifier = Modifier.size(15.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant
         )
     }
 }
@@ -1561,6 +1547,18 @@ private fun ChatComposerBar(
     draftProjectName: String?,
     projectSelectorTarget: ResolvedProjectTarget,
     onOpenProjectPicker: () -> Unit,
+    statusContent: (@Composable () -> Unit)? = null,
+    contextUsage: ContextUsage? = null,
+    showContextChip: Boolean = false,
+    contextLabel: String? = null,
+    onOpenContextUsage: () -> Unit = {},
+    hasProject: Boolean = false,
+    dirtyCount: Int = 0,
+    hasBranches: Boolean = false,
+    branchCount: Int = 0,
+    onOpenDiff: () -> Unit = {},
+    onOpenFiles: () -> Unit = {},
+    onOpenBranches: () -> Unit = {},
     onPickImage: () -> Unit,
     onPickFile: () -> Unit,
     onStageAttachmentUri: (String) -> Unit,
@@ -1805,93 +1803,53 @@ private fun ChatComposerBar(
             }
         }
 
-        // Compact monochrome project selector pill anchored directly above the top-left of the input card
+        // Codex-style context row above the card: project pill (left) + live status chips (right)
         if (hasServer) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.Start,
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                ComposerProjectSelectorPill(
-                    target = projectSelectorTarget,
-                    onClick = {
-                        if (isPlusMenuOpen) {
-                            onPlusMenuPageChange(null)
+                Box(modifier = Modifier.weight(1f)) {
+                    ComposerProjectSelectorPill(
+                        target = projectSelectorTarget,
+                        onClick = {
+                            if (isPlusMenuOpen) {
+                                onPlusMenuPageChange(null)
+                            }
+                            onOpenProjectPicker()
                         }
-                        onOpenProjectPicker()
+                    )
+                }
+                if (statusContent != null) {
+                    Box(modifier = Modifier.widthIn(max = 220.dp)) {
+                        statusContent()
                     }
-                )
+                }
             }
         }
 
+        val modelSummary = remember(sessionConfig, activeSession) {
+            resolveComposerModelSummary(sessionConfig, activeSession)
+        }
+
         Surface(
-            shape = RoundedCornerShape(26.dp),
+            shape = RoundedCornerShape(24.dp),
             color = agyColors.composerBackground,
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 6.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
-                verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    .padding(start = 6.dp, end = 6.dp, top = 4.dp, bottom = 6.dp)
             ) {
-                // Leading `+` button anchored to floating tactile rounded card popover
-                Box {
-                    Surface(
-                        shape = CircleShape,
-                        color = if (isPlusMenuOpen) {
-                            MaterialTheme.colorScheme.surfaceContainerHigh
-                        } else {
-                            MaterialTheme.colorScheme.surface.copy(alpha = 0f)
-                        },
-                        modifier = Modifier
-                            .size(38.dp)
-                            .clip(CircleShape)
-                            .clickable(enabled = !isSending) {
-                                onPlusMenuPageChange(
-                                    if (isPlusMenuOpen) null else ComposerPlusMenuPage.ROOT
-                                )
-                            }
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Filled.Add,
-                                contentDescription = if (isPlusMenuOpen) "关闭扩展菜单" else "展开附件与模型选项",
-                                modifier = Modifier
-                                    .size(22.dp)
-                                    .graphicsLayer { rotationZ = plusRotation },
-                                tint = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                    }
-
-                    if (plusMenuPage != null) {
-                        ComposerPlusMenuPopup(
-                            initialPage = plusMenuPage,
-                            hasSession = hasSession,
-                            canAttach = canCompose,
-                            activeSession = activeSession,
-                            sessionConfig = sessionConfig,
-                            onPickImage = onPickImage,
-                            onPickFile = onPickFile,
-                            onSelectModel = onSelectModel,
-                            onSelectThinking = onSelectThinking,
-                            onSelectMode = onSelectMode,
-                            onRefreshOptions = onRefreshConfig,
-                            onOpenQuota = onOpenQuota,
-                            onDismiss = { onPlusMenuPageChange(null) }
-                        )
-                    }
-                }
-
                 // Borderless input (NEVER disabled while running, supports IME/clipboard image paste,
                 // and immediately usable in zero-session draft mode!)
                 Box(
                     modifier = Modifier
-                        .weight(1f)
-                        .padding(horizontal = 4.dp, vertical = 9.dp)
+                        .fillMaxWidth()
+                        .padding(start = 10.dp, end = 10.dp, top = 9.dp, bottom = 6.dp)
                 ) {
                     if (draftText.isEmpty()) {
                         Text(
@@ -1911,7 +1869,7 @@ private fun ChatComposerBar(
                     BasicTextField(
                         state = draftState,
                         enabled = canCompose,
-                        lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 5),
+                        lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 6),
                         textStyle = MaterialTheme.typography.bodyLarge.copy(
                             color = MaterialTheme.colorScheme.onSurface
                         ),
@@ -1927,87 +1885,172 @@ private fun ChatComposerBar(
                     )
                 }
 
-                // Trailing action buttons:
-                // - Running & empty: circular Stop (■)
-                // - Running & non-empty: compact Stop (■) + high-contrast Send/Interject (↑)
-                // - Idle: high-contrast Send (↑)
-                if (isRunning) {
-                    Surface(
-                        shape = CircleShape,
-                        color = if (hasInput) {
-                            MaterialTheme.colorScheme.surface
-                        } else {
-                            agyColors.sendButtonBackground
-                        },
-                        border = if (hasInput) {
-                            BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                        } else {
-                            null
-                        },
-                        modifier = Modifier
-                            .size(38.dp)
-                            .clip(CircleShape)
-                            .clickable(onClick = onCancel)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Filled.Stop,
-                                contentDescription = "停止生成",
-                                tint = if (hasInput) {
-                                    MaterialTheme.colorScheme.onSurface
-                                } else {
-                                    agyColors.sendButtonContent
-                                },
-                                modifier = Modifier.size(18.dp)
+                // Toolbar: [+]  [model · thinking]  ……  [context ring]  [stop] [send]
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    // Leading `+` button anchored to floating tactile rounded card popover
+                    Box {
+                        Surface(
+                            shape = CircleShape,
+                            color = if (isPlusMenuOpen) {
+                                MaterialTheme.colorScheme.surfaceContainerHigh
+                            } else {
+                                MaterialTheme.colorScheme.surface.copy(alpha = 0f)
+                            },
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .clickable(enabled = !isSending) {
+                                    onPlusMenuPageChange(
+                                        if (isPlusMenuOpen) null else ComposerPlusMenuPage.ROOT
+                                    )
+                                }
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Filled.Add,
+                                    contentDescription = if (isPlusMenuOpen) "关闭扩展菜单" else "附件、模型与更多选项",
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .graphicsLayer { rotationZ = plusRotation },
+                                    tint = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+
+                        if (plusMenuPage != null) {
+                            ComposerPlusMenuPopup(
+                                initialPage = plusMenuPage,
+                                hasSession = hasSession,
+                                canAttach = canCompose,
+                                activeSession = activeSession,
+                                sessionConfig = sessionConfig,
+                                onPickImage = onPickImage,
+                                onPickFile = onPickFile,
+                                onSelectModel = onSelectModel,
+                                onSelectThinking = onSelectThinking,
+                                onSelectMode = onSelectMode,
+                                onRefreshOptions = onRefreshConfig,
+                                onOpenQuota = onOpenQuota,
+                                hasProject = hasProject,
+                                dirtyCount = dirtyCount,
+                                hasBranches = hasBranches,
+                                branchCount = branchCount,
+                                contextLabel = contextLabel,
+                                onOpenDiff = onOpenDiff,
+                                onOpenFiles = onOpenFiles,
+                                onOpenBranches = onOpenBranches,
+                                onOpenContextUsage = if (hasSession) onOpenContextUsage else null,
+                                onDismiss = { onPlusMenuPageChange(null) }
                             )
                         }
                     }
-                }
 
-                if (!isRunning || hasInput) {
-                    Surface(
-                        shape = CircleShape,
-                        color = if (canSend) {
-                            agyColors.sendButtonBackground
-                        } else {
-                            MaterialTheme.colorScheme.outlineVariant
-                        },
-                        modifier = Modifier
-                            .size(38.dp)
-                            .clip(CircleShape)
-                            .clickable(enabled = canSend) {
-                                val textToSend = draftState.text.toString()
-                                draftState.clearText()
-                                slashPopoverDismissedForText = null
-                                if (isRunning && preferInterrupt) {
-                                    onInterruptAndSend(textToSend)
-                                } else {
-                                    onSend(textToSend, PromptMode.AUTO)
-                                }
-                            }
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            if (isSending) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = agyColors.sendButtonContent
-                                )
+                    if (canCompose) {
+                        ComposerModelChip(
+                            modelLabel = modelSummary.modelLabel,
+                            thinkingLabel = modelSummary.thinkingLabel,
+                            enabled = !isSending,
+                            onClick = { onPlusMenuPageChange(ComposerPlusMenuPage.MODEL) },
+                            modifier = Modifier.widthIn(max = 176.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.weight(1f))
+
+                    if (showContextChip) {
+                        ContextUsageChip(
+                            usage = contextUsage,
+                            onClick = onOpenContextUsage,
+                            compact = true
+                        )
+                    }
+
+                    // Trailing action buttons:
+                    // - Running & empty: circular Stop (■)
+                    // - Running & non-empty: compact Stop (■) + high-contrast Send/Interject (↑)
+                    // - Idle: high-contrast Send (↑)
+                    if (isRunning) {
+                        Surface(
+                            shape = CircleShape,
+                            color = if (hasInput) {
+                                MaterialTheme.colorScheme.surface
                             } else {
+                                agyColors.sendButtonBackground
+                            },
+                            border = if (hasInput) {
+                                BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                            } else {
+                                null
+                            },
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .clickable(onClick = onCancel)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
                                 Icon(
-                                    imageVector = if (isRunning && preferInterrupt) {
-                                        Icons.Filled.Bolt
+                                    imageVector = Icons.Filled.Stop,
+                                    contentDescription = "停止生成",
+                                    tint = if (hasInput) {
+                                        MaterialTheme.colorScheme.onSurface
                                     } else {
-                                        Icons.Filled.ArrowUpward
-                                    },
-                                    contentDescription = if (isRunning) "插话发送" else "发送",
-                                    tint = if (canSend) {
                                         agyColors.sendButtonContent
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
                                     },
-                                    modifier = Modifier.size(19.dp)
+                                    modifier = Modifier.size(18.dp)
                                 )
+                            }
+                        }
+                    }
+
+                    if (!isRunning || hasInput) {
+                        Surface(
+                            shape = CircleShape,
+                            color = if (canSend) {
+                                agyColors.sendButtonBackground
+                            } else {
+                                MaterialTheme.colorScheme.outlineVariant
+                            },
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .clickable(enabled = canSend) {
+                                    val textToSend = draftState.text.toString()
+                                    draftState.clearText()
+                                    slashPopoverDismissedForText = null
+                                    if (isRunning && preferInterrupt) {
+                                        onInterruptAndSend(textToSend)
+                                    } else {
+                                        onSend(textToSend, PromptMode.AUTO)
+                                    }
+                                }
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                if (isSending) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = agyColors.sendButtonContent
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = if (isRunning && preferInterrupt) {
+                                            Icons.Filled.Bolt
+                                        } else {
+                                            Icons.Filled.ArrowUpward
+                                        },
+                                        contentDescription = if (isRunning) "插话发送" else "发送",
+                                        tint = if (canSend) {
+                                            agyColors.sendButtonContent
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+                                        },
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -2235,8 +2278,7 @@ private fun EmptySessionPlaceholder(
     projects: List<ProjectSummary>,
     selectedDraftProjectId: String,
     onSelectDraftProject: (String?) -> Unit,
-    onCreateSession: () -> Unit,
-    onOpenDrawer: () -> Unit
+    onCreateSession: () -> Unit
 ) {
     Column(
         modifier = Modifier
@@ -2245,6 +2287,13 @@ private fun EmptySessionPlaceholder(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
+        Icon(
+            painter = painterResource(id = R.drawable.ic_notification),
+            contentDescription = null,
+            modifier = Modifier.size(34.dp),
+            tint = MaterialTheme.colorScheme.onSurface
+        )
+        Spacer(modifier = Modifier.height(14.dp))
         Text(
             text = "有什么我可以帮你？",
             style = MaterialTheme.typography.titleLarge,
@@ -2252,7 +2301,7 @@ private fun EmptySessionPlaceholder(
         )
         Spacer(modifier = Modifier.height(8.dp))
         Text(
-            text = "直接下方输入即可开始对话，或先切换目标工作区 / 无项目 (No Project)。",
+            text = "直接在下方输入即可开始，或先选择工作区。",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -2277,26 +2326,22 @@ private fun EmptySessionPlaceholder(
                 )
             }
         }
-        Spacer(modifier = Modifier.height(18.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            OutlinedButton(
-                onClick = onCreateSession,
-                shape = RoundedCornerShape(999.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Add,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("高级选项")
-            }
-            OutlinedButton(
-                onClick = onOpenDrawer,
-                shape = RoundedCornerShape(999.dp)
-            ) {
-                Text("会话列表")
-            }
+        Spacer(modifier = Modifier.height(14.dp))
+        // Session list is already one tap away via the top-left drawer ball; keep only the
+        // advanced creation entry (sandbox / custom title) as a quiet secondary action.
+        TextButton(onClick = onCreateSession) {
+            Icon(
+                imageVector = Icons.Filled.Tune,
+                contentDescription = null,
+                modifier = Modifier.size(15.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = "高级新建（沙箱 / 标题）",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }

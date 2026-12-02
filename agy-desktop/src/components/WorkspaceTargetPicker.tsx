@@ -81,7 +81,7 @@ export function WorkspaceTargetPicker({
         }
         className={
           variant === 'strip'
-            ? 'inline-flex max-w-[220px] items-center gap-1.5 rounded-lg px-1.5 py-0.5 text-[12.5px] font-medium text-[var(--ink-secondary)]'
+            ? 'inline-flex min-w-0 max-w-[360px] items-center gap-1.5 rounded-lg px-1.5 py-0.5 text-[12px] font-medium text-[var(--ink-secondary)]'
             : 'inline-flex h-7 max-w-[200px] items-center gap-1.5 rounded-full bg-[var(--bg-surface-subtle)] px-2.5 text-[11.5px] font-medium text-[var(--ink-secondary)]'
         }
       >
@@ -99,7 +99,7 @@ export function WorkspaceTargetPicker({
                 activeSession.project_id}
             </span>
             {activeProject?.git_branch && (
-              <span className="hidden items-center gap-0.5 truncate rounded-md bg-[var(--bg-surface)]/80 px-1.5 py-0.2 text-[10.5px] font-normal text-[var(--ink-faint)] sm:inline-flex">
+              <span className="hidden max-w-[160px] shrink items-center gap-0.5 truncate rounded-md bg-[var(--bg-surface)]/80 px-1.5 py-0.2 text-[10.5px] font-normal text-[var(--ink-faint)] sm:inline-flex">
                 <GitBranch className="h-2.5 w-2.5 shrink-0" />
                 {activeProject.git_branch}
               </span>
@@ -132,7 +132,7 @@ export function WorkspaceTargetPicker({
         }
         className={
           variant === 'strip'
-            ? 'inline-flex max-w-[260px] items-center gap-1.5 rounded-lg px-1.5 py-0.5 text-[12.5px] font-medium text-[var(--ink-primary)] transition hover:bg-black/[0.04] focus:outline-none dark:hover:bg-white/[0.06]'
+            ? 'inline-flex min-w-0 max-w-[360px] items-center gap-1.5 rounded-lg px-1.5 py-0.5 text-[12px] font-medium text-[var(--ink-primary)] transition hover:bg-black/[0.04] focus:outline-none dark:hover:bg-white/[0.06]'
             : 'inline-flex h-7 max-w-[240px] items-center gap-1.5 rounded-full bg-[var(--bg-surface-subtle)] px-2.5 text-[12px] font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-surface-hover)] focus:outline-none'
         }
       >

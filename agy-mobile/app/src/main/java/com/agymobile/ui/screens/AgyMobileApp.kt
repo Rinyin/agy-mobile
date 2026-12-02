@@ -66,6 +66,7 @@ import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
@@ -75,6 +76,8 @@ import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -112,6 +115,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -122,6 +127,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.agymobile.R
 import com.agymobile.model.ConnectionState
 import com.agymobile.model.ProjectSummary
 import com.agymobile.model.ServerProfile
@@ -299,6 +305,15 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                     onSelectSession = { sessionId ->
                         viewModel.selectSession(sessionId)
                         scope.launch { drawerState.close() }
+                    },
+                    onNewChat = {
+                        scope.launch { drawerState.close() }
+                        if (uiState.selectedTab != WorkspaceTab.CHAT) {
+                            viewModel.selectTab(WorkspaceTab.CHAT)
+                        }
+                        if (uiState.activeSessionId != null) {
+                            viewModel.startNewDraft()
+                        }
                     },
                     onCreateSessionClick = {
                         scope.launch { drawerState.close() }
@@ -574,7 +589,7 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
             )
         }
 
-        // Official Antigravity Ecosystem BottomSheet (MCP / Plugins / Agents)
+        // MCP & Extensions BottomSheet (wraps official `agy mcp` / `agy plugin` / `agy agents` CLI)
         if (showEcosystemSheet) {
             EcosystemSheet(
                 mcpResponse = uiState.mcpResponse,
@@ -959,7 +974,7 @@ private fun AuthRequiredBanner(
                 )
                 Text(
                     text = message?.ifBlank { null }
-                        ?: "服务器 Antigravity 登录凭证已失效（AGY_AUTH_REQUIRED），请 SSH 登录 Ubuntu 服务器执行 agy acp --login。",
+                        ?: "服务器上官方 agy 的登录凭证已失效（AGY_AUTH_REQUIRED），请 SSH 登录服务器执行 agy acp --login。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onErrorContainer,
                     modifier = Modifier.weight(1f)
@@ -1011,13 +1026,15 @@ private fun AuthRequiredBanner(
 }
 
 /**
- * Airy ChatGPT-style monochrome navigation drawer:
- * - Multi-server switcher + online status dot + "扫码添加服务器" + remove server
- * - Optional pending-approval quick jump banner (ONLY when pending > 0)
+ * Airy Codex-style monochrome navigation drawer:
+ * - Top: multi-server switcher (online dot, server list, remove server, QR pairing inside the menu)
+ * - Primary: one prominent "新对话" row (+ quiet advanced-creation icon for sandbox / custom title)
+ * - Urgent: pending-approval quick jump banner (ONLY when pending > 0)
  * - Optional 3-tab workspace switcher (`对话 / 变更 / 文件`) when active session has a project
  * - Quiet project filter chips with Git branch & dirty count
  * - Session list with active / waiting_permission pinned at top + red pending badge + close session
- * - Sticky bottom Settings & Notifications footer
+ * - Bottom: ONE compact account/settings footer row that opens a secondary menu containing
+ *   MCP & extensions, quota & usage, server proxy, QR pairing and Settings (rarely used utilities).
  */
 @Composable
 private fun AgyDrawerContent(
@@ -1029,6 +1046,7 @@ private fun AgyDrawerContent(
     onSelectTab: (WorkspaceTab) -> Unit,
     onSelectProjectFilter: (String?) -> Unit,
     onSelectSession: (String) -> Unit,
+    onNewChat: () -> Unit,
     onCreateSessionClick: () -> Unit,
     onRequestDeleteSession: (SessionSummary) -> Unit,
     onOpenQuota: () -> Unit,
@@ -1049,99 +1067,80 @@ private fun AgyDrawerContent(
                 .statusBarsPadding()
                 .navigationBarsPadding()
         ) {
-            // Top multi-server switcher + QR add server
+            // 1. Multi-server switcher (QR pairing lives inside the expanded menu + footer menu)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                    .padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                val activeServer = uiState.activeServer
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable {
+                            if (uiState.servers.isEmpty()) {
+                                onAddServer()
+                            } else {
+                                serverMenuExpanded = !serverMenuExpanded
+                            }
+                        }
                 ) {
-                    val activeServer = uiState.activeServer
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { serverMenuExpanded = !serverMenuExpanded }
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(9.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        if (activeServer?.isOnline == true || uiState.connectionState == ConnectionState.CONNECTED) {
-                                            agyColors.online
-                                        } else {
-                                            agyColors.offline
-                                        }
-                                    )
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (activeServer?.isOnline == true || uiState.connectionState == ConnectionState.CONNECTED) {
+                                        agyColors.online
+                                    } else {
+                                        agyColors.offline
+                                    }
+                                )
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = activeServer?.name ?: "未连接服务器",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
-                            Column(modifier = Modifier.weight(1f)) {
+                            if (activeServer != null) {
                                 Text(
-                                    text = activeServer?.name ?: "未连接服务器",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.onSurface,
+                                    text = activeServer.baseUrl,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                if (activeServer != null) {
-                                    Text(
-                                        text = activeServer.baseUrl,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
                             }
-                            Icon(
-                                imageVector = if (serverMenuExpanded) {
-                                    Icons.Filled.ExpandLess
-                                } else {
-                                    Icons.Filled.ExpandMore
-                                },
-                                contentDescription = "切换服务器",
-                                modifier = Modifier.size(17.dp),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
                         }
-                    }
-
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(onClick = onAddServer)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Filled.QrCodeScanner,
-                                contentDescription = "扫码添加服务器",
-                                modifier = Modifier.size(19.dp),
-                                tint = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
+                        Icon(
+                            imageVector = if (serverMenuExpanded) {
+                                Icons.Filled.ExpandLess
+                            } else {
+                                Icons.Filled.ExpandMore
+                            },
+                            contentDescription = "切换服务器",
+                            modifier = Modifier.size(17.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
 
                 if (serverMenuExpanded) {
                     Surface(
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(12.dp),
                         color = MaterialTheme.colorScheme.surface,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                         modifier = Modifier.fillMaxWidth()
@@ -1257,9 +1256,50 @@ private fun AgyDrawerContent(
                 }
             }
 
-            HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
+            // 2. Primary action: New chat (Codex sidebar top) + quiet advanced-creation entry
+            if (uiState.activeServer != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 8.dp, end = 10.dp, top = 2.dp, bottom = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = onNewChat)
+                            .padding(horizontal = 10.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.DriveFileRenameOutline,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "新对话",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                    IconButton(
+                        onClick = onCreateSessionClick,
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Tune,
+                            contentDescription = "高级新建会话（沙箱 / 标题）",
+                            modifier = Modifier.size(17.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
 
-            // Pending approval quick-jump row (ONLY when another/current session awaits approval)
+            // 3. Pending approval quick-jump row (ONLY when another/current session awaits approval)
             if (uiState.globalPendingPermissionCount > 0) {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
@@ -1267,7 +1307,7 @@ private fun AgyDrawerContent(
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f)),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                        .padding(horizontal = 14.dp, vertical = 6.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .clickable(onClick = onJumpToPendingPermission)
                 ) {
@@ -1303,7 +1343,7 @@ private fun AgyDrawerContent(
                 }
             }
 
-            // Workspace view switcher (`对话 / 变更 / 文件`) cleanly inside Drawer when a project is active
+            // 4. Workspace view switcher (`对话 / 变更 / 文件`) cleanly inside Drawer when a project is active
             val hasActiveProject = uiState.activeProject != null ||
                 uiState.activeSession?.projectId?.isNotBlank() == true
             if (uiState.activeServer != null && hasActiveProject) {
@@ -1311,7 +1351,7 @@ private fun AgyDrawerContent(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     DrawerWorkspaceTabPill(
@@ -1333,23 +1373,17 @@ private fun AgyDrawerContent(
                         modifier = Modifier.weight(1f)
                     )
                 }
-                HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
             }
 
-            // Project filter chips: 全部 / 无项目 (CLI) / whitelisted projects
+            // 5. Project filter chips: 全部 / 无项目 (CLI) / whitelisted projects
             if (uiState.activeServer != null) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 10.dp, bottom = 10.dp),
+                        .padding(top = 10.dp, bottom = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text(
-                        text = "项目筛选",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 16.dp)
-                    )
+                    DrawerSectionLabel(text = "项目")
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1382,36 +1416,14 @@ private fun AgyDrawerContent(
                         }
                     }
                 }
-                HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
             }
 
-            // Sessions header + New Session button (always available once connected to a server)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = "会话列表（${uiState.filteredSessions.size}）",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                if (uiState.activeServer != null) {
-                    TextButton(onClick = onCreateSessionClick) {
-                        Icon(
-                            imageVector = Icons.Filled.Add,
-                            contentDescription = null,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Spacer(modifier = Modifier.width(3.dp))
-                        Text("新建会话", style = MaterialTheme.typography.labelMedium)
-                    }
-                }
+            // 6. Sessions section label
+            Box(modifier = Modifier.padding(top = 10.dp, bottom = 4.dp)) {
+                DrawerSectionLabel(text = "会话 · ${uiState.filteredSessions.size}")
             }
 
-            // Session list (active / waiting_permission already pinned at top via uiState.filteredSessions)
+            // 7. Session list (active / waiting_permission already pinned at top via uiState.filteredSessions)
             LazyColumn(
                 modifier = Modifier
                     .weight(1f)
@@ -1422,7 +1434,11 @@ private fun AgyDrawerContent(
                 if (uiState.filteredSessions.isEmpty()) {
                     item(key = "empty_sessions", contentType = "empty_sessions") {
                         Text(
-                            text = "暂无会话，点击右上角新建。",
+                            text = if (uiState.activeServer != null) {
+                                "暂无会话，点击上方「新对话」开始。"
+                            } else {
+                                "尚未连接服务器。"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 16.dp)
@@ -1448,195 +1464,244 @@ private fun AgyDrawerContent(
                 }
             }
 
-            // Sticky footer: Antigravity Ecosystem + Remote Proxy (when proxy-enabled/Windows) + Account Quota + Settings
-            if (uiState.activeServer != null) {
-                val ecosystemSummary = buildEcosystemDrawerSummary(
-                    mcpResponse = uiState.mcpResponse,
-                    pluginsResponse = uiState.pluginsResponse,
-                    agentsResponse = uiState.agentsResponse
+            // 8. Single compact account / settings footer (opens secondary utilities menu)
+            HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
+            DrawerAccountFooter(
+                uiState = uiState,
+                onAddServer = onAddServer,
+                onOpenQuota = onOpenQuota,
+                onOpenEcosystem = onOpenEcosystem,
+                onOpenProxy = onOpenProxy,
+                onOpenSettings = onOpenSettings
+            )
+        }
+    }
+}
+
+@Composable
+private fun DrawerSectionLabel(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(horizontal = 18.dp)
+    )
+}
+
+/**
+ * Codex-style single bottom entry: Tern mark + app name + live quota summary + gear.
+ * Tapping opens a secondary menu with the rarely used utilities that previously occupied
+ * four separate sticky footer rows (MCP 与扩展 / 额度与用量 / 服务端代理 / 设置) plus QR pairing.
+ */
+@Composable
+private fun DrawerAccountFooter(
+    uiState: AgyUiState,
+    onAddServer: () -> Unit,
+    onOpenQuota: () -> Unit,
+    onOpenEcosystem: () -> Unit,
+    onOpenProxy: () -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    val agyColors = AgyTheme.colors
+    var menuExpanded by remember { mutableStateOf(false) }
+    val hasServer = uiState.activeServer != null
+    val quotaSummary = if (hasServer) buildQuotaDrawerSummary(uiState.quotaSnapshot) else null
+    val ecosystemSummary = if (hasServer) {
+        buildEcosystemDrawerSummary(
+            mcpResponse = uiState.mcpResponse,
+            pluginsResponse = uiState.pluginsResponse,
+            agentsResponse = uiState.agentsResponse
+        )
+    } else {
+        null
+    }
+    val showProxy = hasServer && uiState.showProxyEntryInDrawer
+    val proxySummary = if (showProxy) buildProxyDrawerSummary(uiState.proxyStatus) else null
+    val isProxyReloadPending = showProxy && uiState.proxyStatus?.reloadPending == true
+
+    Box(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { menuExpanded = true }
+                .padding(horizontal = 14.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(32.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.onSurface),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    painter = painterResource(id = R.drawable.ic_notification),
+                    contentDescription = null,
+                    modifier = Modifier.size(19.dp),
+                    tint = MaterialTheme.colorScheme.surface
                 )
-                HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(onClick = onOpenEcosystem)
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Extension,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(1.dp)
-                    ) {
-                        Text(
-                            text = "Antigravity 生态",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = ecosystemSummary ?: "MCP · 插件 · 代理",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    Icon(
-                        imageVector = Icons.Filled.ChevronRight,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                if (uiState.showProxyEntryInDrawer) {
-                    val proxySummary = buildProxyDrawerSummary(uiState.proxyStatus)
-                    val isReloadPending = uiState.proxyStatus?.reloadPending == true
-                    HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
-                    Row(
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(id = R.string.app_name),
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1
+                )
+                Text(
+                    text = quotaSummary ?: "设置、扩展与额度",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Box {
+                Icon(
+                    imageVector = Icons.Filled.Settings,
+                    contentDescription = "设置与更多",
+                    modifier = Modifier.size(19.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (isProxyReloadPending) {
+                    Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable(onClick = onOpenProxy)
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Language,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                            tint = if (isReloadPending) {
-                                agyColors.warning
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            }
-                        )
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(1.dp)
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    text = "服务端代理",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                if (isReloadPending) {
-                                    Surface(
-                                        shape = RoundedCornerShape(999.dp),
-                                        color = agyColors.warningContainer
-                                    ) {
-                                        Text(
-                                            text = "待重载",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = agyColors.onWarningContainer,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
-                                        )
-                                    }
-                                }
-                            }
-                            if (!proxySummary.isNullOrBlank()) {
-                                Text(
-                                    text = proxySummary,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                        Icon(
-                            imageVector = Icons.Filled.ChevronRight,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-
-                val quotaSummary = buildQuotaDrawerSummary(uiState.quotaSnapshot)
-                HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(onClick = onOpenQuota)
-                        .padding(horizontal = 16.dp, vertical = 13.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.DataUsage,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            .align(Alignment.TopEnd)
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(agyColors.warning)
                     )
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(1.dp)
-                    ) {
-                        Text(
-                            text = "账户额度",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        if (!quotaSummary.isNullOrBlank()) {
+                }
+            }
+        }
+
+        DropdownMenu(
+            expanded = menuExpanded,
+            onDismissRequest = { menuExpanded = false },
+            shape = RoundedCornerShape(16.dp),
+            containerColor = agyColors.popoverBackground,
+            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier.widthIn(min = 252.dp)
+        ) {
+            if (hasServer) {
+                DrawerFooterMenuItem(
+                    icon = Icons.Outlined.Extension,
+                    label = "MCP 与扩展",
+                    subtitle = ecosystemSummary ?: "MCP · 插件 · 代理",
+                    onClick = {
+                        menuExpanded = false
+                        onOpenEcosystem()
+                    }
+                )
+                DrawerFooterMenuItem(
+                    icon = Icons.Outlined.DataUsage,
+                    label = "额度与用量",
+                    subtitle = quotaSummary ?: "模型额度与 AI Credits",
+                    onClick = {
+                        menuExpanded = false
+                        onOpenQuota()
+                    }
+                )
+                if (showProxy) {
+                    DrawerFooterMenuItem(
+                        icon = Icons.Outlined.Language,
+                        label = "服务端代理",
+                        subtitle = proxySummary,
+                        badge = if (isProxyReloadPending) "待重载" else null,
+                        iconTint = if (isProxyReloadPending) agyColors.warning else null,
+                        onClick = {
+                            menuExpanded = false
+                            onOpenProxy()
+                        }
+                    )
+                }
+                HorizontalDivider(
+                    thickness = 0.5.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant,
+                    modifier = Modifier.padding(vertical = 4.dp)
+                )
+            }
+            DrawerFooterMenuItem(
+                icon = Icons.Filled.QrCodeScanner,
+                label = "扫码添加服务器",
+                subtitle = "配对新的 Bridge",
+                onClick = {
+                    menuExpanded = false
+                    onAddServer()
+                }
+            )
+            DrawerFooterMenuItem(
+                icon = Icons.Filled.Settings,
+                label = "设置",
+                subtitle = "通知、后台保活与外观",
+                onClick = {
+                    menuExpanded = false
+                    onOpenSettings()
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun DrawerFooterMenuItem(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    subtitle: String?,
+    onClick: () -> Unit,
+    badge: String? = null,
+    iconTint: Color? = null
+) {
+    val agyColors = AgyTheme.colors
+    DropdownMenuItem(
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1
+                    )
+                    if (!badge.isNullOrBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = agyColors.warningContainer
+                        ) {
                             Text(
-                                text = quotaSummary,
+                                text = badge,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                color = agyColors.onWarningContainer,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
                             )
                         }
                     }
-                    Icon(
-                        imageVector = Icons.Filled.ChevronRight,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
-
-            HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(onClick = onOpenSettings)
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Settings,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    text = "设置、通知与后台保活",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.weight(1f)
-                )
-                Icon(
-                    imageVector = Icons.Filled.ChevronRight,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-    }
+        },
+        leadingIcon = {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+                tint = iconTint ?: MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        },
+        onClick = onClick
+    )
 }
 
 @Composable
@@ -2166,7 +2231,7 @@ private fun SettingsOnboardingSheet(
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             Text(
-                text = "设置与后台保活",
+                text = "设置",
                 style = MaterialTheme.typography.titleLarge,
                 color = MaterialTheme.colorScheme.onSurface
             )
@@ -2430,6 +2495,40 @@ private fun SettingsOnboardingSheet(
                     }
                 }
             }
+
+            // About: honest product identity (independent client driving the official agy runtime)
+            HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.onSurface),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        painter = painterResource(id = R.drawable.ic_notification),
+                        contentDescription = null,
+                        modifier = Modifier.size(17.dp),
+                        tint = MaterialTheme.colorScheme.surface
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(id = R.string.app_name),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "自托管的私网远程客户端，通过服务器上未修改的官方 agy acp 运行 Agent。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
         }
     }
 }
@@ -2449,27 +2548,27 @@ private fun NoServersOnboardingScreen(
     ) {
         Surface(
             shape = CircleShape,
-            color = MaterialTheme.colorScheme.surfaceContainer,
+            color = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.size(64.dp)
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Icon(
-                    imageVector = Icons.Filled.QrCodeScanner,
+                    painter = painterResource(id = R.drawable.ic_notification),
                     contentDescription = null,
-                    modifier = Modifier.size(28.dp),
-                    tint = MaterialTheme.colorScheme.onSurface
+                    modifier = Modifier.size(36.dp),
+                    tint = MaterialTheme.colorScheme.surface
                 )
             }
         }
         Spacer(modifier = Modifier.height(18.dp))
         Text(
-            text = "连接你的 Ubuntu 服务器",
+            text = "欢迎使用 ${stringResource(id = R.string.app_name)}",
             style = MaterialTheme.typography.titleLarge,
             color = MaterialTheme.colorScheme.onSurface
         )
         Spacer(modifier = Modifier.height(8.dp))
         Text(
-            text = "在私网（Tailscale / WireGuard）中运行 agy-bridge pair，扫描终端二维码即可无缝远程控制官方 agy acp Agent。",
+            text = "在私网（Tailscale / WireGuard / 局域网）中的服务器上运行 agy-bridge pair，扫描终端二维码即可远程控制服务器上的官方 agy acp Agent。",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )

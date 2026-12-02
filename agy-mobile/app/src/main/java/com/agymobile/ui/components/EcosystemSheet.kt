@@ -71,7 +71,7 @@ enum class EcosystemTab {
 }
 
 /**
- * Compact live summary shown in the Side Drawer's "Antigravity 生态" row once loaded
+ * Compact live summary shown in the drawer footer menu's "MCP 与扩展" item once loaded
  * (e.g. "2 MCP · 3 插件 · 4 代理"). Returns null before first load or when unsupported.
  */
 fun buildEcosystemDrawerSummary(
@@ -199,7 +199,7 @@ fun EcosystemSheet(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = "Antigravity 生态",
+                    text = "MCP 与扩展",
                     style = MaterialTheme.typography.titleLarge,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1

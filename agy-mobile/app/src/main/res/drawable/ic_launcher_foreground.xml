@@ -1,102 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Tern brand glyph: gull-wing tern with forked tail (reads as a bird and a "T"). -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-
-    <group>
-        <!-- Official Google Antigravity curved arch silhouette scaled cleanly inside 66dp adaptive safe zone -->
-        <clip-path android:pathData="M72.73,73.76C75.30,75.70 79.16,74.41 75.62,70.87C65.01,60.58 67.26,32.27 54.07,32.27C40.88,32.27 43.13,60.58 32.52,70.87C28.66,74.73 32.84,75.70 35.41,73.76C45.39,67.01 44.74,55.11 54.07,55.11C63.40,55.11 62.76,67.01 72.73,73.76Z" />
-
-        <!-- Base official Google Blue -->
-        <path
-            android:fillColor="#3186FF"
-            android:pathData="M0,0H108V108H0Z" />
-
-        <!-- Upper-left Green radial glow -->
-        <path android:pathData="M0,0H108V108H0Z">
-            <aapt:attr name="android:fillColor">
-                <gradient
-                    android:centerX="39.0"
-                    android:centerY="48.0"
-                    android:gradientRadius="18.5"
-                    android:type="radial">
-                    <item
-                        android:color="#F000B95C"
-                        android:offset="0.0" />
-                    <item
-                        android:color="#9900B95C"
-                        android:offset="0.5" />
-                    <item
-                        android:color="#0000B95C"
-                        android:offset="1.0" />
-                </gradient>
-            </aapt:attr>
-        </path>
-
-        <!-- Upper-right Red radial glow -->
-        <path android:pathData="M0,0H108V108H0Z">
-            <aapt:attr name="android:fillColor">
-                <gradient
-                    android:centerX="65.8"
-                    android:centerY="40.5"
-                    android:gradientRadius="18.5"
-                    android:type="radial">
-                    <item
-                        android:color="#F5FC413D"
-                        android:offset="0.0" />
-                    <item
-                        android:color="#A6FC413D"
-                        android:offset="0.52" />
-                    <item
-                        android:color="#00FC413D"
-                        android:offset="1.0" />
-                </gradient>
-            </aapt:attr>
-        </path>
-
-        <!-- Top-left apex Yellow radial glow -->
-        <path android:pathData="M0,0H108V108H0Z">
-            <aapt:attr name="android:fillColor">
-                <gradient
-                    android:centerX="48.5"
-                    android:centerY="33.8"
-                    android:gradientRadius="15.5"
-                    android:type="radial">
-                    <item
-                        android:color="#FFFBBC04"
-                        android:offset="0.0" />
-                    <item
-                        android:color="#B3FFE432"
-                        android:offset="0.48" />
-                    <item
-                        android:color="#00FFE432"
-                        android:offset="1.0" />
-                </gradient>
-            </aapt:attr>
-        </path>
-
-        <!-- Lower-center Blue radial lift matching the official inner arch blend -->
-        <path android:pathData="M0,0H108V108H0Z">
-            <aapt:attr name="android:fillColor">
-                <gradient
-                    android:centerX="54.1"
-                    android:centerY="59.7"
-                    android:gradientRadius="19.5"
-                    android:type="radial">
-                    <item
-                        android:color="#F03186FF"
-                        android:offset="0.0" />
-                    <item
-                        android:color="#993186FF"
-                        android:offset="0.52" />
-                    <item
-                        android:color="#003186FF"
-                        android:offset="1.0" />
-                </gradient>
-            </aapt:attr>
-        </path>
-    </group>
+    <path android:pathData="M54,36.33C54.82,38.14 55.63,40.41 56.08,42.94C58.98,41.86 62.16,40.59 65.33,40.68C69.41,40.86 73.48,43.58 77.11,48.11C71.67,46.57 65.78,46.39 60.8,48.02C59.08,48.56 57.99,49.47 57.44,50.74L55.72,58.53L61.7,71.67L54,63.97L46.3,71.67L52.28,58.53L50.56,50.74C50.01,49.47 48.92,48.56 47.2,48.02C42.22,46.39 36.33,46.57 30.89,48.11C34.52,43.58 38.59,40.86 42.67,40.68C45.84,40.59 49.02,41.86 51.92,42.94C52.37,40.41 53.18,38.14 54,36.33Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="0"
+                android:startY="36"
+                android:endX="0"
+                android:endY="72">
+                <item android:offset="0" android:color="#FFFFFFFF" />
+                <item android:offset="1" android:color="#FFA5F3FC" />
+            </gradient>
+        </aapt:attr>
+    </path>
 </vector>

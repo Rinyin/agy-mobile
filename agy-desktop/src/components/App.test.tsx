@@ -36,8 +36,12 @@ describe('Desktop UI Components & Store Transitions', () => {
 
     expect(document.documentElement.getAttribute('data-theme')).toBe('light');
 
-    // Toggle theme via Titlebar button
-    fireEvent.click(screen.getByRole('button', { name: 'Toggle theme' }));
+    // Theme lives in the sidebar's secondary Settings menu (Codex-style)
+    fireEvent.click(screen.getByRole('button', { name: 'Settings and more' }));
+    const settingsMenu = screen.getByTestId('settings-menu');
+    expect(within(settingsMenu).getByText('MCP 与扩展')).toBeInTheDocument();
+    expect(within(settingsMenu).getByText('配额与用量')).toBeInTheDocument();
+    fireEvent.click(within(settingsMenu).getByRole('button', { name: 'Dark theme' }));
     await waitFor(() => {
       expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
     });

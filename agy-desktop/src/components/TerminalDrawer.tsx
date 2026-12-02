@@ -314,7 +314,7 @@ export function TerminalDrawer() {
             Interactive ConPTY terminal is available for <strong>This PC (Local)</strong> workspaces.
           </span>
           <span className="text-[11.5px] text-[var(--ink-faint)]">
-            Commands on remote bridge <code>{activeServer?.name}</code> execute safely via Antigravity tool calls.
+            Commands on remote bridge <code>{activeServer?.name}</code> execute safely via official agy tool calls.
           </span>
         </div>
       ) : (

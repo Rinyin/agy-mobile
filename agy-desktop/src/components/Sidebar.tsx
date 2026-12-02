@@ -1,20 +1,22 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Bell,
   Blocks,
   Check,
   ChevronDown,
   Code2,
+  Command,
   Download,
+  FileJson,
   Folder,
   FolderOpen,
   FolderPlus,
   Gauge,
   GitBranch,
   Globe,
-  Home,
   MessageSquare,
   Monitor,
+  Moon,
+  MoreHorizontal,
   Pencil,
   Plus,
   QrCode,
@@ -24,6 +26,7 @@ import {
   Shield,
   SlidersHorizontal,
   SquarePen,
+  Sun,
   Terminal,
   Trash2,
   X,
@@ -34,10 +37,31 @@ import {
   sessionKey,
   useAppStore,
 } from '../state/useAppStore';
-import type { ManagedServer, SessionSummary } from '../types/models';
+import type { ManagedServer, ProjectSummary, SessionSummary, ThemeMode } from '../types/models';
 import { downloadTextFile, exportSessionAsMarkdown } from '../utils/format';
+import { AnchoredMenu, MenuItem, MenuLabel, MenuSeparator } from './Menu';
 
 const MAX_COLLAPSED_THREADS = 5;
+
+/** Codex-style compact age label ("now", "5m", "3h", "2d", "4w"). */
+function compactAge(iso?: string): string {
+  if (!iso || iso.startsWith('0001-')) return '';
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return '';
+  const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (sec < 60) return 'now';
+  if (sec < 3600) return `${Math.floor(sec / 60)}m`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)}h`;
+  const days = Math.floor(sec / 86400);
+  if (days < 7) return `${days}d`;
+  if (days < 60) return `${Math.floor(days / 7)}w`;
+  return `${Math.floor(days / 30)}mo`;
+}
+
+type RowMenu =
+  | { kind: 'thread'; id: string; anchor: HTMLElement }
+  | { kind: 'project'; id: string; anchor: HTMLElement }
+  | null;
 
 export function Sidebar() {
   const sidebarWidth = useAppStore((s) => s.sidebarWidth);
@@ -51,10 +75,9 @@ export function Sidebar() {
   const sessionSearchQuery = useAppStore((s) => s.sessionSearchQuery);
   const chatItemsBySession = useAppStore((s) => s.chatItemsBySession);
   const parkedBySession = useAppStore((s) => s.parkedBySession);
-  const pendingPermissions = useAppStore((s) => s.pendingPermissions);
   const draftProjectId = useAppStore((s) => s.draftProjectId);
+  const themeMode = useAppStore((s) => s.preferences.theme);
 
-  const setSidebarCollapsed = useAppStore((s) => s.setSidebarCollapsed);
   const selectServer = useAppStore((s) => s.selectServer);
   const setProjectFilter = useAppStore((s) => s.setProjectFilter);
   const openLocalFolder = useAppStore((s) => s.openLocalFolder);
@@ -65,34 +88,23 @@ export function Sidebar() {
   const renameSessionLocal = useAppStore((s) => s.renameSessionLocal);
   const deleteSession = useAppStore((s) => s.deleteSession);
   const setActiveModal = useAppStore((s) => s.setActiveModal);
-  const setMissionControlOpen = useAppStore((s) => s.setMissionControlOpen);
+  const setTheme = useAppStore((s) => s.setTheme);
 
   const [machineMenuOpen, setMachineMenuOpen] = useState(false);
+  const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
+  const [rowMenu, setRowMenu] = useState<RowMenu>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
 
-  const machineRef = useRef<HTMLDivElement>(null);
+  const machineRef = useRef<HTMLButtonElement>(null);
+  const settingsRef = useRef<HTMLButtonElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => {
-    if (!machineMenuOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (machineRef.current && !machineRef.current.contains(e.target as Node)) {
-        setMachineMenuOpen(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMachineMenuOpen(false);
-    };
-    document.addEventListener('mousedown', onDown);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('mousedown', onDown);
-      document.removeEventListener('keydown', onKey);
-    };
-  }, [machineMenuOpen]);
+  const closeRowMenu = useCallback(() => setRowMenu(null), []);
+  const closeMachineMenu = useCallback(() => setMachineMenuOpen(false), []);
+  const closeSettingsMenu = useCallback(() => setSettingsMenuOpen(false), []);
 
   const activeServer = useMemo(
     () => servers.find((s) => s.id === activeServerId) ?? servers[0] ?? null,
@@ -109,18 +121,21 @@ export function Sidebar() {
 
   const searchQuery = sessionSearchQuery.trim().toLowerCase();
 
-  const matchesSearch = (sess: SessionSummary) => {
-    if (!searchQuery) return true;
-    return (
-      sess.title.toLowerCase().includes(searchQuery) ||
-      sess.session_id.toLowerCase().includes(searchQuery) ||
-      sess.cwd.toLowerCase().includes(searchQuery) ||
-      (sess.branch_label ?? '').toLowerCase().includes(searchQuery)
-    );
-  };
+  useEffect(() => {
+    if (searchOpen) requestAnimationFrame(() => searchInputRef.current?.focus());
+  }, [searchOpen]);
 
   // Group sessions by project_id + a dedicated No Project group, keeping forked child branches indented beneath parents
   const { sessionsByProject, projectlessSessions } = useMemo(() => {
+    const matchesSearch = (sess: SessionSummary) => {
+      if (!searchQuery) return true;
+      return (
+        sess.title.toLowerCase().includes(searchQuery) ||
+        sess.session_id.toLowerCase().includes(searchQuery) ||
+        sess.cwd.toLowerCase().includes(searchQuery) ||
+        (sess.branch_label ?? '').toLowerCase().includes(searchQuery)
+      );
+    };
     const projectIds = new Set(projects.map((p) => p.id));
     const byProject: Record<string, SessionSummary[]> = {};
     const projectless: SessionSummary[] = [];
@@ -133,7 +148,6 @@ export function Sidebar() {
       const sorted = [...list].sort((a, b) =>
         (b.updated_at || b.created_at || '').localeCompare(a.updated_at || a.created_at || '')
       );
-      // Order forked children directly beneath their parent when both exist in this group
       const byId = new Map(sorted.map((s) => [s.session_id, s]));
       const childrenByParent = new Map<string, SessionSummary[]>();
       const roots: SessionSummary[] = [];
@@ -182,7 +196,7 @@ export function Sidebar() {
 
   const proxyBadge = useMemo(() => {
     const p = activeServer?.proxyStatus;
-    if (!p) return { label: '代理', tone: 'muted' as const };
+    if (!p) return { label: '未知', tone: 'muted' as const };
     if (p.reload_pending) return { label: '待重载', tone: 'warn' as const };
     if (p.mode === 'direct' || !p.enabled) return { label: '直连', tone: 'muted' as const };
     const host = (p.https_proxy || p.http_proxy || p.all_proxy || '系统代理')
@@ -191,18 +205,12 @@ export function Sidebar() {
     return { label: host || '系统代理', tone: 'ok' as const };
   }, [activeServer]);
 
-  const activeRunningOrPending = useMemo(() => {
-    let count = pendingPermissions.length;
-    for (const list of Object.values(sessionsByServer)) {
-      for (const s of list) {
-        const key = `${activeServerId}::${s.session_id}`;
-        if (!s.parked_waiting_subagents && !parkedBySession[key] && (s.status === 'running' || s.status === 'waiting_permission')) {
-          count += 1;
-        }
-      }
-    }
-    return count;
-  }, [pendingPermissions, sessionsByServer, activeServerId, parkedBySession]);
+  const proxyDotClass =
+    proxyBadge.tone === 'ok'
+      ? 'bg-[var(--ok)]'
+      : proxyBadge.tone === 'warn'
+        ? 'agy-pulse bg-[var(--warn)]'
+        : 'bg-[var(--ink-faint)]';
 
   const handleExportSession = (sess: SessionSummary, format: 'md' | 'json') => {
     const items = chatItemsBySession[sessionKey(activeServerId, sess.session_id)] ?? [];
@@ -222,6 +230,16 @@ export function Sidebar() {
     setExpandedGroups((prev) => ({ ...prev, [groupId]: !prev[groupId] }));
   };
 
+  const commitRename = (sessId: string) => {
+    renameSessionLocal(activeServerId, sessId, renameDraft);
+    setRenamingId(null);
+  };
+
+  const menuThread =
+    rowMenu?.kind === 'thread' ? allSessions.find((s) => s.session_id === rowMenu.id) ?? null : null;
+  const menuProject: ProjectSummary | null =
+    rowMenu?.kind === 'project' ? projects.find((p) => p.id === rowMenu.id) ?? null : null;
+
   const renderThreadRow = (sess: SessionSummary, isBranchChild: boolean) => {
     const isSelected = sess.session_id === activeSessionId;
     const isRenaming = renamingId === sess.session_id;
@@ -230,14 +248,16 @@ export function Sidebar() {
     const showLiveDot =
       !isParked &&
       (sess.status === 'running' || sess.status === 'waiting_permission' || sess.status === 'error');
+    const menuOpenHere = rowMenu?.kind === 'thread' && rowMenu.id === sess.session_id;
+    const age = compactAge(sess.updated_at || sess.created_at);
 
     return (
       <div
         key={sess.session_id}
-        className={`group relative flex h-[30px] items-center gap-1.5 rounded-[9px] pr-2 transition ${
+        className={`group relative flex h-[30px] items-center gap-1.5 rounded-[9px] pr-1 transition ${
           isBranchChild ? 'pl-[40px]' : 'pl-[28px]'
         } ${
-          isSelected
+          isSelected || menuOpenHere
             ? 'bg-[var(--bg-surface-active)] font-medium text-[var(--ink-primary)]'
             : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]'
         }`}
@@ -267,74 +287,62 @@ export function Sidebar() {
             autoFocus
             value={renameDraft}
             onChange={(e) => setRenameDraft(e.target.value)}
-            onBlur={() => {
-              renameSessionLocal(activeServerId, sess.session_id, renameDraft);
-              setRenamingId(null);
-            }}
+            onBlur={() => commitRename(sess.session_id)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                renameSessionLocal(activeServerId, sess.session_id, renameDraft);
-                setRenamingId(null);
-              } else if (e.key === 'Escape') {
-                setRenamingId(null);
-              }
+              if (e.key === 'Enter') commitRename(sess.session_id);
+              else if (e.key === 'Escape') setRenamingId(null);
             }}
-            className="w-full rounded-md border border-[var(--border-focus)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[12.5px] text-[var(--ink-primary)] focus:outline-none"
+            className="mr-1 w-full rounded-md border border-[var(--border-focus)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[12.5px] text-[var(--ink-primary)] focus:outline-none"
           />
         ) : (
           <button
             type="button"
             onClick={() => void selectSession(activeServerId, sess.session_id)}
+            onDoubleClick={() => {
+              setRenamingId(sess.session_id);
+              setRenameDraft(sess.title || '');
+            }}
             title={sess.title || `Thread ${sess.session_id.slice(0, 8)}`}
             className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
           >
-            <span className="codex-fade-mask block min-w-0 flex-1 overflow-hidden whitespace-nowrap text-[13px] leading-none">
+            <span className="codex-fade-mask block min-w-0 flex-1 overflow-hidden whitespace-nowrap text-[13px] leading-[18px]">
               {sess.title || `对话 ${sess.session_id.slice(0, 8)}`}
             </span>
             {sess.pool === 'sandbox' && (
-              <Shield
-                className="h-3 w-3 shrink-0 text-[var(--ok)]"
-                aria-label="Sandbox thread"
-              />
+              <Shield className="h-3 w-3 shrink-0 text-[var(--ok)]" aria-label="Sandbox thread" />
             )}
           </button>
         )}
 
         {!isRenaming && (
-          <div className="hidden shrink-0 items-center gap-0.5 bg-inherit pl-1 group-hover:flex">
+          <div className="relative flex h-6 w-7 shrink-0 items-center justify-end">
+            {age && (
+              <span
+                className={`pr-1 text-[11px] font-normal tabular-nums text-[var(--ink-faint)] ${
+                  menuOpenHere ? 'hidden' : 'group-hover:hidden'
+                }`}
+              >
+                {age}
+              </span>
+            )}
             <button
               type="button"
+              aria-label="Thread actions"
+              title="更多操作"
               onClick={(e) => {
                 e.stopPropagation();
-                setRenamingId(sess.session_id);
-                setRenameDraft(sess.title || '');
+                const anchor = e.currentTarget;
+                setRowMenu((cur) =>
+                  cur?.kind === 'thread' && cur.id === sess.session_id
+                    ? null
+                    : { kind: 'thread', id: sess.session_id, anchor }
+                );
               }}
-              title="重命名"
-              className="rounded-md p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
+              className={`absolute right-0 h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] ${
+                menuOpenHere ? 'flex' : 'hidden group-hover:flex'
+              }`}
             >
-              <Pencil className="h-3 w-3" />
-            </button>
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                handleExportSession(sess, e.shiftKey ? 'json' : 'md');
-              }}
-              title="导出 Markdown (Shift+点击导出 JSON)"
-              className="rounded-md p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
-            >
-              <Download className="h-3 w-3" />
-            </button>
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                void deleteSession(activeServerId, sess.session_id);
-              }}
-              title="删除对话"
-              className="rounded-md p-1 text-[var(--ink-muted)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
-            >
-              <Trash2 className="h-3 w-3" />
+              <MoreHorizontal className="h-3.5 w-3.5" />
             </button>
           </div>
         )}
@@ -342,534 +350,591 @@ export function Sidebar() {
     );
   };
 
+  const renderGroupThreads = (groupId: string, threads: SessionSummary[]) => {
+    const isExpanded = Boolean(expandedGroups[groupId] || searchQuery);
+    const visible = isExpanded ? threads : threads.slice(0, MAX_COLLAPSED_THREADS);
+    const hiddenCount = threads.length - visible.length;
+    const visibleIds = new Set(visible.map((t) => t.session_id));
+    if (visible.length === 0) return null;
+    return (
+      <div className="mt-0.5 space-y-0.5">
+        {visible.map((sess) =>
+          renderThreadRow(sess, Boolean(sess.parent_session_id && visibleIds.has(sess.parent_session_id)))
+        )}
+        {hiddenCount > 0 && (
+          <button
+            type="button"
+            onClick={() => toggleGroupExpanded(groupId)}
+            className="flex h-7 w-full items-center pl-[28px] text-left text-[12px] text-[var(--ink-faint)] transition hover:text-[var(--ink-primary)]"
+          >
+            展开显示 ({hiddenCount})
+          </button>
+        )}
+        {isExpanded && !searchQuery && threads.length > MAX_COLLAPSED_THREADS && (
+          <button
+            type="button"
+            onClick={() => toggleGroupExpanded(groupId)}
+            className="flex h-7 w-full items-center pl-[28px] text-left text-[12px] text-[var(--ink-faint)] transition hover:text-[var(--ink-primary)]"
+          >
+            收起
+          </button>
+        )}
+      </div>
+    );
+  };
+
+  if (sidebarCollapsed) return null;
+
+  const machineLabel = activeServer?.isLocal ? '此计算机' : activeServer?.name || '此计算机';
+  const noProjectSelected =
+    (!activeSession && draftProjectId === PROJECT_FILTER_NONE) ||
+    Boolean(activeSession && !activeSession.project_id) ||
+    selectedProjectFilter === PROJECT_FILTER_NONE;
+
+  const themeOptions: { id: ThemeMode; label: string; aria: string; icon: typeof Sun }[] = [
+    { id: 'system', label: '系统', aria: 'System theme', icon: Monitor },
+    { id: 'light', label: '浅色', aria: 'Light theme', icon: Sun },
+    { id: 'dark', label: '深色', aria: 'Dark theme', icon: Moon },
+  ];
+
   return (
-    <div className="flex h-full shrink-0 select-none bg-[var(--bg-shell)]">
-      {/* Slim 44px Codex-Style Left Icon Rail */}
-      <nav
-        aria-label="Primary rail"
-        className="flex w-[44px] shrink-0 flex-col items-center justify-between border-r border-[var(--border-subtle)] py-2"
-      >
-        <div className="flex flex-col items-center gap-1.5">
+    <aside
+      aria-label="Threads sidebar"
+      style={{ width: sidebarWidth }}
+      className="flex h-full shrink-0 select-none flex-col bg-[var(--bg-shell)]"
+    >
+      {/* Top: machine switcher (workspace-style) */}
+      <div className="px-2 pt-1.5 pb-1">
+        <button
+          ref={machineRef}
+          type="button"
+          data-testid="machine-switcher-trigger"
+          aria-label="Switch machine"
+          aria-expanded={machineMenuOpen}
+          onClick={() => setMachineMenuOpen((v) => !v)}
+          className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-1.5 text-left transition hover:bg-[var(--bg-surface-hover)]"
+        >
+          <span className="relative flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-[var(--bg-surface)] ring-1 ring-[var(--border-subtle)]">
+            {activeServer?.isLocal !== false ? (
+              <Monitor className="h-3.5 w-3.5 text-[var(--ink-secondary)]" strokeWidth={1.7} />
+            ) : (
+              <Server className="h-3.5 w-3.5 text-[var(--ink-secondary)]" strokeWidth={1.7} />
+            )}
+            <span
+              className={`absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full ring-2 ring-[var(--bg-shell)] ${
+                activeServer?.connectionState === 'connected'
+                  ? 'bg-[var(--ok)]'
+                  : activeServer?.connectionState === 'connecting' ||
+                      activeServer?.connectionState === 'reconnecting'
+                    ? 'agy-pulse bg-[var(--warn)]'
+                    : 'bg-[var(--danger)]'
+              }`}
+            />
+          </span>
+          <span className="min-w-0 flex-1 truncate text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
+            {machineLabel}
+          </span>
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--ink-faint)]" />
+        </button>
+
+        <AnchoredMenu
+          anchor={machineRef.current}
+          open={machineMenuOpen}
+          onClose={closeMachineMenu}
+          width={264}
+          testId="machine-switcher-popover"
+          ariaLabel="Machines"
+        >
+          <MenuLabel>切换计算设备</MenuLabel>
+          <div className="space-y-0.5">
+            {servers.map((srv) => (
+              <MachineMenuRow
+                key={srv.id}
+                server={srv}
+                active={srv.id === activeServerId}
+                onClick={() => {
+                  setMachineMenuOpen(false);
+                  void selectServer(srv.id);
+                }}
+              />
+            ))}
+          </div>
+          <MenuSeparator />
+          <MenuItem
+            icon={Plus}
+            label="添加远程服务器…"
+            onSelect={() => {
+              setMachineMenuOpen(false);
+              setActiveModal('add-server');
+            }}
+          />
+          {activeServer?.isLocal && (
+            <MenuItem
+              icon={QrCode}
+              label="手机配对二维码"
+              hint="用 Tern Android 扫码直连此电脑"
+              onSelect={() => {
+                setMachineMenuOpen(false);
+                setActiveModal('pairing-qr');
+              }}
+            />
+          )}
+        </AnchoredMenu>
+      </div>
+
+      {/* Primary actions: New chat + Search (Codex order) */}
+      <div className="space-y-0.5 px-2 pb-2">
+        <div className="flex items-center gap-0.5">
           <button
             type="button"
-            onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
-            title="工作区与对话"
-            aria-label="Threads navigation"
-            className={`flex h-8 w-8 items-center justify-center rounded-xl transition ${
-              !sidebarCollapsed
-                ? 'bg-[var(--ink-primary)] text-[var(--bg-canvas)] shadow-xs'
-                : 'text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]'
-            }`}
+            onClick={() => startNewDraft()}
+            aria-label="New"
+            title="新聊天 (Ctrl+N)"
+            className="group flex h-8 flex-1 items-center gap-2.5 rounded-[10px] px-2.5 text-[13.5px] text-[var(--ink-primary)] transition hover:bg-[var(--bg-surface-hover)]"
           >
-            <Home className="h-[16px] w-[16px]" strokeWidth={1.8} />
+            <SquarePen className="h-[15px] w-[15px] text-[var(--ink-secondary)]" strokeWidth={1.65} />
+            <span className="flex-1 text-left">新聊天</span>
+            <kbd className="hidden rounded-md px-1 text-[10.5px] font-normal text-[var(--ink-faint)] group-hover:inline">
+              Ctrl N
+            </kbd>
           </button>
-
           <button
             type="button"
-            onClick={() => setActiveModal('ecosystem')}
-            title="MCP 与生态扩展"
-            aria-label="Open MCP and ecosystem"
-            className="flex h-8 w-8 items-center justify-center rounded-xl text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
+            onClick={() => setActiveModal('new-session')}
+            title="新建高级选项（Sandbox / 附加目录）"
+            aria-label="New thread options"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] text-[var(--ink-faint)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
           >
-            <Blocks className="h-[16px] w-[16px]" strokeWidth={1.65} />
+            <SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.65} />
           </button>
+        </div>
 
+        {searchOpen || searchQuery.length > 0 ? (
+          <div className="relative flex h-8 items-center">
+            <Search className="pointer-events-none absolute left-2.5 h-[15px] w-[15px] text-[var(--ink-faint)]" strokeWidth={1.65} />
+            <input
+              ref={searchInputRef}
+              type="text"
+              aria-label="Search threads input"
+              value={sessionSearchQuery}
+              onChange={(e) => setSessionSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  setSessionSearchQuery('');
+                  setSearchOpen(false);
+                }
+              }}
+              onBlur={() => {
+                if (!sessionSearchQuery) setSearchOpen(false);
+              }}
+              placeholder="搜索对话或路径…"
+              className="h-8 w-full rounded-[10px] bg-[var(--bg-surface)] pl-8 pr-7 text-[12.5px] text-[var(--ink-primary)] ring-1 ring-[var(--border-subtle)] placeholder:text-[var(--ink-faint)] focus:ring-[var(--border-focus)] focus:outline-none"
+            />
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                setSessionSearchQuery('');
+                setSearchOpen(false);
+              }}
+              aria-label="Clear search"
+              className="absolute right-2 rounded p-0.5 text-[var(--ink-faint)] hover:text-[var(--ink-primary)]"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        ) : (
           <button
             type="button"
-            onClick={() => setActiveModal('quota')}
-            title="配额与用量"
-            aria-label="Open Quota"
-            className="flex h-8 w-8 items-center justify-center rounded-xl text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
+            onClick={() => setSearchOpen(true)}
+            aria-label="Search threads"
+            title="筛选对话"
+            className="flex h-8 w-full items-center gap-2.5 rounded-[10px] px-2.5 text-[13.5px] text-[var(--ink-primary)] transition hover:bg-[var(--bg-surface-hover)]"
           >
-            <Gauge className="h-[16px] w-[16px]" strokeWidth={1.65} />
+            <Search className="h-[15px] w-[15px] text-[var(--ink-secondary)]" strokeWidth={1.65} />
+            <span>搜索</span>
           </button>
+        )}
+      </div>
 
+      {/* Project-grouped thread tree */}
+      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+        <div className="mb-1 flex h-6 items-center justify-between pl-2.5 pr-1">
+          <span className="text-[11.5px] font-medium text-[var(--ink-faint)]">项目</span>
           {activeServer?.isLocal && (
             <button
               type="button"
-              onClick={() => setActiveModal('pairing-qr')}
-              title="手机端扫码配对"
-              aria-label="Mobile Pairing QR"
-              className="flex h-8 w-8 items-center justify-center rounded-xl text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
+              onClick={() => void openLocalFolder()}
+              title="打开本地文件夹"
+              aria-label="Open local folder"
+              className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-faint)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
             >
-              <QrCode className="h-[16px] w-[16px]" strokeWidth={1.65} />
+              <FolderPlus className="h-3.5 w-3.5" strokeWidth={1.65} />
             </button>
           )}
         </div>
 
-        <div className="flex flex-col items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => setActiveModal('settings')}
-            title={`代理：${proxyBadge.label}`}
-            aria-label="Proxy status"
-            className="relative flex h-8 w-8 items-center justify-center rounded-xl text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
-          >
-            <Globe className="h-[16px] w-[16px]" strokeWidth={1.65} />
-            <span
-              className={`absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full ${
-                proxyBadge.tone === 'ok'
-                  ? 'bg-[var(--ok)]'
-                  : proxyBadge.tone === 'warn'
-                    ? 'agy-pulse bg-[var(--warn)]'
-                    : 'bg-[var(--ink-faint)]'
-              }`}
-            />
-          </button>
+        <div className="space-y-2.5">
+          {projects.map((proj) => {
+            const projThreads = sessionsByProject[proj.id] ?? [];
+            const isProjectSelected =
+              activeSession?.project_id === proj.id ||
+              (!activeSession && draftProjectId === proj.id) ||
+              selectedProjectFilter === proj.id;
+            const menuOpenHere = rowMenu?.kind === 'project' && rowMenu.id === proj.id;
 
-          <button
-            type="button"
-            onClick={() => setActiveModal('settings')}
-            title="设置"
-            aria-label="Open Settings"
-            className="flex h-8 w-8 items-center justify-center rounded-xl text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
-          >
-            <Settings className="h-[16px] w-[16px]" strokeWidth={1.65} />
-          </button>
-        </div>
-      </nav>
-
-      {/* Collapsible Unified Project-Grouped Sidebar Column */}
-      {!sidebarCollapsed && (
-        <aside
-          style={{ width: sidebarWidth }}
-          className="flex h-full shrink-0 flex-col bg-[var(--bg-shell)]"
-        >
-          {/* Top Header: Machine Switcher Dropdown + Activity Bell + Search */}
-          <div className="flex items-center justify-between gap-1 px-3 pt-2 pb-1.5">
-            <div className="relative min-w-0" ref={machineRef}>
-              <button
-                type="button"
-                data-testid="machine-switcher-trigger"
-                aria-label="Switch machine"
-                aria-expanded={machineMenuOpen}
-                onClick={() => setMachineMenuOpen((v) => !v)}
-                className="flex max-w-[180px] items-center gap-1.5 rounded-xl px-1.5 py-1 text-left text-[14.5px] font-semibold tracking-[-0.015em] text-[var(--ink-primary)] transition hover:bg-[var(--bg-surface-hover)]"
-              >
-                <span
-                  className={`h-2 w-2 shrink-0 rounded-full ${
-                    activeServer?.connectionState === 'connected'
-                      ? 'bg-[var(--ok)]'
-                      : activeServer?.connectionState === 'connecting' ||
-                          activeServer?.connectionState === 'reconnecting'
-                        ? 'agy-pulse bg-[var(--warn)]'
-                        : 'bg-[var(--danger)]'
-                  }`}
-                />
-                <span className="truncate">
-                  {activeServer?.isLocal ? '此计算机' : activeServer?.name || '此计算机'}
-                </span>
-                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--ink-faint)]" />
-              </button>
-
-              {machineMenuOpen && (
+            return (
+              <div key={proj.id} data-testid={`project-group-${proj.id}`}>
                 <div
-                  data-testid="machine-switcher-popover"
-                  className="absolute left-0 top-full z-50 mt-1.5 w-[264px] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-popover)]"
+                  className={`group flex h-[32px] items-center justify-between gap-1 rounded-[10px] pl-2.5 pr-1 transition ${
+                    isProjectSelected
+                      ? 'font-medium text-[var(--ink-primary)]'
+                      : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+                  } hover:bg-[var(--bg-surface-hover)] ${menuOpenHere ? 'bg-[var(--bg-surface-hover)]' : ''}`}
                 >
-                  <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--ink-faint)]">
-                    切换计算设备
-                  </div>
-                  <div className="space-y-0.5">
-                    {servers.map((srv) => (
-                      <MachineMenuRow
-                        key={srv.id}
-                        server={srv}
-                        active={srv.id === activeServerId}
-                        onClick={() => {
-                          setMachineMenuOpen(false);
-                          void selectServer(srv.id);
-                        }}
-                      />
-                    ))}
-                  </div>
-
-                  <div className="my-1.5 border-t border-[var(--border-subtle)]" />
-
                   <button
                     type="button"
                     onClick={() => {
-                      setMachineMenuOpen(false);
-                      setActiveModal('add-server');
-                    }}
-                    className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-[12.5px] text-[var(--ink-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
-                  >
-                    <Plus className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
-                    <span>添加远程服务器…</span>
-                  </button>
-
-                  {activeServer?.isLocal && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setMachineMenuOpen(false);
-                        setActiveModal('pairing-qr');
-                      }}
-                      className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-[12.5px] text-[var(--ink-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
-                    >
-                      <QrCode className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
-                      <span>手机配对二维码</span>
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-
-            <div className="flex shrink-0 items-center gap-0.5">
-              <button
-                type="button"
-                onClick={() => setMissionControlOpen(true)}
-                title="活动与任务总览"
-                aria-label="Open activity overview"
-                className="relative flex h-7 w-7 items-center justify-center rounded-lg text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
-              >
-                <Bell className="h-[15px] w-[15px]" strokeWidth={1.65} />
-                {activeRunningOrPending > 0 && (
-                  <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchOpen((v) => {
-                    const next = !v;
-                    if (next) requestAnimationFrame(() => searchInputRef.current?.focus());
-                    else setSessionSearchQuery('');
-                    return next;
-                  });
-                }}
-                title="筛选对话"
-                aria-label="Search threads"
-                className={`flex h-7 w-7 items-center justify-center rounded-lg transition ${
-                  searchOpen || searchQuery
-                    ? 'bg-[var(--bg-surface-active)] text-[var(--ink-primary)]'
-                    : 'text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]'
-                }`}
-              >
-                <Search className="h-[15px] w-[15px]" strokeWidth={1.65} />
-              </button>
-            </div>
-          </div>
-
-          {/* Quiet New Chat Row (Codex style) */}
-          <div className="mx-2 mb-2.5 flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() => startNewDraft()}
-              aria-label="New"
-              title="新聊天 (Ctrl+N)"
-              className="flex h-8 flex-1 items-center gap-2 rounded-[10px] px-2.5 text-[13.5px] font-normal text-[var(--ink-primary)] transition hover:bg-[var(--bg-surface-hover)]"
-            >
-              <SquarePen className="h-[15px] w-[15px] text-[var(--ink-secondary)]" strokeWidth={1.65} />
-              <span>新聊天</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveModal('new-session')}
-              title="新建高级选项（Sandbox / 附加目录）"
-              aria-label="New thread options"
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] text-[var(--ink-faint)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.65} />
-            </button>
-          </div>
-
-          {/* Optional Inline Search Input */}
-          {(searchOpen || searchQuery.length > 0) && (
-            <div className="mx-2.5 mb-2.5">
-              <div className="relative flex items-center">
-                <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[var(--ink-faint)]" />
-                <input
-                  ref={searchInputRef}
-                  type="text"
-                  value={sessionSearchQuery}
-                  onChange={(e) => setSessionSearchQuery(e.target.value)}
-                  placeholder="搜索对话或路径…"
-                  className="h-8 w-full rounded-xl bg-[var(--bg-surface)] pl-8 pr-7 text-[12.5px] text-[var(--ink-primary)] ring-1 ring-[var(--border-subtle)] placeholder:text-[var(--ink-faint)] focus:ring-[var(--border-focus)] focus:outline-none"
-                />
-                {sessionSearchQuery && (
-                  <button
-                    type="button"
-                    onClick={() => setSessionSearchQuery('')}
-                    aria-label="Clear search"
-                    className="absolute right-2 rounded p-0.5 text-[var(--ink-faint)] hover:text-[var(--ink-primary)]"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* Unified Project-Grouped Thread Tree */}
-          <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
-            <div className="mb-1.5 flex items-center justify-between px-2">
-              <span className="text-[11.5px] font-medium text-[var(--ink-faint)]">项目</span>
-              {activeServer?.isLocal && (
-                <button
-                  type="button"
-                  onClick={() => void openLocalFolder()}
-                  title="打开本地文件夹"
-                  className="flex items-center gap-1 rounded-lg px-1.5 py-0.5 text-[11.5px] text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
-                >
-                  <FolderPlus className="h-3.5 w-3.5" strokeWidth={1.65} />
-                  <span>打开文件夹</span>
-                </button>
-              )}
-            </div>
-
-            <div className="space-y-3">
-              {projects.map((proj) => {
-                const projThreads = sessionsByProject[proj.id] ?? [];
-                const isProjectSelected =
-                  activeSession?.project_id === proj.id ||
-                  (!activeSession && draftProjectId === proj.id) ||
-                  selectedProjectFilter === proj.id;
-                const isExpanded = Boolean(expandedGroups[proj.id] || searchQuery);
-                const visibleThreads = isExpanded
-                  ? projThreads
-                  : projThreads.slice(0, MAX_COLLAPSED_THREADS);
-                const hiddenCount = projThreads.length - visibleThreads.length;
-                const visibleIds = new Set(visibleThreads.map((t) => t.session_id));
-
-                return (
-                  <div key={proj.id} data-testid={`project-group-${proj.id}`}>
-                    {/* Folder Header Row */}
-                    <div
-                      className={`group flex h-[34px] items-center justify-between gap-1 rounded-[10px] px-2.5 transition ${
-                        isProjectSelected
-                          ? 'bg-[var(--bg-surface-active)] font-medium text-[var(--ink-primary)]'
-                          : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]'
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setProjectFilter(proj.id);
-                          if (!activeSessionId) {
-                            startNewDraft({ projectId: proj.id, focusComposer: false });
-                          }
-                        }}
-                        title={proj.path}
-                        className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                      >
-                        <Folder
-                          className="h-[15px] w-[15px] shrink-0 text-[var(--ink-muted)]"
-                          strokeWidth={1.6}
-                        />
-                        <span className="truncate text-[13.5px] leading-none">{proj.name}</span>
-                        {proj.dirty_count > 0 && (
-                          <span
-                            title={`${proj.dirty_count} 个未提交变更`}
-                            className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--warn)]"
-                          />
-                        )}
-                      </button>
-
-                      {/* Hover Quick Actions */}
-                      <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            startNewDraft({ projectId: proj.id });
-                          }}
-                          title={`在 ${proj.name} 中新聊天`}
-                          aria-label={`New chat in ${proj.name}`}
-                          className="rounded-md p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
-                        >
-                          <Plus className="h-3.5 w-3.5" />
-                        </button>
-                        {activeServer?.isLocal && (
-                          <>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void tauri.openInExplorer(proj.path);
-                              }}
-                              title="在资源管理器中显示"
-                              className="rounded-md p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
-                            >
-                              <FolderOpen className="h-3 w-3" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void tauri.openInEditor(proj.path);
-                              }}
-                              title="在 VS Code 中打开"
-                              className="rounded-md p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
-                            >
-                              <Code2 className="h-3 w-3" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void tauri.openInTerminal(proj.path);
-                              }}
-                              title="在外部终端打开"
-                              className="rounded-md p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
-                            >
-                              <Terminal className="h-3 w-3" />
-                            </button>
-                          </>
-                        )}
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void removeProject(proj.id);
-                          }}
-                          title="从列表移除项目"
-                          className="rounded-md p-1 text-[var(--ink-muted)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Indented Threads under Project */}
-                    {visibleThreads.length > 0 && (
-                      <div className="mt-0.5 space-y-0.5">
-                        {visibleThreads.map((sess) => {
-                          const isBranchChild = Boolean(
-                            sess.parent_session_id && visibleIds.has(sess.parent_session_id)
-                          );
-                          return renderThreadRow(sess, isBranchChild);
-                        })}
-                        {hiddenCount > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => toggleGroupExpanded(proj.id)}
-                            className="flex h-7 w-full items-center pl-[28px] text-left text-[12px] text-[var(--ink-faint)] transition hover:text-[var(--ink-primary)]"
-                          >
-                            展开显示 ({hiddenCount})
-                          </button>
-                        )}
-                        {isExpanded && !searchQuery && projThreads.length > MAX_COLLAPSED_THREADS && (
-                          <button
-                            type="button"
-                            onClick={() => toggleGroupExpanded(proj.id)}
-                            className="flex h-7 w-full items-center pl-[28px] text-left text-[12px] text-[var(--ink-faint)] transition hover:text-[var(--ink-primary)]"
-                          >
-                            收起
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-
-              {/* Dedicated No Project Group */}
-              <div data-testid="project-group-none">
-                <div
-                  className={`group flex h-[34px] items-center justify-between gap-1 rounded-[10px] px-2.5 transition ${
-                    (!activeSession && draftProjectId === PROJECT_FILTER_NONE) ||
-                    (activeSession && !activeSession.project_id) ||
-                    selectedProjectFilter === PROJECT_FILTER_NONE
-                      ? 'bg-[var(--bg-surface-active)] font-medium text-[var(--ink-primary)]'
-                      : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]'
-                  }`}
-                >
-                  <button
-                    type="button"
-                    aria-label="No Project"
-                    onClick={() => {
-                      setProjectFilter(PROJECT_FILTER_NONE);
+                      setProjectFilter(proj.id);
                       if (!activeSessionId) {
-                        startNewDraft({ projectId: PROJECT_FILTER_NONE, focusComposer: false });
+                        startNewDraft({ projectId: proj.id, focusComposer: false });
                       }
                     }}
+                    title={proj.path}
                     className="flex min-w-0 flex-1 items-center gap-2 text-left"
                   >
-                    <MessageSquare
-                      className="h-[15px] w-[15px] shrink-0 text-[var(--ink-muted)]"
-                      strokeWidth={1.6}
-                    />
-                    <span className="truncate text-[13.5px] leading-none">无项目 · No Project</span>
+                    {isProjectSelected ? (
+                      <FolderOpen className="h-[15px] w-[15px] shrink-0 text-[var(--ink-secondary)]" strokeWidth={1.6} />
+                    ) : (
+                      <Folder className="h-[15px] w-[15px] shrink-0 text-[var(--ink-muted)]" strokeWidth={1.6} />
+                    )}
+                    <span className="truncate text-[13.5px] leading-[18px]">{proj.name}</span>
+                    {proj.dirty_count > 0 && (
+                      <span
+                        title={`${proj.dirty_count} 个未提交变更`}
+                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--warn)]"
+                      />
+                    )}
                   </button>
-                  <div className="hidden shrink-0 items-center group-hover:flex">
+
+                  <div className={`shrink-0 items-center gap-0.5 ${menuOpenHere ? 'flex' : 'hidden group-hover:flex'}`}>
                     <button
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        startNewDraft({ projectId: PROJECT_FILTER_NONE });
+                        setRowMenu((cur) =>
+                          cur?.kind === 'project' && cur.id === proj.id
+                            ? null
+                            : { kind: 'project', id: proj.id, anchor: e.currentTarget }
+                        );
                       }}
-                      title="新建无项目对话"
-                      className="rounded-md p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
+                      title="项目操作"
+                      aria-label={`Project actions for ${proj.name}`}
+                      className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
                     >
-                      <Plus className="h-3.5 w-3.5" />
+                      <MoreHorizontal className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        startNewDraft({ projectId: proj.id });
+                      }}
+                      title={`在 ${proj.name} 中新聊天`}
+                      aria-label={`New chat in ${proj.name}`}
+                      className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
+                    >
+                      <SquarePen className="h-3.5 w-3.5" strokeWidth={1.7} />
                     </button>
                   </div>
                 </div>
 
-                {projectlessSessions.length > 0 && (
-                  <div className="mt-0.5 space-y-0.5">
-                    {(expandedGroups.__none__ || searchQuery
-                      ? projectlessSessions
-                      : projectlessSessions.slice(0, MAX_COLLAPSED_THREADS)
-                    ).map((sess, _idx, arr) => {
-                      const ids = new Set(arr.map((x) => x.session_id));
-                      return renderThreadRow(
-                        sess,
-                        Boolean(sess.parent_session_id && ids.has(sess.parent_session_id))
-                      );
-                    })}
-                    {!expandedGroups.__none__ &&
-                      !searchQuery &&
-                      projectlessSessions.length > MAX_COLLAPSED_THREADS && (
-                        <button
-                          type="button"
-                          onClick={() => toggleGroupExpanded('__none__')}
-                          className="flex h-7 w-full items-center pl-[28px] text-left text-[12px] text-[var(--ink-faint)] transition hover:text-[var(--ink-primary)]"
-                        >
-                          展开显示 ({projectlessSessions.length - MAX_COLLAPSED_THREADS})
-                        </button>
-                      )}
-                  </div>
-                )}
+                {renderGroupThreads(proj.id, projThreads)}
               </div>
+            );
+          })}
 
-              {projects.length === 0 && projectlessSessions.length === 0 && (
-                <div className="px-3 py-6 text-center text-[12px] text-[var(--ink-faint)]">
-                  {searchQuery ? '没有匹配的对话' : '点击上方「打开文件夹」或直接输入开始对话'}
-                </div>
-              )}
+          {/* Dedicated No Project Group */}
+          <div data-testid="project-group-none">
+            <div
+              className={`group flex h-[32px] items-center justify-between gap-1 rounded-[10px] pl-2.5 pr-1 transition hover:bg-[var(--bg-surface-hover)] ${
+                noProjectSelected
+                  ? 'font-medium text-[var(--ink-primary)]'
+                  : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+              }`}
+            >
+              <button
+                type="button"
+                aria-label="No Project"
+                onClick={() => {
+                  setProjectFilter(PROJECT_FILTER_NONE);
+                  if (!activeSessionId) {
+                    startNewDraft({ projectId: PROJECT_FILTER_NONE, focusComposer: false });
+                  }
+                }}
+                className="flex min-w-0 flex-1 items-center gap-2 text-left"
+              >
+                <MessageSquare className="h-[15px] w-[15px] shrink-0 text-[var(--ink-muted)]" strokeWidth={1.6} />
+                <span className="truncate text-[13.5px] leading-[18px]">对话</span>
+                <span className="truncate text-[11px] font-normal text-[var(--ink-faint)]">无项目</span>
+              </button>
+              <div className="hidden shrink-0 items-center group-hover:flex">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    startNewDraft({ projectId: PROJECT_FILTER_NONE });
+                  }}
+                  title="新建无项目对话"
+                  aria-label="New chat without project"
+                  className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
+                >
+                  <SquarePen className="h-3.5 w-3.5" strokeWidth={1.7} />
+                </button>
+              </div>
+            </div>
+            {renderGroupThreads('__none__', projectlessSessions)}
+          </div>
+
+          {projects.length === 0 && projectlessSessions.length === 0 && (
+            <div className="px-3 py-6 text-center text-[12px] text-[var(--ink-faint)]">
+              {searchQuery ? '没有匹配的对话' : '打开一个文件夹，或直接在右侧输入开始对话'}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Bottom: single Settings entry — rarely used tools live in this secondary menu */}
+      <div className="px-2 pb-2 pt-1">
+        <button
+          ref={settingsRef}
+          type="button"
+          aria-label="Settings and more"
+          aria-expanded={settingsMenuOpen}
+          onClick={() => setSettingsMenuOpen((v) => !v)}
+          className={`flex h-9 w-full items-center gap-2.5 rounded-[10px] px-2.5 text-[13px] transition ${
+            settingsMenuOpen
+              ? 'bg-[var(--bg-surface-active)] text-[var(--ink-primary)]'
+              : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]'
+          }`}
+        >
+          <Settings className="h-[15px] w-[15px]" strokeWidth={1.65} />
+          <span className="flex-1 text-left">设置</span>
+          <span
+            title={`网络代理：${proxyBadge.label}`}
+            className="flex min-w-0 items-center gap-1.5 text-[11px] text-[var(--ink-faint)]"
+          >
+            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${proxyDotClass}`} />
+            <span className="max-w-[96px] truncate font-mono">{proxyBadge.label}</span>
+          </span>
+        </button>
+
+        <AnchoredMenu
+          anchor={settingsRef.current}
+          open={settingsMenuOpen}
+          onClose={closeSettingsMenu}
+          width={Math.max(236, Math.min(sidebarWidth - 16, 280))}
+          placement="up"
+          testId="settings-menu"
+          ariaLabel="Settings menu"
+        >
+          <MenuItem
+            icon={Blocks}
+            label="MCP 与扩展"
+            hint="官方 agy mcp / plugin / agents"
+            onSelect={() => {
+              setSettingsMenuOpen(false);
+              setActiveModal('ecosystem');
+            }}
+          />
+          <MenuItem
+            icon={Gauge}
+            label="配额与用量"
+            onSelect={() => {
+              setSettingsMenuOpen(false);
+              setActiveModal('quota');
+            }}
+          />
+          <MenuItem
+            icon={Globe}
+            label="网络代理"
+            trailing={
+              <>
+                <span className={`h-1.5 w-1.5 rounded-full ${proxyDotClass}`} />
+                <span className="max-w-[90px] truncate font-mono">{proxyBadge.label}</span>
+              </>
+            }
+            onSelect={() => {
+              setSettingsMenuOpen(false);
+              setActiveModal('settings');
+            }}
+          />
+
+          <MenuSeparator />
+          <div className="flex items-center justify-between gap-2 px-2.5 py-1">
+            <span className="text-[12px] text-[var(--ink-secondary)]">外观</span>
+            <div className="flex items-center gap-0.5 rounded-lg bg-[var(--bg-surface-subtle)] p-0.5">
+              {themeOptions.map((opt) => {
+                const Icon = opt.icon;
+                const selected = themeMode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    aria-label={opt.aria}
+                    aria-pressed={selected}
+                    title={opt.label}
+                    onClick={() => void setTheme(opt.id)}
+                    className={`flex h-6 w-7 items-center justify-center rounded-md transition ${
+                      selected
+                        ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-[var(--shadow-card)]'
+                        : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5" strokeWidth={1.7} />
+                  </button>
+                );
+              })}
             </div>
           </div>
 
-          {/* Quiet Bottom Utility Strip (Zero harsh borders) */}
-          <div className="px-2.5 pb-2 pt-1.5">
-            <button
-              type="button"
-              onClick={() => setActiveModal('settings')}
-              title="配置代理与连接"
-              className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-[11.5px] text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
-            >
-              <span className="flex min-w-0 items-center gap-1.5">
-                <span
-                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                    proxyBadge.tone === 'ok'
-                      ? 'bg-[var(--ok)]'
-                      : proxyBadge.tone === 'warn'
-                        ? 'agy-pulse bg-[var(--warn)]'
-                        : 'bg-[var(--ink-faint)]'
-                  }`}
+          <MenuSeparator />
+          <MenuItem
+            icon={Command}
+            label="命令面板"
+            trailing={<kbd className="font-sans">Ctrl K</kbd>}
+            onSelect={() => {
+              setSettingsMenuOpen(false);
+              setActiveModal('command-palette');
+            }}
+          />
+          <MenuItem
+            icon={Settings}
+            label="全部设置…"
+            onSelect={() => {
+              setSettingsMenuOpen(false);
+              setActiveModal('settings');
+            }}
+          />
+        </AnchoredMenu>
+      </div>
+
+      {/* Row overflow menus (thread / project) */}
+      <AnchoredMenu
+        anchor={rowMenu?.anchor ?? null}
+        open={Boolean(menuThread)}
+        onClose={closeRowMenu}
+        width={204}
+        align="end"
+        testId="thread-actions-menu"
+        ariaLabel="Thread actions menu"
+      >
+        {menuThread && (
+          <>
+            <MenuItem
+              icon={Pencil}
+              label="重命名"
+              onSelect={() => {
+                setRenamingId(menuThread.session_id);
+                setRenameDraft(menuThread.title || '');
+                setRowMenu(null);
+              }}
+            />
+            <MenuItem
+              icon={Download}
+              label="导出 Markdown"
+              onSelect={() => {
+                handleExportSession(menuThread, 'md');
+                setRowMenu(null);
+              }}
+            />
+            <MenuItem
+              icon={FileJson}
+              label="导出 JSON"
+              onSelect={() => {
+                handleExportSession(menuThread, 'json');
+                setRowMenu(null);
+              }}
+            />
+            <MenuSeparator />
+            <MenuItem
+              icon={Trash2}
+              label="删除对话"
+              danger
+              onSelect={() => {
+                const id = menuThread.session_id;
+                setRowMenu(null);
+                void deleteSession(activeServerId, id);
+              }}
+            />
+          </>
+        )}
+      </AnchoredMenu>
+
+      <AnchoredMenu
+        anchor={rowMenu?.anchor ?? null}
+        open={Boolean(menuProject)}
+        onClose={closeRowMenu}
+        width={220}
+        align="end"
+        testId="project-actions-menu"
+        ariaLabel="Project actions menu"
+      >
+        {menuProject && (
+          <>
+            <MenuItem
+              icon={SquarePen}
+              label="在此项目中新聊天"
+              onSelect={() => {
+                setRowMenu(null);
+                startNewDraft({ projectId: menuProject.id });
+              }}
+            />
+            {activeServer?.isLocal && (
+              <>
+                <MenuSeparator />
+                <MenuItem
+                  icon={FolderOpen}
+                  label="在资源管理器中显示"
+                  onSelect={() => {
+                    setRowMenu(null);
+                    void tauri.openInExplorer(menuProject.path);
+                  }}
                 />
-                <span className="truncate font-mono text-[11px]">{proxyBadge.label}</span>
-              </span>
-              <span className="shrink-0 text-[10.5px] text-[var(--ink-faint)]">
-                {activeServer?.proxyStatus?.mode === 'direct' ? '直连' : '代理'}
-              </span>
-            </button>
-          </div>
-        </aside>
-      )}
-    </div>
+                <MenuItem
+                  icon={Code2}
+                  label="在 VS Code 中打开"
+                  onSelect={() => {
+                    setRowMenu(null);
+                    void tauri.openInEditor(menuProject.path);
+                  }}
+                />
+                <MenuItem
+                  icon={Terminal}
+                  label="在外部终端打开"
+                  onSelect={() => {
+                    setRowMenu(null);
+                    void tauri.openInTerminal(menuProject.path);
+                  }}
+                />
+              </>
+            )}
+            <MenuSeparator />
+            <MenuItem
+              icon={Trash2}
+              label="从列表移除"
+              hint="不会删除磁盘上的文件"
+              danger
+              onSelect={() => {
+                const id = menuProject.id;
+                setRowMenu(null);
+                void removeProject(id);
+              }}
+            />
+          </>
+        )}
+      </AnchoredMenu>
+    </aside>
   );
 }
 
@@ -892,6 +957,8 @@ function MachineMenuRow({
   return (
     <button
       type="button"
+      role="menuitemradio"
+      aria-checked={active}
       onClick={onClick}
       className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition ${
         active

@@ -152,7 +152,7 @@ export function isPrivateOrMeshHost(host: string): boolean {
  * matching `agy-bridge/internal/pairing/pairing.go` and `src-tauri/src/sidecar.rs`.
  */
 export function buildPairingUri(name: string, targetUrl: string, token: string): string {
-  const cleanName = name.trim() || 'Antigravity-PC';
+  const cleanName = name.trim() || 'Tern-PC';
   const cleanUrl = targetUrl.trim().replace(/\/+$/, '');
   const cleanToken = token.trim();
   if (!cleanUrl || !cleanToken) return '';

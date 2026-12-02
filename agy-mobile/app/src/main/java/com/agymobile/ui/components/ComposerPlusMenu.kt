@@ -29,9 +29,13 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.DataUsage
+import androidx.compose.material.icons.outlined.Difference
+import androidx.compose.material.icons.outlined.DonutLarge
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Tune
@@ -75,9 +79,45 @@ enum class ComposerPlusMenuPage {
 }
 
 /**
+ * Resolved, display-ready model + thinking labels for the active (or draft) session.
+ * Pure presentation helper shared by the composer's inline model chip and the `+` popover.
+ */
+data class ComposerModelSummary(
+    val modelValue: String?,
+    val modelLabel: String?,
+    val thinkingValue: String?,
+    val thinkingLabel: String?
+)
+
+fun resolveComposerModelSummary(
+    sessionConfig: SessionConfigOptions,
+    activeSession: SessionSummary?
+): ComposerModelSummary {
+    val modelOpt = sessionConfig.modelOption
+    val thinkingOpt = sessionConfig.thinkingOption
+    val modelValue = modelOpt?.currentValue?.ifBlank { null }
+        ?: activeSession?.model?.ifBlank { null }
+    val modelLabel = modelOpt?.options?.firstOrNull { it.value == modelValue }?.label
+        ?: modelValue
+    val thinkingValue = thinkingOpt?.currentValue?.ifBlank { null }
+        ?: activeSession?.thinkingLevel?.ifBlank { null }
+    val thinkingLabel = thinkingOpt?.options?.firstOrNull { it.value == thinkingValue }?.label
+        ?: thinkingValue
+    return ComposerModelSummary(
+        modelValue = modelValue,
+        modelLabel = modelLabel,
+        thinkingValue = thinkingValue,
+        thinkingLabel = thinkingLabel
+    )
+}
+
+/**
  * Tactile floating rounded popover card anchored directly above the composer's `+` button.
- * Houses attachments (照片 / 文件) and inline dynamic selectors for Model (模型),
- * Thinking Level (思考深度), and Execution Mode (执行模式) inside one cohesive monochrome card.
+ * Codex-style layout:
+ * - Top: attachment tiles (照片 / 文件)
+ * - Middle: inline dynamic selectors for Model (模型), Thinking Level (思考深度) and Execution Mode (执行模式)
+ * - Bottom (secondary, only when applicable): session & workspace utilities that used to clutter
+ *   the strip above the composer — code changes, file browser, session branches, context usage.
  */
 @Composable
 fun ComposerPlusMenuPopup(
@@ -93,6 +133,15 @@ fun ComposerPlusMenuPopup(
     onSelectMode: (String) -> Unit,
     onRefreshOptions: () -> Unit,
     onOpenQuota: () -> Unit = {},
+    hasProject: Boolean = false,
+    dirtyCount: Int = 0,
+    hasBranches: Boolean = false,
+    branchCount: Int = 0,
+    contextLabel: String? = null,
+    onOpenDiff: (() -> Unit)? = null,
+    onOpenFiles: (() -> Unit)? = null,
+    onOpenBranches: (() -> Unit)? = null,
+    onOpenContextUsage: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val density = LocalDensity.current
@@ -122,15 +171,11 @@ fun ComposerPlusMenuPopup(
     val thinkingOpt = sessionConfig.thinkingOption
     val modeOptions = sessionConfig.resolvedModes
 
-    val currentModelValue = modelOpt?.currentValue?.ifBlank { null }
-        ?: activeSession?.model?.ifBlank { null }
-    val currentModelLabel = modelOpt?.options?.firstOrNull { it.value == currentModelValue }?.label
-        ?: currentModelValue
-
-    val currentThinkingValue = thinkingOpt?.currentValue?.ifBlank { null }
-        ?: activeSession?.thinkingLevel?.ifBlank { null }
-    val currentThinkingLabel = thinkingOpt?.options?.firstOrNull { it.value == currentThinkingValue }?.label
-        ?: currentThinkingValue
+    val modelSummary = resolveComposerModelSummary(sessionConfig, activeSession)
+    val currentModelValue = modelSummary.modelValue
+    val currentModelLabel = modelSummary.modelLabel
+    val currentThinkingValue = modelSummary.thinkingValue
+    val currentThinkingLabel = modelSummary.thinkingLabel
 
     val isAutoApproveAll = activeSession?.autoApproveAll == true
     val rawModeId = sessionConfig.resolvedCurrentModeId
@@ -178,31 +223,39 @@ fun ComposerPlusMenuPopup(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .heightIn(max = 480.dp)
+                                .verticalScroll(rememberScrollState())
                                 .padding(horizontal = 10.dp, vertical = 10.dp),
                             verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
-                            PlusMenuRootRow(
-                                icon = Icons.Outlined.Image,
-                                label = "照片",
-                                trailingValue = null,
-                                showChevron = false,
-                                enabled = canAttach,
-                                onClick = {
-                                    onDismiss()
-                                    onPickImage()
-                                }
-                            )
-                            PlusMenuRootRow(
-                                icon = Icons.Outlined.AttachFile,
-                                label = "文件",
-                                trailingValue = null,
-                                showChevron = false,
-                                enabled = canAttach,
-                                onClick = {
-                                    onDismiss()
-                                    onPickFile()
-                                }
-                            )
+                            // Attachments as two compact side-by-side tiles (most frequent action first)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                PlusMenuAttachTile(
+                                    icon = Icons.Outlined.Image,
+                                    label = "照片",
+                                    enabled = canAttach,
+                                    onClick = {
+                                        onDismiss()
+                                        onPickImage()
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                )
+                                PlusMenuAttachTile(
+                                    icon = Icons.Outlined.AttachFile,
+                                    label = "文件",
+                                    enabled = canAttach,
+                                    onClick = {
+                                        onDismiss()
+                                        onPickFile()
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
                             PlusMenuRootRow(
                                 icon = Icons.Outlined.AutoAwesome,
                                 label = "模型",
@@ -227,6 +280,69 @@ fun ComposerPlusMenuPopup(
                                 enabled = true,
                                 onClick = { page = ComposerPlusMenuPage.MODE }
                             )
+
+                            // Secondary session & workspace utilities (only rendered when applicable)
+                            val showDiff = hasProject && onOpenDiff != null
+                            val showFiles = hasProject && onOpenFiles != null
+                            val showBranches = hasBranches && onOpenBranches != null
+                            val showContext = hasSession && onOpenContextUsage != null
+                            if (showDiff || showFiles || showBranches || showContext) {
+                                HorizontalDivider(
+                                    thickness = 0.5.dp,
+                                    color = MaterialTheme.colorScheme.outlineVariant,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                                )
+                                Text(
+                                    text = "会话与工作区",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp)
+                                )
+                                if (showDiff) {
+                                    PlusMenuCompactRow(
+                                        icon = Icons.Outlined.Difference,
+                                        label = "代码变更",
+                                        trailingValue = if (dirtyCount > 0) "$dirtyCount 个文件" else null,
+                                        onClick = {
+                                            onDismiss()
+                                            onOpenDiff?.invoke()
+                                        }
+                                    )
+                                }
+                                if (showFiles) {
+                                    PlusMenuCompactRow(
+                                        icon = Icons.Outlined.FolderOpen,
+                                        label = "浏览文件",
+                                        trailingValue = null,
+                                        onClick = {
+                                            onDismiss()
+                                            onOpenFiles?.invoke()
+                                        }
+                                    )
+                                }
+                                if (showBranches) {
+                                    PlusMenuCompactRow(
+                                        icon = Icons.Outlined.AccountTree,
+                                        label = "会话分支",
+                                        trailingValue = if (branchCount > 1) "$branchCount 个" else null,
+                                        onClick = {
+                                            onDismiss()
+                                            onOpenBranches?.invoke()
+                                        }
+                                    )
+                                }
+                                if (showContext) {
+                                    PlusMenuCompactRow(
+                                        icon = Icons.Outlined.DonutLarge,
+                                        label = "上下文用量",
+                                        trailingValue = contextLabel,
+                                        onClick = {
+                                            onDismiss()
+                                            onOpenContextUsage?.invoke()
+                                        }
+                                    )
+                                }
+                            }
                         }
                     }
 
@@ -384,6 +500,90 @@ private fun PlusMenuRootRow(
                 tint = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
+    }
+}
+
+@Composable
+private fun PlusMenuAttachTile(
+    icon: ImageVector,
+    label: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val agyColors = AgyTheme.colors
+    val contentAlpha = if (enabled) 1f else 0.45f
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(18.dp))
+            .background(agyColors.popoverIconBadge)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            modifier = Modifier.size(20.dp),
+            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = contentAlpha)
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = contentAlpha),
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun PlusMenuCompactRow(
+    icon: ImageVector,
+    label: String,
+    trailingValue: String?,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 42.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        if (!trailingValue.isNullOrBlank()) {
+            Text(
+                text = trailingValue,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 104.dp)
+            )
+        }
+        Icon(
+            imageVector = Icons.Filled.ChevronRight,
+            contentDescription = null,
+            modifier = Modifier.size(15.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
 

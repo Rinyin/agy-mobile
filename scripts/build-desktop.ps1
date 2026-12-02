@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Builds Antigravity Desktop for Windows (amd64):
+    Builds Tern Desktop for Windows (amd64):
       1. Builds Go `agy-bridge` into `agy-desktop/src-tauri/binaries/agy-bridge-x86_64-pc-windows-msvc.exe`
       2. Builds the React/Vite frontend (`agy-desktop/dist`)
       3. Builds the Tauri v2 Windows release binary & NSIS installer
@@ -85,7 +85,7 @@ Assert-Tool -Name "node" -Hint "Install Node.js 20+ first."
 Assert-Tool -Name "npm" -Hint "Install npm first."
 Assert-Tool -Name "cargo" -Hint "Install Rust (stable-x86_64-pc-windows-msvc) first."
 
-Write-Host "=== Antigravity Windows Desktop Build ===" -ForegroundColor Cyan
+Write-Host "=== Tern Windows Desktop Build ===" -ForegroundColor Cyan
 Write-Host "Repo root : $RepoRoot"
 Write-Host "Out dir   : $OutDir"
 Write-Host "Go        : $(go version)"
@@ -139,7 +139,7 @@ Write-Host ("  Sidecar ready: {0} ({1:N2} MB)" -f $SidecarTarget, ($sidecarSize 
 # ------------------------------------------------------------------------------
 # Step 2: Build Desktop React/Vite frontend
 # ------------------------------------------------------------------------------
-Write-Host "`n[2/5] Building Antigravity Desktop frontend..." -ForegroundColor Yellow
+Write-Host "`n[2/5] Building Tern Desktop frontend..." -ForegroundColor Yellow
 Push-Location $DesktopDir
 try {
     if (-not (Test-Path (Join-Path $DesktopDir "package.json"))) {
@@ -231,6 +231,7 @@ if (-not $SkipInstaller) {
 Write-Host "`n[5/5] Packaging portable Windows ZIP..." -ForegroundColor Yellow
 $ReleaseDir = Join-Path $TauriDir "target\release"
 $MainExeCandidates = @(
+    (Join-Path $ReleaseDir "Tern.exe"),
     (Join-Path $ReleaseDir "Antigravity.exe"),
     (Join-Path $ReleaseDir "agy-desktop.exe")
 )
@@ -241,11 +242,11 @@ if (-not $MainExe) {
 
 $PortableZip = Join-Path $OutDir "agy-desktop-windows-amd64-portable.zip"
 $StagingRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-desktop-portable-" + [System.Guid]::NewGuid().ToString("N"))
-$StagingDir = Join-Path $StagingRoot "Antigravity"
+$StagingDir = Join-Path $StagingRoot "Tern"
 
 try {
     New-Item -ItemType Directory -Force -Path $StagingDir | Out-Null
-    Copy-Item -Path $MainExe -Destination (Join-Path $StagingDir "Antigravity.exe") -Force
+    Copy-Item -Path $MainExe -Destination (Join-Path $StagingDir "Tern.exe") -Force
     Copy-Item -Path $SidecarTarget -Destination (Join-Path $StagingDir "agy-bridge.exe") -Force
 
     # Copy WebView2Loader.dll if emitted alongside release binary
@@ -255,16 +256,16 @@ try {
     }
 
     $PortableReadme = @"
-Antigravity Desktop (Windows amd64 Portable)
-============================================
+Tern Desktop (Windows amd64 Portable)
+=====================================
 
 1. Ensure official Google Antigravity CLI (`agy`) is installed and signed in
    (or click "Launch Official agy acp --login" inside the app).
-2. Double-click `Antigravity.exe` to launch.
+2. Double-click `Tern.exe` to launch.
 3. Configuration and DPAPI-encrypted tokens are stored in:
    %APPDATA%\agy-desktop\
 
-Note: Keep `agy-bridge.exe` in the same folder as `Antigravity.exe`.
+Note: Keep `agy-bridge.exe` in the same folder as `Tern.exe`.
 "@
     Set-Content -Path (Join-Path $StagingDir "README.txt") -Value $PortableReadme -Encoding UTF8
 

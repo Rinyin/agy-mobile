@@ -248,7 +248,7 @@ export function PairingQrModal() {
   const serverDisplayName =
     localServer?.info?.server_name ||
     localServer?.name.replace(/^This PC \((.+)\)$/, '$1') ||
-    'Antigravity-PC';
+    'Tern-PC';
   const uri =
     activeEndpoint && localServer?.token
       ? buildPairingUri(serverDisplayName, activeEndpoint, localServer.token)
@@ -295,7 +295,7 @@ export function PairingQrModal() {
   return (
     <ModalShell
       title="Mobile Pairing QR"
-      subtitle="Scan with Antigravity Mobile (Android) on the same Wi-Fi LAN or Tailscale network (direct connect, no proxy)"
+      subtitle="Scan with Tern for Android on the same Wi-Fi LAN or Tailscale network (direct connect, no proxy)"
       onClose={() => setActiveModal(null)}
       maxWidth="max-w-md"
     >

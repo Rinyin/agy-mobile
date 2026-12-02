@@ -65,7 +65,7 @@ export function App() {
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-shell)] text-[var(--ink-primary)]">
       <Titlebar />
 
-      <div className="flex min-h-0 flex-1 overflow-hidden pr-2 pb-2">
+      <div className={`flex min-h-0 flex-1 overflow-hidden pr-2 pb-2 ${sidebarCollapsed ? 'pl-2' : ''}`}>
         <Sidebar />
         {!sidebarCollapsed && (
           <ResizeHandle

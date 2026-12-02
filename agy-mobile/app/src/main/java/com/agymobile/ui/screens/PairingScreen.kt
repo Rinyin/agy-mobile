@@ -220,7 +220,7 @@ fun PairingScreen(
             }
 
             Text(
-                text = "添加服务器",
+                text = "将 Tern 连接到服务器",
                 style = MaterialTheme.typography.titleLarge,
                 color = MaterialTheme.colorScheme.onSurface,
                 modifier = Modifier.weight(1f)
@@ -446,7 +446,7 @@ private fun QrScannerSection(
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Text(
-            text = "在 Ubuntu 服务器终端运行 agy-bridge pair，对准终端二维码即可自动完成连接校验与加密保存。",
+            text = "在服务器终端运行 agy-bridge pair，用 Tern 对准终端二维码即可自动完成连接校验与加密保存。",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )

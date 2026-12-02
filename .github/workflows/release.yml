@@ -293,13 +293,13 @@ jobs:
             if [[ -n "${EXTRA_NOTES}" ]]; then
               timeout 120 gh release create "${TAG}" dist/* \
                 --repo "${GH_REPO}" \
-                --title "Antigravity Suite ${TAG}" \
+                --title "Tern Suite ${TAG}" \
                 --notes "${EXTRA_NOTES}" \
                 --generate-notes
             else
               timeout 120 gh release create "${TAG}" dist/* \
                 --repo "${GH_REPO}" \
-                --title "Antigravity Suite ${TAG}" \
+                --title "Tern Suite ${TAG}" \
                 --generate-notes
             fi
           fi

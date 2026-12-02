@@ -322,7 +322,7 @@ export function SettingsModal() {
                   Launch at Windows Login
                 </div>
                 <div className="text-[11px] text-[var(--ink-muted)]">
-                  Start Antigravity quietly when signing into Windows
+                  Start Tern quietly when signing into Windows
                 </div>
               </div>
               <ToggleSwitch

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="tern-bg" x1="0" y1="0" x2="0" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#26262E"/>
+      <stop offset="1" stop-color="#0A0A0E"/>
+    </linearGradient>
+    <linearGradient id="tern-glyph" x1="0" y1="16" x2="0" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#A5F3FC"/>
+    </linearGradient>
+  </defs>
+  <rect x="2.5" y="2.5" width="59" height="59" rx="14" fill="url(#tern-bg)"/>
+  <path fill="url(#tern-glyph)" d="M32,15.23C32.77,16.95 33.55,19.1 33.98,21.51C36.73,20.48 39.74,19.27 42.75,19.36C46.62,19.53 50.49,22.11 53.93,26.41C48.77,24.95 43.18,24.78 38.45,26.32C36.82,26.84 35.78,27.7 35.27,28.9L33.63,36.3L39.31,48.77L32,41.46L24.69,48.77L30.37,36.3L28.73,28.9C28.22,27.7 27.18,26.84 25.55,26.32C20.82,24.78 15.23,24.95 10.07,26.41C13.51,22.11 17.38,19.53 21.25,19.36C24.26,19.27 27.27,20.48 30.02,21.51C30.45,19.1 31.23,16.95 32,15.23Z"/>
+</svg>
