@@ -357,16 +357,9 @@ func (s *Server) handleRestoreSessionCheckpoint(w http.ResponseWriter, r *http.R
 		writeError(w, http.StatusConflict, CodeSessionBusy, "session has an active turn")
 		return
 	}
-	pending, err := s.store.ListPendingPermissions(ctx)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
+	if len(s.permQueue.ListPendingBySession(sessionID)) > 0 {
+		writeError(w, http.StatusConflict, CodeSessionBusy, "session has a pending permission")
 		return
-	}
-	for _, permission := range pending {
-		if permission.SessionID == sessionID {
-			writeError(w, http.StatusConflict, CodeSessionBusy, "session has a pending permission")
-			return
-		}
 	}
 	res, err := fsgit.RestoreCheckpoint(ctx, cwd, sessionID, r.PathValue("turn"))
 	if err != nil {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -241,33 +242,41 @@ func ListWorktrees(ctx context.Context, projectRoot string) ([]WorktreeInfo, err
 	for i := range list {
 		wt := &list[i]
 		wt.IsMain = fsPathsEqual(wt.Path, realRoot)
-		if fsPathsEqual(filepath.Dir(wt.Path), filepath.Join(realRoot, ".worktrees")) {
-			if _, _, _, pinErr := verifyManagedWorktree(realRoot, commonDir, wt.Path, list); pinErr == nil {
-				wt.Managed = true
-				wt.Slug = filepath.Base(wt.Path)
-			} else if !errors.Is(pinErr, ErrWorktreeNotFound) {
-				return nil, pinErr
+		managed := fsPathsEqual(filepath.Dir(wt.Path), filepath.Join(realRoot, ".worktrees"))
+		if managed {
+			if _, _, _, pinErr := verifyManagedWorktree(realRoot, commonDir, wt.Path, list); pinErr != nil {
+				continue
 			}
 		}
 		path, err := config.ResolveSafeWorkspacePath(wt.Path)
 		if err != nil {
-			return nil, ErrInvalidWorktree
-		}
-		info, err := os.Lstat(wt.Path)
-		if os.IsNotExist(err) {
 			continue
 		}
-		if err != nil {
-			return nil, err
+		info, err := os.Lstat(wt.Path)
+		if err != nil || !info.IsDir() || isLinkOrJunction(info.Mode()) {
+			continue
 		}
-		if !info.IsDir() || isLinkOrJunction(info.Mode()) {
-			return nil, ErrInvalidWorktree
+		if managed {
+			wt.Managed = true
+			wt.Slug = filepath.Base(wt.Path)
 		}
 		out, err := hardenedGitOutput(ctx, path, "status", "--porcelain=v1", "-z", "--untracked-files=normal")
 		if err != nil {
 			return nil, err
 		}
-		wt.DirtyCount = len(splitNullTerminated(out))
+		tokens := splitNullTerminated(out)
+		for j := 0; j < len(tokens); j++ {
+			record := tokens[j]
+			if len(record) < 4 {
+				continue
+			}
+			wt.DirtyCount++
+			x, y := record[0], record[1]
+			// Porcelain -z emits a second path token for renames and copies.
+			if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+				j++
+			}
+		}
 		wt.Dirty = wt.DirtyCount > 0
 	}
 	return list, nil
@@ -495,7 +504,7 @@ func transientWorktreeLock(err error) bool {
 		return true
 	}
 	var errno syscall.Errno
-	return errors.As(err, &errno) && (errno == 32 || errno == 33 || errno == 145)
+	return runtime.GOOS == "windows" && errors.As(err, &errno) && (errno == 5 || errno == 32 || errno == 33 || errno == 145)
 }
 
 func DeleteWorktree(ctx context.Context, projectRoot string, opts DeleteWorktreeOptions) error {

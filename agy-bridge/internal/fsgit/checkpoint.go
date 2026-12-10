@@ -79,13 +79,6 @@ func validateCheckpointIDs(sessionID, turnID string) error {
 	return nil
 }
 
-func checkpointContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return context.WithTimeout(ctx, timeout)
-}
-
 func lockCheckpointSession(ctx context.Context, sessionID string) (func(), error) {
 	checkpointLocks.Lock()
 	entry := checkpointLocks.entries[sessionID]
@@ -173,7 +166,7 @@ func checkpointScratchFile(path string) (os.FileInfo, error) {
 	return info, nil
 }
 
-func checkpointIndexPath(ctx context.Context, root, commonDir, sessionID string, create bool) (string, error) {
+func checkpointIndexPath(commonDir, sessionID string, create bool) (string, error) {
 	dir := filepath.Join(commonDir, "tern-checkpoint-indexes")
 	resolved, err := config.ResolveSafeWorkspacePath(dir)
 	if err != nil {
@@ -182,8 +175,11 @@ func checkpointIndexPath(ctx context.Context, root, commonDir, sessionID string,
 	if !fsPathsEqual(dir, resolved) || !isWithinRoot(commonDir, resolved) {
 		return "", ErrForbiddenPath
 	}
+	created := false
 	if create {
-		if err := os.Mkdir(dir, 0700); err != nil && !os.IsExist(err) {
+		if err := os.Mkdir(dir, 0700); err == nil {
+			created = true
+		} else if !os.IsExist(err) {
 			return "", err
 		}
 	}
@@ -195,46 +191,18 @@ func checkpointIndexPath(ctx context.Context, root, commonDir, sessionID string,
 		if !info.IsDir() || isLinkOrJunction(info.Mode()) {
 			return "", ErrForbiddenPath
 		}
-		if create {
+		if created {
 			if err := os.Chmod(dir, 0700); err != nil {
 				return "", err
 			}
 		}
 	}
 	path := filepath.Join(dir, sessionID+".idx")
-	indexInfo, err := checkpointScratchFile(path)
-	if err != nil {
+	if _, err := checkpointScratchFile(path); err != nil {
 		return "", err
 	}
-	lockInfo, err := checkpointScratchFile(path + ".lock")
-	if err != nil {
+	if _, err := checkpointScratchFile(path + ".lock"); err != nil {
 		return "", err
-	}
-	if indexInfo != nil || lockInfo != nil {
-		out, err := hardenedGitOutput(ctx, root, "rev-parse", "--git-path", "index")
-		if err != nil {
-			return "", err
-		}
-		userIndex := strings.TrimSpace(out)
-		if !filepath.IsAbs(userIndex) {
-			userIndex = filepath.Join(root, userIndex)
-		}
-		for _, candidate := range []string{filepath.Join(commonDir, "index"), userIndex} {
-			candidate, err = config.ResolveSafeWorkspacePath(candidate)
-			if err != nil {
-				return "", err
-			}
-			userInfo, err := os.Stat(candidate)
-			if os.IsNotExist(err) {
-				continue
-			}
-			if err != nil {
-				return "", err
-			}
-			if indexInfo != nil && os.SameFile(indexInfo, userInfo) || lockInfo != nil && os.SameFile(lockInfo, userInfo) {
-				return "", ErrForbiddenPath
-			}
-		}
 	}
 	return path, nil
 }
@@ -390,10 +358,17 @@ func retainCheckpoints(ctx context.Context, root, sessionID string) error {
 	if err != nil {
 		return err
 	}
-	refs := strings.Fields(out)
+	refs := []string{}
+	for _, ref := range strings.Fields(out) {
+		if !strings.HasSuffix(ref, "_pre") {
+			refs = append(refs, ref)
+		}
+	}
 	for _, ref := range refs[min(MaxCheckpointsPerSession, len(refs)):] {
-		if _, err := hardenedGitOutput(ctx, root, "-c", "core.logAllRefUpdates=false", "update-ref", "--no-deref", "-d", ref); err != nil {
-			return err
+		for _, staleRef := range []string{ref, ref + "_pre"} {
+			if _, err := hardenedGitOutput(ctx, root, "-c", "core.logAllRefUpdates=false", "update-ref", "--no-deref", "-d", staleRef); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -403,7 +378,7 @@ func CaptureCheckpoint(ctx context.Context, cwd, sessionID, turnID, parentRef, p
 	if err := validateCheckpointIDs(sessionID, turnID); err != nil || turnID == "" {
 		return nil, false, ErrInvalidCheckpoint
 	}
-	ctx, cancel := checkpointContext(ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	unlock, err := lockCheckpointSession(ctx, sessionID)
 	if err != nil {
@@ -451,7 +426,7 @@ func captureCheckpointUnlocked(ctx context.Context, root, commonDir, sessionID, 
 			return unchangedCheckpointInfo(turnID, parentRef, parent, phase), false, nil
 		}
 	} else {
-		index, err := checkpointIndexPath(ctx, root, commonDir, sessionID, true)
+		index, err := checkpointIndexPath(commonDir, sessionID, true)
 		if err != nil {
 			return nil, false, err
 		}
@@ -481,13 +456,6 @@ func captureCheckpointUnlocked(ctx context.Context, root, commonDir, sessionID, 
 				return nil, false, err
 			}
 		}
-		cached, err = checkpointGitOutput(ctx, root, env, "ls-files", "--cached", "-z")
-		if err != nil {
-			return nil, false, err
-		}
-		if len(checkpointForbiddenPaths(cached)) > 0 {
-			return nil, false, ErrForbiddenPath
-		}
 		if phase == "post" && parent != "" {
 			_, stderr, code, err := runHardenedGit(ctx, root, env, true, "diff-index", "--cached", "--quiet", parent, "--")
 			if err == nil && code == 0 {
@@ -511,8 +479,10 @@ func captureCheckpointUnlocked(ctx context.Context, root, commonDir, sessionID, 
 	if _, err := hardenedGitOutput(ctx, root, "-c", "core.logAllRefUpdates=false", "update-ref", "--no-deref", ref, commit); err != nil {
 		return nil, false, err
 	}
-	if err := retainCheckpoints(ctx, root, sessionID); err != nil {
-		return nil, false, err
+	if phase != "pre" {
+		if err := retainCheckpoints(ctx, root, sessionID); err != nil {
+			return nil, false, err
+		}
 	}
 	info, err := checkpointInfo(ctx, root, turnID, ref, commit, base, phase, time.Now().UTC().Format(time.RFC3339))
 	return info, err == nil, err
@@ -527,7 +497,7 @@ func ListCheckpoints(ctx context.Context, cwd, sessionID string) ([]CheckpointIn
 	if err := validateCheckpointIDs(sessionID, ""); err != nil {
 		return result, err
 	}
-	ctx, cancel := checkpointContext(ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	unlock, err := lockCheckpointSession(ctx, sessionID)
 	if err != nil {
@@ -579,7 +549,7 @@ func GetCheckpointDiff(ctx context.Context, cwd, sessionID, turnID, relPath stri
 	if err := validateCheckpointIDs(sessionID, turnID); err != nil || turnID == "" {
 		return nil, ErrInvalidCheckpoint
 	}
-	ctx, cancel := checkpointContext(ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	unlock, err := lockCheckpointSession(ctx, sessionID)
 	if err != nil {
@@ -658,7 +628,7 @@ func RestoreCheckpoint(ctx context.Context, cwd, sessionID, turnID string) (*Che
 	if err := validateCheckpointIDs(sessionID, turnID); err != nil || turnID == "" {
 		return nil, ErrInvalidCheckpoint
 	}
-	ctx, cancel := checkpointContext(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	unlock, err := lockCheckpointSession(ctx, sessionID)
 	if err != nil {
@@ -691,7 +661,7 @@ func RestoreCheckpoint(ctx context.Context, cwd, sessionID, turnID string) (*Che
 	if undo == nil {
 		return nil, ErrCheckpointNotFound
 	}
-	index, err := checkpointIndexPath(ctx, root, commonDir, sessionID, true)
+	index, err := checkpointIndexPath(commonDir, sessionID, true)
 	if err != nil {
 		return nil, err
 	}
@@ -709,18 +679,18 @@ func CleanupSessionCheckpointIndex(ctx context.Context, cwd, sessionID string) e
 	if err := validateCheckpointIDs(sessionID, ""); err != nil {
 		return err
 	}
-	ctx, cancel := checkpointContext(ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	unlock, err := lockCheckpointSession(ctx, sessionID)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	root, commonDir, err := checkpointRepository(ctx, cwd)
+	_, commonDir, err := checkpointRepository(ctx, cwd)
 	if err != nil {
 		return err
 	}
-	index, err := checkpointIndexPath(ctx, root, commonDir, sessionID, false)
+	index, err := checkpointIndexPath(commonDir, sessionID, false)
 	if err != nil {
 		return err
 	}

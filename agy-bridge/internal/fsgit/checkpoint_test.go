@@ -323,8 +323,17 @@ func TestCheckpointRetentionIsBoundedAndSessionScoped(t *testing.T) {
 	const session = "session-retention"
 	other := captureCheckpointTest(t, root, "session-other", "turn-other", "", "post")
 	for i := 0; i < MaxCheckpointsPerSession+2; i++ {
+		turn := fmt.Sprintf("turn-%02d", i)
+		pre := captureCheckpointTest(t, root, session, turn+"_pre", "", "pre")
+		if i == MaxCheckpointsPerSession {
+			for _, ref := range []string{checkpointRefPrefix(session) + "turn-00", checkpointRefPrefix(session) + "turn-00_pre"} {
+				if !checkpointTestRefExists(t, root, ref) {
+					t.Fatalf("pre capture evicted %q before the next post checkpoint", ref)
+				}
+			}
+		}
 		writeWorkspaceFile(t, root, "tracked.txt", []byte(fmt.Sprintf("version %02d\n", i)))
-		captureCheckpointTest(t, root, session, fmt.Sprintf("turn-%02d", i), "", "post")
+		captureCheckpointTest(t, root, session, turn, pre.Ref, "post")
 	}
 	if MaxCheckpointsPerSession != 30 {
 		t.Fatalf("retention cap = %d, want 30", MaxCheckpointsPerSession)
@@ -334,14 +343,27 @@ func TestCheckpointRetentionIsBoundedAndSessionScoped(t *testing.T) {
 		t.Fatalf("retained checkpoints = %d, %v; want %d", len(list), err, MaxCheckpointsPerSession)
 	}
 	refs := strings.Fields(gitWriteTestOutput(t, root, "for-each-ref", "--format=%(refname)", "refs/tern/checkpoints/"+session+"/"))
-	if len(refs) != MaxCheckpointsPerSession {
-		t.Fatalf("retained private refs = %d, want %d", len(refs), MaxCheckpointsPerSession)
+	if len(refs) != 2*MaxCheckpointsPerSession {
+		t.Fatalf("retained private refs = %d, want %d checkpoint pairs", len(refs), MaxCheckpointsPerSession)
+	}
+	retainedRefs := make(map[string]bool, len(refs))
+	for _, ref := range refs {
+		retainedRefs[ref] = true
+	}
+	for _, checkpoint := range list {
+		if !retainedRefs[checkpoint.Ref+"_pre"] {
+			t.Errorf("retained checkpoint %q lost its pre ref", checkpoint.Ref)
+		}
 	}
 	if !checkpointTestRefExists(t, root, "refs/tern/checkpoints/"+session+"/turn-31") {
 		t.Error("retention removed the newest checkpoint")
 	}
-	if checkpointTestRefExists(t, root, "refs/tern/checkpoints/"+session+"/turn-00") {
-		t.Error("retention kept the oldest checkpoint")
+	for _, turn := range []string{"turn-00", "turn-01"} {
+		for _, suffix := range []string{"", "_pre"} {
+			if ref := checkpointRefPrefix(session) + turn + suffix; retainedRefs[ref] {
+				t.Errorf("retention kept evicted ref %q", ref)
+			}
+		}
 	}
 	if !checkpointTestRefExists(t, root, other.Ref) {
 		t.Fatal("retention deleted another session's checkpoint")
