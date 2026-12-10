@@ -4,10 +4,12 @@ import { useEffect, type RefObject } from 'react';
  * Sticky user-prompt header clipping observer adapted from NousResearch/hermes-agent
  * (`apps/desktop/src/components/assistant-ui/thread/use-sticky-prompt-clip.ts` @ 2c696ead, MIT).
  * Writes non-inherited `@property` numeric vars (`--sticky-prompt-clip`, `--sticky-prompt-edge`)
- * only to visible turn wrappers to prevent Blink/WebView2 descendant style-recalc cascades.
+ * to prevent Blink/WebView2 descendant style-recalc cascades, and clears sticking cleanly on
+ * compact transcript viewports (`< 280px` tall).
  */
 
 export const MIN_EDGE_VISIBLE_PX = 144;
+export const MIN_STICKY_VIEWPORT_HEIGHT_PX = 280;
 
 export interface VerticalRect {
   top: number;
@@ -27,34 +29,55 @@ export function computeStickyClipMetrics(
   const exclusionBottom = Math.max(containerRect.top, promptRect.bottom);
   const overlap = Math.max(0, Math.round(exclusionBottom - bodyRect.top));
   const unobscuredHeight = containerRect.bottom - exclusionBottom;
-  const isPinned = promptRect.top <= containerRect.top + 2 && overlap > 0;
+  const isPinned = promptRect.top <= containerRect.top + 4 && overlap > 0;
   return {
     clipPx: isPinned ? overlap : 0,
     showEdge: isPinned && unobscuredHeight >= MIN_EDGE_VISIBLE_PX,
   };
 }
 
+function clearStickyState(container: HTMLElement): void {
+  const sections = container.querySelectorAll<HTMLElement>('[data-turn-section]');
+  for (const section of sections) {
+    const promptEl = section.querySelector<HTMLElement>('[data-sticky-prompt]');
+    const bodyEl = section.querySelector<HTMLElement>('[data-sticky-body]');
+    if (bodyEl) {
+      bodyEl.style.setProperty('--sticky-prompt-clip', '0');
+      bodyEl.style.setProperty('--sticky-prompt-edge', '0');
+    }
+    if (promptEl) {
+      promptEl.dataset.stuck = 'false';
+    }
+  }
+}
+
 export function useStickyPromptClip(
   scrollRef: RefObject<HTMLElement | null>,
   scopeKey: string,
-  turnCount: number
+  turnCount: number,
+  enabled = true
 ): void {
   useEffect(() => {
     const container = scrollRef.current;
     if (!container || turnCount === 0) return;
 
-    const visibleTurns = new Set<HTMLElement>();
+    if (!enabled) {
+      clearStickyState(container);
+      return;
+    }
+
     let rafId: number | null = null;
 
     const update = () => {
       rafId = null;
       const containerRect = container.getBoundingClientRect();
-      const targets =
-        visibleTurns.size > 0
-          ? Array.from(visibleTurns)
-          : Array.from(container.querySelectorAll<HTMLElement>('[data-turn-section]'));
+      if (containerRect.height > 0 && containerRect.height < MIN_STICKY_VIEWPORT_HEIGHT_PX) {
+        clearStickyState(container);
+        return;
+      }
 
-      for (const section of targets) {
+      const sections = container.querySelectorAll<HTMLElement>('[data-turn-section]');
+      for (const section of sections) {
         const promptEl = section.querySelector<HTMLElement>('[data-sticky-prompt]');
         const bodyEl = section.querySelector<HTMLElement>('[data-sticky-body]');
         if (!promptEl || !bodyEl) continue;
@@ -74,38 +97,24 @@ export function useStickyPromptClip(
       rafId = requestAnimationFrame(update);
     };
 
-    let io: IntersectionObserver | null = null;
-    if (typeof IntersectionObserver !== 'undefined') {
-      io = new IntersectionObserver(
-        (entries) => {
-          for (const entry of entries) {
-            const el = entry.target as HTMLElement;
-            if (entry.isIntersecting) visibleTurns.add(el);
-            else visibleTurns.delete(el);
-          }
-          scheduleUpdate();
-        },
-        { root: container, rootMargin: '80px 0px' }
-      );
-      for (const section of container.querySelectorAll<HTMLElement>('[data-turn-section]')) {
-        io.observe(section);
-      }
-    }
-
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
       ro = new ResizeObserver(scheduleUpdate);
       ro.observe(container);
+      const contentRoot = container.firstElementChild;
+      if (contentRoot instanceof HTMLElement) {
+        ro.observe(contentRoot);
+      }
     }
 
     container.addEventListener('scroll', scheduleUpdate, { passive: true });
-    scheduleUpdate();
+    // Compute immediately so initial/programmatic scroll positions paint with accurate stuck state.
+    update();
 
     return () => {
       container.removeEventListener('scroll', scheduleUpdate);
       if (rafId !== null) cancelAnimationFrame(rafId);
-      io?.disconnect();
       ro?.disconnect();
     };
-  }, [scrollRef, scopeKey, turnCount]);
+  }, [scrollRef, scopeKey, turnCount, enabled]);
 }

@@ -49,6 +49,7 @@ import type {
   ServerInfo,
   SessionBranchesResponse,
   SessionConfigOptions,
+  SessionSearchResponse,
   SessionSummary,
   SlashCommandItem,
   SystemPermissionsStatus,
@@ -1039,6 +1040,60 @@ export const bridgeClient = {
   },
 
   // --- Wave 2: Guarded Git Quick-Writes ---
+  async searchSessions(
+    target: BridgeTarget,
+    opts: { q: string; limit?: number; includeArchived?: boolean; signal?: AbortSignal }
+  ): Promise<SessionSearchResponse> {
+    const q = opts.q.trim();
+    if (!q) {
+      return { query: '', results: [], truncated: false };
+    }
+    const signal = opts.signal;
+    if (signal?.aborted) {
+      throw new DOMException('The operation was aborted.', 'AbortError');
+    }
+    const limit =
+      typeof opts.limit === 'number' && Number.isFinite(opts.limit) && opts.limit > 0
+        ? Math.min(50, Math.floor(opts.limit))
+        : undefined;
+    const req = requestJson<Partial<SessionSearchResponse>>(
+      target,
+      'GET',
+      ['api', 'v1', 'sessions', 'search'],
+      {
+        query: {
+          q,
+          limit,
+          include_archived: opts.includeArchived !== undefined ? opts.includeArchived : undefined,
+        },
+      }
+    );
+    let onAbort: (() => void) | undefined;
+    try {
+      const raw = signal
+        ? await new Promise<Partial<SessionSearchResponse>>((resolve, reject) => {
+            onAbort = () => reject(new DOMException('The operation was aborted.', 'AbortError'));
+            signal.addEventListener('abort', onAbort, { once: true });
+            req.then(resolve, reject);
+          })
+        : await req;
+      return {
+        query: typeof raw.query === 'string' ? raw.query : q,
+        results: Array.isArray(raw.results) ? raw.results : [],
+        truncated: Boolean(raw.truncated),
+      };
+    } catch (err) {
+      if (isUnsupportedEndpointError(err)) {
+        return { query: q, results: [], truncated: false, unsupported: true };
+      }
+      throw err;
+    } finally {
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    }
+  },
+
   async listGitBranches(
     target: BridgeTarget,
     projectId: string,

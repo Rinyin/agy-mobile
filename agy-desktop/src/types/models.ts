@@ -899,10 +899,32 @@ export interface PendingComposerInsert {
   nonce: number;
 }
 
+export type SessionSearchMatchSource = 'title' | 'message';
+
+export interface SessionSearchHit {
+  session_id: string;
+  project_id: string;
+  title: string;
+  archived: boolean;
+  pinned: boolean;
+  match_source: SessionSearchMatchSource;
+  seq: number;
+  snippet: string;
+  updated_at: string;
+}
+
+export interface SessionSearchResponse {
+  query: string;
+  results: SessionSearchHit[];
+  truncated: boolean;
+  unsupported?: boolean;
+}
+
 export interface UnsupportedServerCapabilities {
   worktrees?: boolean;
   checkpoints?: boolean;
   gitBranches?: boolean;
+  sessionSearch?: boolean;
 }
 
 export interface GitLogEntry {

@@ -145,7 +145,19 @@ export function ConversationFindBar({
         activeMatch.anchorEl.setAttribute('data-find-active', 'true');
         activeAnchorRef.current = activeMatch.anchorEl;
         if (shouldScroll) {
-          activeMatch.anchorEl.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+          const scrollTarget = activeMatch.anchorEl.hasAttribute('data-sticky-prompt')
+            ? activeMatch.anchorEl.closest<HTMLElement>('[data-turn-section]') ?? activeMatch.anchorEl
+            : activeMatch.anchorEl;
+          scrollTarget.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+          const scroller = containerRef.current;
+          if (scroller && scroller.scrollHeight > scroller.clientHeight) {
+            const scrollerRect = scroller.getBoundingClientRect();
+            const targetRect = activeMatch.anchorEl.getBoundingClientRect();
+            if (targetRect.height > 0 && targetRect.top < scrollerRect.top + 72) {
+              const delta = scrollerRect.top + 72 - targetRect.top;
+              scroller.scrollTop = Math.max(0, scroller.scrollTop - delta);
+            }
+          }
         }
       }
     },

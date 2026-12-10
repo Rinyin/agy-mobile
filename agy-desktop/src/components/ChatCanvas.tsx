@@ -13,7 +13,10 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { useStickyPromptClip } from '../lib/useStickyPromptClip';
+import {
+  MIN_STICKY_VIEWPORT_HEIGHT_PX,
+  useStickyPromptClip,
+} from '../lib/useStickyPromptClip';
 import { buildChatTimelineEntries } from '../state/chatAccumulator';
 import { PROJECT_FILTER_NONE, sessionKey, useAppStore } from '../state/useAppStore';
 import type {
@@ -312,7 +315,10 @@ export function ChatCanvas() {
     setApprovalPinnedVisible(measureApprovalVisible());
   }, [activeSessionPerms.length, measureApprovalVisible]);
 
-  useStickyPromptClip(scrollRef, key, turnSections.length);
+  const stickyEnabled =
+    scrollClientHeight === 0 || scrollClientHeight >= MIN_STICKY_VIEWPORT_HEIGHT_PX;
+
+  useStickyPromptClip(scrollRef, key, turnSections.length, stickyEnabled);
 
   useEffect(() => {
     const tail = displayItems[displayItems.length - 1];
@@ -424,7 +430,7 @@ export function ChatCanvas() {
   const hasPendingApproval = activeSessionPerms.length > 0;
   const showApprovalJump = hasPendingApproval && !approvalPinnedVisible;
   const showJumpPill = farFromBottom && !autoScroll && Boolean(activeSession) && entries.length > 0;
-  const isCompactScrollViewport = scrollClientHeight > 0 && scrollClientHeight < 280;
+  const isCompactScrollViewport = !stickyEnabled;
 
   return (
     <main
@@ -612,7 +618,8 @@ export function ChatCanvas() {
                   : null;
                 const renderStandaloneCheckpoint =
                   Boolean(checkpoint) && !section.checkpointTargetKey;
-                const enableSticky = Boolean(section.userEntry) && section.bodyEntries.length > 0;
+                const enableSticky =
+                  stickyEnabled && Boolean(section.userEntry) && section.bodyEntries.length > 0;
 
                 return (
                   <section

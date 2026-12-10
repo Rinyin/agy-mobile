@@ -63,6 +63,7 @@ import type {
   SaveRemoteServerInput,
   SessionConfigOptions,
   SessionMetrics,
+  SessionSearchResponse,
   SessionSummary,
   SlashCommandItem,
   StagedAttachment,
@@ -999,6 +1000,11 @@ export interface AppState {
     query: string,
     opts?: { signal?: AbortSignal; limit?: number }
   ) => Promise<ProjectFilesResponse | null>;
+  searchSessions: (
+    serverId: string,
+    query: string,
+    opts?: { limit?: number; includeArchived?: boolean; signal?: AbortSignal }
+  ) => Promise<SessionSearchResponse>;
   ensureWorkspaceFileIndex: () => Promise<void>;
 
   // Wave 2: Commit inspection, worktrees, checkpoints & guarded git writes
@@ -6116,6 +6122,39 @@ export const useAppStore = create<AppState>((set, get) => {
         });
         return false;
       }
+    },
+
+    searchSessions: async (serverId, query, opts) => {
+      const q = query.trim();
+      if (!q) {
+        return { query: '', results: [], truncated: false };
+      }
+      const state = get();
+      if (state.unsupportedCapabilitiesByServer[serverId]?.sessionSearch) {
+        return { query: q, results: [], truncated: false, unsupported: true };
+      }
+      if (state.demoMode) {
+        return { query: q, results: [], truncated: false };
+      }
+      const target = getTarget(state.servers, serverId);
+      if (!target) {
+        return { query: q, results: [], truncated: false };
+      }
+      const res = await bridgeClient.searchSessions(target, {
+        q,
+        limit: opts?.limit,
+        includeArchived: opts?.includeArchived,
+        signal: opts?.signal,
+      });
+      if (res.unsupported) {
+        set((s) => ({
+          unsupportedCapabilitiesByServer: {
+            ...s.unsupportedCapabilitiesByServer,
+            [serverId]: { ...s.unsupportedCapabilitiesByServer[serverId], sessionSearch: true },
+          },
+        }));
+      }
+      return res;
     },
 
     searchWorkspaceFiles: async (query, opts) => {
