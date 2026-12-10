@@ -3,6 +3,9 @@
 package com.agymobile.model
 
 import androidx.compose.runtime.Immutable
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.util.Locale
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -291,7 +294,9 @@ sealed interface ChatItem {
         val status: String = ToolCallStatus.RUNNING,
         val inputSummary: String = "",
         val output: String = "",
-        val diffPreview: String? = null
+        val diffPreview: String? = null,
+        val startedAtMs: Long? = null,
+        val completedAtMs: Long? = null
     ) : ChatItem {
         val normalizedStatus: String
             get() = ToolCallStatus.normalize(status).ifBlank { ToolCallStatus.RUNNING }
@@ -304,6 +309,9 @@ sealed interface ChatItem {
 
         val isFailed: Boolean
             get() = ToolCallStatus.isFailed(status)
+
+        val formattedDuration: String?
+            get() = ToolDurationFormatter.formatDuration(startedAtMs, completedAtMs)
     }
 
     @Immutable
@@ -331,4 +339,75 @@ sealed interface ChatItem {
         override val timestamp: String,
         val message: String
     ) : ChatItem
+}
+
+/**
+ * Pure RFC3339 timestamp parser and concise duration formatter for [ChatItem.ToolCallCard].
+ */
+object ToolDurationFormatter {
+    fun parseEpochMillis(timestamp: String?): Long? {
+        val trimmed = timestamp?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        return runCatching { OffsetDateTime.parse(trimmed).toInstant().toEpochMilli() }.getOrNull()
+            ?: runCatching { Instant.parse(trimmed).toEpochMilli() }.getOrNull()
+    }
+
+    fun formatDuration(startedAtMs: Long?, completedAtMs: Long?): String? {
+        if (startedAtMs == null || completedAtMs == null) return null
+        val elapsedMs = completedAtMs - startedAtMs
+        if (elapsedMs < 0L) return null
+        return formatMillis(elapsedMs)
+    }
+
+    fun formatMillis(elapsedMs: Long): String = when {
+        elapsedMs < 0L -> "0ms"
+        elapsedMs < 1_000L -> "${elapsedMs}ms"
+        elapsedMs < 60_000L -> String.format(Locale.US, "%.1fs", elapsedMs / 1000.0)
+        elapsedMs < 3_600_000L -> {
+            val totalSeconds = elapsedMs / 1_000L
+            val mins = totalSeconds / 60L
+            val secs = totalSeconds % 60L
+            if (secs == 0L) "${mins}m" else "${mins}m ${secs}s"
+        }
+        else -> {
+            val totalMinutes = elapsedMs / 60_000L
+            val hours = totalMinutes / 60L
+            val mins = totalMinutes % 60L
+            if (mins == 0L) "${hours}h" else "${hours}h ${mins}m"
+        }
+    }
+}
+
+/**
+ * Pure 3-second two-tap confirmation guard for active-turn Stop on mobile touchscreens.
+ */
+@Immutable
+data class TwoTapStopState(
+    val armedAtMs: Long? = null
+) {
+    fun isArmed(nowMs: Long, windowMs: Long = TwoTapStopGuard.WINDOW_MS): Boolean =
+        armedAtMs != null && nowMs >= armedAtMs && (nowMs - armedAtMs) < windowMs
+}
+
+sealed interface TwoTapStopDecision {
+    val nextState: TwoTapStopState
+
+    data class Armed(override val nextState: TwoTapStopState) : TwoTapStopDecision
+    data class Confirmed(override val nextState: TwoTapStopState) : TwoTapStopDecision
+}
+
+object TwoTapStopGuard {
+    const val WINDOW_MS = 3_000L
+
+    fun onTap(
+        current: TwoTapStopState,
+        nowMs: Long,
+        windowMs: Long = WINDOW_MS
+    ): TwoTapStopDecision {
+        return if (current.isArmed(nowMs, windowMs)) {
+            TwoTapStopDecision.Confirmed(TwoTapStopState(armedAtMs = null))
+        } else {
+            TwoTapStopDecision.Armed(TwoTapStopState(armedAtMs = nowMs))
+        }
+    }
 }

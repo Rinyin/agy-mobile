@@ -56,6 +56,11 @@ sealed interface ChatTimelineEntry {
         val items: List<ChatItem>,
         val isActive: Boolean
     ) : ChatTimelineEntry {
+        val hasFailure: Boolean
+            get() = items.any { item ->
+                item is ChatItem.ToolCallCard && isToolCallFailedStatus(item.status)
+            }
+
         override val stableKey: String get() = groupId
         override val contentType: String
             get() = if (isActive) "op_group_active" else "op_group_completed"
@@ -136,9 +141,7 @@ fun OperationGroupCard(
     modifier: Modifier = Modifier
 ) {
     val agyColors = AgyTheme.colors
-    val hasFailure = group.items.any { item ->
-        item is ChatItem.ToolCallCard && isToolCallFailed(item.status)
-    }
+    val hasFailure = group.hasFailure
     val summaryText = formatOperationSummary(group.items, group.isActive, hasFailure)
 
     Surface(
@@ -297,5 +300,3 @@ private fun formatOperationSummary(
         prefix
     }
 }
-
-private fun isToolCallFailed(status: String): Boolean = isToolCallFailedStatus(status)

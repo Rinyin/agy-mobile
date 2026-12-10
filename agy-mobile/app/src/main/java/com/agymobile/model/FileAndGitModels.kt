@@ -283,6 +283,60 @@ data class GitCheckoutResponse(
     val status: GitStatusResponse? = null
 )
 
+@Serializable
+data class GitPathsRequest(
+    @SerialName("paths")
+    val paths: List<String> = emptyList(),
+    @SerialName("all")
+    val all: Boolean = false,
+    @SerialName("worktree_path")
+    @JsonNames("worktreePath")
+    val worktreePath: String = ""
+)
+
+@Immutable
+@Serializable
+data class GitPathsStatusResponse(
+    @SerialName("status")
+    val status: GitStatusResponse? = null
+)
+
+@Serializable
+data class GitDiscardRequest(
+    @SerialName("paths")
+    val paths: List<String>,
+    @SerialName("worktree_path")
+    @JsonNames("worktreePath")
+    val worktreePath: String = ""
+)
+
+@Immutable
+@Serializable
+data class GitDiscardResponse(
+    @SerialName("discarded")
+    val discarded: List<String> = emptyList(),
+    @SerialName("status")
+    val status: GitStatusResponse? = null
+)
+
+@Serializable
+data class GitCommitRequest(
+    @SerialName("message")
+    val message: String,
+    @SerialName("worktree_path")
+    @JsonNames("worktreePath")
+    val worktreePath: String = ""
+)
+
+@Immutable
+@Serializable
+data class GitCommitResponse(
+    @SerialName("commit")
+    val commit: GitLogEntry? = null,
+    @SerialName("status")
+    val status: GitStatusResponse? = null
+)
+
 @Immutable
 @Serializable
 data class CheckpointInfo(

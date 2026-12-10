@@ -134,6 +134,9 @@ import com.agymobile.model.SessionSummary
 import com.agymobile.model.SlashCommandItem
 import com.agymobile.model.SlashCommandMatcher
 import com.agymobile.model.TurnMetrics
+import com.agymobile.model.TwoTapStopDecision
+import com.agymobile.model.TwoTapStopGuard
+import com.agymobile.model.TwoTapStopState
 import com.agymobile.state.AgyUiState
 import com.agymobile.state.BtwCardState
 import com.agymobile.state.FileMentionState
@@ -398,25 +401,67 @@ fun ChatScreen(
                     onForkFromSeq = onForkFromSeq
                 )
 
-                if (!isNearBottom && timelineEntries.size > 2) {
-                    SmallFloatingActionButton(
-                        onClick = {
-                            coroutineScope.launch {
-                                listState.scrollToItem(timelineEntries.size)
+                val pendingPermissions = uiState.activeSessionPendingPermissions
+                if (!isNearBottom && (timelineEntries.size > 2 || pendingPermissions.isNotEmpty())) {
+                    if (pendingPermissions.isNotEmpty()) {
+                        val agyColors = AgyTheme.colors
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = agyColors.warningContainer,
+                            border = BorderStroke(1.dp, agyColors.warning.copy(alpha = 0.55f)),
+                            shadowElevation = 3.dp,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 16.dp, bottom = 12.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable {
+                                    val targetPermission = pendingPermissions.first()
+                                    coroutineScope.launch {
+                                        if (timelineEntries.isNotEmpty()) {
+                                            listState.scrollToItem(timelineEntries.size)
+                                        }
+                                    }
+                                    onOpenPermissionSheet(targetPermission)
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Shield,
+                                    contentDescription = "跳转到待审批请求",
+                                    tint = agyColors.warning,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "待审批 ${pendingPermissions.size}",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = agyColors.warning
+                                )
                             }
-                        },
-                        containerColor = MaterialTheme.colorScheme.surface,
-                        contentColor = MaterialTheme.colorScheme.onSurface,
-                        shape = CircleShape,
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(end = 16.dp, bottom = 12.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.KeyboardArrowDown,
-                            contentDescription = "回到底部",
-                            modifier = Modifier.size(18.dp)
-                        )
+                        }
+                    } else {
+                        SmallFloatingActionButton(
+                            onClick = {
+                                coroutineScope.launch {
+                                    listState.scrollToItem(timelineEntries.size)
+                                }
+                            },
+                            containerColor = MaterialTheme.colorScheme.surface,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                            shape = CircleShape,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 16.dp, bottom = 12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.KeyboardArrowDown,
+                                contentDescription = "回到底部",
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -552,6 +597,7 @@ fun ChatScreen(
             },
             onStageAttachmentUri = onStageAttachmentUri,
             onPasteError = onShowMessage,
+            onShowMessage = onShowMessage,
             onRemoveAttachment = onRemoveStagedAttachment,
             onSend = { text, mode ->
                 onSendPrompt(text, mode)
@@ -664,12 +710,13 @@ private fun ChatTimelineList(
                     )
                 }
                 is ChatTimelineEntry.OperationGroup -> {
-                    val expanded = groupExpandOverrides[entry.groupId] ?: entry.isActive
+                    val defaultExpanded = entry.isActive || entry.hasFailure
+                    val expanded = groupExpandOverrides[entry.groupId] ?: defaultExpanded
                     OperationGroupCard(
                         group = entry,
                         expanded = expanded,
                         onToggleExpanded = {
-                            onToggleOperationGroup(entry.groupId, entry.isActive)
+                            onToggleOperationGroup(entry.groupId, defaultExpanded)
                         }
                     )
                 }
@@ -1676,6 +1723,7 @@ private fun ChatComposerBar(
     onPickFile: () -> Unit,
     onStageAttachmentUri: (String) -> Unit,
     onPasteError: (String) -> Unit,
+    onShowMessage: (String) -> Unit,
     onRemoveAttachment: (String) -> Unit,
     onSend: (text: String, mode: String) -> Unit,
     onInterruptAndSend: (text: String) -> Unit,
@@ -1692,6 +1740,23 @@ private fun ChatComposerBar(
     var slashPopoverDismissedForText by remember(sessionKey) { mutableStateOf<String?>(null) }
     var mentionPopoverDismissedForToken by remember(sessionKey) { mutableStateOf<String?>(null) }
     var preferInterrupt by rememberSaveable(sessionKey) { mutableStateOf(false) }
+    var twoTapStopState by remember(sessionKey) { mutableStateOf(TwoTapStopState()) }
+    val isStopArmed = isRunning && twoTapStopState.armedAtMs != null
+
+    LaunchedEffect(isRunning, twoTapStopState.armedAtMs) {
+        val armedAt = twoTapStopState.armedAtMs ?: return@LaunchedEffect
+        if (!isRunning) {
+            twoTapStopState = TwoTapStopState()
+            return@LaunchedEffect
+        }
+        val remainingMs = (armedAt + TwoTapStopGuard.WINDOW_MS) - System.currentTimeMillis()
+        if (remainingMs > 0L) {
+            delay(remainingMs)
+        }
+        if (twoTapStopState.armedAtMs == armedAt) {
+            twoTapStopState = TwoTapStopState()
+        }
+    }
 
     DisposableEffect(sessionKey) {
         onDispose {
@@ -2164,38 +2229,63 @@ private fun ChatComposerBar(
                     }
 
                     // Trailing action buttons:
-                    // - Running & empty: circular Stop (■)
+                    // - Running & empty: circular Stop (■) with 3s two-tap accidental-cancel guard
                     // - Running & non-empty: compact Stop (■) + high-contrast Send/Interject (↑)
                     // - Idle: high-contrast Send (↑)
                     if (isRunning) {
                         Surface(
-                            shape = CircleShape,
-                            color = if (hasInput) {
-                                MaterialTheme.colorScheme.surface
-                            } else {
-                                agyColors.sendButtonBackground
+                            shape = RoundedCornerShape(999.dp),
+                            color = when {
+                                isStopArmed -> MaterialTheme.colorScheme.errorContainer
+                                hasInput -> MaterialTheme.colorScheme.surface
+                                else -> agyColors.sendButtonBackground
                             },
-                            border = if (hasInput) {
-                                BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                            } else {
-                                null
+                            border = when {
+                                isStopArmed -> BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.7f))
+                                hasInput -> BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                                else -> null
                             },
                             modifier = Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .clickable(onClick = onCancel)
+                                .height(36.dp)
+                                .then(if (isStopArmed) Modifier else Modifier.width(36.dp))
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable {
+                                    when (val decision = TwoTapStopGuard.onTap(twoTapStopState, System.currentTimeMillis())) {
+                                        is TwoTapStopDecision.Armed -> {
+                                            twoTapStopState = decision.nextState
+                                            onShowMessage("再点一次停止当前任务")
+                                        }
+                                        is TwoTapStopDecision.Confirmed -> {
+                                            twoTapStopState = decision.nextState
+                                            onCancel()
+                                        }
+                                    }
+                                }
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = if (isStopArmed) 10.dp else 0.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
                                 Icon(
                                     imageVector = Icons.Filled.Stop,
-                                    contentDescription = "停止生成",
-                                    tint = if (hasInput) {
-                                        MaterialTheme.colorScheme.onSurface
-                                    } else {
-                                        agyColors.sendButtonContent
+                                    contentDescription = if (isStopArmed) "再点一次停止" else "停止生成",
+                                    tint = when {
+                                        isStopArmed -> MaterialTheme.colorScheme.error
+                                        hasInput -> MaterialTheme.colorScheme.onSurface
+                                        else -> agyColors.sendButtonContent
                                     },
                                     modifier = Modifier.size(18.dp)
                                 )
+                                if (isStopArmed) {
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = "再点一次停止",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        maxLines = 1
+                                    )
+                                }
                             }
                         }
                     }

@@ -185,6 +185,22 @@ fun ToolCallCard(
                 Box(modifier = Modifier.weight(1f))
             }
 
+            val durationLabel = item.formattedDuration
+            if (!durationLabel.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(4.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh
+                ) {
+                    Text(
+                        text = durationLabel,
+                        style = codeTypo.badgeMono,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                    )
+                }
+            }
+
             if (hasExpandableDetails) {
                 Icon(
                     imageVector = if (expanded) Icons.Filled.KeyboardArrowDown else Icons.Filled.ChevronRight,

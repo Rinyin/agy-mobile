@@ -28,9 +28,15 @@ import com.agymobile.model.ForkSessionResponse
 import com.agymobile.model.GitBranchesResponse
 import com.agymobile.model.GitCheckoutRequest
 import com.agymobile.model.GitCheckoutResponse
+import com.agymobile.model.GitCommitRequest
+import com.agymobile.model.GitCommitResponse
 import com.agymobile.model.GitDiffResponse
+import com.agymobile.model.GitDiscardRequest
+import com.agymobile.model.GitDiscardResponse
 import com.agymobile.model.GitLogEntry
 import com.agymobile.model.GitLogResponse
+import com.agymobile.model.GitPathsRequest
+import com.agymobile.model.GitPathsStatusResponse
 import com.agymobile.model.GitShowResponse
 import com.agymobile.model.GitStatusResponse
 import com.agymobile.model.InstallPluginRequest
@@ -938,6 +944,78 @@ class BridgeRestClient(
                 .build()
         )
         if (body.isBlank()) GitCheckoutResponse(branch = request.branch) else AgyJson.decodeFromString(GitCheckoutResponse.serializer(), body)
+    }
+
+    suspend fun stageGitFiles(
+        baseUrl: String,
+        token: String,
+        projectId: String,
+        request: GitPathsRequest
+    ): BridgeOptionalResult<GitPathsStatusResponse> = executeOptional {
+        val url = buildUrl(baseUrl, "api", "v1", "projects", projectId, "git", "stage")
+        val payload = AgyJson.encodeToString(GitPathsRequest.serializer(), request)
+        val body = executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build()
+        )
+        if (body.isBlank()) GitPathsStatusResponse() else AgyJson.decodeFromString(GitPathsStatusResponse.serializer(), body)
+    }
+
+    suspend fun unstageGitFiles(
+        baseUrl: String,
+        token: String,
+        projectId: String,
+        request: GitPathsRequest
+    ): BridgeOptionalResult<GitPathsStatusResponse> = executeOptional {
+        val url = buildUrl(baseUrl, "api", "v1", "projects", projectId, "git", "unstage")
+        val payload = AgyJson.encodeToString(GitPathsRequest.serializer(), request)
+        val body = executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build()
+        )
+        if (body.isBlank()) GitPathsStatusResponse() else AgyJson.decodeFromString(GitPathsStatusResponse.serializer(), body)
+    }
+
+    suspend fun discardGitFiles(
+        baseUrl: String,
+        token: String,
+        projectId: String,
+        request: GitDiscardRequest
+    ): BridgeOptionalResult<GitDiscardResponse> = executeOptional {
+        val url = buildUrl(baseUrl, "api", "v1", "projects", projectId, "git", "discard")
+        val payload = AgyJson.encodeToString(GitDiscardRequest.serializer(), request)
+        val body = executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build()
+        )
+        if (body.isBlank()) GitDiscardResponse() else AgyJson.decodeFromString(GitDiscardResponse.serializer(), body)
+    }
+
+    suspend fun commitGitChanges(
+        baseUrl: String,
+        token: String,
+        projectId: String,
+        request: GitCommitRequest
+    ): BridgeOptionalResult<GitCommitResponse> = executeOptional {
+        val url = buildUrl(baseUrl, "api", "v1", "projects", projectId, "git", "commit")
+        val payload = AgyJson.encodeToString(GitCommitRequest.serializer(), request)
+        val body = executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build()
+        )
+        if (body.isBlank()) GitCommitResponse() else AgyJson.decodeFromString(GitCommitResponse.serializer(), body)
     }
 
     suspend fun listCheckpoints(

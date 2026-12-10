@@ -21,8 +21,14 @@ import com.agymobile.model.ForkSessionResponse
 import com.agymobile.model.GitBranchesResponse
 import com.agymobile.model.GitCheckoutRequest
 import com.agymobile.model.GitCheckoutResponse
+import com.agymobile.model.GitCommitRequest
+import com.agymobile.model.GitCommitResponse
 import com.agymobile.model.GitDiffResponse
+import com.agymobile.model.GitDiscardRequest
+import com.agymobile.model.GitDiscardResponse
 import com.agymobile.model.GitLogResponse
+import com.agymobile.model.GitPathsRequest
+import com.agymobile.model.GitPathsStatusResponse
 import com.agymobile.model.GitShowResponse
 import com.agymobile.model.GitStatusResponse
 import com.agymobile.model.McpListResponse
@@ -316,6 +322,34 @@ interface AgyRepositoryContract {
         projectId: String,
         request: GitCheckoutRequest
     ): Result<BridgeOptionalResult<GitCheckoutResponse>> =
+        Result.success(BridgeOptionalResult.Unsupported(404))
+
+    suspend fun stageGitFiles(
+        serverId: String,
+        projectId: String,
+        request: GitPathsRequest
+    ): Result<BridgeOptionalResult<GitPathsStatusResponse>> =
+        Result.success(BridgeOptionalResult.Unsupported(404))
+
+    suspend fun unstageGitFiles(
+        serverId: String,
+        projectId: String,
+        request: GitPathsRequest
+    ): Result<BridgeOptionalResult<GitPathsStatusResponse>> =
+        Result.success(BridgeOptionalResult.Unsupported(404))
+
+    suspend fun discardGitFiles(
+        serverId: String,
+        projectId: String,
+        request: GitDiscardRequest
+    ): Result<BridgeOptionalResult<GitDiscardResponse>> =
+        Result.success(BridgeOptionalResult.Unsupported(404))
+
+    suspend fun commitGitChanges(
+        serverId: String,
+        projectId: String,
+        request: GitCommitRequest
+    ): Result<BridgeOptionalResult<GitCommitResponse>> =
         Result.success(BridgeOptionalResult.Unsupported(404))
 
     suspend fun listCheckpoints(

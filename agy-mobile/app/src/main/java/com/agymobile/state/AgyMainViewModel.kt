@@ -18,6 +18,10 @@ import com.agymobile.model.ChatItem
 import com.agymobile.model.ConnectionState
 import com.agymobile.model.FileMentionMatcher
 import com.agymobile.model.GitCheckoutRequest
+import com.agymobile.model.GitCommitRequest
+import com.agymobile.model.GitDiscardRequest
+import com.agymobile.model.GitPathsRequest
+import com.agymobile.model.GitStatusResponse
 import com.agymobile.model.WorktreePathHelper
 import com.agymobile.model.PendingAttachment
 import com.agymobile.model.PendingPermission
@@ -76,6 +80,7 @@ class AgyMainViewModel(
     private var commitDiffJob: Job? = null
     private var gitBranchesJob: Job? = null
     private var gitCheckoutJob: Job? = null
+    private var gitWriteJob: Job? = null
     private var checkpointsJob: Job? = null
     private var checkpointDiffJob: Job? = null
     private var restoreCheckpointJob: Job? = null
@@ -321,6 +326,9 @@ class AgyMainViewModel(
                 isCheckingOutBranch = false,
                 gitBranchesError = null,
                 gitBranchesUnsupported = false,
+                gitWriteUnsupported = false,
+                isMutatingGitWrite = false,
+                gitWriteError = null,
                 checkpoints = emptyList(),
                 isLoadingCheckpoints = false,
                 checkpointsError = null,
@@ -563,6 +571,9 @@ class AgyMainViewModel(
                 isCheckingOutBranch = false,
                 gitBranchesError = null,
                 gitBranchesUnsupported = false,
+                gitWriteUnsupported = false,
+                isMutatingGitWrite = false,
+                gitWriteError = null,
                 checkpoints = emptyList(),
                 isLoadingCheckpoints = false,
                 checkpointsError = null,
@@ -655,7 +666,9 @@ class AgyMainViewModel(
                 checkpointDiff = null,
                 isLoadingCheckpointDiff = false,
                 checkpointDiffError = null,
-                isRestoringCheckpoint = false
+                isRestoringCheckpoint = false,
+                isMutatingGitWrite = false,
+                gitWriteError = null
             )
         }
 
@@ -812,6 +825,9 @@ class AgyMainViewModel(
                 isCheckingOutBranch = false,
                 gitBranchesError = null,
                 gitBranchesUnsupported = false,
+                gitWriteUnsupported = false,
+                isMutatingGitWrite = false,
+                gitWriteError = null,
                 checkpoints = emptyList(),
                 isLoadingCheckpoints = false,
                 checkpointsError = null,
@@ -946,6 +962,8 @@ class AgyMainViewModel(
         _uiState.update {
             it.copy(
                 gitBranchesUnsupported = false,
+                gitWriteUnsupported = false,
+                gitWriteError = null,
                 checkpointsUnsupported = false,
                 sessionSearchUnsupported = false
             )
@@ -3429,6 +3447,232 @@ class AgyMainViewModel(
                         it.copy(
                             isCheckingOutBranch = false,
                             gitBranchesError = err.message ?: "切换分支失败"
+                        )
+                    }
+                }
+        }
+    }
+
+    fun stageGitFiles(paths: List<String> = emptyList(), all: Boolean = false) {
+        val cleanPaths = paths.map { it.trim() }.filter { it.isNotEmpty() }
+        if (!all && cleanPaths.isEmpty()) return
+        val state = _uiState.value
+        val serverId = state.activeServerId ?: return
+        val projectId = state.activeProject?.id ?: return
+        val worktreePath = state.activeSessionWorktreePath.orEmpty()
+        runGitWriteMutation(
+            serverId = serverId,
+            projectId = projectId,
+            fallbackError = "暂存变更失败"
+        ) {
+            repository.stageGitFiles(
+                serverId,
+                projectId,
+                GitPathsRequest(
+                    paths = if (all) emptyList() else cleanPaths,
+                    all = all,
+                    worktreePath = worktreePath
+                )
+            ).map { opt ->
+                when (opt) {
+                    is BridgeOptionalResult.Success -> BridgeOptionalResult.Success(
+                        GitWriteOutcome(
+                            status = opt.data.status,
+                            feedback = when {
+                                all -> "已暂存全部变更"
+                                cleanPaths.size == 1 -> "已暂存 ${cleanPaths.single()}"
+                                else -> "已暂存 ${cleanPaths.size} 项变更"
+                            }
+                        )
+                    )
+                    is BridgeOptionalResult.Unsupported -> BridgeOptionalResult.Unsupported(opt.httpStatus)
+                }
+            }
+        }
+    }
+
+    fun unstageGitFiles(paths: List<String> = emptyList(), all: Boolean = false) {
+        val cleanPaths = paths.map { it.trim() }.filter { it.isNotEmpty() }
+        if (!all && cleanPaths.isEmpty()) return
+        val state = _uiState.value
+        val serverId = state.activeServerId ?: return
+        val projectId = state.activeProject?.id ?: return
+        val worktreePath = state.activeSessionWorktreePath.orEmpty()
+        runGitWriteMutation(
+            serverId = serverId,
+            projectId = projectId,
+            fallbackError = "取消暂存失败"
+        ) {
+            repository.unstageGitFiles(
+                serverId,
+                projectId,
+                GitPathsRequest(
+                    paths = if (all) emptyList() else cleanPaths,
+                    all = all,
+                    worktreePath = worktreePath
+                )
+            ).map { opt ->
+                when (opt) {
+                    is BridgeOptionalResult.Success -> BridgeOptionalResult.Success(
+                        GitWriteOutcome(
+                            status = opt.data.status,
+                            feedback = when {
+                                all -> "已全部取消暂存"
+                                cleanPaths.size == 1 -> "已取消暂存 ${cleanPaths.single()}"
+                                else -> "已取消暂存 ${cleanPaths.size} 项变更"
+                            }
+                        )
+                    )
+                    is BridgeOptionalResult.Unsupported -> BridgeOptionalResult.Unsupported(opt.httpStatus)
+                }
+            }
+        }
+    }
+
+    fun discardGitFiles(paths: List<String>) {
+        val cleanPaths = paths.map { it.trim() }.filter { it.isNotEmpty() }
+        if (cleanPaths.isEmpty()) return
+        val state = _uiState.value
+        val serverId = state.activeServerId ?: return
+        val projectId = state.activeProject?.id ?: return
+        val worktreePath = state.activeSessionWorktreePath.orEmpty()
+        runGitWriteMutation(
+            serverId = serverId,
+            projectId = projectId,
+            fallbackError = "放弃修改失败"
+        ) {
+            repository.discardGitFiles(
+                serverId,
+                projectId,
+                GitDiscardRequest(
+                    paths = cleanPaths,
+                    worktreePath = worktreePath
+                )
+            ).map { opt ->
+                when (opt) {
+                    is BridgeOptionalResult.Success -> {
+                        val effective = opt.data.discarded.ifEmpty { cleanPaths }
+                        val feedback = if (effective.size == 1) {
+                            "已放弃修改 ${effective.single()}"
+                        } else {
+                            "已放弃 ${effective.size} 项修改"
+                        }
+                        BridgeOptionalResult.Success(
+                            GitWriteOutcome(
+                                status = opt.data.status,
+                                feedback = feedback
+                            )
+                        )
+                    }
+                    is BridgeOptionalResult.Unsupported -> BridgeOptionalResult.Unsupported(opt.httpStatus)
+                }
+            }
+        }
+    }
+
+    fun commitGitChanges(message: String) {
+        val cleanMessage = message.trim()
+        if (cleanMessage.isEmpty()) return
+        val state = _uiState.value
+        val serverId = state.activeServerId ?: return
+        val projectId = state.activeProject?.id ?: return
+        val worktreePath = state.activeSessionWorktreePath.orEmpty()
+        runGitWriteMutation(
+            serverId = serverId,
+            projectId = projectId,
+            fallbackError = "本地提交失败"
+        ) {
+            repository.commitGitChanges(
+                serverId,
+                projectId,
+                GitCommitRequest(
+                    message = cleanMessage,
+                    worktreePath = worktreePath
+                )
+            ).map { opt ->
+                when (opt) {
+                    is BridgeOptionalResult.Success -> {
+                        val hash = opt.data.commit?.shortHash?.takeIf { it.isNotBlank() }
+                            ?: opt.data.commit?.hash?.take(7)
+                        val feedback = if (!hash.isNullOrBlank()) {
+                            "已在本地提交 ($hash)"
+                        } else {
+                            "已在本地创建提交"
+                        }
+                        BridgeOptionalResult.Success(
+                            GitWriteOutcome(
+                                status = opt.data.status,
+                                feedback = feedback,
+                                didCommit = true
+                            )
+                        )
+                    }
+                    is BridgeOptionalResult.Unsupported -> BridgeOptionalResult.Unsupported(opt.httpStatus)
+                }
+            }
+        }
+    }
+
+    private data class GitWriteOutcome(
+        val status: GitStatusResponse?,
+        val feedback: String,
+        val didCommit: Boolean = false
+    )
+
+    private fun runGitWriteMutation(
+        serverId: String,
+        projectId: String,
+        fallbackError: String,
+        execute: suspend () -> Result<BridgeOptionalResult<GitWriteOutcome>>
+    ) {
+        if (_uiState.value.isMutatingGitWrite || _uiState.value.gitWriteUnsupported) return
+        gitWriteJob?.cancel()
+        gitWriteJob = viewModelScope.launch {
+            _uiState.update { it.copy(isMutatingGitWrite = true, gitWriteError = null) }
+            execute()
+                .onSuccess { opt ->
+                    val current = _uiState.value
+                    if (!isActive || current.activeServerId != serverId || current.activeProject?.id != projectId) {
+                        return@onSuccess
+                    }
+                    when (opt) {
+                        is BridgeOptionalResult.Success -> {
+                            _uiState.update {
+                                it.copy(
+                                    isMutatingGitWrite = false,
+                                    gitStatus = opt.data.status ?: it.gitStatus,
+                                    gitWriteError = null,
+                                    gitCommitSuccessCount = if (opt.data.didCommit) {
+                                        it.gitCommitSuccessCount + 1
+                                    } else {
+                                        it.gitCommitSuccessCount
+                                    },
+                                    snackbarMessage = opt.data.feedback
+                                )
+                            }
+                            if (opt.data.status == null || opt.data.didCommit) {
+                                loadGitOverview()
+                            }
+                            loadDiff(staged = _uiState.value.diffStaged)
+                            repository.refreshServer(serverId)
+                        }
+                        is BridgeOptionalResult.Unsupported -> _uiState.update {
+                            it.copy(
+                                isMutatingGitWrite = false,
+                                gitWriteUnsupported = true
+                            )
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    val current = _uiState.value
+                    if (!isActive || current.activeServerId != serverId || current.activeProject?.id != projectId) {
+                        return@onFailure
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isMutatingGitWrite = false,
+                            gitWriteError = err.message ?: fallbackError
                         )
                     }
                 }

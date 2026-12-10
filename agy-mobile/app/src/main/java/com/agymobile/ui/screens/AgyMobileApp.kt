@@ -494,6 +494,10 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                                         showCheckpointsSheet = true
                                         viewModel.loadCheckpoints()
                                     },
+                                    onStageGitFiles = viewModel::stageGitFiles,
+                                    onUnstageGitFiles = viewModel::unstageGitFiles,
+                                    onDiscardGitFiles = viewModel::discardGitFiles,
+                                    onCommitGitChanges = viewModel::commitGitChanges,
                                     modifier = Modifier.fillMaxSize()
                                 )
                             }

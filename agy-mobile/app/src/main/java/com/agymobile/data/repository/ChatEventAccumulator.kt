@@ -15,6 +15,7 @@ import com.agymobile.model.SessionMetrics
 import com.agymobile.model.SessionUpdateKind
 import com.agymobile.model.SlashCommandItem
 import com.agymobile.model.ToolCallStatus
+import com.agymobile.model.ToolDurationFormatter
 import com.agymobile.model.TurnMetrics
 import com.agymobile.model.parseModesElement
 import kotlinx.serialization.json.JsonArray
@@ -285,12 +286,15 @@ class IncrementalChatAccumulator(
      * Settles all currently non-terminal [ChatItem.ToolCallCard] entries to [targetStatus] in O(k)
      * (where k is the count of unsettled tool calls). Preserves already terminal (`completed`/`failed`/`cancelled`) cards.
      */
-    private fun settleNonTerminalToolCalls(targetStatus: String) {
+    private fun settleNonTerminalToolCalls(targetStatus: String, settledAtMs: Long? = null) {
         if (unsettledToolIndices.isEmpty()) return
         for (idx in unsettledToolIndices) {
             val item = items.getOrNull(idx)
             if (item is ChatItem.ToolCallCard && !item.isTerminal) {
-                items[idx] = item.copy(status = targetStatus)
+                items[idx] = item.copy(
+                    status = targetStatus,
+                    completedAtMs = item.completedAtMs ?: settledAtMs
+                )
             }
         }
         unsettledToolIndices.clear()
@@ -379,7 +383,10 @@ class IncrementalChatAccumulator(
                                 items[items.lastIndex] = last.copy(text = last.text + delta)
                             } else {
                                 finalizeStreamingItems()
-                                settleNonTerminalToolCalls(ToolCallStatus.COMPLETED)
+                                settleNonTerminalToolCalls(
+                                    ToolCallStatus.COMPLETED,
+                                    settledAtMs = ToolDurationFormatter.parseEpochMillis(env.ts)
+                                )
                                 items.add(
                                     ChatItem.AgentMessage(
                                         id = "msg_${env.seq}",
@@ -406,7 +413,10 @@ class IncrementalChatAccumulator(
                             } else {
                                 finalizeStreamingItems()
                                 // A new thinking block starts a new generation step after prior tools returned
-                                settleNonTerminalToolCalls(ToolCallStatus.COMPLETED)
+                                settleNonTerminalToolCalls(
+                                    ToolCallStatus.COMPLETED,
+                                    settledAtMs = ToolDurationFormatter.parseEpochMillis(env.ts)
+                                )
                                 items.add(
                                     ChatItem.ThoughtBlock(
                                         id = "thought_${env.seq}",
@@ -457,6 +467,7 @@ class IncrementalChatAccumulator(
                         }
                         val diffPreview = body.stringField("diff_preview", "diffPreview", "diff")
                             ?: env.payload.stringField("diff_preview", "diffPreview")
+                        val eventEpochMs = ToolDurationFormatter.parseEpochMillis(env.ts)
 
                         val existingIdx = toolIndexById[toolId]
                         if (existingIdx != null && existingIdx in items.indices) {
@@ -468,13 +479,21 @@ class IncrementalChatAccumulator(
                                     resolvedIncomingStatus.isNotBlank() -> resolvedIncomingStatus
                                     else -> existing.normalizedStatus
                                 }
+                                val nextStartedAtMs = existing.startedAtMs ?: eventEpochMs
+                                val nextCompletedAtMs = when {
+                                    existing.completedAtMs != null -> existing.completedAtMs
+                                    !existing.isTerminal && ToolCallStatus.isTerminal(nextStatus) -> eventEpochMs
+                                    else -> null
+                                }
                                 val updated = existing.copy(
                                     toolName = toolName.ifBlank { existing.toolName },
                                     title = title.ifBlank { existing.title },
                                     status = nextStatus,
                                     inputSummary = inputSummary.ifBlank { existing.inputSummary },
                                     output = ChatEventAccumulator.mergeToolOutput(existing.output, output),
-                                    diffPreview = diffPreview?.ifBlank { null } ?: existing.diffPreview
+                                    diffPreview = diffPreview?.ifBlank { null } ?: existing.diffPreview,
+                                    startedAtMs = nextStartedAtMs,
+                                    completedAtMs = nextCompletedAtMs
                                 )
                                 items[existingIdx] = updated
                                 if (updated.isTerminal) {
@@ -488,7 +507,10 @@ class IncrementalChatAccumulator(
                                     parkedWaitingSubagents = true
                                     latestStatusOverride = "idle"
                                     finalizeStreamingItems()
-                                    settleNonTerminalToolCalls(ToolCallStatus.COMPLETED)
+                                    settleNonTerminalToolCalls(
+                                        ToolCallStatus.COMPLETED,
+                                        settledAtMs = eventEpochMs
+                                    )
                                 }
                             }
                         } else {
@@ -508,7 +530,9 @@ class IncrementalChatAccumulator(
                                 status = initialStatus,
                                 inputSummary = inputSummary,
                                 output = output,
-                                diffPreview = diffPreview?.ifBlank { null }
+                                diffPreview = diffPreview?.ifBlank { null },
+                                startedAtMs = eventEpochMs,
+                                completedAtMs = null
                             )
                             val newIdx = items.size
                             toolIndexById[toolId] = newIdx
@@ -614,7 +638,10 @@ class IncrementalChatAccumulator(
                                 statusUpdate.parkedWaitingSubagents
                             ) {
                                 finalizeStreamingItems()
-                                settleNonTerminalToolCalls(ToolCallStatus.COMPLETED)
+                                settleNonTerminalToolCalls(
+                                    ToolCallStatus.COMPLETED,
+                                    settledAtMs = ToolDurationFormatter.parseEpochMillis(env.ts)
+                                )
                             }
                         }
                     }
@@ -627,7 +654,8 @@ class IncrementalChatAccumulator(
                 val isCancelled = stopReason.equals("cancelled", ignoreCase = true) ||
                     stopReason.equals("canceled", ignoreCase = true)
                 settleNonTerminalToolCalls(
-                    if (isCancelled) ToolCallStatus.CANCELLED else ToolCallStatus.COMPLETED
+                    if (isCancelled) ToolCallStatus.CANCELLED else ToolCallStatus.COMPLETED,
+                    settledAtMs = ToolDurationFormatter.parseEpochMillis(env.ts)
                 )
                 val parsedUsage = ChatEventAccumulator.extractContextUsage(env.payload, env.ts)
                 if (parsedUsage != null) {
@@ -681,7 +709,8 @@ class IncrementalChatAccumulator(
                     errorCode.equals("CANCELED", ignoreCase = true) ||
                     message.contains("cancel", ignoreCase = true)
                 settleNonTerminalToolCalls(
-                    if (isCancelled) ToolCallStatus.CANCELLED else ToolCallStatus.FAILED
+                    if (isCancelled) ToolCallStatus.CANCELLED else ToolCallStatus.FAILED,
+                    settledAtMs = ToolDurationFormatter.parseEpochMillis(env.ts)
                 )
                 items.add(
                     ChatItem.ErrorNotice(

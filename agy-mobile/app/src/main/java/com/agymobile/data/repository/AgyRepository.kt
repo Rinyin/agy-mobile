@@ -49,8 +49,14 @@ import com.agymobile.model.ForkSessionResponse
 import com.agymobile.model.GitBranchesResponse
 import com.agymobile.model.GitCheckoutRequest
 import com.agymobile.model.GitCheckoutResponse
+import com.agymobile.model.GitCommitRequest
+import com.agymobile.model.GitCommitResponse
 import com.agymobile.model.GitDiffResponse
+import com.agymobile.model.GitDiscardRequest
+import com.agymobile.model.GitDiscardResponse
 import com.agymobile.model.GitLogResponse
+import com.agymobile.model.GitPathsRequest
+import com.agymobile.model.GitPathsStatusResponse
 import com.agymobile.model.GitShowResponse
 import com.agymobile.model.GitStatusResponse
 import com.agymobile.model.IndexedFile
@@ -2073,6 +2079,42 @@ class AgyRepository(
     ): Result<BridgeOptionalResult<GitCheckoutResponse>> = runCatching {
         val (server, token) = requireServerCredentials(serverId)
         restClient.checkoutGitBranch(server.baseUrl, token, projectId, request)
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun stageGitFiles(
+        serverId: String,
+        projectId: String,
+        request: GitPathsRequest
+    ): Result<BridgeOptionalResult<GitPathsStatusResponse>> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        restClient.stageGitFiles(server.baseUrl, token, projectId, request)
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun unstageGitFiles(
+        serverId: String,
+        projectId: String,
+        request: GitPathsRequest
+    ): Result<BridgeOptionalResult<GitPathsStatusResponse>> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        restClient.unstageGitFiles(server.baseUrl, token, projectId, request)
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun discardGitFiles(
+        serverId: String,
+        projectId: String,
+        request: GitDiscardRequest
+    ): Result<BridgeOptionalResult<GitDiscardResponse>> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        restClient.discardGitFiles(server.baseUrl, token, projectId, request)
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun commitGitChanges(
+        serverId: String,
+        projectId: String,
+        request: GitCommitRequest
+    ): Result<BridgeOptionalResult<GitCommitResponse>> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        restClient.commitGitChanges(server.baseUrl, token, projectId, request)
     }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
 
     override suspend fun listCheckpoints(
