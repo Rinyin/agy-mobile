@@ -992,7 +992,19 @@ data class CreateSessionRequest(
     @SerialName("sandbox")
     val sandbox: Boolean = false,
     @SerialName("title")
-    val title: String? = null
+    val title: String? = null,
+    @SerialName("model")
+    val model: String? = null,
+    @SerialName("thinking_level")
+    val thinkingLevel: String? = null
+)
+
+@Serializable
+data class PrewarmSessionRequest(
+    @SerialName("project_id")
+    val projectId: String = "",
+    @SerialName("sandbox")
+    val sandbox: Boolean = false
 )
 
 @Serializable

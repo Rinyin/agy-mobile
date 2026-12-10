@@ -329,7 +329,34 @@ fun ChatScreen(
                 .weight(1f)
                 .fillMaxWidth()
         ) {
-            if (activeSession == null) {
+            val pendingDraftText = uiState.pendingDraftPromptText?.takeIf { it.isNotBlank() }
+            if (pendingDraftText != null && (activeSession == null || uiState.chatItems.isEmpty())) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(
+                            start = 18.dp,
+                            end = 18.dp,
+                            top = topContentPadding,
+                            bottom = 14.dp
+                        )
+                ) {
+                    UserMessageBubble(
+                        item = ChatItem.UserMessage(
+                            id = "pending_draft_user_message",
+                            seq = 0L,
+                            timestamp = "",
+                            text = pendingDraftText
+                        ),
+                        isMutatingSessionBranch = false,
+                        cachedAttachmentFiles = emptyMap(),
+                        onAttachmentClick = {},
+                        onEditClick = {},
+                        onRewindClick = {},
+                        onForkClick = {}
+                    )
+                }
+            } else if (activeSession == null) {
                 EmptySessionPlaceholder(
                     projects = uiState.projects,
                     selectedDraftProjectId = uiState.effectiveDraftProjectId,

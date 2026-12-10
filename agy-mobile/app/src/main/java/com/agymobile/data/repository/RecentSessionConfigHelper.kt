@@ -53,14 +53,25 @@ object RecentSessionConfigHelper {
         config.thinkingOption ?: config.findOptionByCategoryOrId("thinking_budget")
 
     /**
-     * Returns `true` ONLY when [desiredValue] is non-blank, differs from [option]'s current value,
-     * and is explicitly offered in [option]'s available choices.
+     * Resolves [desiredValue] against [option]'s advertised choices, preferring an exact match
+     * and falling back to a trimmed case-insensitive match for parity with `agy-bridge`.
+     */
+    fun matchOptionValue(option: ConfigOption?, desiredValue: String?): String? {
+        val cleanDesired = desiredValue?.trim()?.ifBlank { null } ?: return null
+        val opt = option ?: return null
+        opt.options.firstOrNull { it.value == cleanDesired }?.let { return it.value }
+        return opt.options.firstOrNull {
+            it.value.trim().equals(cleanDesired, ignoreCase = true)
+        }?.value
+    }
+
+    /**
+     * Returns `true` ONLY when [desiredValue] matches an explicitly offered choice in [option]
+     * and differs from [option]'s current value (trimmed, case-insensitive).
      */
     fun shouldApplyOption(option: ConfigOption?, desiredValue: String?): Boolean {
-        val cleanDesired = desiredValue?.trim()?.ifBlank { null } ?: return false
-        val opt = option ?: return false
-        if (opt.currentValue == cleanDesired) return false
-        return opt.options.any { it.value == cleanDesired }
+        val matched = matchOptionValue(option, desiredValue) ?: return false
+        return option?.currentValue?.trim()?.equals(matched.trim(), ignoreCase = true) != true
     }
 
     /**
@@ -105,9 +116,9 @@ object RecentSessionConfigHelper {
         var currentSummary = initialSummary
 
         if (preference != null && preference.hasAny) {
-            val desiredModel = preference.normalizedModel
-            if (shouldApplyOption(currentCfg.modelOption, desiredModel)) {
-                applyPatch(desiredModel, null).onSuccess { (patchedCfg, patchedSummary) ->
+            val matchedModel = matchOptionValue(currentCfg.modelOption, preference.normalizedModel)
+            if (matchedModel != null && shouldApplyOption(currentCfg.modelOption, matchedModel)) {
+                applyPatch(matchedModel, null).onSuccess { (patchedCfg, patchedSummary) ->
                     if (patchedCfg.hasAnyData()) {
                         currentCfg = patchedCfg
                     }
@@ -117,9 +128,10 @@ object RecentSessionConfigHelper {
                 }
             }
 
-            val desiredThinking = preference.normalizedThinkingLevel
-            if (shouldApplyOption(resolveThinkingOption(currentCfg), desiredThinking)) {
-                applyPatch(null, desiredThinking).onSuccess { (patchedCfg, patchedSummary) ->
+            val thinkingOpt = resolveThinkingOption(currentCfg)
+            val matchedThinking = matchOptionValue(thinkingOpt, preference.normalizedThinkingLevel)
+            if (matchedThinking != null && shouldApplyOption(thinkingOpt, matchedThinking)) {
+                applyPatch(null, matchedThinking).onSuccess { (patchedCfg, patchedSummary) ->
                     if (patchedCfg.hasAnyData()) {
                         currentCfg = patchedCfg
                     }

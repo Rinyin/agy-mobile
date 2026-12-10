@@ -32,6 +32,7 @@ import com.agymobile.model.PendingPermission
 import com.agymobile.model.PendingPermissionWire
 import com.agymobile.model.PendingPermissionsResponse
 import com.agymobile.model.PluginListResponse
+import com.agymobile.model.PrewarmSessionRequest
 import com.agymobile.model.ProjectSummary
 import com.agymobile.model.ProjectsListResponse
 import com.agymobile.model.PromptMode
@@ -53,6 +54,7 @@ import com.agymobile.model.SessionsListResponse
 import com.agymobile.model.SlashCommandItem
 import com.agymobile.model.SystemPermissionsStatus
 import com.agymobile.model.UpdateProxyRequest
+import com.agymobile.state.PROJECT_FILTER_NONE
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
@@ -180,7 +182,12 @@ class BridgeRestClient(
         request: CreateSessionRequest
     ): CreateSessionResponse {
         val url = buildUrl(baseUrl, "api", "v1", "sessions")
-        val payload = AgyJson.encodeToString(CreateSessionRequest.serializer(), request)
+        val normalizedRequest = request.copy(
+            projectId = normalizeSessionProjectId(request.projectId),
+            model = request.model?.trim()?.ifBlank { null },
+            thinkingLevel = request.thinkingLevel?.trim()?.ifBlank { null }
+        )
+        val payload = AgyJson.encodeToString(CreateSessionRequest.serializer(), normalizedRequest)
         val body = executeJsonRequest(
             Request.Builder()
                 .url(url)
@@ -189,6 +196,41 @@ class BridgeRestClient(
                 .build()
         )
         return AgyJson.decodeFromString(CreateSessionResponse.serializer(), body)
+    }
+
+    /**
+     * Sends a silent, fire-and-forget hint to `POST /api/v1/sessions/prewarm` reusing the
+     * direct `Proxy.NO_PROXY` client. Returns `true` on 2xx and transient failures so only
+     * HTTP 404/405 (`false`) permanently marks a legacy server unsupported for the session.
+     */
+    suspend fun prewarmSession(
+        baseUrl: String,
+        token: String,
+        projectId: String,
+        sandbox: Boolean = false
+    ): Boolean {
+        val url = buildUrl(baseUrl, "api", "v1", "sessions", "prewarm")
+        val payload = AgyJson.encodeToString(
+            PrewarmSessionRequest.serializer(),
+            PrewarmSessionRequest(
+                projectId = normalizeSessionProjectId(projectId),
+                sandbox = sandbox
+            )
+        )
+        return try {
+            executeJsonRequest(
+                Request.Builder()
+                    .url(url)
+                    .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                    .bearer(token)
+                    .build()
+            )
+            true
+        } catch (e: BridgeApiException) {
+            e.httpStatus != 404 && e.httpStatus != 405
+        } catch (ignored: IOException) {
+            true
+        }
     }
 
     suspend fun activateSession(
@@ -1025,6 +1067,11 @@ class BridgeRestClient(
             ?: rawBody.takeIf { it.isNotBlank() && it.length < 300 }
             ?: "HTTP $httpStatus ($code)"
         return BridgeApiException(httpStatus = httpStatus, errorCode = code, message = message)
+    }
+
+    private fun normalizeSessionProjectId(projectId: String?): String {
+        val trimmed = projectId?.trim().orEmpty()
+        return if (trimmed == PROJECT_FILTER_NONE) "" else trimmed
     }
 
     private fun buildUrl(

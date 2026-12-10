@@ -78,6 +78,7 @@ import com.agymobile.model.TurnMetrics
 import com.agymobile.model.UpdateProxyRequest
 import com.agymobile.service.ActiveTaskMonitorService
 import com.agymobile.service.NotificationHelper
+import com.agymobile.state.PROJECT_FILTER_NONE
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -148,6 +149,7 @@ class AgyRepository(
     private val sessionStreams = ConcurrentHashMap<String, SessionStreamController>()
     private val notifiedPermissionIds = ConcurrentHashMap.newKeySet<String>()
     private val parkedIdleSessions = ConcurrentHashMap.newKeySet<String>()
+    private val prewarmUnsupportedServers: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     private val _connectionStates = MutableStateFlow<Map<String, ConnectionState>>(emptyMap())
     override val connectionStates: StateFlow<Map<String, ConnectionState>> = _connectionStates.asStateFlow()
@@ -827,7 +829,8 @@ class AgyRepository(
         }
         updateAuthBannerFromStatus(serverId, info.authStatus)
 
-        // Restart WS if credentials changed on an existing server
+        // Restart WS and clear cached prewarm capability if credentials/endpoint changed
+        prewarmUnsupportedServers.remove(serverId)
         disconnectServer(serverId)
         connectServer(serverId)
         refreshServer(serverId)
@@ -861,6 +864,7 @@ class AgyRepository(
             setLastConnectedServerId(null)
         }
         clearRecentSessionConfig(serverId)
+        prewarmUnsupportedServers.remove(serverId)
     }
 
     private suspend fun disconnectServer(serverId: String) {
@@ -879,14 +883,19 @@ class AgyRepository(
         title: String?
     ): Result<SessionSummary> = runCatching {
         val (server, token) = requireServerCredentials(serverId)
-        val effectiveProjectId = projectId?.trim().orEmpty()
+        val effectiveProjectId = projectId?.trim()
+            ?.takeUnless { it.isEmpty() || it == PROJECT_FILTER_NONE }
+            .orEmpty()
+        val recentPref = _recentSessionConfigs.value[serverId]
         val resp = restClient.createSession(
             baseUrl = server.baseUrl,
             token = token,
             request = CreateSessionRequest(
                 projectId = effectiveProjectId,
                 sandbox = sandbox,
-                title = title
+                title = title,
+                model = recentPref?.normalizedModel,
+                thinkingLevel = recentPref?.normalizedThinkingLevel
             )
         )
         val sid = resp.resolvedSessionId()
@@ -895,7 +904,7 @@ class AgyRepository(
         val applied = RecentSessionConfigHelper.applyRecentConfigToNewSession(
             initialConfig = initialCfg,
             initialSummary = resp.session,
-            preference = _recentSessionConfigs.value[serverId],
+            preference = recentPref,
             applyPatch = { desiredModel, desiredThinking ->
                 runCatching {
                     val patchResp = restClient.patchSessionConfig(
@@ -933,6 +942,33 @@ class AgyRepository(
         sessionDao.upsert(SessionEntity.fromDomain(serverId, summary))
         summary
     }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun prewarmSession(
+        serverId: String,
+        projectId: String?,
+        sandbox: Boolean
+    ) {
+        val effectiveProjectId = projectId?.trim()
+            ?.takeUnless { it.isEmpty() || it == PROJECT_FILTER_NONE }
+            .orEmpty()
+        dispatchPrewarmWithMemoization(
+            serverId = serverId,
+            unsupportedServers = prewarmUnsupportedServers
+        ) {
+            val cleanServerId = serverId.trim()
+            val creds = resolveServerCredentials(cleanServerId)
+            if (creds == null) {
+                true
+            } else {
+                restClient.prewarmSession(
+                    baseUrl = creds.first.baseUrl,
+                    token = creds.second,
+                    projectId = effectiveProjectId,
+                    sandbox = sandbox
+                )
+            }
+        }
+    }
 
     override suspend fun activateSession(
         serverId: String,
@@ -2544,6 +2580,30 @@ class AgyRepository(
         private val cachedTranscriptEventTypes = setOf(
             EventType.TURN_STARTED, EventType.SESSION_UPDATE, EventType.TURN_COMPLETED, EventType.TURN_FAILED
         )
+
+        /**
+         * Dispatches a silent warm-pool hint while memoizing legacy servers whose endpoint returns
+         * `false` (HTTP 404/405). Rethrows [CancellationException] for structured concurrency and
+         * swallows all other transient failures without marking [serverId] unsupported.
+         */
+        internal suspend fun dispatchPrewarmWithMemoization(
+            serverId: String,
+            unsupportedServers: MutableSet<String>,
+            performRequest: suspend () -> Boolean
+        ) {
+            val cleanServerId = serverId.trim()
+            if (cleanServerId.isEmpty() || cleanServerId in unsupportedServers) return
+            try {
+                val supported = performRequest()
+                if (!supported) {
+                    unsupportedServers.add(cleanServerId)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (ignored: Exception) {
+                // Best-effort hint: ignore transient failures silently with no banner/toast.
+            }
+        }
 
         /**
          * Determines whether an incoming WebSocket envelope may advance the durable `last_acked_seq`.

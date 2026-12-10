@@ -103,6 +103,13 @@ interface AgyRepositoryContract {
         title: String? = null
     ): Result<SessionSummary>
 
+    /** Best-effort silent warm-pool hint; defaults to no-op for test doubles. */
+    suspend fun prewarmSession(
+        serverId: String,
+        projectId: String?,
+        sandbox: Boolean = false
+    ) {}
+
     suspend fun activateSession(serverId: String, sessionId: String): Result<SessionConfigOptions>
     suspend fun openSubagentSession(
         serverId: String,

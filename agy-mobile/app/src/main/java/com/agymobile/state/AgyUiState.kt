@@ -167,6 +167,7 @@ data class AgyUiState(
     val chatItems: List<ChatItem> = emptyList(),
     val isLoadingHistory: Boolean = false,
     val isSendingPrompt: Boolean = false,
+    val pendingDraftPromptText: String? = null,
     val composerText: String = "",
     val stagedAttachments: List<PendingAttachment> = emptyList(),
     val queuedPrompts: List<QueuedPromptItem> = emptyList(),

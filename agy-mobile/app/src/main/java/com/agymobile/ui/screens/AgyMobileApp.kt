@@ -697,6 +697,9 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
             NewSessionDialog(
                 projects = uiState.projects,
                 defaultProjectId = uiState.effectiveDraftProjectId.takeUnless { it == PROJECT_FILTER_NONE },
+                onSelectionChanged = { projectId, sandbox ->
+                    viewModel.scheduleDraftPrewarm(projectId = projectId, sandbox = sandbox)
+                },
                 onConfirm = { projectId, sandbox, title ->
                     showNewSessionDialog = false
                     viewModel.createSession(projectId = projectId, sandbox = sandbox, title = title)
@@ -1983,6 +1986,7 @@ private fun DrawerWorkspaceTabPill(
 private fun NewSessionDialog(
     projects: List<ProjectSummary>,
     defaultProjectId: String?,
+    onSelectionChanged: (projectId: String?, sandbox: Boolean) -> Unit = { _, _ -> },
     onConfirm: (projectId: String?, sandbox: Boolean, title: String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -1994,6 +1998,10 @@ private fun NewSessionDialog(
     }
     var title by remember { mutableStateOf("") }
     var sandbox by remember { mutableStateOf(false) }
+
+    LaunchedEffect(selectedProjectId, sandbox) {
+        onSelectionChanged(selectedProjectId, sandbox)
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,

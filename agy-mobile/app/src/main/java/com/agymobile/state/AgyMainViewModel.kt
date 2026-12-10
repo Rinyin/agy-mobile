@@ -70,9 +70,11 @@ class AgyMainViewModel(
     private var agentsJob: Job? = null
     private var branchesJob: Job? = null
     private var btwJob: Job? = null
+    private var draftPrewarmJob: Job? = null
     private val inFlightThumbnailIds = mutableSetOf<String>()
     private val failedThumbnailIds = mutableSetOf<String>()
     private var inExplicitDraftMode = false
+    private var pendingDraftPromptToken = 0L
 
     init {
         observeGlobalState()
@@ -207,6 +209,7 @@ class AgyMainViewModel(
     }
 
     private fun bindActiveServer(serverId: String) {
+        cancelDraftPrewarm()
         projectsJob?.cancel()
         sessionsJob?.cancel()
         chatJob?.cancel()
@@ -266,6 +269,7 @@ class AgyMainViewModel(
 
         projectsJob = viewModelScope.launch {
             repository.observeProjects(serverId).collectLatest { projects ->
+                val prevEffective = _uiState.value.effectiveDraftProjectId
                 _uiState.update { state ->
                     val keepSelected = state.selectedProjectId?.takeIf { pid ->
                         pid == PROJECT_FILTER_NONE || projects.any { it.id == pid }
@@ -274,6 +278,13 @@ class AgyMainViewModel(
                         projects = projects,
                         selectedProjectId = keepSelected
                     )
+                }
+                val after = _uiState.value
+                if (after.activeSessionId == null &&
+                    !after.isSendingPrompt &&
+                    after.effectiveDraftProjectId != prevEffective
+                ) {
+                    scheduleDraftPrewarm(after.effectiveDraftProjectId, sandbox = false)
                 }
             }
         }
@@ -334,6 +345,9 @@ class AgyMainViewModel(
                         )
                     }
                     bindDraftConfig(serverId)
+                    if (!_uiState.value.isSendingPrompt) {
+                        scheduleDraftPrewarm(_uiState.value.effectiveDraftProjectId, sandbox = false)
+                    }
                 }
             }
         }
@@ -361,6 +375,8 @@ class AgyMainViewModel(
     }
 
     private fun clearServerBindings() {
+        cancelDraftPrewarm()
+        clearPendingDraftPrompt()
         closeChildInspector()
         projectsJob?.cancel()
         sessionsJob?.cancel()
@@ -457,6 +473,7 @@ class AgyMainViewModel(
         sessionId: String,
         skipActivate: Boolean = false
     ) {
+        cancelDraftPrewarm()
         closeChildInspector()
         chatJob?.cancel()
         configJob?.cancel()
@@ -555,6 +572,8 @@ class AgyMainViewModel(
     fun selectServer(serverId: String) {
         if (_uiState.value.activeServerId == serverId) return
         inExplicitDraftMode = false
+        cancelDraftPrewarm()
+        clearPendingDraftPrompt()
         closeChildInspector()
         previewJob?.cancel()
         previewJob = null
@@ -738,6 +757,7 @@ class AgyMainViewModel(
     // -------------------------------------------------------------------------
 
     fun selectProjectFilter(projectId: String?) {
+        val prevEffective = _uiState.value.effectiveDraftProjectId
         _uiState.update {
             it.copy(
                 selectedProjectId = projectId,
@@ -750,7 +770,14 @@ class AgyMainViewModel(
                 openedFile = null
             )
         }
-        when (_uiState.value.selectedTab) {
+        val updated = _uiState.value
+        if (updated.activeSessionId == null &&
+            !updated.isSendingPrompt &&
+            updated.effectiveDraftProjectId != prevEffective
+        ) {
+            scheduleDraftPrewarm(updated.effectiveDraftProjectId, sandbox = false)
+        }
+        when (updated.selectedTab) {
             WorkspaceTab.DIFF -> loadDiff(staged = _uiState.value.diffStaged)
             WorkspaceTab.FILES -> {
                 loadTree("")
@@ -763,10 +790,52 @@ class AgyMainViewModel(
     fun selectDraftProject(projectId: String?) {
         val normalized = projectId?.trim()?.ifBlank { PROJECT_FILTER_NONE } ?: PROJECT_FILTER_NONE
         _uiState.update { it.copy(draftProjectId = normalized) }
+        val updated = _uiState.value
+        if (updated.activeSessionId == null && !updated.isSendingPrompt) {
+            scheduleDraftPrewarm(updated.effectiveDraftProjectId, sandbox = false)
+        }
+    }
+
+    /**
+     * Schedules a debounced, silent warm-pool prewarm hint for `(projectId, sandbox)` on the
+     * active server so `agy-bridge` can prepare an ACP session before the user confirms/sends.
+     */
+    fun scheduleDraftPrewarm(projectId: String?, sandbox: Boolean = false) {
+        cancelDraftPrewarm()
+        val serverId = _uiState.value.activeServerId ?: return
+        val normalizedProjectId = projectId?.trim()?.takeUnless {
+            it.isEmpty() || it == PROJECT_FILTER_NONE
+        }
+        draftPrewarmJob = viewModelScope.launch {
+            delay(DRAFT_PREWARM_DEBOUNCE_MS)
+            if (_uiState.value.activeServerId != serverId) return@launch
+            repository.prewarmSession(
+                serverId = serverId,
+                projectId = normalizedProjectId,
+                sandbox = sandbox
+            )
+        }
+    }
+
+    private fun cancelDraftPrewarm() {
+        draftPrewarmJob?.cancel()
+        draftPrewarmJob = null
+    }
+
+    private fun clearPendingDraftPrompt(expectedToken: Long? = null) {
+        if (expectedToken != null && pendingDraftPromptToken != expectedToken) return
+        if (expectedToken == null) {
+            pendingDraftPromptToken++
+        }
+        if (_uiState.value.pendingDraftPromptText != null) {
+            _uiState.update { it.copy(pendingDraftPromptText = null) }
+        }
     }
 
     fun startNewDraft() {
         inExplicitDraftMode = true
+        cancelDraftPrewarm()
+        clearPendingDraftPrompt()
         closeChildInspector()
         chatJob?.cancel()
         configJob?.cancel()
@@ -803,12 +872,18 @@ class AgyMainViewModel(
                 openedFile = null
             )
         }
-        _uiState.value.activeServerId?.let { bindDraftConfig(it) }
+        val activeServerId = _uiState.value.activeServerId
+        if (activeServerId != null) {
+            bindDraftConfig(activeServerId)
+            scheduleDraftPrewarm(_uiState.value.effectiveDraftProjectId, sandbox = false)
+        }
     }
 
     fun selectSession(sessionId: String) {
         val serverId = _uiState.value.activeServerId ?: return
         inExplicitDraftMode = false
+        cancelDraftPrewarm()
+        clearPendingDraftPrompt()
         if (_uiState.value.activeSessionId == sessionId) return
         val selectedSession = _uiState.value.sessions.firstOrNull { it.sessionId == sessionId }
         _uiState.update {
@@ -858,6 +933,7 @@ class AgyMainViewModel(
             )
             if (!isActive) return@launch
             result.onSuccess {
+                clearPendingDraftPrompt()
                 _uiState.update { current ->
                     current.copy(
                         activeSessionId = cleanChildId,
@@ -883,6 +959,8 @@ class AgyMainViewModel(
      */
     fun returnToParentSession() {
         val breadcrumb = _uiState.value.parentSessionBreadcrumb ?: return
+        cancelDraftPrewarm()
+        clearPendingDraftPrompt()
         subagentOpenJob?.cancel()
         subagentOpenJob = null
         val serverChanged = _uiState.value.activeServerId != breadcrumb.serverId
@@ -1055,6 +1133,8 @@ class AgyMainViewModel(
      */
     fun openSession(serverId: String?, sessionId: String) {
         if (sessionId.isBlank()) return
+        cancelDraftPrewarm()
+        clearPendingDraftPrompt()
         subagentOpenJob?.cancel()
         subagentOpenJob = null
         val targetServerId = serverId?.ifBlank { null } ?: _uiState.value.activeServerId ?: return
@@ -1080,6 +1160,12 @@ class AgyMainViewModel(
 
     fun createSession(projectId: String? = null, sandbox: Boolean = false, title: String = "") {
         val serverId = _uiState.value.activeServerId ?: return
+        cancelDraftPrewarm()
+        val wasDraft = _uiState.value.activeSessionId == null
+        val prevExplicitDraftMode = inExplicitDraftMode
+        if (wasDraft) {
+            inExplicitDraftMode = true
+        }
         val normalizedProjectId = projectId?.trim()?.takeUnless {
             it.isEmpty() || it == PROJECT_FILTER_NONE
         }
@@ -1091,6 +1177,7 @@ class AgyMainViewModel(
                 title = title.ifBlank { null }
             ).onSuccess { session ->
                 inExplicitDraftMode = false
+                clearPendingDraftPrompt()
                 val label = when {
                     sandbox && session.isProjectless -> "已创建无项目沙箱会话"
                     sandbox -> "已创建沙箱会话"
@@ -1115,8 +1202,11 @@ class AgyMainViewModel(
                         snackbarMessage = label
                     )
                 }
-                bindActiveSession(serverId, session.sessionId)
+                bindActiveSession(serverId, session.sessionId, skipActivate = true)
             }.onFailure { err ->
+                if (wasDraft && _uiState.value.activeSessionId == null) {
+                    inExplicitDraftMode = prevExplicitDraftMode
+                }
                 _uiState.update {
                     it.copy(snackbarMessage = "新建会话失败：${err.message}")
                 }
@@ -1652,159 +1742,193 @@ class AgyMainViewModel(
 
         if (cleanText.isBlank() && attachments.isEmpty()) return
 
-        viewModelScope.launch {
-            _uiState.update { it.copy(isSendingPrompt = true) }
+        val isDraftSend = state.activeSessionId == null
+        // Guard lazy-draft submission against rapid double-tap spawning duplicate sessions while
+        // preserving active-session steering/queuing behavior.
+        if (isDraftSend && state.isSendingPrompt) return
 
-            val sessionId = state.activeSessionId ?: run {
-                val targetProjectId = state.effectiveDraftProjectId.takeUnless {
-                    it == PROJECT_FILTER_NONE
+        cancelDraftPrewarm()
+        val prevExplicitDraftMode = inExplicitDraftMode
+        val draftPromptToken = if (isDraftSend) {
+            inExplicitDraftMode = true
+            ++pendingDraftPromptToken
+        } else {
+            null
+        }
+        _uiState.update {
+            it.copy(
+                isSendingPrompt = true,
+                pendingDraftPromptText = if (isDraftSend) {
+                    cleanText.ifBlank { null }
+                } else {
+                    it.pendingDraftPromptText
                 }
-                val createRes = repository.createSession(
-                    serverId = serverId,
-                    projectId = targetProjectId,
-                    sandbox = false,
-                    title = null
-                )
-                if (createRes.isFailure) {
-                    val errMsg = createRes.exceptionOrNull()?.message ?: "请稍后重试"
+            )
+        }
+
+        viewModelScope.launch {
+            try {
+                val sessionId = state.activeSessionId ?: run {
+                    val targetProjectId = state.effectiveDraftProjectId.takeUnless {
+                        it == PROJECT_FILTER_NONE
+                    }
+                    val createRes = repository.createSession(
+                        serverId = serverId,
+                        projectId = targetProjectId,
+                        sandbox = false,
+                        title = null
+                    )
+                    if (createRes.isFailure) {
+                        if (_uiState.value.activeSessionId == null) {
+                            inExplicitDraftMode = prevExplicitDraftMode
+                        }
+                        val errMsg = createRes.exceptionOrNull()?.message ?: "请稍后重试"
+                        _uiState.update {
+                            it.copy(
+                                isSendingPrompt = false,
+                                composerText = it.composerText.ifBlank { cleanText },
+                                snackbarMessage = "自动创建会话失败：$errMsg"
+                            )
+                        }
+                        return@launch
+                    }
+                    val created = createRes.getOrThrow()
+                    inExplicitDraftMode = false
                     _uiState.update {
                         it.copy(
-                            isSendingPrompt = false,
-                            composerText = it.composerText.ifBlank { cleanText },
-                            snackbarMessage = "自动创建会话失败：$errMsg"
+                            activeSessionId = created.sessionId,
+                            parentSessionBreadcrumb = null,
+                            selectedTab = WorkspaceTab.CHAT,
+                            draftProjectId = null,
+                            lastProjectByServer = it.lastProjectByServer + (
+                                serverId to created.projectId.ifBlank { PROJECT_FILTER_NONE }
+                                ),
+                            diffFiles = emptyList(),
+                            rawUnifiedDiff = "",
+                            treeEntries = emptyList(),
+                            openedFile = null,
+                            gitStatus = null,
+                            gitLog = emptyList()
                         )
                     }
-                    return@launch
+                    bindActiveSession(serverId, created.sessionId, skipActivate = true)
+                    created.sessionId
                 }
-                val created = createRes.getOrThrow()
-                inExplicitDraftMode = false
-                _uiState.update {
-                    it.copy(
-                        activeSessionId = created.sessionId,
-                        parentSessionBreadcrumb = null,
-                        selectedTab = WorkspaceTab.CHAT,
-                        draftProjectId = null,
-                        lastProjectByServer = it.lastProjectByServer + (
-                            serverId to created.projectId.ifBlank { PROJECT_FILTER_NONE }
-                            ),
-                        diffFiles = emptyList(),
-                        rawUnifiedDiff = "",
-                        treeEntries = emptyList(),
-                        openedFile = null,
-                        gitStatus = null,
-                        gitLog = emptyList()
-                    )
-                }
-                bindActiveSession(serverId, created.sessionId, skipActivate = true)
-                created.sessionId
-            }
 
-            val currentActiveSession = _uiState.value.sessions.firstOrNull { it.sessionId == sessionId }
-            if (currentActiveSession != null && _uiState.value.parentSessionBreadcrumb == null) {
-                _uiState.update {
-                    it.copy(
-                        lastProjectByServer = it.lastProjectByServer + (
-                            serverId to currentActiveSession.projectId.ifBlank { PROJECT_FILTER_NONE }
+                val currentActiveSession = _uiState.value.sessions.firstOrNull { it.sessionId == sessionId }
+                if (currentActiveSession != null && _uiState.value.parentSessionBreadcrumb == null) {
+                    _uiState.update {
+                        it.copy(
+                            lastProjectByServer = it.lastProjectByServer + (
+                                serverId to currentActiveSession.projectId.ifBlank { PROJECT_FILTER_NONE }
+                                )
+                        )
+                    }
+                }
+                val uploadedIds = mutableListOf<String>()
+                val uploadedSummaries = mutableListOf<AttachmentSummary>()
+
+                for (att in attachments) {
+                    val existingUpload = att.uploadedResult
+                    if (existingUpload != null) {
+                        uploadedIds.add(existingUpload.attachmentId)
+                        uploadedSummaries.add(
+                            AttachmentSummary(
+                                attachmentId = existingUpload.attachmentId,
+                                kind = existingUpload.kind,
+                                filename = existingUpload.filename.ifBlank { att.filename },
+                                mimeType = existingUpload.mimeType.ifBlank { att.mimeType },
+                                size = existingUpload.size.takeIf { it > 0L } ?: att.sizeBytes,
+                                localPreviewUri = att.uriString
                             )
-                    )
-                }
-            }
-            val uploadedIds = mutableListOf<String>()
-            val uploadedSummaries = mutableListOf<AttachmentSummary>()
-
-            for (att in attachments) {
-                val existingUpload = att.uploadedResult
-                if (existingUpload != null) {
-                    uploadedIds.add(existingUpload.attachmentId)
+                        )
+                        continue
+                    }
+                    updateAttachmentState(att.localId, AttachmentUploadState.UPLOADING)
+                    val uploadRes = repository.uploadAttachment(serverId, sessionId, att)
+                    if (uploadRes.isFailure) {
+                        val msg = uploadRes.exceptionOrNull()?.message ?: "上传失败"
+                        updateAttachmentState(att.localId, AttachmentUploadState.FAILED, error = msg)
+                        _uiState.update {
+                            it.copy(
+                                isSendingPrompt = false,
+                                composerText = it.composerText.ifBlank { cleanText },
+                                snackbarMessage = "附件 ${att.filename} 上传失败：$msg"
+                            )
+                        }
+                        return@launch
+                    }
+                    val result = uploadRes.getOrThrow()
+                    uploadedIds.add(result.attachmentId)
                     uploadedSummaries.add(
                         AttachmentSummary(
-                            attachmentId = existingUpload.attachmentId,
-                            kind = existingUpload.kind,
-                            filename = existingUpload.filename.ifBlank { att.filename },
-                            mimeType = existingUpload.mimeType.ifBlank { att.mimeType },
-                            size = existingUpload.size.takeIf { it > 0L } ?: att.sizeBytes,
+                            attachmentId = result.attachmentId,
+                            kind = result.kind,
+                            filename = result.filename.ifBlank { att.filename },
+                            mimeType = result.mimeType.ifBlank { att.mimeType },
+                            size = result.size.takeIf { it > 0L } ?: att.sizeBytes,
                             localPreviewUri = att.uriString
                         )
                     )
-                    continue
+                    _uiState.update { s ->
+                        s.copy(
+                            stagedAttachments = s.stagedAttachments.map {
+                                if (it.localId == att.localId) {
+                                    it.copy(
+                                        uploadState = AttachmentUploadState.UPLOADED,
+                                        uploadedResult = result,
+                                        errorMessage = null
+                                    )
+                                } else {
+                                    it
+                                }
+                            }
+                        )
+                    }
                 }
-                updateAttachmentState(att.localId, AttachmentUploadState.UPLOADING)
-                val uploadRes = repository.uploadAttachment(serverId, sessionId, att)
-                if (uploadRes.isFailure) {
-                    val msg = uploadRes.exceptionOrNull()?.message ?: "上传失败"
-                    updateAttachmentState(att.localId, AttachmentUploadState.FAILED, error = msg)
+
+                _uiState.update {
+                    it.copy(
+                        composerText = "",
+                        stagedAttachments = emptyList()
+                    )
+                }
+
+                repository.sendPrompt(
+                    serverId = serverId,
+                    sessionId = sessionId,
+                    text = cleanText,
+                    attachmentIds = uploadedIds,
+                    mode = mode,
+                    attachments = uploadedSummaries
+                ).onSuccess { resp ->
+                    val hint = when {
+                        resp.queued -> "已加入插话队列（第 ${resp.position.coerceAtLeast(1)} 位）"
+                        mode == PromptMode.INTERRUPT -> "已打断当前生成并发送新指令"
+                        else -> null
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isSendingPrompt = false,
+                            snackbarMessage = hint ?: it.snackbarMessage
+                        )
+                    }
+                }.onFailure { err ->
                     _uiState.update {
                         it.copy(
                             isSendingPrompt = false,
                             composerText = it.composerText.ifBlank { cleanText },
-                            snackbarMessage = "附件 ${att.filename} 上传失败：$msg"
+                            stagedAttachments = it.stagedAttachments.ifEmpty { attachments },
+                            snackbarMessage = "发送失败：${err.message}"
                         )
                     }
-                    return@launch
                 }
-                val result = uploadRes.getOrThrow()
-                uploadedIds.add(result.attachmentId)
-                uploadedSummaries.add(
-                    AttachmentSummary(
-                        attachmentId = result.attachmentId,
-                        kind = result.kind,
-                        filename = result.filename.ifBlank { att.filename },
-                        mimeType = result.mimeType.ifBlank { att.mimeType },
-                        size = result.size.takeIf { it > 0L } ?: att.sizeBytes,
-                        localPreviewUri = att.uriString
-                    )
-                )
-                _uiState.update { s ->
-                    s.copy(
-                        stagedAttachments = s.stagedAttachments.map {
-                            if (it.localId == att.localId) {
-                                it.copy(
-                                    uploadState = AttachmentUploadState.UPLOADED,
-                                    uploadedResult = result,
-                                    errorMessage = null
-                                )
-                            } else {
-                                it
-                            }
-                        }
-                    )
-                }
-            }
-
-            _uiState.update {
-                it.copy(
-                    composerText = "",
-                    stagedAttachments = emptyList()
-                )
-            }
-
-            repository.sendPrompt(
-                serverId = serverId,
-                sessionId = sessionId,
-                text = cleanText,
-                attachmentIds = uploadedIds,
-                mode = mode,
-                attachments = uploadedSummaries
-            ).onSuccess { resp ->
-                val hint = when {
-                    resp.queued -> "已加入插话队列（第 ${resp.position.coerceAtLeast(1)} 位）"
-                    mode == PromptMode.INTERRUPT -> "已打断当前生成并发送新指令"
-                    else -> null
-                }
-                _uiState.update {
-                    it.copy(
-                        isSendingPrompt = false,
-                        snackbarMessage = hint ?: it.snackbarMessage
-                    )
-                }
-            }.onFailure { err ->
-                _uiState.update {
-                    it.copy(
-                        isSendingPrompt = false,
-                        composerText = it.composerText.ifBlank { cleanText },
-                        stagedAttachments = it.stagedAttachments.ifEmpty { attachments },
-                        snackbarMessage = "发送失败：${err.message}"
-                    )
+            } finally {
+                if (draftPromptToken != null) {
+                    clearPendingDraftPrompt(draftPromptToken)
+                    if (pendingDraftPromptToken == draftPromptToken && _uiState.value.isSendingPrompt) {
+                        _uiState.update { it.copy(isSendingPrompt = false) }
+                    }
                 }
             }
         }
@@ -2890,6 +3014,9 @@ class AgyMainViewModel(
     companion object {
         /** Safety-net re-sync interval for the in-panel child transcript while the child is working. */
         private const val CHILD_INSPECTOR_POLL_MS = 4_000L
+
+        /** Debounce window before emitting a silent warm-pool prewarm hint for draft changes. */
+        internal const val DRAFT_PREWARM_DEBOUNCE_MS = 300L
 
         fun provideFactory(repository: AgyRepositoryContract): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
