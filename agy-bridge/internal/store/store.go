@@ -279,6 +279,7 @@ CREATE TABLE IF NOT EXISTS events (
     created_at      DATETIME NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq);
+CREATE INDEX IF NOT EXISTS idx_events_type_seq ON events(type, seq DESC);
 
 CREATE TABLE IF NOT EXISTS permissions (
     req_id          TEXT PRIMARY KEY,

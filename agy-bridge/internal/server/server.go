@@ -545,6 +545,7 @@ func (s *Server) registerRoutes() {
 
 	// Sessions
 	s.mux.Handle("GET /api/v1/sessions", authed(s.handleListSessions))
+	s.mux.Handle("GET /api/v1/sessions/search", authed(s.handleSearchSessions))
 	s.mux.Handle("POST /api/v1/sessions", authed(s.handleCreateSession))
 	s.mux.Handle("PATCH /api/v1/sessions/{id}", authed(s.handlePatchSessionMeta))
 	s.mux.Handle("POST /api/v1/sessions/prewarm", authed(s.handlePrewarmSession))
@@ -1353,6 +1354,52 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	s.healStaleSessionStatuses(ctx, sessions)
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
+}
+
+func (s *Server) handleSearchSessions(w http.ResponseWriter, r *http.Request) {
+	params := r.URL.Query()
+	query := strings.TrimSpace(params.Get("q"))
+	if utf8.RuneCountInString(query) > 200 {
+		writeError(w, http.StatusBadRequest, CodeBadRequest, "q must contain at most 200 characters")
+		return
+	}
+	if query == "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"query": "", "results": []store.SessionSearchHit{}, "truncated": false,
+		})
+		return
+	}
+
+	limit := 20
+	if params.Has("limit") {
+		var err error
+		limit, err = strconv.Atoi(params.Get("limit"))
+		if err != nil || limit <= 0 {
+			writeError(w, http.StatusBadRequest, CodeBadRequest, "invalid limit")
+			return
+		}
+		limit = min(limit, 50)
+	}
+	includeArchived := false
+	if params.Has("include_archived") {
+		var err error
+		includeArchived, err = strconv.ParseBool(params.Get("include_archived"))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, CodeBadRequest, "invalid include_archived")
+			return
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	hits, truncated, err := s.store.SearchSessions(ctx, query, limit, includeArchived)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"query": query, "results": hits, "truncated": truncated,
+	})
 }
 
 func (s *Server) handlePatchSessionMeta(w http.ResponseWriter, r *http.Request) {

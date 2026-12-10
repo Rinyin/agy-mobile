@@ -1074,6 +1074,183 @@ func TestPatchSessionMetadataContract(t *testing.T) {
 	}
 }
 
+func TestSessionSearchHTTPContract(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	updatedAt := time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC)
+	for i := 0; i < 60; i++ {
+		if err := st.UpsertSession(ctx, store.Session{
+			SessionID: fmt.Sprintf("search-%02d", i), ProjectID: "p1", Title: fmt.Sprintf("Needle %02d", i),
+			Pinned: i == 0, UpdatedAt: updatedAt.Add(time.Duration(i) * time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, session := range []store.Session{
+		{SessionID: "archived", Title: "archive-only", Archived: true},
+		{SessionID: "symbols", Title: `100% snake_case folder\name`},
+		{SessionID: "unicode", Title: strings.Repeat("界", 200)},
+		{SessionID: "message", ProjectID: "p2", Title: "Unrelated"},
+	} {
+		if err := st.UpsertSession(ctx, session); err != nil {
+			t.Fatal(err)
+		}
+	}
+	messageEvent, err := st.AppendEvent(ctx, "message", "turn.started", map[string]any{"user_message": "Message-only result"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, hash, err := config.GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{store: st, tokenSHA256: hash, mux: http.NewServeMux(), hub: &Hub{}}
+	srv.registerRoutes()
+	for _, tc := range []struct {
+		name, query, limit, archived, auth string
+		status                             int
+		count                              int
+		truncated                          bool
+		firstID                            string
+	}{
+		{name: "missing auth", query: "needle", status: http.StatusUnauthorized},
+		{name: "wrong auth", query: "needle", auth: "Bearer wrong-token", status: http.StatusUnauthorized},
+		{name: "invalid auth scheme", query: "needle", auth: "Basic " + token, status: http.StatusUnauthorized},
+		{name: "auth before empty query", status: http.StatusUnauthorized},
+		{name: "empty", auth: "Bearer " + token, status: http.StatusOK},
+		{name: "whitespace", query: " \t\n\u3000", auth: "Bearer " + token, status: http.StatusOK},
+		{name: "default limit and trimmed query", query: "  NeEdLe  ", auth: "Bearer " + token, status: http.StatusOK, count: 20, truncated: true, firstID: "search-00"},
+		{name: "explicit limit", query: "needle", limit: "2", auth: "Bearer " + token, status: http.StatusOK, count: 2, truncated: true, firstID: "search-00"},
+		{name: "max limit", query: "needle", limit: "50", auth: "Bearer " + token, status: http.StatusOK, count: 50, truncated: true, firstID: "search-00"},
+		{name: "clamped limit", query: "needle", limit: "999", auth: "Bearer " + token, status: http.StatusOK, count: 50, truncated: true, firstID: "search-00"},
+		{name: "no matches", query: "absent-token", auth: "Bearer " + token, status: http.StatusOK},
+		{name: "archived default false", query: "archive-only", auth: "Bearer " + token, status: http.StatusOK},
+		{name: "archived explicit false", query: "archive-only", archived: "false", auth: "Bearer " + token, status: http.StatusOK},
+		{name: "include archived", query: "archive-only", archived: "true", auth: "Bearer " + token, status: http.StatusOK, count: 1, firstID: "archived"},
+		{name: "ParseBool form", query: "archive-only", archived: "1", auth: "Bearer " + token, status: http.StatusOK, count: 1, firstID: "archived"},
+		{name: "percent", query: "%", auth: "Bearer " + token, status: http.StatusOK, count: 1, firstID: "symbols"},
+		{name: "underscore", query: "_", auth: "Bearer " + token, status: http.StatusOK, count: 1, firstID: "symbols"},
+		{name: "backslash", query: `\`, auth: "Bearer " + token, status: http.StatusOK, count: 1, firstID: "symbols"},
+		{name: "message", query: "message-only", auth: "Bearer " + token, status: http.StatusOK, count: 1, firstID: "message"},
+		{name: "200 runes accepted", query: strings.Repeat("界", 200), auth: "Bearer " + token, status: http.StatusOK, count: 1, firstID: "unicode"},
+		{name: "query too long", query: strings.Repeat("界", 201), auth: "Bearer " + token, status: http.StatusBadRequest},
+		{name: "limit not integer", query: "needle", limit: "many", auth: "Bearer " + token, status: http.StatusBadRequest},
+		{name: "fractional limit", query: "needle", limit: "1.5", auth: "Bearer " + token, status: http.StatusBadRequest},
+		{name: "zero limit", query: "needle", limit: "0", auth: "Bearer " + token, status: http.StatusBadRequest},
+		{name: "negative limit", query: "needle", limit: "-1", auth: "Bearer " + token, status: http.StatusBadRequest},
+		{name: "overflow limit", query: "needle", limit: strings.Repeat("9", 40), auth: "Bearer " + token, status: http.StatusBadRequest},
+		{name: "invalid archive flag", query: "needle", archived: "invalid", auth: "Bearer " + token, status: http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params := url.Values{"q": {tc.query}}
+			if tc.limit != "" {
+				params.Set("limit", tc.limit)
+			}
+			if tc.archived != "" {
+				params.Set("include_archived", tc.archived)
+			}
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/search?"+params.Encode(), nil)
+			if tc.auth != "" {
+				req.Header.Set("Authorization", tc.auth)
+			}
+			resp := httptest.NewRecorder()
+			srv.mux.ServeHTTP(resp, req)
+			if resp.Code != tc.status {
+				t.Fatalf("status=%d, want %d: %s", resp.Code, tc.status, resp.Body.String())
+			}
+			if tc.status != http.StatusOK {
+				var got apiErrorEnvelope
+				if err := json.Unmarshal(resp.Body.Bytes(), &got); err != nil {
+					t.Fatal(err)
+				}
+				want := CodeBadRequest
+				if tc.status == http.StatusUnauthorized {
+					want = CodeUnauthorized
+				}
+				if got.Error.Code != want {
+					t.Fatalf("error=%+v, want %s", got, want)
+				}
+				return
+			}
+			var got struct {
+				Query     string                   `json:"query"`
+				Results   []store.SessionSearchHit `json:"results"`
+				Truncated bool                     `json:"truncated"`
+			}
+			if err := json.Unmarshal(resp.Body.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Query != strings.TrimSpace(tc.query) || got.Results == nil || len(got.Results) != tc.count || got.Truncated != tc.truncated {
+				t.Fatalf("response=%+v, want %d results, truncated=%v", got, tc.count, tc.truncated)
+			}
+			if tc.count > 0 && got.Results[0].SessionID != tc.firstID {
+				t.Fatalf("first result=%+v, want %s", got.Results[0], tc.firstID)
+			}
+			if tc.firstID == "search-00" {
+				hit := got.Results[0]
+				if hit.ProjectID != "p1" || hit.Title != "Needle 00" || hit.Archived || !hit.Pinned || hit.MatchSource != "title" ||
+					hit.Seq != 0 || hit.Snippet != "Needle 00" || !hit.UpdatedAt.Equal(updatedAt) {
+					t.Fatalf("title hit=%+v", hit)
+				}
+				var raw struct {
+					Results []map[string]json.RawMessage `json:"results"`
+				}
+				if err := json.Unmarshal(resp.Body.Bytes(), &raw); err != nil {
+					t.Fatal(err)
+				}
+				for _, key := range []string{"session_id", "project_id", "title", "archived", "pinned", "match_source", "seq", "snippet", "updated_at"} {
+					if _, ok := raw.Results[0][key]; !ok {
+						t.Fatalf("missing JSON field %q: %s", key, resp.Body.String())
+					}
+				}
+			}
+			if tc.firstID == "message" {
+				hit := got.Results[0]
+				if hit.MatchSource != "message" || hit.Seq != messageEvent.Seq || hit.Snippet != "Message-only result" {
+					t.Fatalf("message hit=%+v", hit)
+				}
+			}
+		})
+	}
+}
+
+func TestSessionSearchEmptyWithoutStore(t *testing.T) {
+	token, hash, err := config.GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{tokenSHA256: hash, mux: http.NewServeMux(), hub: &Hub{}}
+	srv.registerRoutes()
+	for _, params := range []url.Values{
+		{},
+		{"q": {""}},
+		{"q": {" \t\n\u3000 "}},
+		{"q": {" "}, "limit": {"invalid"}, "include_archived": {"invalid"}},
+	} {
+		t.Run(params.Encode(), func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/search?"+params.Encode(), nil)
+			req.Header.Set("Authorization", "Bearer "+token)
+			resp := httptest.NewRecorder()
+			srv.mux.ServeHTTP(resp, req)
+			var got struct {
+				Query     string                   `json:"query"`
+				Results   []store.SessionSearchHit `json:"results"`
+				Truncated bool                     `json:"truncated"`
+			}
+			if err := json.Unmarshal(resp.Body.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			if resp.Code != http.StatusOK || got.Query != "" || got.Results == nil || len(got.Results) != 0 || got.Truncated {
+				t.Fatalf("status=%d, response=%+v", resp.Code, got)
+			}
+		})
+	}
+}
+
 func TestWave1RoutesRequireAuthentication(t *testing.T) {
 	ts, _, _, _ := setupTestServer(t)
 	for _, tc := range []struct{ method, path string }{
