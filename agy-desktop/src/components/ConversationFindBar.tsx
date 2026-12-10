@@ -145,18 +145,20 @@ export function ConversationFindBar({
         activeMatch.anchorEl.setAttribute('data-find-active', 'true');
         activeAnchorRef.current = activeMatch.anchorEl;
         if (shouldScroll) {
-          const scrollTarget = activeMatch.anchorEl.hasAttribute('data-sticky-prompt')
-            ? activeMatch.anchorEl.closest<HTMLElement>('[data-turn-section]') ?? activeMatch.anchorEl
-            : activeMatch.anchorEl;
-          scrollTarget.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+          const isStickyPrompt = activeMatch.anchorEl.hasAttribute('data-sticky-prompt');
           const scroller = containerRef.current;
-          if (scroller && scroller.scrollHeight > scroller.clientHeight) {
-            const scrollerRect = scroller.getBoundingClientRect();
-            const targetRect = activeMatch.anchorEl.getBoundingClientRect();
-            if (targetRect.height > 0 && targetRect.top < scrollerRect.top + 72) {
-              const delta = scrollerRect.top + 72 - targetRect.top;
-              scroller.scrollTop = Math.max(0, scroller.scrollTop - delta);
+          if (isStickyPrompt && scroller) {
+            const section =
+              activeMatch.anchorEl.closest<HTMLElement>('[data-turn-section]') ??
+              activeMatch.anchorEl;
+            const targetTop = Math.max(0, section.offsetTop - 64);
+            if (typeof scroller.scrollTo === 'function') {
+              scroller.scrollTo({ top: targetTop, behavior: 'smooth' });
+            } else {
+              scroller.scrollTop = targetTop;
             }
+          } else {
+            activeMatch.anchorEl.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
           }
         }
       }

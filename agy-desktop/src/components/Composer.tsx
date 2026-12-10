@@ -35,6 +35,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { bridgeClient } from '../api/bridgeClient';
 import * as tauri from '../api/tauri';
 import {
   appendPromptHistory,
@@ -63,15 +64,21 @@ import {
 } from '../lib/promptSnippets';
 import { resolveEffectiveWorktreePath } from '../lib/worktreePath';
 import {
+  HIGH_CONTEXT_USAGE_PERCENT,
+  contextUsageFingerprint,
   detectActiveSlashTrigger,
   detectMentionTrigger,
+  filterVirtualMentions,
   filterVisibleSlashCommands,
+  formatDiffContextBlock,
   formatMentionInsertion,
   isBlockedLogoutPrompt,
+  isCompactSlashPrompt,
   refChipLabel,
   splitHighlightRuns,
   triggerDismissKey,
   useMentionFileSearch,
+  type VirtualMentionKind,
 } from '../lib/mentionSearch';
 import {
   PROJECT_FILTER_NONE,
@@ -135,6 +142,7 @@ function formatThinkingShortLabel(value: string, label: string): string {
 }
 
 export function Composer() {
+  const demoMode = useAppStore((s) => s.demoMode);
   const servers = useAppStore((s) => s.servers);
   const activeServerId = useAppStore((s) => s.activeServerId);
   const activeSessionId = useAppStore((s) => s.activeSessionId);
@@ -225,6 +233,8 @@ export function Composer() {
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [editQueueStash, setEditQueueStash] = useState<EditQueueStash | null>(null);
   const [promotingQueueId, setPromotingQueueId] = useState<string | null>(null);
+  const [loadingVirtualMention, setLoadingVirtualMention] = useState<VirtualMentionKind | null>(null);
+  const [compactStaleByKey, setCompactStaleByKey] = useState<Record<string, string>>({});
   const [escArmed, setEscArmed] = useState(false);
 
   // Custom rounded popovers (zero native <select>!)
@@ -593,23 +603,66 @@ export function Composer() {
       .sort((a, b) => b.score - a.score)
       .map((entry) => entry.snip);
   }, [slashTrigger, savedSnippets, liveCommandNames]);
+  const currentUsageFp = contextUsageFingerprint(contextUsage);
+  useEffect(() => {
+    if (!key || !currentUsageFp) return;
+    setCompactStaleByKey((prev) => {
+      if (!(key in prev) || prev[key] === currentUsageFp) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  }, [key, currentUsageFp]);
+
+  const isContextUsageStale = Boolean(
+    key && currentUsageFp && compactStaleByKey[key] === currentUsageFp
+  );
+  const showHighContextCompactPill = Boolean(
+    activeSessionId &&
+      contextUsage &&
+      contextUsage.usage_percent >= HIGH_CONTEXT_USAGE_PERCENT &&
+      !isContextUsageStale
+  );
+
+  const markCompactTriggered = useCallback(() => {
+    if (!key || !currentUsageFp) return;
+    setCompactStaleByKey((prev) =>
+      prev[key] === currentUsageFp ? prev : { ...prev, [key]: currentUsageFp }
+    );
+  }, [key, currentUsageFp]);
+
+  const triggerCompact = useCallback(() => {
+    setContextPopoverOpen(false);
+    markCompactTriggered();
+    void sendPrompt('/compact', 'auto');
+  }, [markCompactTriggered, sendPrompt]);
+
   const totalSlashEntries = slashMatches.length + snippetMatches.length;
+  const mentionProject = activeProject ?? draftProject;
+  const virtualMentions = useMemo(
+    () =>
+      mentionTrigger && mentionProject && (activeServer || demoMode)
+        ? filterVirtualMentions(mentionTrigger.query)
+        : [],
+    [mentionTrigger, mentionProject, activeServer, demoMode]
+  );
   const mentionMatches = mentionSearch.items;
   const showMentionPopover = Boolean(
     mentionTrigger &&
-      hasSearchableWorkspace &&
-      (mentionMatches.length > 0 ||
-        mentionSearch.isSearching ||
-        mentionSearch.error ||
-        (mentionTrigger.query.trim().length > 0 && !mentionSearch.isStale))
+      (virtualMentions.length > 0 ||
+        (hasSearchableWorkspace &&
+          (mentionMatches.length > 0 ||
+            mentionSearch.isSearching ||
+            mentionSearch.error ||
+            (mentionTrigger.query.trim().length > 0 && !mentionSearch.isStale))))
   );
   const showSlashPopover = Boolean(slashTrigger && totalSlashEntries > 0);
   const isAutocompleteOpen = showSlashPopover || showMentionPopover;
 
   const activeListCount = showSlashPopover
     ? totalSlashEntries
-    : showMentionPopover && !mentionSearch.isStale
-      ? mentionMatches.length
+    : showMentionPopover
+      ? virtualMentions.length + (mentionSearch.isStale ? 0 : mentionMatches.length)
       : 0;
 
   useEffect(() => {
@@ -692,6 +745,102 @@ export function Composer() {
       });
     },
     [mentionTrigger, text]
+  );
+
+  const applyVirtualMention = useCallback(
+    async (kind: VirtualMentionKind) => {
+      if (!mentionTrigger || !mentionProject || loadingVirtualMention) return;
+      const trigger = mentionTrigger;
+      const capturedThreadKey = liveDraftRef.current.threadKey;
+      const dismissKey = triggerDismissKey('mention', trigger.startIndex, trigger.query);
+      pendingMentionPickRef.current = null;
+
+      if (demoMode || !activeServer) {
+        setDismissedTrigger(dismissKey);
+        pushToast({
+          kind: 'info',
+          title: kind === 'staged' ? '暂存区暂无变更' : '工作区暂无未暂存变更',
+        });
+        return;
+      }
+
+      setLoadingVirtualMention(kind);
+      try {
+        const effectiveWorktree = resolveEffectiveWorktreePath({
+          session: activeSession,
+          projectRoot: mentionProject.path,
+          draftWorktreePath,
+        });
+        const res = await bridgeClient.getGitDiff(
+          {
+            id: activeServer.id,
+            baseUrl: activeServer.baseUrl,
+            token: activeServer.token,
+            bypassProxy: activeServer.bypassProxy,
+          },
+          mentionProject.id,
+          { staged: kind === 'staged', worktreePath: effectiveWorktree }
+        );
+        if (liveDraftRef.current.threadKey !== capturedThreadKey) return;
+        const formatted = formatDiffContextBlock(kind, res.diff, {
+          bridgeTruncated: res.truncated,
+        });
+        if (!formatted) {
+          setDismissedTrigger(dismissKey);
+          pushToast({
+            kind: 'info',
+            title: kind === 'staged' ? '暂存区暂无变更' : '工作区暂无未暂存变更',
+          });
+          return;
+        }
+        const currentText = liveDraftRef.current.text;
+        const canSplice =
+          trigger.startIndex <= currentText.length &&
+          currentText.slice(trigger.startIndex, trigger.startIndex + 1) === '@';
+        const before = canSplice ? currentText.slice(0, trigger.startIndex) : currentText;
+        const after = canSplice ? currentText.slice(trigger.endIndex) : '';
+        const prefix = before.length > 0 && !before.endsWith('\n') ? `${before}\n` : before;
+        const next = `${prefix}${formatted.block}${after.replace(/^\n/, '')}`;
+        const nextPos = prefix.length + formatted.block.length;
+        historyNavRef.current = INITIAL_HISTORY_NAV;
+        setDismissedTrigger(null);
+        liveDraftRef.current.text = next;
+        setText(next);
+        setCursorPos(nextPos);
+        if (formatted.truncated) {
+          pushToast({
+            kind: 'info',
+            title: `已插入 @${kind}（已截断）`,
+            detail:
+              formatted.omittedChars > 0
+                ? `已省略超出上限的 ${formatted.omittedChars} 个字符`
+                : '服务端已按大小上限截断输出',
+          });
+        }
+        requestAnimationFrame(() => {
+          textareaRef.current?.focus();
+          textareaRef.current?.setSelectionRange(nextPos, nextPos);
+        });
+      } catch (err) {
+        pushToast({
+          kind: 'error',
+          title: `获取 @${kind} 失败`,
+          detail: (err as Error).message,
+        });
+      } finally {
+        setLoadingVirtualMention((prev) => (prev === kind ? null : prev));
+      }
+    },
+    [
+      activeServer,
+      activeSession,
+      demoMode,
+      draftWorktreePath,
+      loadingVirtualMention,
+      mentionProject,
+      mentionTrigger,
+      pushToast,
+    ]
   );
 
   // Fulfill deferred Enter/Tab pick only after results for the exact typed query have settled
@@ -833,6 +982,9 @@ export function Composer() {
     }
     const isBtw = /^\/btw(?:\s|$)/i.test(trimmed);
     if (isSendingPrompt && !isBtw) return;
+    if (isCompactSlashPrompt(trimmed)) {
+      markCompactTriggered();
+    }
     const hasReadyAttachment = stagedAttachments.some(
       (a) => a.uploadState === 'uploaded' || (!activeSessionId && a.uploadState === 'staged')
     );
@@ -876,7 +1028,11 @@ export function Composer() {
         if (rawTriggerKey) setDismissedTrigger(rawTriggerKey);
         return;
       }
-      if (showMentionPopover && mentionSearch.isStale) {
+      if (
+        showMentionPopover &&
+        mentionSearch.isStale &&
+        selectedAcIndex >= virtualMentions.length
+      ) {
         if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey)) {
           e.preventDefault();
           if (mentionTrigger) pendingMentionPickRef.current = mentionTrigger.query;
@@ -904,8 +1060,14 @@ export function Composer() {
             } else if (matchedSnippet) {
               applySnippetCompletion(matchedSnippet);
             }
-          } else if (showMentionPopover && !mentionSearch.isStale && mentionMatches[selectedAcIndex]) {
-            applyMentionCompletion(mentionMatches[selectedAcIndex].path);
+          } else if (showMentionPopover) {
+            const virtualOpt = virtualMentions[selectedAcIndex];
+            const fileOpt = mentionMatches[selectedAcIndex - virtualMentions.length];
+            if (virtualOpt) {
+              void applyVirtualMention(virtualOpt.kind);
+            } else if (!mentionSearch.isStale && fileOpt) {
+              applyMentionCompletion(fileOpt.path);
+            }
           }
           return;
         }
@@ -1400,23 +1562,74 @@ export function Composer() {
               ) : null}
             </div>
 
+            {virtualMentions.length > 0 && (
+              <div className="mb-1.5 border-b border-[var(--border-subtle)] pb-1.5">
+                {virtualMentions.map((vOpt, vIdx) => {
+                  const selected = vIdx === selectedAcIndex;
+                  const isBusy = loadingVirtualMention === vOpt.kind;
+                  return (
+                    <button
+                      key={vOpt.kind}
+                      ref={(el) => {
+                        acOptionRefs.current[vIdx] = el;
+                      }}
+                      type="button"
+                      role="option"
+                      data-testid={`virtual-mention-${vOpt.kind}`}
+                      aria-selected={selected}
+                      disabled={loadingVirtualMention !== null}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        void applyVirtualMention(vOpt.kind);
+                      }}
+                      className={`flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-1.5 text-left text-[12px] transition disabled:opacity-60 ${
+                        selected
+                          ? 'bg-[var(--bg-surface-hover)] text-[var(--ink-primary)]'
+                          : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-surface-subtle)]'
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        {isBusy ? (
+                          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
+                        ) : (
+                          <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                        )}
+                        <span className="font-mono font-medium text-[var(--accent-ink)]">
+                          {vOpt.label}
+                        </span>
+                        <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-px text-[10px] font-medium text-[var(--accent-ink)]">
+                          上下文
+                        </span>
+                      </span>
+                      <span className="truncate text-[11px] text-[var(--ink-muted)]">
+                        {vOpt.description}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
             {mentionSearch.error ? (
               <div className="px-2.5 py-2 text-[12px] text-[var(--danger)]">
                 {mentionSearch.error}
               </div>
             ) : mentionMatches.length === 0 ? (
-              <div className="px-2.5 py-2 text-[12px] text-[var(--ink-faint)]">
-                {mentionSearch.isSearching ? '正在索引工作区文件…' : '无匹配文件'}
-              </div>
+              virtualMentions.length === 0 ? (
+                <div className="px-2.5 py-2 text-[12px] text-[var(--ink-faint)]">
+                  {mentionSearch.isSearching ? '正在索引工作区文件…' : '无匹配文件'}
+                </div>
+              ) : null
             ) : (
               <div className={mentionSearch.isStale ? 'opacity-65 transition-opacity' : ''}>
                 {mentionMatches.map((item, idx) => {
-                  const selected = !mentionSearch.isStale && idx === selectedAcIndex;
+                  const flatIdx = virtualMentions.length + idx;
+                  const selected = !mentionSearch.isStale && flatIdx === selectedAcIndex;
                   return (
                     <button
                       key={item.path}
                       ref={(el) => {
-                        acOptionRefs.current[idx] = el;
+                        acOptionRefs.current[flatIdx] = el;
                       }}
                       type="button"
                       role="option"
@@ -2168,19 +2381,40 @@ export function Composer() {
                 再按一次 Esc 停止生成
               </span>
             )}
+            {showHighContextCompactPill && (
+              <button
+                type="button"
+                data-testid="high-context-compact-pill"
+                onClick={triggerCompact}
+                title="上下文占用已达 80% 以上，点击执行 /compact 压缩上下文"
+                className="inline-flex h-5 shrink-0 items-center rounded-full border border-[var(--warn)]/35 bg-[var(--warn-soft)] px-2 font-mono text-[10.5px] font-medium text-[var(--warn)] transition hover:brightness-95"
+              >
+                /compact
+              </button>
+            )}
             {(contextUsage || resolvedMetrics) && (
               <div className="relative" ref={contextRef}>
                 <button
                   type="button"
                   aria-label="Context and performance analytics"
                   onClick={() => setContextPopoverOpen((v) => !v)}
-                  title="上下文占用、TPS 与缓存统计"
+                  title={
+                    isContextUsageStale
+                      ? '压缩已触发，等待最新上下文用量更新'
+                      : '上下文占用、TPS 与缓存统计'
+                  }
                   className="flex h-6 items-center gap-1.5 rounded-full px-2 text-[11.5px] text-[var(--ink-muted)] transition hover:bg-black/[0.04] hover:text-[var(--ink-primary)] dark:hover:bg-white/[0.06]"
                 >
                   {contextUsage ? (
                     <>
                       <ContextRing percent={contextUsage.usage_percent} />
-                      <span className="font-mono text-[11px]">
+                      <span
+                        data-testid={isContextUsageStale ? 'context-usage-stale' : undefined}
+                        className={`font-mono text-[11px] tabular-nums ${
+                          isContextUsageStale ? 'italic opacity-70' : ''
+                        }`}
+                      >
+                        {isContextUsageStale ? '~' : ''}
                         {Math.round(contextUsage.usage_percent)}%
                       </span>
                     </>
@@ -2205,10 +2439,7 @@ export function Composer() {
                   <ContextPopover
                     usage={contextUsage}
                     metrics={resolvedMetrics}
-                    onCompact={() => {
-                      setContextPopoverOpen(false);
-                      void sendPrompt('/compact', 'auto');
-                    }}
+                    onCompact={triggerCompact}
                   />
                 )}
               </div>

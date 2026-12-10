@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import type { IndexedFile, ProjectFilesResponse, SlashCommandItem } from '../types/models';
+import type {
+  ContextUsage,
+  IndexedFile,
+  ProjectFilesResponse,
+  SlashCommandItem,
+} from '../types/models';
 import {
   detectMentionTrigger,
   detectSlashTrigger,
@@ -29,6 +34,117 @@ export const MENTION_RESULT_LIMIT = 40;
 export const MENTION_REMOTE_LIMIT = 200;
 
 export const WITHHELD_SLASH_COMMANDS: ReadonlySet<string> = new Set(['logout']);
+
+export const HIGH_CONTEXT_USAGE_PERCENT = 80;
+export const DIFF_CONTEXT_MAX_CHARS = 12_000;
+export const DIFF_CONTEXT_MAX_LINES = 300;
+
+export type VirtualMentionKind = 'diff' | 'staged';
+
+export interface VirtualMentionOption {
+  kind: VirtualMentionKind;
+  trigger: string;
+  label: string;
+  description: string;
+}
+
+export const VIRTUAL_MENTION_OPTIONS: readonly VirtualMentionOption[] = [
+  {
+    kind: 'diff',
+    trigger: 'diff',
+    label: '@diff',
+    description: '插入当前工作区未暂存变更',
+  },
+  {
+    kind: 'staged',
+    trigger: 'staged',
+    label: '@staged',
+    description: '插入当前已暂存 (staged) 变更',
+  },
+];
+
+export function filterVirtualMentions(query: string): VirtualMentionOption[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [...VIRTUAL_MENTION_OPTIONS];
+  return VIRTUAL_MENTION_OPTIONS.filter(
+    (opt) => opt.trigger.startsWith(q) || fuzzyMatch(q, opt.trigger) !== null
+  );
+}
+
+export interface FormattedDiffContext {
+  block: string;
+  truncated: boolean;
+  omittedChars: number;
+  omittedLines: number;
+}
+
+function sliceUtf16Safe(input: string, maxUnits: number): string {
+  if (input.length <= maxUnits) return input;
+  let end = maxUnits;
+  if (end > 0) {
+    const code = input.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  }
+  return input.slice(0, end);
+}
+
+/**
+ * Formats a `.gemini`-filtered unified diff into a fenced Markdown context block,
+ * capping lines and characters to keep composer edits responsive.
+ */
+export function formatDiffContextBlock(
+  kind: VirtualMentionKind,
+  rawDiff: string,
+  opts?: { maxChars?: number; maxLines?: number; bridgeTruncated?: boolean }
+): FormattedDiffContext | null {
+  const normalized = rawDiff.replace(/\r\n/g, '\n').trimEnd();
+  if (!normalized.trim()) return null;
+
+  const maxChars = opts?.maxChars ?? DIFF_CONTEXT_MAX_CHARS;
+  const maxLines = opts?.maxLines ?? DIFF_CONTEXT_MAX_LINES;
+  const allLines = normalized.split('\n');
+  let body = normalized;
+  let omittedLines = 0;
+
+  if (allLines.length > maxLines) {
+    body = allLines.slice(0, maxLines).join('\n');
+    omittedLines = allLines.length - maxLines;
+  }
+
+  if (body.length > maxChars) {
+    body = sliceUtf16Safe(body, maxChars);
+    const keptLines = body.split('\n').length;
+    omittedLines = Math.max(0, allLines.length - keptLines);
+  }
+
+  const omittedChars = Math.max(0, normalized.length - body.length);
+  const truncated = omittedChars > 0 || omittedLines > 0 || Boolean(opts?.bridgeTruncated);
+  const noteParts: string[] = [];
+  if (omittedChars > 0) noteParts.push(`${omittedChars} more chars`);
+  if (omittedLines > 0) noteParts.push(`${omittedLines} more lines`);
+  if (noteParts.length === 0 && opts?.bridgeTruncated) noteParts.push('bridge limit reached');
+  const note = truncated ? `\n... (truncated, ${noteParts.join(', ')})` : '';
+  const fence = body.includes('```') ? '````' : '```';
+
+  return {
+    block: `${fence}diff ${kind === 'staged' ? 'staged' : 'working-tree'}\n${body}${note}\n${fence}\n`,
+    truncated,
+    omittedChars,
+    omittedLines,
+  };
+}
+
+export function isCompactSlashPrompt(text: string): boolean {
+  return /^\/compact(?:\s|$)/i.test(text.trim());
+}
+
+/** Stable snapshot fingerprint for Orca-style post-`/compact` stale usage tracking (MIT). */
+export function contextUsageFingerprint(
+  usage: Pick<ContextUsage, 'used_tokens' | 'context_window_size' | 'usage_percent'> | null | undefined
+): string | null {
+  if (!usage) return null;
+  return `${usage.used_tokens}:${usage.context_window_size}:${Math.round(usage.usage_percent * 10)}`;
+}
 
 export function isBlockedLogoutPrompt(text: string): boolean {
   return /^\/logout(?:\s|$)/i.test(text.trim());
