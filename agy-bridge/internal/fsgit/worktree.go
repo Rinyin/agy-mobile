@@ -98,7 +98,16 @@ func registeredWorktrees(ctx context.Context, realRoot string) ([]WorktreeInfo, 
 	for _, field := range strings.Split(out, "\x00") {
 		switch {
 		case strings.HasPrefix(field, "worktree "):
-			list = append(list, WorktreeInfo{Path: strings.TrimPrefix(field, "worktree ")})
+			rawPath := strings.TrimPrefix(field, "worktree ")
+			path := filepath.Clean(filepath.FromSlash(rawPath))
+			if _, err := config.ResolveSafeWorkspacePath(rawPath); err == nil {
+				if info, err := os.Lstat(path); err == nil && info.IsDir() && !isLinkOrJunction(info.Mode()) {
+					if canonical, err := filepath.EvalSymlinks(path); err == nil {
+						path = canonical
+					}
+				}
+			}
+			list = append(list, WorktreeInfo{Path: path})
 		case len(list) == 0:
 			continue
 		case strings.HasPrefix(field, "HEAD "):
@@ -182,6 +191,10 @@ func verifyManagedWorktree(realRoot, commonDir, candidatePath string, list []Wor
 		return "", "", WorktreeInfo{}, err
 	}
 	if !info.IsDir() || isLinkOrJunction(info.Mode()) {
+		return "", "", WorktreeInfo{}, ErrInvalidWorktree
+	}
+	candidate, err = filepath.EvalSymlinks(candidate)
+	if err != nil {
 		return "", "", WorktreeInfo{}, ErrInvalidWorktree
 	}
 	base, err := managedWorktreeRoot(realRoot)

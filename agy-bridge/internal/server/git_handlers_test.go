@@ -164,6 +164,10 @@ func gitHandlerWrite(t *testing.T, dir, path, content string) {
 
 func TestProjectWorktreeHTTPContract(t *testing.T) {
 	ts, _, token, root := setupGitHandlerServer(t)
+	root, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
 	endpoint := ts.URL + "/api/v1/projects/demo/worktrees"
 	initialHead := gitHandlerRun(t, root, "rev-parse", "HEAD")
 	initialBranch := gitHandlerRun(t, root, "branch", "--show-current")

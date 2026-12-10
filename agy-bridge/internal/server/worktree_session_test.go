@@ -201,7 +201,11 @@ func TestWorktreeSessionRejectsUnverifiedAndEscapedPaths(t *testing.T) {
 	runWorktreeSessionGit(t, root, "worktree", "add", "-b", "external-session", "--", externalWorktree, "HEAD")
 	// Registration alone does not authenticate a marker pointing at an unrelated admin directory.
 	tampered := createWorktreeSessionFixture(t, root, "Tampered")
-	if err := os.WriteFile(filepath.Join(tampered.Path, ".git"), []byte("gitdir: "+outside+"\n"), 0644); err != nil {
+	dotGit := filepath.Join(tampered.Path, ".git")
+	if err := os.Remove(dotGit); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dotGit, []byte("gitdir: "+outside+"\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	sep := string(os.PathSeparator)

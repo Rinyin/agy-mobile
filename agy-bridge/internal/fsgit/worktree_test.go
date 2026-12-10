@@ -138,11 +138,13 @@ func TestResolveVerifiedWorktreeIdentity(t *testing.T) {
 					if err := os.Mkdir(marker, 0755); err != nil { t.Fatal(err) }
 				} else if err := os.Symlink(filepath.Join(root, ".git"), marker); err != nil { t.Skipf("symlink unavailable: %v", err) }
 			case "outside":
+				if err := os.Remove(marker); err != nil { t.Fatal(err) }
 				if err := os.WriteFile(marker, []byte("gitdir: "+t.TempDir()+"\n"), 0644); err != nil { t.Fatal(err) }
 			case "other":
 				other := createTestWorktree(t, root, "other")
 				content, err := os.ReadFile(filepath.Join(other.Path, ".git"))
 				if err != nil { t.Fatal(err) }
+				if err := os.Remove(marker); err != nil { t.Fatal(err) }
 				if err := os.WriteFile(marker, content, 0644); err != nil { t.Fatal(err) }
 			case "credentials":
 				candidate = filepath.Join(root, ".worktrees", ".GeMiNi.")
