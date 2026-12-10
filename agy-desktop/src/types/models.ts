@@ -15,7 +15,7 @@ export type RiskLevel = 'low' | 'high';
 
 export type PromptMode = 'auto' | 'steer' | 'queue' | 'interrupt';
 
-export type ProxyMode = 'system' | 'manual' | 'direct';
+export type ProxyMode = 'system' | 'env' | 'manual' | 'direct';
 
 export type RightPaneTab = 'diff' | 'files' | 'swarm';
 
@@ -27,7 +27,8 @@ export type ModalKind =
   | 'add-server'
   | 'pairing-qr'
   | 'new-session'
-  | 'command-palette';
+  | 'command-palette'
+  | 'shortcuts';
 
 // --- Tauri IPC Contracts (exact match with @desktop-rust #8) ---
 
@@ -365,6 +366,10 @@ export interface SessionSummary {
   cwd: string;
   pool: string;
   title: string;
+  pinned?: boolean;
+  pinned_at?: string;
+  archived?: boolean;
+  archived_at?: string;
   status: SessionStatus;
   model: string;
   thinking_level: string;
@@ -620,6 +625,7 @@ export interface PermissionOption {
   option_id: string;
   label: string;
   kind: string;
+  security_warning?: string;
 }
 
 export interface PendingPermission {
@@ -637,6 +643,35 @@ export interface PendingPermission {
 }
 
 // --- Files & Git ---
+
+export interface PatchSessionMetaRequest {
+  title?: string;
+  pinned?: boolean;
+  archived?: boolean;
+}
+
+export interface SyncTruncatedPayload {
+  requested_after_seq: number;
+  replayed_count: number;
+  last_replayed_seq: number;
+  latest_seq: number;
+  reason: string;
+}
+
+export interface IndexedFile {
+  path: string;
+  name: string;
+  dir: string;
+  is_dir?: boolean;
+}
+
+export interface ProjectFilesResponse {
+  project_id: string;
+  path: string;
+  files: IndexedFile[];
+  total: number;
+  truncated: boolean;
+}
 
 export interface FileTreeEntry {
   name: string;
@@ -710,6 +745,21 @@ export interface GitDiffResponse {
   path: string;
   staged: boolean;
   diff: string;
+  truncated?: boolean;
+}
+
+export interface GitShowResponse {
+  hash: string;
+  short_hash: string;
+  author: string;
+  email?: string;
+  date: string;
+  subject: string;
+  message: string;
+  body: string;
+  stat: string;
+  diff: string;
+  truncated: boolean;
 }
 
 export interface GitLogEntry {

@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import {
+  BridgeApiError,
   bridgeClient,
   buildWsUrl,
   normalizePermission,
@@ -25,14 +26,17 @@ import type {
   GitDiffFile,
   GitLogEntry,
   GitStatusResponse,
+  IndexedFile,
   LocalBridgeInfo,
   ManagedServer,
   McpServerItem,
   ModalKind,
   ParentSessionBreadcrumb,
   PatchSessionConfigRequest,
+  PatchSessionMetaRequest,
   PendingPermission,
   PluginItem,
+  ProjectFilesResponse,
   ProjectSummary,
   PromptMode,
   ProxyStatus,
@@ -60,6 +64,17 @@ import {
   resolveFileLink,
   type FileLineRange,
 } from '../utils/fileLinkResolver';
+import {
+  MAX_AUTO_DRAIN_ATTEMPTS,
+  clearComposerDraft,
+  computeAutoDrainDelayMs,
+  loadPersistedQueues,
+  reorderQueueList,
+  savePersistedQueues,
+  withPreEditDraft,
+  type LocalQueuedPrompt,
+} from '../lib/composerDraftStore';
+import { isBlockedLogoutPrompt, toIndexedFile } from '../lib/mentionSearch';
 import { isForbiddenGeminiPath } from '../utils/pairing';
 import { IncrementalChatAccumulator, type OptimisticUserMessage } from './chatAccumulator';
 import {
@@ -337,6 +352,49 @@ const optimisticBySession = new Map<string, OptimisticUserMessage[]>();
 const reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const draftPrewarmTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const prewarmUnsupportedServers = new Set<string>();
+const fileIndexUnsupportedServers = new Set<string>();
+const projectFileIndexCache = new Map<
+  string,
+  { files: IndexedFile[]; truncated: boolean; fetchedAt: number }
+>();
+const FILE_INDEX_CACHE_TTL_MS = 15_000;
+const drainingQueueKeys = new Set<string>();
+const promotingQueueKeys = new Set<string>();
+const drainTimersByKey = new Map<string, ReturnType<typeof setTimeout>>();
+const drainAttemptsByKey = new Map<string, number>();
+
+function clearQueueDrainTimer(key?: string) {
+  if (key) {
+    const timer = drainTimersByKey.get(key);
+    if (timer) {
+      clearTimeout(timer);
+      drainTimersByKey.delete(key);
+    }
+    return;
+  }
+  for (const timer of drainTimersByKey.values()) clearTimeout(timer);
+  drainTimersByKey.clear();
+}
+
+function clearServerFileIndexCache(serverId: string) {
+  const prefix = `${serverId}::`;
+  for (const key of projectFileIndexCache.keys()) {
+    if (key.startsWith(prefix)) projectFileIndexCache.delete(key);
+  }
+}
+
+function extractSecurityWarning(
+  payload: Record<string, unknown>,
+  body: Record<string, unknown>
+): string | null {
+  for (const container of [body, payload]) {
+    const meta = (container._meta ?? container.meta) as Record<string, unknown> | undefined;
+    const raw = meta?.['agy.security.warning'];
+    if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  }
+  return null;
+}
+
 const sessionHistoryLoads = new Map<string, { liveAfterSeq: number }>();
 const initialStreamSeqByServer = new Map<string, number>();
 const snapshotSeqByServer = new Map<string, number>();
@@ -460,6 +518,8 @@ export interface AppState {
   draftProjectId: string; // '__none__' | projectId
   draftProjectManuallySelected: boolean;
   draftModelManuallySelected: boolean;
+  draftMode: string | null;
+  draftAutoApproveAll: boolean;
   draftSandbox: boolean;
   draftAdditionalDirs: string[];
   composerFocusNonce: number;
@@ -474,6 +534,9 @@ export interface AppState {
   metricsBySession: Record<string, SessionMetrics>;
   activityBySession: Record<string, AgentActivity>;
   queuedPromptsBySession: Record<string, QueuedPromptItem[]>;
+  localQueuedPromptsBySession: Record<string, LocalQueuedPrompt[]>;
+  parkedQueueBySession: Record<string, boolean>;
+  securityWarningBySession: Record<string, string | null>;
   branchesBySession: Record<string, SessionSummary[]>;
   parkedBySession: Record<string, boolean>;
   btwCard: BtwCardState | null;
@@ -488,6 +551,7 @@ export interface AppState {
   // Right pane data (for active project)
   gitStatus: GitStatusResponse | null;
   diffFiles: GitDiffFile[];
+  gitDiffTruncated: boolean;
   diffStaged: boolean;
   diffViewMode: 'unified' | 'split';
   selectedDiffPath: string | null;
@@ -534,6 +598,7 @@ export interface AppState {
   setPreviewAttachment: (att: AppState['previewAttachment']) => void;
   pushToast: (toast: Omit<ToastNotice, 'id'>) => void;
   dismissToast: (id: string) => void;
+  focusComposer: () => void;
   injectComposerDraft: (text: string) => void;
 
   // Server & workspace actions
@@ -559,6 +624,7 @@ export interface AppState {
   startNewDraft: (opts?: { projectId?: string; focusComposer?: boolean }) => void;
   setDraftProjectId: (projectId: string) => void;
   setDraftModelConfig: (patch: RecentModelConfig) => void;
+  setDraftMode: (mode: string | null, autoApproveAll?: boolean) => void;
   setDraftSandbox: (sandbox: boolean) => void;
   addDraftAdditionalDir: (dirPath: string) => boolean;
   removeDraftAdditionalDir: (dirPath: string) => void;
@@ -575,6 +641,11 @@ export interface AppState {
   returnToParentSession: () => Promise<void>;
   createSession: (opts: { projectId?: string; sandbox?: boolean; title?: string; additionalDirs?: string[] }) => Promise<SessionSummary | null>;
   renameSessionLocal: (serverId: string, sessionId: string, title: string) => void;
+  patchSessionMeta: (
+    serverId: string,
+    sessionId: string,
+    patch: PatchSessionMetaRequest
+  ) => Promise<SessionSummary | null>;
   deleteSession: (serverId: string, sessionId: string) => Promise<void>;
   patchActiveSessionConfig: (patch: PatchSessionConfigRequest) => Promise<void>;
 
@@ -585,6 +656,16 @@ export interface AppState {
   cancelActiveTurn: (opts?: { clearQueue?: boolean; restoreToDraft?: boolean }) => Promise<void>;
   cancelQueuedPrompt: (queueId: string) => Promise<void>;
   sendQueuedPromptNow: (queueId: string) => Promise<void>;
+  enqueueLocalPrompt: (rawText: string) => LocalQueuedPrompt | null;
+  updateLocalQueuedPrompt: (queueId: string, nextText: string) => boolean;
+  reorderLocalQueuedPrompts: (fromIndex: number, toIndex: number) => void;
+  removeLocalQueuedPrompt: (queueId: string) => void;
+  clearQueuedPrompts: () => Promise<void>;
+  setQueueParked: (sessionKeyStr: string, parked: boolean) => void;
+  resumeQueuedPrompts: () => Promise<void>;
+  promoteQueuedRun: (queueId: string) => Promise<void>;
+  editQueuedPrompt: (queueId: string, currentDraft?: string) => Promise<void>;
+  dismissSessionSecurityWarning: (serverId: string, sessionId: string) => void;
   rewindSession: (targetSeq: number, editText?: string) => Promise<boolean>;
   forkSession: (opts?: {
     upToSeq?: number;
@@ -613,6 +694,10 @@ export interface AppState {
     opts?: { projectId?: string; lineRange?: FileLineRange | null; focusPreview?: boolean }
   ) => Promise<void>;
   openFileLink: (rawHref: string) => Promise<boolean>;
+  searchWorkspaceFiles: (
+    query: string,
+    opts?: { signal?: AbortSignal; limit?: number }
+  ) => Promise<ProjectFilesResponse | null>;
   ensureWorkspaceFileIndex: () => Promise<void>;
 
   // Proxy, Quota, Ecosystem
@@ -671,6 +756,7 @@ function resolveActiveProjectId(
 const EMPTY_RIGHT_PANE_STATE = {
   gitStatus: null,
   diffFiles: [] as GitDiffFile[],
+  gitDiffTruncated: false,
   selectedDiffPath: null as string | null,
   gitLog: [] as GitLogEntry[],
   fileTreeByPath: {} as Record<string, FileTreeEntry[]>,
@@ -834,6 +920,8 @@ export const useAppStore = create<AppState>((set, get) => {
 
     const normalizedProjectId = normalizeProjectTarget(projectId);
     const recentModelConfig = get().lastModelConfigByServer[serverId];
+    const requestedDraftMode = get().draftMode;
+    const requestedDraftAutoApprove = get().draftAutoApproveAll;
 
     if (get().demoMode) {
       const sid = `sess_${Date.now().toString(36)}`;
@@ -842,8 +930,16 @@ export const useAppStore = create<AppState>((set, get) => {
         : undefined;
       const now = new Date().toISOString();
       const baseTemplate = get().configTemplateByServer[serverId] ?? DEMO_CONFIG_OPTIONS;
-      const resolvedDemoConfig =
+      const baseDemoConfig =
         applyRecentConfigToTemplate(baseTemplate, recentModelConfig) ?? baseTemplate;
+      const resolvedModeId = requestedDraftAutoApprove
+        ? 'bypass'
+        : requestedDraftMode || baseDemoConfig.current_mode_id || 'default';
+      const resolvedDemoConfig: SessionConfigOptions = {
+        ...baseDemoConfig,
+        current_mode_id: resolvedModeId,
+        auto_approve_all: requestedDraftAutoApprove || resolvedModeId === 'bypass',
+      };
       const resolvedModel = findModelConfigOption(resolvedDemoConfig)?.current_value ?? '';
       const resolvedThinking = findThinkingConfigOption(resolvedDemoConfig)?.current_value ?? '';
       const newSess: SessionSummary = {
@@ -855,7 +951,8 @@ export const useAppStore = create<AppState>((set, get) => {
         status: 'idle',
         model: resolvedModel,
         thinking_level: resolvedThinking,
-        mode: resolvedDemoConfig.current_mode_id || 'default',
+        mode: resolvedModeId,
+        auto_approve_all: resolvedDemoConfig.auto_approve_all,
         subagent_count: 0,
         running_subagent_count: 0,
         has_swarm: false,
@@ -871,6 +968,8 @@ export const useAppStore = create<AppState>((set, get) => {
         draftProjectId: toDraftProjectValue(newSess.project_id),
         draftProjectManuallySelected: false,
         draftModelManuallySelected: false,
+        draftMode: null,
+        draftAutoApproveAll: false,
         draftSandbox: false,
         draftAdditionalDirs: [],
         sessionsByServer: {
@@ -951,6 +1050,27 @@ export const useAppStore = create<AppState>((set, get) => {
         }
       }
 
+      if (requestedDraftMode || requestedDraftAutoApprove) {
+        const modePatch: PatchSessionConfigRequest = {
+          ...(requestedDraftMode ? { mode: requestedDraftMode } : {}),
+          ...(requestedDraftAutoApprove ? { auto_approve_all: true } : {}),
+        };
+        try {
+          const patched = await bridgeClient.patchSessionConfig(target, res.session_id, modePatch);
+          finalConfig = patched.config;
+          if (patched.session) finalSession = patched.session;
+          if (patched.available_commands.length > 0) {
+            finalCommands = patched.available_commands;
+          }
+        } catch (err) {
+          get().pushToast({
+            kind: 'warning',
+            title: '未能应用草稿执行模式',
+            detail: (err as Error).message,
+          });
+        }
+      }
+
       const key = sessionKey(serverId, res.session_id);
       const nextLast = persistLastProject(serverId, finalSession?.project_id ?? normalizedProjectId);
 
@@ -978,6 +1098,8 @@ export const useAppStore = create<AppState>((set, get) => {
           draftProjectId: toDraftProjectValue(finalSession?.project_id ?? normalizedProjectId),
           draftProjectManuallySelected: false,
           draftModelManuallySelected: false,
+          draftMode: null,
+          draftAutoApproveAll: false,
           draftSandbox: false,
           draftAdditionalDirs: [],
           sessionsByServer: {
@@ -1059,11 +1181,15 @@ export const useAppStore = create<AppState>((set, get) => {
     let parkedBySession = state.parkedBySession;
     let pendingPermissions = state.pendingPermissions;
     let queuedPromptsBySession = state.queuedPromptsBySession;
+    let parkedQueueBySession = state.parkedQueueBySession;
+    let securityWarningBySession = state.securityWarningBySession;
     const touchedSessionKeys = new Set<string>();
     const rewoundSessionKeys = new Set<string>();
     const deletedSessionKeys = new Set<string>();
+    const idleSessionsForQueueDrain = new Set<string>();
     const newServerInfoPatches = new Map<string, Partial<ManagedServer>>();
     const serversReadyTransition = new Set<string>();
+    const serversSyncTruncated = new Set<string>();
     const serversMissingProjects = new Set<string>();
     const serversMissingSessions = new Set<string>();
     let sessionsChanged = false;
@@ -1071,6 +1197,8 @@ export const useAppStore = create<AppState>((set, get) => {
     let parkedChanged = false;
     let permsChanged = false;
     let queueChanged = false;
+    let parkedQueueChanged = false;
+    let securityWarningChanged = false;
 
     for (const { serverId, envelope } of batch) {
       if (envelope.seq > 0) {
@@ -1150,6 +1278,20 @@ export const useAppStore = create<AppState>((set, get) => {
           queuedPromptsBySession = nextQ;
           queueChanged = true;
         }
+        continue;
+      }
+
+      if (envelope.type === 'sync.truncated') {
+        const latestSeq = Number(payload.latest_seq ?? 0);
+        const srv = servers.find((s) => s.id === serverId);
+        const ack = newServerInfoPatches.get(serverId)?.lastAckedSeq ?? srv?.lastAckedSeq ?? 0;
+        if (srv && Number.isSafeInteger(latestSeq) && latestSeq > ack) {
+          newServerInfoPatches.set(serverId, {
+            ...(newServerInfoPatches.get(serverId) ?? {}),
+            lastAckedSeq: latestSeq,
+          });
+        }
+        serversSyncTruncated.add(serverId);
         continue;
       }
 
@@ -1268,6 +1410,22 @@ export const useAppStore = create<AppState>((set, get) => {
         continue;
       }
 
+      if (envelope.type === 'session.updated') {
+        const updated = payload.session as SessionSummary | undefined;
+        if (updated?.session_id === sid) {
+          const list = sessionsByServer[serverId] ?? [];
+          const exists = list.some((item) => item.session_id === sid);
+          sessionsByServer = {
+            ...sessionsByServer,
+            [serverId]: exists
+              ? list.map((item) => (item.session_id === sid ? { ...item, ...updated } : item))
+              : upsertSession(list, updated),
+          };
+          sessionsChanged = true;
+        }
+        continue;
+      }
+
       if (envelope.type === 'session.deleted') {
         if (coveredBySnapshot && (sessionsByServer[serverId] ?? []).some((item) => item.session_id === sid)) continue;
         sessionsByServer = {
@@ -1331,6 +1489,14 @@ export const useAppStore = create<AppState>((set, get) => {
           queuedPromptsBySession = { ...queuedPromptsBySession, [key]: [] };
           queueChanged = true;
         }
+        if ((state.localQueuedPromptsBySession[key]?.length ?? 0) > 0 && !parkedQueueBySession[key]) {
+          clearQueueDrainTimer(key);
+          if (parkedQueueBySession === state.parkedQueueBySession) {
+            parkedQueueBySession = { ...parkedQueueBySession };
+          }
+          parkedQueueBySession[key] = true;
+          parkedQueueChanged = true;
+        }
         const acc = getOrCreateAccumulator(key, state.configBySession[key] ?? null);
         if (acc.append(envelope)) touchedSessionKeys.add(key);
         continue;
@@ -1347,6 +1513,14 @@ export const useAppStore = create<AppState>((set, get) => {
           parkedBySession[key] = false;
           parkedChanged = true;
         }
+        drainAttemptsByKey.delete(key);
+        if (securityWarningBySession[key]) {
+          if (securityWarningBySession === state.securityWarningBySession) {
+            securityWarningBySession = { ...securityWarningBySession };
+          }
+          delete securityWarningBySession[key];
+          securityWarningChanged = true;
+        }
       } else if (envelope.type === 'turn.completed') {
         sessionsByServer = updateSessionStatusInMap(sessionsByServer, serverId, sid, 'idle', false);
         sessionsChanged = true;
@@ -1354,6 +1528,13 @@ export const useAppStore = create<AppState>((set, get) => {
           if (parkedBySession === state.parkedBySession) parkedBySession = { ...parkedBySession };
           parkedBySession[key] = false;
           parkedChanged = true;
+        }
+        if (
+          !coveredBySnapshot &&
+          (state.localQueuedPromptsBySession[key]?.length ?? 0) > 0 &&
+          !parkedQueueBySession[key]
+        ) {
+          idleSessionsForQueueDrain.add(key);
         }
       } else if (envelope.type === 'turn.failed') {
         const errCode = String(payload.error_code ?? '');
@@ -1370,14 +1551,38 @@ export const useAppStore = create<AppState>((set, get) => {
           parkedBySession[key] = false;
           parkedChanged = true;
         }
+        if (
+          !coveredBySnapshot &&
+          ((state.localQueuedPromptsBySession[key]?.length ?? 0) > 0 ||
+            (queuedPromptsBySession[key]?.length ?? 0) > 0) &&
+          !parkedQueueBySession[key]
+        ) {
+          clearQueueDrainTimer(key);
+          if (parkedQueueBySession === state.parkedQueueBySession) {
+            parkedQueueBySession = { ...parkedQueueBySession };
+          }
+          parkedQueueBySession[key] = true;
+          parkedQueueChanged = true;
+        }
       } else if (envelope.type === 'session.update') {
         const body = (payload.update && typeof payload.update === 'object'
           ? payload.update
           : payload) as Record<string, unknown>;
+        const secWarning = extractSecurityWarning(payload, body);
+        if (secWarning && securityWarningBySession[key] !== secWarning) {
+          if (securityWarningBySession === state.securityWarningBySession) {
+            securityWarningBySession = { ...securityWarningBySession };
+          }
+          securityWarningBySession[key] = secWarning;
+          securityWarningChanged = true;
+        }
         const kind = String(
           payload.kind ?? payload.sessionUpdate ?? body.kind ?? body.sessionUpdate ?? ''
         ).toLowerCase();
         if (kind === 'session_status') {
+          const prevSess = (sessionsByServer[serverId] ?? []).find((s) => s.session_id === sid);
+          const wasBusy =
+            prevSess?.status === 'running' || prevSess?.status === 'waiting_permission';
           const rawStatus = String(body.status ?? payload.status ?? '').toLowerCase();
           const parked = Boolean(
             body.parked_waiting_subagents ??
@@ -1406,6 +1611,16 @@ export const useAppStore = create<AppState>((set, get) => {
           parkedBySession[key] = parked;
           parkedChanged = true;
           touchedSessionKeys.add(key);
+          if (
+            !coveredBySnapshot &&
+            wasBusy &&
+            nextStatus === 'idle' &&
+            !parked &&
+            (state.localQueuedPromptsBySession[key]?.length ?? 0) > 0 &&
+            !parkedQueueBySession[key]
+          ) {
+            idleSessionsForQueueDrain.add(key);
+          }
         }
       }
 
@@ -1439,6 +1654,12 @@ export const useAppStore = create<AppState>((set, get) => {
     }
     if (queueChanged) {
       patch.queuedPromptsBySession = queuedPromptsBySession;
+    }
+    if (parkedQueueChanged) {
+      patch.parkedQueueBySession = parkedQueueBySession;
+    }
+    if (securityWarningChanged) {
+      patch.securityWarningBySession = securityWarningBySession;
     }
 
     if (touchedSessionKeys.size > 0) {
@@ -1540,6 +1761,16 @@ export const useAppStore = create<AppState>((set, get) => {
       patch.metricsBySession = omitDeletedSessions(patch.metricsBySession ?? state.metricsBySession);
       patch.activityBySession = omitDeletedSessions(patch.activityBySession ?? state.activityBySession);
       patch.queuedPromptsBySession = omitDeletedSessions(patch.queuedPromptsBySession ?? state.queuedPromptsBySession);
+      const nextLocalQueues = omitDeletedSessions(state.localQueuedPromptsBySession);
+      patch.localQueuedPromptsBySession = nextLocalQueues;
+      savePersistedQueues(nextLocalQueues);
+      patch.parkedQueueBySession = omitDeletedSessions(patch.parkedQueueBySession ?? state.parkedQueueBySession);
+      patch.securityWarningBySession = omitDeletedSessions(patch.securityWarningBySession ?? state.securityWarningBySession);
+      for (const dk of deletedSessionKeys) {
+        clearQueueDrainTimer(dk);
+        drainAttemptsByKey.delete(dk);
+        clearComposerDraft(dk);
+      }
       patch.parkedBySession = omitDeletedSessions(patch.parkedBySession ?? state.parkedBySession);
       patch.branchesBySession = omitDeletedSessions(state.branchesBySession);
       if (state.activeSessionId && deletedSessionKeys.has(sessionKey(state.activeServerId, state.activeSessionId))) {
@@ -1594,11 +1825,109 @@ export const useAppStore = create<AppState>((set, get) => {
       });
       legacySessionRefreshes.set(srvId, refresh);
     }
+    for (const srvId of serversSyncTruncated) {
+      void get().syncServerProjectsAndSessions(srvId);
+      const current = get();
+      if (current.activeServerId === srvId && current.activeSessionId) {
+        void current.reloadSessionEvents(srvId, current.activeSessionId);
+      }
+    }
+    for (const dk of idleSessionsForQueueDrain) {
+      const sep = dk.indexOf('::');
+      if (sep > 0) {
+        scheduleLocalQueueDrain(dk.slice(0, sep), dk.slice(sep + 2), 0);
+      }
+    }
     for (const srvId of serversMissingProjects) {
       if (!serversReadyTransition.has(srvId) && !serversMissingSessions.has(srvId)) {
         void get().refreshProjectsOnly(srvId);
       }
     }
+  };
+
+  // Bounded single-flight auto-drain for persisted local per-thread queue entries
+  // (adapted from NousResearch/hermes-agent use-composer-queue.ts @ 2c696ead, MIT).
+  const scheduleLocalQueueDrain = (serverId: string, sessionId: string, delayMs: number) => {
+    const key = sessionKey(serverId, sessionId);
+    clearQueueDrainTimer(key);
+    const run = () => {
+      drainTimersByKey.delete(key);
+      void drainNextLocalQueuedPrompt(serverId, sessionId);
+    };
+    if (delayMs <= 0) {
+      run();
+      return;
+    }
+    drainTimersByKey.set(key, setTimeout(run, delayMs));
+  };
+
+  const drainNextLocalQueuedPrompt = async (serverId: string, sessionId: string) => {
+    const key = sessionKey(serverId, sessionId);
+    if (drainingQueueKeys.has(key) || promotingQueueKeys.has(key)) return;
+    const snapshot = get();
+    if (snapshot.parkedQueueBySession[key]) return;
+    const queue = snapshot.localQueuedPromptsBySession[key] ?? [];
+    if (queue.length === 0) return;
+    if (!isSessionCurrentlyIdle(serverId, sessionId)) return;
+
+    const [head, ...rest] = queue;
+    drainingQueueKeys.add(key);
+    const nextMap = { ...snapshot.localQueuedPromptsBySession };
+    if (rest.length > 0) nextMap[key] = rest;
+    else delete nextMap[key];
+    set({ localQueuedPromptsBySession: nextMap });
+    savePersistedQueues(nextMap);
+
+    let ok = false;
+    try {
+      const latest = get();
+      if (latest.demoMode || (latest.activeServerId === serverId && latest.activeSessionId === sessionId)) {
+        ok = await latest.sendPrompt(head.text, 'auto');
+      } else {
+        const target = getTarget(latest.servers, serverId);
+        if (target) {
+          await bridgeClient.sendPrompt(target, sessionId, { text: head.text, mode: 'auto' });
+          ok = true;
+        }
+      }
+    } catch {
+      ok = false;
+    } finally {
+      drainingQueueKeys.delete(key);
+    }
+
+    if (ok) {
+      drainAttemptsByKey.delete(key);
+      return;
+    }
+
+    const attempt = (drainAttemptsByKey.get(key) ?? 0) + 1;
+    set((s) => {
+      const current = s.localQueuedPromptsBySession[key] ?? [];
+      const restored = current.some((q) => q.queue_id === head.queue_id)
+        ? current
+        : [head, ...current];
+      const restoredMap = { ...s.localQueuedPromptsBySession, [key]: restored };
+      savePersistedQueues(restoredMap);
+      return {
+        localQueuedPromptsBySession: restoredMap,
+        ...(attempt >= MAX_AUTO_DRAIN_ATTEMPTS
+          ? { parkedQueueBySession: { ...s.parkedQueueBySession, [key]: true } }
+          : {}),
+      };
+    });
+
+    if (attempt >= MAX_AUTO_DRAIN_ATTEMPTS) {
+      drainAttemptsByKey.delete(key);
+      get().pushToast({
+        kind: 'warning',
+        title: '排队消息自动发送失败，已暂停队列',
+        detail: `已连续重试 ${MAX_AUTO_DRAIN_ATTEMPTS} 次，可手动点击继续或立即发送。`,
+      });
+      return;
+    }
+    drainAttemptsByKey.set(key, attempt);
+    scheduleLocalQueueDrain(serverId, sessionId, computeAutoDrainDelayMs(attempt));
   };
 
   return {
@@ -1636,6 +1965,8 @@ export const useAppStore = create<AppState>((set, get) => {
     draftProjectId: PROJECT_FILTER_NONE,
     draftProjectManuallySelected: false,
     draftModelManuallySelected: false,
+    draftMode: null,
+    draftAutoApproveAll: false,
     draftSandbox: false,
     draftAdditionalDirs: [],
     composerFocusNonce: 0,
@@ -1649,6 +1980,9 @@ export const useAppStore = create<AppState>((set, get) => {
     metricsBySession: {},
     activityBySession: {},
     queuedPromptsBySession: {},
+    localQueuedPromptsBySession: loadPersistedQueues(),
+    parkedQueueBySession: {},
+    securityWarningBySession: {},
     branchesBySession: {},
     parkedBySession: {},
     btwCard: null,
@@ -1661,6 +1995,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
     gitStatus: null,
     diffFiles: [],
+    gitDiffTruncated: false,
     diffStaged: false,
     diffViewMode: 'unified',
     selectedDiffPath: null,
@@ -1791,6 +2126,8 @@ export const useAppStore = create<AppState>((set, get) => {
           draftProjectId: defaultDraftProject,
           draftProjectManuallySelected: false,
           draftModelManuallySelected: false,
+          draftMode: null,
+          draftAutoApproveAll: false,
           draftSandbox: false,
           draftAdditionalDirs: [],
           chatItemsBySession,
@@ -1801,6 +2138,9 @@ export const useAppStore = create<AppState>((set, get) => {
           metricsBySession,
           activityBySession,
           queuedPromptsBySession: DEMO_QUEUED_PROMPTS,
+          localQueuedPromptsBySession: loadPersistedQueues(),
+          parkedQueueBySession: {},
+          securityWarningBySession: {},
           pendingPermissions: DEMO_PENDING_PERMISSIONS,
           gitStatus: DEMO_GIT_STATUS,
           diffFiles: parsedDiff,
@@ -1955,7 +2295,13 @@ export const useAppStore = create<AppState>((set, get) => {
       for (const t of reconnectTimers.values()) clearTimeout(t);
       reconnectTimers.clear();
       clearDraftPrewarmTimer();
+      clearQueueDrainTimer();
       prewarmUnsupportedServers.clear();
+      fileIndexUnsupportedServers.clear();
+      projectFileIndexCache.clear();
+      drainingQueueKeys.clear();
+      promotingQueueKeys.clear();
+      drainAttemptsByKey.clear();
       optimisticBySession.clear();
       sessionHistoryLoads.clear();
       initialStreamSeqByServer.clear();
@@ -2062,6 +2408,11 @@ export const useAppStore = create<AppState>((set, get) => {
 
     dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
 
+    focusComposer: () =>
+      set((s) => ({
+        composerFocusNonce: s.composerFocusNonce + 1,
+      })),
+
     injectComposerDraft: (text) =>
       set((s) => ({
         composerDraftText: text,
@@ -2090,6 +2441,8 @@ export const useAppStore = create<AppState>((set, get) => {
         draftProjectId: nextDraftProject,
         draftProjectManuallySelected: false,
         draftModelManuallySelected: false,
+        draftMode: null,
+        draftAutoApproveAll: false,
         draftSandbox: false,
         draftAdditionalDirs: [],
         ...EMPTY_RIGHT_PANE_STATE,
@@ -2159,6 +2512,8 @@ export const useAppStore = create<AppState>((set, get) => {
               beforeSrv.info.bridge_version !== info.bridge_version))
         ) {
           prewarmUnsupportedServers.delete(serverId);
+      fileIndexUnsupportedServers.delete(serverId);
+      clearServerFileIndexCache(serverId);
         }
 
         set((s) => {
@@ -2391,6 +2746,8 @@ export const useAppStore = create<AppState>((set, get) => {
         activeModal: null,
       }));
       prewarmUnsupportedServers.delete(saved.id);
+      fileIndexUnsupportedServers.delete(saved.id);
+      clearServerFileIndexCache(saved.id);
       await get().refreshServer(saved.id);
       get().pushToast({ kind: 'success', title: `Added ${saved.name}` });
     },
@@ -2400,6 +2757,8 @@ export const useAppStore = create<AppState>((set, get) => {
       cancelReconnect(serverId);
       clearDraftPrewarmTimer(serverId);
       prewarmUnsupportedServers.delete(serverId);
+      fileIndexUnsupportedServers.delete(serverId);
+      clearServerFileIndexCache(serverId);
       initialStreamSeqByServer.delete(serverId);
       snapshotSeqByServer.delete(serverId);
       legacySessionRefreshes.delete(serverId);
@@ -2422,6 +2781,8 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       clearDraftPrewarmTimer('local');
       prewarmUnsupportedServers.delete('local');
+      fileIndexUnsupportedServers.delete('local');
+      clearServerFileIndexCache('local');
       const info = await tauri.restartLocalBridge();
       const mergedRemoteUrls = Array.from(
         new Set(
@@ -2683,6 +3044,8 @@ export const useAppStore = create<AppState>((set, get) => {
         draftProjectId: nextDraftProject,
         draftProjectManuallySelected: opts?.projectId !== undefined,
         draftModelManuallySelected: false,
+        draftMode: null,
+        draftAutoApproveAll: false,
         draftSandbox: false,
         draftAdditionalDirs: [],
         composerFocusNonce: opts?.focusComposer === false ? s.composerFocusNonce : s.composerFocusNonce + 1,
@@ -2736,6 +3099,18 @@ export const useAppStore = create<AppState>((set, get) => {
       set({
         lastModelConfigByServer: nextMap,
         draftModelManuallySelected: true,
+      });
+    },
+
+    setDraftMode: (mode, autoApproveAll) => {
+      const normalized = mode?.trim() ? mode.trim() : null;
+      const resolvedBypass =
+        autoApproveAll !== undefined
+          ? Boolean(autoApproveAll)
+          : normalized === 'bypass' || normalized === 'auto_approve_all';
+      set({
+        draftMode: normalized,
+        draftAutoApproveAll: resolvedBypass,
       });
     },
 
@@ -3111,6 +3486,102 @@ export const useAppStore = create<AppState>((set, get) => {
       }));
     },
 
+    patchSessionMeta: async (serverId, sessionId, patch) => {
+      const cleanPatch: PatchSessionMetaRequest = {};
+      if (patch.title !== undefined) {
+        const trimmed = patch.title.trim();
+        if (!trimmed || Array.from(trimmed).length > 200) {
+          get().pushToast({
+            kind: 'warning',
+            title: '会话标题无效',
+            detail: '标题不能为空且不能超过 200 个字符。',
+          });
+          return null;
+        }
+        cleanPatch.title = trimmed;
+      }
+      if (patch.pinned !== undefined) cleanPatch.pinned = Boolean(patch.pinned);
+      if (patch.archived !== undefined) cleanPatch.archived = Boolean(patch.archived);
+      if (
+        cleanPatch.title === undefined &&
+        cleanPatch.pinned === undefined &&
+        cleanPatch.archived === undefined
+      ) {
+        return null;
+      }
+
+      const prevList = get().sessionsByServer[serverId] ?? [];
+      const prevSess = prevList.find((sess) => sess.session_id === sessionId);
+      if (!prevSess) return null;
+
+      const now = new Date().toISOString();
+      const optimistic: SessionSummary = {
+        ...prevSess,
+        ...(cleanPatch.title !== undefined ? { title: cleanPatch.title, updated_at: now } : {}),
+        ...(cleanPatch.pinned !== undefined
+          ? { pinned: cleanPatch.pinned, pinned_at: cleanPatch.pinned ? prevSess.pinned_at || now : '' }
+          : {}),
+        ...(cleanPatch.archived !== undefined
+          ? {
+              archived: cleanPatch.archived,
+              archived_at: cleanPatch.archived ? prevSess.archived_at || now : '',
+            }
+          : {}),
+      };
+
+      set((s) => ({
+        sessionsByServer: {
+          ...s.sessionsByServer,
+          [serverId]: (s.sessionsByServer[serverId] ?? []).map((sess) =>
+            sess.session_id === sessionId ? optimistic : sess
+          ),
+        },
+      }));
+
+      if (get().demoMode) return optimistic;
+      const target = getTarget(get().servers, serverId);
+      if (!target) {
+        set((s) => ({
+          sessionsByServer: {
+            ...s.sessionsByServer,
+            [serverId]: (s.sessionsByServer[serverId] ?? []).map((sess) =>
+              sess.session_id === sessionId ? prevSess : sess
+            ),
+          },
+        }));
+        return null;
+      }
+
+      try {
+        const updated = await bridgeClient.patchSessionMeta(target, sessionId, cleanPatch);
+        const merged = { ...optimistic, ...updated };
+        set((s) => ({
+          sessionsByServer: {
+            ...s.sessionsByServer,
+            [serverId]: (s.sessionsByServer[serverId] ?? []).map((sess) =>
+              sess.session_id === sessionId ? merged : sess
+            ),
+          },
+        }));
+        return merged;
+      } catch (err) {
+        set((s) => ({
+          sessionsByServer: {
+            ...s.sessionsByServer,
+            [serverId]: (s.sessionsByServer[serverId] ?? []).map((sess) =>
+              sess.session_id === sessionId ? prevSess : sess
+            ),
+          },
+        }));
+        get().pushToast({
+          kind: 'error',
+          title: '更新会话信息失败',
+          detail: (err as Error).message,
+        });
+        return null;
+      }
+    },
+
     deleteSession: async (serverId, sessionId) => {
       const deletedSess = (get().sessionsByServer[serverId] ?? []).find(
         (sess) => sess.session_id === sessionId
@@ -3123,6 +3594,14 @@ export const useAppStore = create<AppState>((set, get) => {
       accumulators.delete(key);
       optimisticBySession.delete(key);
       sessionHistoryLoads.delete(key);
+      clearQueueDrainTimer(key);
+      drainAttemptsByKey.delete(key);
+      clearComposerDraft(key);
+      const nextLocalQueues = { ...get().localQueuedPromptsBySession };
+      if (key in nextLocalQueues) {
+        delete nextLocalQueues[key];
+        savePersistedQueues(nextLocalQueues);
+      }
       set((s) => {
         const remaining = (s.sessionsByServer[serverId] ?? []).filter(
           (sess) => sess.session_id !== sessionId
@@ -3142,6 +3621,7 @@ export const useAppStore = create<AppState>((set, get) => {
             : s.draftProjectId;
         return {
           sessionsByServer: { ...s.sessionsByServer, [serverId]: remaining },
+          localQueuedPromptsBySession: nextLocalQueues,
           activeSessionId: nextActive,
           draftProjectId: nextDraft,
           pendingPermissions: s.pendingPermissions.filter(
@@ -3423,6 +3903,15 @@ export const useAppStore = create<AppState>((set, get) => {
     sendPrompt: async (rawText, mode = 'auto') => {
       const text = rawText.trim();
 
+      if (isBlockedLogoutPrompt(text)) {
+        get().pushToast({
+          kind: 'warning',
+          title: '不支持在远程对话中执行 /logout',
+          detail: '请在本机终端运行 agy acp --login 管理登录状态。',
+        });
+        return false;
+      }
+
       // Intercept /btw <question> cleanly: never interrupts an active turn or mutates main timeline!
       const btwMatch = /^\/btw(?:\s+([\s\S]*))?$/i.exec(text);
       if (btwMatch) {
@@ -3620,6 +4109,9 @@ export const useAppStore = create<AppState>((set, get) => {
       }
 
       const key = sessionKey(activeServerId, resolvedSessionId);
+      if (mode !== 'queue' && get().parkedQueueBySession[key]) {
+        set((s) => ({ parkedQueueBySession: { ...s.parkedQueueBySession, [key]: false } }));
+      }
 
       if (demoMode) {
         const sess = (get().sessionsByServer[activeServerId] ?? []).find(
@@ -3697,6 +4189,12 @@ export const useAppStore = create<AppState>((set, get) => {
               'idle'
             ),
           }));
+          if (
+            (get().localQueuedPromptsBySession[key]?.length ?? 0) > 0 &&
+            !get().parkedQueueBySession[key]
+          ) {
+            scheduleLocalQueueDrain(activeServerId, resolvedSessionId, 0);
+          }
         }, 280);
         return true;
       }
@@ -3773,16 +4271,34 @@ export const useAppStore = create<AppState>((set, get) => {
       const { activeServerId, activeSessionId, demoMode } = get();
       if (!activeSessionId) return;
       const key = sessionKey(activeServerId, activeSessionId);
+      const serverQueued = get().queuedPromptsBySession[key] ?? [];
+      const localQueued = get().localQueuedPromptsBySession[key] ?? [];
+      const hasAnyQueued = serverQueued.length > 0 || localQueued.length > 0;
+      const shouldParkQueue = !opts?.clearQueue && hasAnyQueued;
+
+      if (opts?.clearQueue && localQueued.length > 0) {
+        clearQueueDrainTimer(key);
+        drainAttemptsByKey.delete(key);
+        const nextLocal = { ...get().localQueuedPromptsBySession };
+        delete nextLocal[key];
+        savePersistedQueues(nextLocal);
+        set((s) => ({
+          localQueuedPromptsBySession: nextLocal,
+          parkedQueueBySession: { ...s.parkedQueueBySession, [key]: false },
+        }));
+      } else if (shouldParkQueue) {
+        clearQueueDrainTimer(key);
+        set((s) => ({
+          parkedQueueBySession: { ...s.parkedQueueBySession, [key]: true },
+        }));
+      }
 
       if (demoMode) {
         const acc = accumulators.get(key);
-        const queued = get().queuedPromptsBySession[key] ?? [];
         const lastUser = (get().chatItemsBySession[key] ?? [])
           .slice()
           .reverse()
           .find((it) => it.kind === 'user_message');
-        const shouldDispatch = !opts?.clearQueue && queued.length > 0;
-        const [nextQueued, ...restQueued] = queued;
 
         set((s) => ({
           sessionsByServer: updateSessionStatusInMap(
@@ -3798,18 +4314,15 @@ export const useAppStore = create<AppState>((set, get) => {
             : s.chatItemsBySession,
           queuedPromptsBySession: opts?.clearQueue
             ? { ...s.queuedPromptsBySession, [key]: [] }
-            : shouldDispatch
-              ? { ...s.queuedPromptsBySession, [key]: restQueued }
-              : s.queuedPromptsBySession,
+            : s.queuedPromptsBySession,
         }));
         if (opts?.restoreToDraft && lastUser && lastUser.kind === 'user_message') {
           get().injectComposerDraft(lastUser.text);
         }
-        if (shouldDispatch && nextQueued) {
-          await get().sendPrompt(nextQueued.text, 'auto');
-          return;
-        }
-        get().pushToast({ kind: 'info', title: '已停止当前生成' });
+        get().pushToast({
+          kind: 'info',
+          title: shouldParkQueue ? '已停止生成并暂停队列' : '已停止当前生成',
+        });
         return;
       }
 
@@ -3818,7 +4331,7 @@ export const useAppStore = create<AppState>((set, get) => {
       try {
         const res = await bridgeClient.cancelTurn(target, activeSessionId, {
           clear_queue: Boolean(opts?.clearQueue),
-          dispatch_queued: !opts?.clearQueue,
+          dispatch_queued: !opts?.clearQueue && !hasAnyQueued,
         });
         if (opts?.clearQueue) {
           set((s) => ({
@@ -3858,12 +4371,19 @@ export const useAppStore = create<AppState>((set, get) => {
         const target = getTarget(get().servers, activeServerId);
         if (target) await bridgeClient.cancelQueuedPrompt(target, activeSessionId, queueId);
       }
-      set((s) => ({
-        queuedPromptsBySession: {
-          ...s.queuedPromptsBySession,
-          [key]: (s.queuedPromptsBySession[key] ?? []).filter((q) => q.queue_id !== queueId),
-        },
-      }));
+      set((s) => {
+        const nextServer = (s.queuedPromptsBySession[key] ?? []).filter(
+          (q) => q.queue_id !== queueId
+        );
+        const hasRemaining =
+          nextServer.length > 0 || (s.localQueuedPromptsBySession[key]?.length ?? 0) > 0;
+        return {
+          queuedPromptsBySession: { ...s.queuedPromptsBySession, [key]: nextServer },
+          ...(!hasRemaining && s.parkedQueueBySession[key]
+            ? { parkedQueueBySession: { ...s.parkedQueueBySession, [key]: false } }
+            : {}),
+        };
+      });
     },
 
     sendQueuedPromptNow: async (queueId) => {
@@ -3911,6 +4431,217 @@ export const useAppStore = create<AppState>((set, get) => {
           detail: (err as Error).message,
         });
       }
+    },
+
+    enqueueLocalPrompt: (rawText) => {
+      const text = rawText.trim();
+      if (!text) return null;
+      if (isBlockedLogoutPrompt(text)) {
+        get().pushToast({
+          kind: 'warning',
+          title: '不支持在远程对话中执行 /logout',
+          detail: '请在本机终端运行 agy acp --login 管理登录状态。',
+        });
+        return null;
+      }
+      const { activeServerId, activeSessionId } = get();
+      if (!activeSessionId) return null;
+      const key = sessionKey(activeServerId, activeSessionId);
+      const existing = get().localQueuedPromptsBySession[key] ?? [];
+      const item: LocalQueuedPrompt = {
+        queue_id: `lq_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        session_id: activeSessionId,
+        text,
+        attachments: [],
+        position: existing.length + 1,
+        created_at: new Date().toISOString(),
+        local: true,
+      };
+      const nextMap = {
+        ...get().localQueuedPromptsBySession,
+        [key]: [...existing, item],
+      };
+      savePersistedQueues(nextMap);
+      set({ localQueuedPromptsBySession: nextMap });
+      return item;
+    },
+
+    updateLocalQueuedPrompt: (queueId, nextText) => {
+      const clean = nextText.trim();
+      const { activeServerId, activeSessionId } = get();
+      if (!activeSessionId || !clean) return false;
+      const key = sessionKey(activeServerId, activeSessionId);
+      const list = get().localQueuedPromptsBySession[key] ?? [];
+      if (!list.some((q) => q.queue_id === queueId)) return false;
+      const nextList = list.map((q) => (q.queue_id === queueId ? { ...q, text: clean } : q));
+      const nextMap = { ...get().localQueuedPromptsBySession, [key]: nextList };
+      savePersistedQueues(nextMap);
+      set({ localQueuedPromptsBySession: nextMap });
+      return true;
+    },
+
+    reorderLocalQueuedPrompts: (fromIndex, toIndex) => {
+      const { activeServerId, activeSessionId } = get();
+      if (!activeSessionId) return;
+      const key = sessionKey(activeServerId, activeSessionId);
+      const list = get().localQueuedPromptsBySession[key] ?? [];
+      if (list.length < 2) return;
+      const reordered = reorderQueueList(list, fromIndex, toIndex).map((item, idx) => ({
+        ...item,
+        position: idx + 1,
+      }));
+      const nextMap = { ...get().localQueuedPromptsBySession, [key]: reordered };
+      savePersistedQueues(nextMap);
+      set({ localQueuedPromptsBySession: nextMap });
+    },
+
+    removeLocalQueuedPrompt: (queueId) => {
+      const { activeServerId, activeSessionId } = get();
+      if (!activeSessionId) return;
+      const key = sessionKey(activeServerId, activeSessionId);
+      const nextList = (get().localQueuedPromptsBySession[key] ?? [])
+        .filter((q) => q.queue_id !== queueId)
+        .map((item, idx) => ({ ...item, position: idx + 1 }));
+      const nextMap = { ...get().localQueuedPromptsBySession };
+      if (nextList.length > 0) nextMap[key] = nextList;
+      else delete nextMap[key];
+      savePersistedQueues(nextMap);
+      const hasRemaining =
+        nextList.length > 0 || (get().queuedPromptsBySession[key]?.length ?? 0) > 0;
+      if (nextList.length === 0) {
+        clearQueueDrainTimer(key);
+        drainAttemptsByKey.delete(key);
+      }
+      set((s) => ({
+        localQueuedPromptsBySession: nextMap,
+        ...(!hasRemaining && s.parkedQueueBySession[key]
+          ? { parkedQueueBySession: { ...s.parkedQueueBySession, [key]: false } }
+          : {}),
+      }));
+    },
+
+    clearQueuedPrompts: async () => {
+      const { activeServerId, activeSessionId } = get();
+      if (!activeSessionId) return;
+      const key = sessionKey(activeServerId, activeSessionId);
+      clearQueueDrainTimer(key);
+      drainAttemptsByKey.delete(key);
+      const nextLocal = { ...get().localQueuedPromptsBySession };
+      delete nextLocal[key];
+      savePersistedQueues(nextLocal);
+      set((s) => ({
+        localQueuedPromptsBySession: nextLocal,
+        parkedQueueBySession: { ...s.parkedQueueBySession, [key]: false },
+      }));
+      const serverItems = get().queuedPromptsBySession[key] ?? [];
+      for (const item of serverItems) {
+        await get().cancelQueuedPrompt(item.queue_id);
+      }
+    },
+
+    setQueueParked: (sessionKeyStr, parked) => {
+      if (parked) clearQueueDrainTimer(sessionKeyStr);
+      set((s) => ({
+        parkedQueueBySession: { ...s.parkedQueueBySession, [sessionKeyStr]: parked },
+      }));
+    },
+
+    resumeQueuedPrompts: async () => {
+      const { activeServerId, activeSessionId } = get();
+      if (!activeSessionId) return;
+      const key = sessionKey(activeServerId, activeSessionId);
+      drainAttemptsByKey.delete(key);
+      set((s) => ({
+        parkedQueueBySession: { ...s.parkedQueueBySession, [key]: false },
+      }));
+      if (!isSessionCurrentlyIdle(activeServerId, activeSessionId)) return;
+      const serverHead = (get().queuedPromptsBySession[key] ?? [])[0];
+      if (serverHead) {
+        await get().promoteQueuedRun(serverHead.queue_id);
+        return;
+      }
+      if ((get().localQueuedPromptsBySession[key]?.length ?? 0) > 0) {
+        await drainNextLocalQueuedPrompt(activeServerId, activeSessionId);
+      }
+    },
+
+    promoteQueuedRun: async (queueId) => {
+      const { activeServerId, activeSessionId } = get();
+      if (!activeSessionId) return;
+      const key = sessionKey(activeServerId, activeSessionId);
+      if (promotingQueueKeys.has(key)) return;
+      promotingQueueKeys.add(key);
+      clearQueueDrainTimer(key);
+      drainAttemptsByKey.delete(key);
+      set((s) =>
+        s.parkedQueueBySession[key]
+          ? { parkedQueueBySession: { ...s.parkedQueueBySession, [key]: false } }
+          : {}
+      );
+      try {
+        const localList = get().localQueuedPromptsBySession[key] ?? [];
+        const localItem = localList.find((q) => q.queue_id === queueId);
+        if (localItem) {
+          const rest = localList.filter((q) => q.queue_id !== queueId);
+          const nextMap = { ...get().localQueuedPromptsBySession };
+          if (rest.length > 0) nextMap[key] = rest;
+          else delete nextMap[key];
+          savePersistedQueues(nextMap);
+          set({ localQueuedPromptsBySession: nextMap });
+          const ok = await get().sendPrompt(localItem.text, 'auto');
+          if (!ok) {
+            set((s) => {
+              const cur = s.localQueuedPromptsBySession[key] ?? [];
+              if (cur.some((q) => q.queue_id === localItem.queue_id)) return {};
+              const restored = { ...s.localQueuedPromptsBySession, [key]: [localItem, ...cur] };
+              savePersistedQueues(restored);
+              return { localQueuedPromptsBySession: restored };
+            });
+          }
+          return;
+        }
+        await get().sendQueuedPromptNow(queueId);
+      } finally {
+        promotingQueueKeys.delete(key);
+      }
+    },
+
+    editQueuedPrompt: async (queueId, currentDraft = '') => {
+      const { activeServerId, activeSessionId } = get();
+      if (!activeSessionId) return;
+      const key = sessionKey(activeServerId, activeSessionId);
+      const localItem = (get().localQueuedPromptsBySession[key] ?? []).find(
+        (q) => q.queue_id === queueId
+      );
+      if (localItem) {
+        get().removeLocalQueuedPrompt(queueId);
+        get().injectComposerDraft(withPreEditDraft(localItem.text, currentDraft));
+        return;
+      }
+      const serverItem = (get().queuedPromptsBySession[key] ?? []).find(
+        (q) => q.queue_id === queueId
+      );
+      if (!serverItem) return;
+      try {
+        await get().cancelQueuedPrompt(queueId);
+        get().injectComposerDraft(withPreEditDraft(serverItem.text, currentDraft));
+      } catch (err) {
+        get().pushToast({
+          kind: 'error',
+          title: '无法编辑排队消息',
+          detail: (err as Error).message,
+        });
+      }
+    },
+
+    dismissSessionSecurityWarning: (serverId, sessionId) => {
+      const key = sessionKey(serverId, sessionId);
+      set((s) => {
+        if (!s.securityWarningBySession[key]) return {};
+        const next = { ...s.securityWarningBySession };
+        delete next[key];
+        return { securityWarningBySession: next };
+      });
     },
 
     reloadSessionEvents: async (serverId, sessionId) => {
@@ -4529,6 +5260,7 @@ export const useAppStore = create<AppState>((set, get) => {
             path: '',
             staged: diffStaged,
             diff: '',
+            truncated: false,
           })),
           bridgeClient.getGitLog(target, projectId, 25).catch(() => []),
           bridgeClient.getProjectTree(target, projectId, '').catch(() => ({
@@ -4541,9 +5273,11 @@ export const useAppStore = create<AppState>((set, get) => {
             : Promise.resolve(null),
         ]);
         const diffFiles = parseUnifiedDiff(diffRes.diff);
+        projectFileIndexCache.delete(`${activeServerId}::${projectId}`);
         set((s) => ({
           gitStatus,
           diffFiles,
+          gitDiffTruncated: Boolean(diffRes.truncated),
           selectedDiffPath:
             diffFiles.find((f) => f.path === s.selectedDiffPath)?.path ?? diffFiles[0]?.path ?? null,
           gitLog,
@@ -4749,9 +5483,129 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
+    searchWorkspaceFiles: async (query, opts) => {
+      if (opts?.signal?.aborted) return null;
+      const state = get();
+      const serverId = state.activeServerId;
+      const projectId = resolveActiveProjectId(state);
+
+      if (state.demoMode) {
+        const files = state.workspaceFileIndex.map(toIndexedFile);
+        return {
+          project_id: projectId ?? '',
+          path: '',
+          files,
+          total: files.length,
+          truncated: false,
+        };
+      }
+
+      const target = getTarget(state.servers, serverId);
+      if (!target || !projectId) return null;
+      const cacheKey = `${serverId}::${projectId}`;
+
+      const fallbackLegacyTree = async (): Promise<ProjectFilesResponse | null> => {
+        const tree = await bridgeClient.getProjectTree(target, projectId, '');
+        if (opts?.signal?.aborted) return null;
+        const paths = tree.entries.map((e) => e.path);
+        const files = tree.entries
+          .filter((e) => !e.is_dir)
+          .map((e) => toIndexedFile(e.path));
+        const normalized = files.length > 0 ? files : paths.map(toIndexedFile);
+        if (get().activeServerId === serverId && resolveActiveProjectId(get()) === projectId) {
+          set((s) => ({
+            fileTreeByPath: { ...s.fileTreeByPath, '': tree.entries },
+            workspaceFileIndex: Array.from(new Set([...s.workspaceFileIndex, ...paths])),
+          }));
+        }
+        const trimmed = query.trim().toLowerCase();
+        const filtered = trimmed
+          ? normalized.filter((f) => f.path.toLowerCase().includes(trimmed))
+          : normalized;
+        return {
+          project_id: projectId,
+          path: '',
+          files: filtered,
+          total: filtered.length,
+          truncated: false,
+        };
+      };
+
+      if (fileIndexUnsupportedServers.has(serverId)) {
+        return fallbackLegacyTree();
+      }
+
+      const cached = projectFileIndexCache.get(cacheKey);
+      const cacheFresh = cached !== undefined && Date.now() - cached.fetchedAt < FILE_INDEX_CACHE_TTL_MS;
+      if (cacheFresh && !cached.truncated) {
+        return {
+          project_id: projectId,
+          path: '',
+          files: cached.files,
+          total: cached.files.length,
+          truncated: false,
+        };
+      }
+
+      try {
+        const trimmed = query.trim();
+        if (cacheFresh && cached.truncated) {
+          const filtered = await bridgeClient.listProjectFiles(target, projectId, {
+            q: trimmed || undefined,
+            limit: opts?.limit ?? 200,
+          });
+          return opts?.signal?.aborted ? null : filtered;
+        }
+
+        const full = await bridgeClient.listProjectFiles(target, projectId, { limit: 2000 });
+        if (opts?.signal?.aborted) return null;
+        projectFileIndexCache.set(cacheKey, {
+          files: full.files,
+          truncated: full.truncated,
+          fetchedAt: Date.now(),
+        });
+        if (get().activeServerId === serverId && resolveActiveProjectId(get()) === projectId) {
+          set({ workspaceFileIndex: full.files.map((f) => f.path) });
+        }
+        if (full.truncated && trimmed) {
+          const filtered = await bridgeClient.listProjectFiles(target, projectId, {
+            q: trimmed,
+            limit: opts?.limit ?? 200,
+          });
+          return opts?.signal?.aborted ? null : filtered;
+        }
+        return full;
+      } catch (err) {
+        if (err instanceof BridgeApiError && (err.status === 404 || err.status === 405)) {
+          fileIndexUnsupportedServers.add(serverId);
+          return fallbackLegacyTree();
+        }
+        throw err;
+      }
+    },
+
     ensureWorkspaceFileIndex: async () => {
-      if (get().demoMode || get().workspaceFileIndex.length > 0) return;
-      await get().loadTreePath('');
+      const state = get();
+      if (state.demoMode) return;
+      const projectId = resolveActiveProjectId(state);
+      if (!projectId) return;
+      const cacheKey = `${state.activeServerId}::${projectId}`;
+      const cached = projectFileIndexCache.get(cacheKey);
+      if (cached && Date.now() - cached.fetchedAt < FILE_INDEX_CACHE_TTL_MS && state.workspaceFileIndex.length > 0) {
+        return;
+      }
+      if (fileIndexUnsupportedServers.has(state.activeServerId) && state.workspaceFileIndex.length > 0) {
+        return;
+      }
+      try {
+        await get().searchWorkspaceFiles('', { limit: 2000 });
+      } catch (err) {
+        get().pushToast({
+          kind: 'warning',
+          title: '加载工作区文件索引失败',
+          detail: (err as Error).message,
+        });
+      }
     },
 
     refreshProxyStatus: async (serverId) => {

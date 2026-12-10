@@ -14,15 +14,18 @@ import type {
   ForkSessionResponse,
   GitDiffResponse,
   GitLogEntry,
+  GitShowResponse,
   GitStatusResponse,
   McpListResponse,
   ModeOption,
   PairingInfo,
   PairingRotateResponse,
   PatchSessionConfigRequest,
+  PatchSessionMetaRequest,
   PendingPermission,
   PermissionOption,
   PluginListResponse,
+  ProjectFilesResponse,
   ProjectSummary,
   PromptMode,
   ProxyStatus,
@@ -276,11 +279,17 @@ export function normalizePermission(
   const rawOpts = Array.isArray(raw.options) ? (raw.options as Record<string, unknown>[]) : [];
   const options: PermissionOption[] =
     rawOpts.length > 0
-      ? rawOpts.map((o) => ({
-          option_id: String(o.option_id ?? o.optionId ?? o.id ?? ''),
-          label: String(o.label ?? o.name ?? o.title ?? o.option_id ?? ''),
-          kind: String(o.kind ?? ''),
-        }))
+      ? rawOpts.map((o) => {
+          const meta = (o._meta ?? o.meta) as Record<string, unknown> | undefined;
+          const rawWarn = meta?.['agy.security.warning'];
+          const securityWarning = typeof rawWarn === 'string' && rawWarn.trim() ? rawWarn.trim() : undefined;
+          return {
+            option_id: String(o.option_id ?? o.optionId ?? o.id ?? ''),
+            label: String(o.label ?? o.name ?? o.title ?? o.option_id ?? ''),
+            kind: String(o.kind ?? ''),
+            ...(securityWarning ? { security_warning: securityWarning } : {}),
+          };
+        })
       : [
           { option_id: 'allow_once', label: 'Allow Once', kind: 'allow_once' },
           { option_id: 'reject_once', label: 'Reject', kind: 'reject_once' },
@@ -515,6 +524,20 @@ export const bridgeClient = {
     await requestJson(target, 'DELETE', ['api', 'v1', 'sessions', sessionId]);
   },
 
+  async patchSessionMeta(
+    target: BridgeTarget,
+    sessionId: string,
+    patch: PatchSessionMetaRequest
+  ): Promise<SessionSummary> {
+    const res = await requestJson<{ session: SessionSummary }>(
+      target,
+      'PATCH',
+      ['api', 'v1', 'sessions', sessionId],
+      { body: patch }
+    );
+    return res.session;
+  },
+
   async getSessionEvents(
     target: BridgeTarget,
     sessionId: string,
@@ -730,6 +753,33 @@ export const bridgeClient = {
   },
 
   // --- Read-only Files & Git ---
+  async listProjectFiles(
+    target: BridgeTarget,
+    projectId: string,
+    opts?: { path?: string; q?: string; limit?: number }
+  ): Promise<ProjectFilesResponse> {
+    const raw = await requestJson<Partial<ProjectFilesResponse>>(
+      target,
+      'GET',
+      ['api', 'v1', 'projects', projectId, 'files'],
+      {
+        query: {
+          path: opts?.path,
+          q: opts?.q,
+          limit: opts?.limit,
+        },
+      }
+    );
+    const files = Array.isArray(raw.files) ? raw.files : [];
+    return {
+      project_id: String(raw.project_id ?? projectId),
+      path: String(raw.path ?? opts?.path ?? ''),
+      files,
+      total: typeof raw.total === 'number' ? raw.total : files.length,
+      truncated: Boolean(raw.truncated),
+    };
+  },
+
   async getProjectTree(
     target: BridgeTarget,
     projectId: string,
@@ -785,6 +835,34 @@ export const bridgeClient = {
       path: String(raw.path ?? opts?.path ?? ''),
       staged: Boolean(raw.staged ?? opts?.staged ?? false),
       diff: String(raw.diff ?? raw.unified_diff ?? raw.unifiedDiff ?? raw.patch ?? ''),
+      ...(raw.truncated !== undefined ? { truncated: Boolean(raw.truncated) } : {}),
+    };
+  },
+
+  async getGitShow(
+    target: BridgeTarget,
+    projectId: string,
+    hash: string
+  ): Promise<GitShowResponse> {
+    const raw = await requestJson<Partial<GitShowResponse>>(
+      target,
+      'GET',
+      ['api', 'v1', 'projects', projectId, 'git', 'show'],
+      { query: { hash: hash.trim() } }
+    );
+    const subject = String(raw.subject ?? raw.message ?? '');
+    return {
+      hash: String(raw.hash ?? hash.trim()),
+      short_hash: String(raw.short_hash ?? hash.trim().slice(0, 7)),
+      author: String(raw.author ?? ''),
+      ...(raw.email !== undefined ? { email: String(raw.email) } : {}),
+      date: String(raw.date ?? ''),
+      subject,
+      message: String(raw.message ?? subject),
+      body: String(raw.body ?? ''),
+      stat: String(raw.stat ?? ''),
+      diff: String(raw.diff ?? ''),
+      truncated: Boolean(raw.truncated),
     };
   },
 

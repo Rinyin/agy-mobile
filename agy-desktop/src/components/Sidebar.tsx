@@ -40,6 +40,7 @@ import {
 import { collectChildSessionIds } from '../state/childSessions';
 import type { ManagedServer, ProjectSummary, SessionSummary, ThemeMode } from '../types/models';
 import { downloadTextFile, exportSessionAsMarkdown } from '../utils/format';
+import { useImeComposition } from '../lib/ime';
 import { AnchoredMenu, MenuItem, MenuLabel, MenuSeparator } from './Menu';
 
 const MAX_COLLAPSED_THREADS = 5;
@@ -88,7 +89,7 @@ export function Sidebar() {
   const setSessionSearchQuery = useAppStore((s) => s.setSessionSearchQuery);
   const selectSession = useAppStore((s) => s.selectSession);
   const startNewDraft = useAppStore((s) => s.startNewDraft);
-  const renameSessionLocal = useAppStore((s) => s.renameSessionLocal);
+  const patchSessionMeta = useAppStore((s) => s.patchSessionMeta);
   const deleteSession = useAppStore((s) => s.deleteSession);
   const setActiveModal = useAppStore((s) => s.setActiveModal);
   const setTheme = useAppStore((s) => s.setTheme);
@@ -100,6 +101,7 @@ export function Sidebar() {
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
+  const renameIme = useImeComposition();
 
   const machineRef = useRef<HTMLButtonElement>(null);
   const settingsRef = useRef<HTMLButtonElement>(null);
@@ -241,8 +243,12 @@ export function Sidebar() {
   };
 
   const commitRename = (sessId: string) => {
-    renameSessionLocal(activeServerId, sessId, renameDraft);
+    const clean = renameDraft.trim();
+    const current = allSessions.find((s) => s.session_id === sessId);
     setRenamingId(null);
+    if (clean && clean !== current?.title) {
+      void patchSessionMeta(activeServerId, sessId, { title: clean });
+    }
   };
 
   const menuThread =
@@ -298,7 +304,9 @@ export function Sidebar() {
             value={renameDraft}
             onChange={(e) => setRenameDraft(e.target.value)}
             onBlur={() => commitRename(sess.session_id)}
+            {...renameIme.compositionProps}
             onKeyDown={(e) => {
+              if (renameIme.isComposing(e)) return;
               if (e.key === 'Enter') commitRename(sess.session_id);
               else if (e.key === 'Escape') setRenamingId(null);
             }}

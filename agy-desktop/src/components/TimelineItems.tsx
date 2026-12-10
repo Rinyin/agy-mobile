@@ -37,6 +37,7 @@ import {
   formatTokenCount,
   formatTps,
 } from '../utils/format';
+import { useImeComposition } from '../lib/ime';
 import { MarkdownBlock } from './MarkdownBlock';
 
 const MAX_CONFIRMED_SEQ = Number.MAX_SAFE_INTEGER - 10_000;
@@ -131,6 +132,7 @@ const UserMessageRow = memo(function UserMessageRow({
 }) {
   const [editing, setEditing] = useState(false);
   const [editDraft, setEditDraft] = useState(item.text);
+  const editIme = useImeComposition();
   const isConfirmed = item.seq > 0 && item.seq < MAX_CONFIRMED_SEQ;
 
   const submitEdit = () => {
@@ -151,7 +153,9 @@ const UserMessageRow = memo(function UserMessageRow({
               rows={Math.min(8, Math.max(2, editDraft.split('\n').length))}
               value={editDraft}
               onChange={(e) => setEditDraft(e.target.value)}
+              {...editIme.compositionProps}
               onKeyDown={(e) => {
+                if (editIme.isComposing(e)) return;
                 if (e.key === 'Escape') {
                   setEditing(false);
                   setEditDraft(item.text);

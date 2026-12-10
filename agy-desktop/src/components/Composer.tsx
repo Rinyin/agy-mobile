@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -8,6 +9,7 @@ import {
   type KeyboardEvent,
 } from 'react';
 import {
+  AlertTriangle,
   ArrowRight,
   ArrowUp,
   AtSign,
@@ -18,12 +20,12 @@ import {
   FolderPlus,
   Gauge,
   Image as ImageIcon,
+  ListPlus,
   Loader2,
   MessageSquarePlus,
   Monitor,
   Paperclip,
   Plus,
-  Send,
   Server,
   Shield,
   ShieldCheck,
@@ -34,6 +36,35 @@ import {
   Zap,
 } from 'lucide-react';
 import * as tauri from '../api/tauri';
+import {
+  appendPromptHistory,
+  clearComposerDraft,
+  composerThreadKey,
+  flushComposerDraftSaves,
+  isCaretOnFirstLine,
+  isCaretOnLastLine,
+  loadComposerDraft,
+  loadPromptHistory,
+  saveComposerDraftImmediate,
+  scheduleComposerDraftSave,
+  stepPromptHistory,
+  withPreEditDraft,
+  type EditQueueStash,
+  type LocalQueuedPrompt,
+  type PromptHistoryNavState,
+} from '../lib/composerDraftStore';
+import { useImeComposition } from '../lib/ime';
+import {
+  detectActiveSlashTrigger,
+  detectMentionTrigger,
+  filterVisibleSlashCommands,
+  formatMentionInsertion,
+  isBlockedLogoutPrompt,
+  refChipLabel,
+  splitHighlightRuns,
+  triggerDismissKey,
+  useMentionFileSearch,
+} from '../lib/mentionSearch';
 import {
   PROJECT_FILTER_NONE,
   applyRecentConfigToTemplate,
@@ -63,20 +94,18 @@ import {
   formatTokenCount,
   formatTps,
 } from '../utils/format';
-import {
-  detectMentionTrigger,
-  detectSlashTrigger,
-  filterMentionPaths,
-  filterSlashCommands,
-} from '../utils/mentionFilter';
 import { BranchSwitcher } from './BranchSwitcher';
 import { MarkdownBlock } from './MarkdownBlock';
+import { QueuedRunsTray, type TrayQueueItem } from './QueuedRunsTray';
 import { WorkspaceTargetPicker } from './WorkspaceTargetPicker';
 
 const EMPTY_SESSIONS: SessionSummary[] = [];
 const EMPTY_PROJECTS: ProjectSummary[] = [];
 const EMPTY_COMMANDS: SlashCommandItem[] = [];
 const EMPTY_QUEUED: QueuedPromptItem[] = [];
+const EMPTY_LOCAL_QUEUED: LocalQueuedPrompt[] = [];
+const DOUBLE_ESC_WINDOW_MS = 1500;
+const INITIAL_HISTORY_NAV: PromptHistoryNavState = { cursor: -1, stashedDraft: null };
 
 function formatModeLabel(modeId: string, fallbackName: string): string {
   const low = modeId.toLowerCase();
@@ -104,6 +133,8 @@ export function Composer() {
   const sessions = useAppStore((s) => s.sessionsByServer[s.activeServerId]) ?? EMPTY_SESSIONS;
   const projects = useAppStore((s) => s.projectsByServer[s.activeServerId]) ?? EMPTY_PROJECTS;
   const draftProjectId = useAppStore((s) => s.draftProjectId);
+  const draftMode = useAppStore((s) => s.draftMode);
+  const draftAutoApproveAll = useAppStore((s) => s.draftAutoApproveAll);
   const draftSandbox = useAppStore((s) => s.draftSandbox);
   const draftAdditionalDirs = useAppStore((s) => s.draftAdditionalDirs);
   const composerFocusNonce = useAppStore((s) => s.composerFocusNonce);
@@ -111,10 +142,10 @@ export function Composer() {
   const composerDraftNonce = useAppStore((s) => s.composerDraftNonce);
   const stagedAttachments = useAppStore((s) => s.stagedAttachments);
   const isSendingPrompt = useAppStore((s) => s.isSendingPrompt);
-  const workspaceFileIndex = useAppStore((s) => s.workspaceFileIndex);
   const btwCard = useAppStore((s) => s.btwCard);
 
   const key = activeSessionId ? sessionKey(activeServerId, activeSessionId) : '';
+  const threadKey = composerThreadKey(activeServerId, activeSessionId);
   const config = useAppStore((s) => (key ? s.configBySession[key] : undefined)) ?? null;
   const configTemplate =
     useAppStore((s) => s.configTemplateByServer[s.activeServerId]) ?? null;
@@ -125,9 +156,15 @@ export function Composer() {
   const contextUsage = useAppStore((s) => (key ? s.contextUsageBySession[key] : undefined)) ?? null;
   const sessionMetrics = useAppStore((s) => (key ? s.metricsBySession[key] : undefined)) ?? null;
   const queuedPrompts = useAppStore((s) => (key ? s.queuedPromptsBySession[key] : undefined)) ?? EMPTY_QUEUED;
+  const localQueuedPrompts =
+    useAppStore((s) => (key ? s.localQueuedPromptsBySession[key] : undefined)) ?? EMPTY_LOCAL_QUEUED;
+  const isQueueParked = useAppStore((s) => (key ? Boolean(s.parkedQueueBySession[key]) : false));
+  const securityWarning =
+    useAppStore((s) => (key ? s.securityWarningBySession[key] : undefined)) ?? null;
   const isParked = useAppStore((s) => (key ? Boolean(s.parkedBySession[key]) : false));
 
   const setDraftSandbox = useAppStore((s) => s.setDraftSandbox);
+  const setDraftMode = useAppStore((s) => s.setDraftMode);
   const setDraftModelConfig = useAppStore((s) => s.setDraftModelConfig);
   const addDraftAdditionalDir = useAppStore((s) => s.addDraftAdditionalDir);
   const removeDraftAdditionalDir = useAppStore((s) => s.removeDraftAdditionalDir);
@@ -136,9 +173,17 @@ export function Composer() {
   const sendPrompt = useAppStore((s) => s.sendPrompt);
   const cancelActiveTurn = useAppStore((s) => s.cancelActiveTurn);
   const cancelQueuedPrompt = useAppStore((s) => s.cancelQueuedPrompt);
-  const sendQueuedPromptNow = useAppStore((s) => s.sendQueuedPromptNow);
+  const enqueueLocalPrompt = useAppStore((s) => s.enqueueLocalPrompt);
+  const updateLocalQueuedPrompt = useAppStore((s) => s.updateLocalQueuedPrompt);
+  const reorderLocalQueuedPrompts = useAppStore((s) => s.reorderLocalQueuedPrompts);
+  const removeLocalQueuedPrompt = useAppStore((s) => s.removeLocalQueuedPrompt);
+  const clearQueuedPrompts = useAppStore((s) => s.clearQueuedPrompts);
+  const resumeQueuedPrompts = useAppStore((s) => s.resumeQueuedPrompts);
+  const promoteQueuedRun = useAppStore((s) => s.promoteQueuedRun);
+  const editQueuedPrompt = useAppStore((s) => s.editQueuedPrompt);
+  const dismissSessionSecurityWarning = useAppStore((s) => s.dismissSessionSecurityWarning);
   const patchActiveSessionConfig = useAppStore((s) => s.patchActiveSessionConfig);
-  const ensureWorkspaceFileIndex = useAppStore((s) => s.ensureWorkspaceFileIndex);
+  const searchWorkspaceFiles = useAppStore((s) => s.searchWorkspaceFiles);
   const setPreviewAttachment = useAppStore((s) => s.setPreviewAttachment);
   const dismissBtwCard = useAppStore((s) => s.dismissBtwCard);
   const sendBtwToMain = useAppStore((s) => s.sendBtwToMain);
@@ -157,10 +202,14 @@ export function Composer() {
     return projects.find((p) => p.id === draftProjectId) ?? null;
   }, [draftProjectId, projects]);
 
-  const [text, setText] = useState('');
-  const [cursorPos, setCursorPos] = useState(0);
+  const [text, setText] = useState(() => loadComposerDraft(threadKey)?.text ?? '');
+  const [cursorPos, setCursorPos] = useState(() => (loadComposerDraft(threadKey)?.text ?? '').length);
   const [selectedAcIndex, setSelectedAcIndex] = useState(0);
+  const [dismissedTrigger, setDismissedTrigger] = useState<string | null>(null);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
+  const [editQueueStash, setEditQueueStash] = useState<EditQueueStash | null>(null);
+  const [promotingQueueId, setPromotingQueueId] = useState<string | null>(null);
+  const [escArmed, setEscArmed] = useState(false);
 
   // Custom rounded popovers (zero native <select>!)
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
@@ -170,44 +219,198 @@ export function Composer() {
   const [extraDirInput, setExtraDirInput] = useState('');
   const [btwCopied, setBtwCopied] = useState(false);
 
+  const composerIme = useImeComposition();
+  const extraDirIme = useImeComposition();
+
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const plusRef = useRef<HTMLDivElement>(null);
   const modeRef = useRef<HTMLDivElement>(null);
   const modelRef = useRef<HTMLDivElement>(null);
   const contextRef = useRef<HTMLDivElement>(null);
+  const acOptionRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const dragDepthRef = useRef(0);
+  const escArmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingMentionPickRef = useRef<string | null>(null);
+  const historyNavRef = useRef<PromptHistoryNavState>(INITIAL_HISTORY_NAV);
+  const prevThreadKeyRef = useRef(threadKey);
+  const skipNextDraftScheduleRef = useRef(true);
+  const editStashRef = useRef<EditQueueStash | null>(editQueueStash);
+  editStashRef.current = editQueueStash;
+  const liveDraftRef = useRef({ text, draftMode, draftAutoApproveAll, threadKey });
+  liveDraftRef.current = { text, draftMode, draftAutoApproveAll, threadKey };
+
+  const disarmEsc = useCallback(() => {
+    if (escArmTimerRef.current !== null) {
+      clearTimeout(escArmTimerRef.current);
+      escArmTimerRef.current = null;
+    }
+    setEscArmed(false);
+  }, []);
+
+  const armEsc = useCallback(() => {
+    if (escArmTimerRef.current !== null) clearTimeout(escArmTimerRef.current);
+    setEscArmed(true);
+    escArmTimerRef.current = setTimeout(() => {
+      escArmTimerRef.current = null;
+      setEscArmed(false);
+    }, DOUBLE_ESC_WINDOW_MS);
+  }, []);
 
   const isRunning =
     !isParked &&
     !activeSession?.parked_waiting_subagents &&
     (activeSession?.status === 'running' || activeSession?.status === 'waiting_permission');
 
-  // Auto-focus composer when user triggers "+ New" / Ctrl+N
+  const trayItems = useMemo<TrayQueueItem[]>(() => {
+    const seen = new Set<string>();
+    const out: TrayQueueItem[] = [];
+    for (const item of queuedPrompts) {
+      if (seen.has(item.queue_id)) continue;
+      seen.add(item.queue_id);
+      out.push({ ...item, isLocal: false });
+    }
+    for (const item of localQueuedPrompts) {
+      if (seen.has(item.queue_id)) continue;
+      seen.add(item.queue_id);
+      out.push({ ...item, isLocal: true });
+    }
+    return out;
+  }, [queuedPrompts, localQueuedPrompts]);
+
+  // Restore saved draft execution mode when landing directly on an unsaved draft canvas
+  useEffect(() => {
+    if (activeSessionId) return;
+    const stored = loadComposerDraft(threadKey);
+    if (stored && (stored.mode || stored.autoApproveAll)) {
+      setDraftMode(stored.mode ?? null, Boolean(stored.autoApproveAll));
+    }
+    // Only on initial mount; thread switches are handled below.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Flush pending draft writes and timers cleanly on unmount
+  useEffect(
+    () => () => {
+      flushComposerDraftSaves();
+      if (escArmTimerRef.current !== null) clearTimeout(escArmTimerRef.current);
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!isRunning) disarmEsc();
+  }, [isRunning, disarmEsc]);
+
+  // Isolate and persist drafts per server + session/draft key (zero cross-thread bleed)
+  useEffect(() => {
+    setPlusMenuOpen(false);
+    setModeMenuOpen(false);
+    setModelMenuOpen(false);
+    setContextPopoverOpen(false);
+
+    const prevKey = prevThreadKeyRef.current;
+    if (prevKey === threadKey) return;
+    prevThreadKeyRef.current = threadKey;
+
+    const activeStash = editStashRef.current;
+    const prevDraftText =
+      activeStash && activeStash.threadKey === prevKey
+        ? withPreEditDraft(liveDraftRef.current.text, activeStash.preEditDraft)
+        : liveDraftRef.current.text;
+    const prevWasUnsavedDraft = prevKey.endsWith('::__draft__');
+    saveComposerDraftImmediate(
+      prevKey,
+      prevWasUnsavedDraft
+        ? {
+            text: prevDraftText,
+            mode: liveDraftRef.current.draftMode,
+            autoApproveAll: liveDraftRef.current.draftAutoApproveAll,
+          }
+        : { text: prevDraftText }
+    );
+
+    if (activeStash) {
+      setEditQueueStash(null);
+    }
+    historyNavRef.current = INITIAL_HISTORY_NAV;
+    pendingMentionPickRef.current = null;
+    setDismissedTrigger(null);
+    disarmEsc();
+
+    const nextStored = loadComposerDraft(threadKey);
+    const nextText = nextStored?.text ?? '';
+    skipNextDraftScheduleRef.current = true;
+    liveDraftRef.current.text = nextText;
+    setText(nextText);
+    setCursorPos(nextText.length);
+    if (!activeSessionId) {
+      setDraftMode(nextStored?.mode ?? null, Boolean(nextStored?.autoApproveAll));
+    }
+  }, [threadKey, activeSessionId, setDraftMode, disarmEsc]);
+
+  // Debounced persistence of the active thread's unsent draft
+  useEffect(() => {
+    if (editQueueStash) return;
+    if (skipNextDraftScheduleRef.current) {
+      skipNextDraftScheduleRef.current = false;
+      return;
+    }
+    scheduleComposerDraftSave(
+      threadKey,
+      activeSessionId
+        ? { text }
+        : { text, mode: draftMode, autoApproveAll: draftAutoApproveAll }
+    );
+  }, [text, draftMode, draftAutoApproveAll, threadKey, activeSessionId, editQueueStash]);
+
+  // Hermes `withPreEditDraft` guard: recover both edited text and stashed draft if the row vanishes mid-edit
+  useEffect(() => {
+    if (!editQueueStash || editQueueStash.threadKey !== threadKey) return;
+    if (localQueuedPrompts.some((q) => q.queue_id === editQueueStash.queueId)) return;
+    const merged = withPreEditDraft(liveDraftRef.current.text, editQueueStash.preEditDraft);
+    setEditQueueStash(null);
+    liveDraftRef.current.text = merged;
+    setText(merged);
+    setCursorPos(merged.length);
+    pushToast({
+      kind: 'warning',
+      title: '排队消息已发送或移除',
+      detail: '已保留编辑内容并与原草稿合并。',
+    });
+  }, [editQueueStash, localQueuedPrompts, threadKey, pushToast]);
+
+  // Auto-focus composer when user triggers "+ New" / Ctrl+N / Ctrl+L
   useEffect(() => {
     if (composerFocusNonce > 0) {
       textareaRef.current?.focus();
     }
   }, [composerFocusNonce]);
 
-  // Dismiss open popovers cleanly when switching server or conversation/draft
-  useEffect(() => {
-    setPlusMenuOpen(false);
-    setModeMenuOpen(false);
-    setModelMenuOpen(false);
-    setContextPopoverOpen(false);
-  }, [activeServerId, activeSessionId]);
-
-  // Restore text from Rewind / Cancel-to-Draft
+  // Restore text from Rewind / Cancel-to-Draft / editQueuedPrompt
   useEffect(() => {
     if (composerDraftNonce > 0) {
+      historyNavRef.current = INITIAL_HISTORY_NAV;
+      liveDraftRef.current.text = composerDraftText;
       setText(composerDraftText);
       const pos = composerDraftText.length;
       setCursorPos(pos);
+      saveComposerDraftImmediate(
+        liveDraftRef.current.threadKey,
+        activeSessionId
+          ? { text: composerDraftText }
+          : {
+              text: composerDraftText,
+              mode: liveDraftRef.current.draftMode,
+              autoApproveAll: liveDraftRef.current.draftAutoApproveAll,
+            }
+      );
       requestAnimationFrame(() => {
         textareaRef.current?.focus();
         textareaRef.current?.setSelectionRange(pos, pos);
       });
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [composerDraftNonce, composerDraftText]);
 
   // Auto-resize textarea smoothly
@@ -252,40 +455,76 @@ export function Composer() {
     };
   }, [plusMenuOpen, modeMenuOpen, modelMenuOpen, contextPopoverOpen]);
 
-  const slashTrigger = useMemo(() => detectSlashTrigger(text, cursorPos), [text, cursorPos]);
-  const mentionTrigger = useMemo(
-    () => (slashTrigger ? null : detectMentionTrigger(text, cursorPos)),
-    [slashTrigger, text, cursorPos]
+  const rawSlashTrigger = useMemo(() => detectActiveSlashTrigger(text, cursorPos), [text, cursorPos]);
+  const rawMentionTrigger = useMemo(
+    () => (rawSlashTrigger ? null : detectMentionTrigger(text, cursorPos)),
+    [rawSlashTrigger, text, cursorPos]
   );
+  const rawTriggerKey = rawSlashTrigger
+    ? triggerDismissKey('slash', rawSlashTrigger.startIndex, rawSlashTrigger.query)
+    : rawMentionTrigger
+      ? triggerDismissKey('mention', rawMentionTrigger.startIndex, rawMentionTrigger.query)
+      : null;
 
   useEffect(() => {
-    if (mentionTrigger) {
-      void ensureWorkspaceFileIndex();
+    if (dismissedTrigger !== null && rawTriggerKey !== dismissedTrigger) {
+      setDismissedTrigger(null);
     }
-  }, [mentionTrigger, ensureWorkspaceFileIndex]);
+  }, [dismissedTrigger, rawTriggerKey]);
+
+  const slashTrigger =
+    rawSlashTrigger && rawTriggerKey !== dismissedTrigger ? rawSlashTrigger : null;
+  const mentionTrigger =
+    rawMentionTrigger && rawTriggerKey !== dismissedTrigger ? rawMentionTrigger : null;
+
+  const hasSearchableWorkspace = Boolean(
+    activeSession?.project_id || draftProject || projects.length > 0
+  );
+  const mentionScopeKey = `${activeServerId}::${activeSession?.project_id || draftProject?.id || projects[0]?.id || ''}`;
+  const mentionSearch = useMentionFileSearch({
+    active: Boolean(mentionTrigger && hasSearchableWorkspace),
+    query: mentionTrigger?.query ?? '',
+    scopeKey: mentionScopeKey,
+    searchFiles: searchWorkspaceFiles,
+  });
 
   const slashMatches = useMemo(
-    () => (slashTrigger ? filterSlashCommands(liveCommands, slashTrigger.query) : []),
+    () => (slashTrigger ? filterVisibleSlashCommands(liveCommands, slashTrigger.query) : []),
     [slashTrigger, liveCommands]
   );
-  const mentionMatches = useMemo(
-    () => (mentionTrigger ? filterMentionPaths(workspaceFileIndex, mentionTrigger.query) : []),
-    [mentionTrigger, workspaceFileIndex]
+  const mentionMatches = mentionSearch.items;
+  const showMentionPopover = Boolean(
+    mentionTrigger &&
+      hasSearchableWorkspace &&
+      (mentionMatches.length > 0 ||
+        mentionSearch.isSearching ||
+        mentionSearch.error ||
+        (mentionTrigger.query.trim().length > 0 && !mentionSearch.isStale))
   );
+  const showSlashPopover = Boolean(slashTrigger && slashMatches.length > 0);
+  const isAutocompleteOpen = showSlashPopover || showMentionPopover;
 
-  const activeListCount = slashTrigger
+  const activeListCount = showSlashPopover
     ? slashMatches.length
-    : mentionTrigger
+    : showMentionPopover && !mentionSearch.isStale
       ? mentionMatches.length
       : 0;
 
   useEffect(() => {
     setSelectedAcIndex(0);
-  }, [slashTrigger?.query, mentionTrigger?.query]);
+  }, [slashTrigger?.query, mentionTrigger?.query, mentionMatches.length]);
+
+  useEffect(() => {
+    if (activeListCount <= 0) return;
+    acOptionRefs.current[selectedAcIndex]?.scrollIntoView({ block: 'nearest' });
+  }, [selectedAcIndex, activeListCount]);
 
   const applySlashCompletion = (name: string) => {
     if (!slashTrigger) return;
     const next = `/${name} ${text.slice(slashTrigger.endIndex).trimStart()}`;
+    historyNavRef.current = INITIAL_HISTORY_NAV;
+    setDismissedTrigger(null);
+    liveDraftRef.current.text = next;
     setText(next);
     const nextPos = name.length + 2;
     setCursorPos(nextPos);
@@ -295,14 +534,112 @@ export function Composer() {
     });
   };
 
-  const applyMentionCompletion = (path: string) => {
-    if (!mentionTrigger) return;
-    const before = text.slice(0, mentionTrigger.startIndex);
-    const after = text.slice(mentionTrigger.endIndex);
-    const inserted = `@${path} `;
-    const next = `${before}${inserted}${after}`;
-    setText(next);
-    const nextPos = before.length + inserted.length;
+  const applyMentionCompletion = useCallback(
+    (path: string) => {
+      if (!mentionTrigger) return;
+      const before = text.slice(0, mentionTrigger.startIndex);
+      const after = text.slice(mentionTrigger.endIndex);
+      const inserted = formatMentionInsertion(path);
+      const next = `${before}${inserted}${after}`;
+      historyNavRef.current = INITIAL_HISTORY_NAV;
+      pendingMentionPickRef.current = null;
+      setDismissedTrigger(null);
+      liveDraftRef.current.text = next;
+      setText(next);
+      const nextPos = before.length + inserted.length;
+      setCursorPos(nextPos);
+      requestAnimationFrame(() => {
+        textareaRef.current?.focus();
+        textareaRef.current?.setSelectionRange(nextPos, nextPos);
+      });
+    },
+    [mentionTrigger, text]
+  );
+
+  // Fulfill deferred Enter/Tab pick only after results for the exact typed query have settled
+  useEffect(() => {
+    const pendingQuery = pendingMentionPickRef.current;
+    if (pendingQuery === null) return;
+    if (!mentionTrigger || mentionTrigger.query !== pendingQuery) {
+      pendingMentionPickRef.current = null;
+      return;
+    }
+    if (mentionSearch.isStale) return;
+    pendingMentionPickRef.current = null;
+    if (mentionSearch.items[0]) {
+      applyMentionCompletion(mentionSearch.items[0].path);
+    }
+  }, [mentionTrigger, mentionSearch.isStale, mentionSearch.items, applyMentionCompletion]);
+
+  const startEditingQueueItem = (item: TrayQueueItem) => {
+    if (!item.isLocal) {
+      void editQueuedPrompt(item.queue_id, text);
+      return;
+    }
+    const baseDraft = editQueueStash ? editQueueStash.preEditDraft : text;
+    const baseCursor = editQueueStash ? editQueueStash.preEditCursor : cursorPos;
+    setEditQueueStash({
+      queueId: item.queue_id,
+      threadKey,
+      originalText: item.text,
+      preEditDraft: baseDraft,
+      preEditCursor: baseCursor,
+    });
+    historyNavRef.current = INITIAL_HISTORY_NAV;
+    liveDraftRef.current.text = item.text;
+    setText(item.text);
+    setCursorPos(item.text.length);
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+      textareaRef.current?.setSelectionRange(item.text.length, item.text.length);
+    });
+  };
+
+  const cancelEditingQueueItem = () => {
+    if (!editQueueStash) return;
+    const { preEditDraft, preEditCursor } = editQueueStash;
+    setEditQueueStash(null);
+    historyNavRef.current = INITIAL_HISTORY_NAV;
+    liveDraftRef.current.text = preEditDraft;
+    setText(preEditDraft);
+    const clamped = Math.min(preEditDraft.length, Math.max(0, preEditCursor));
+    setCursorPos(clamped);
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+      textareaRef.current?.setSelectionRange(clamped, clamped);
+    });
+  };
+
+  const saveEditingQueueItem = () => {
+    if (!editQueueStash) return;
+    const clean = text.trim();
+    if (!clean) {
+      pushToast({ kind: 'info', title: '排队消息不能为空', detail: '如需移除请点击右侧关闭按钮。' });
+      return;
+    }
+    if (isBlockedLogoutPrompt(clean)) {
+      pushToast({
+        kind: 'warning',
+        title: '不支持在远程对话中执行 /logout',
+        detail: '请在本机终端运行 agy acp --login 管理登录状态。',
+      });
+      return;
+    }
+    const updated = updateLocalQueuedPrompt(editQueueStash.queueId, clean);
+    const { preEditDraft, preEditCursor } = editQueueStash;
+    setEditQueueStash(null);
+    const nextText = updated ? preEditDraft : withPreEditDraft(clean, preEditDraft);
+    if (!updated) {
+      pushToast({
+        kind: 'warning',
+        title: '排队消息已发送或移除',
+        detail: '已保留编辑内容并与原草稿合并。',
+      });
+    }
+    historyNavRef.current = INITIAL_HISTORY_NAV;
+    liveDraftRef.current.text = nextText;
+    setText(nextText);
+    const nextPos = updated ? Math.min(nextText.length, Math.max(0, preEditCursor)) : nextText.length;
     setCursorPos(nextPos);
     requestAnimationFrame(() => {
       textareaRef.current?.focus();
@@ -310,8 +647,52 @@ export function Composer() {
     });
   };
 
-  const handleSubmit = async () => {
+  const handlePromoteQueued = async (queueId: string) => {
+    if (promotingQueueId !== null) return;
+    setPromotingQueueId(queueId);
+    try {
+      await promoteQueuedRun(queueId);
+    } finally {
+      setPromotingQueueId(null);
+    }
+  };
+
+  const handleQueueCurrentDraft = () => {
     const trimmed = text.trim();
+    if (!trimmed || !activeSessionId) return;
+    if (isBlockedLogoutPrompt(trimmed)) {
+      pushToast({
+        kind: 'warning',
+        title: '不支持在远程对话中执行 /logout',
+        detail: '请在本机终端运行 agy acp --login 管理登录状态。',
+      });
+      return;
+    }
+    const added = enqueueLocalPrompt(trimmed);
+    if (!added) return;
+    appendPromptHistory(threadKey, trimmed);
+    historyNavRef.current = INITIAL_HISTORY_NAV;
+    setDismissedTrigger(null);
+    liveDraftRef.current.text = '';
+    setText('');
+    setCursorPos(0);
+    clearComposerDraft(threadKey);
+  };
+
+  const handleSubmit = async () => {
+    if (editQueueStash) {
+      saveEditingQueueItem();
+      return;
+    }
+    const trimmed = text.trim();
+    if (isBlockedLogoutPrompt(trimmed)) {
+      pushToast({
+        kind: 'warning',
+        title: '不支持在远程对话中执行 /logout',
+        detail: '请在本机终端运行 agy acp --login 管理登录状态。',
+      });
+      return;
+    }
     const isBtw = /^\/btw(?:\s|$)/i.test(trimmed);
     if (isSendingPrompt && !isBtw) return;
     const hasReadyAttachment = stagedAttachments.some(
@@ -319,47 +700,174 @@ export function Composer() {
     );
     if (!trimmed && !hasReadyAttachment) return;
     const toSend = text;
+    const submitThreadKey = threadKey;
+    historyNavRef.current = INITIAL_HISTORY_NAV;
+    setDismissedTrigger(null);
+    disarmEsc();
+    liveDraftRef.current.text = '';
     setText('');
     setCursorPos(0);
-    // CRITICAL: Always use mode: 'auto' (immediate ACP steering right after current tool call — never stuck in queue!)
+    clearComposerDraft(submitThreadKey);
+    // Keep default mode: 'auto' (immediate ACP steering during active turns; Alt+Enter queues safely).
     const ok = await sendPrompt(toSend, 'auto');
-    if (!ok) {
-      setText((prev) => (prev ? prev : toSend));
+    if (ok) {
+      if (trimmed) {
+        appendPromptHistory(submitThreadKey, trimmed);
+      }
+      return;
+    }
+    if (liveDraftRef.current.threadKey === submitThreadKey) {
+      setText((prev) => {
+        const restored = prev || toSend;
+        liveDraftRef.current.text = restored;
+        return restored;
+      });
+    } else {
+      const otherExisting = loadComposerDraft(submitThreadKey)?.text ?? '';
+      saveComposerDraftImmediate(submitThreadKey, { text: otherExisting || toSend });
     }
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (activeListCount > 0) {
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        setSelectedAcIndex((i) => (i + 1) % activeListCount);
-        return;
-      }
-      if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        setSelectedAcIndex((i) => (i - 1 + activeListCount) % activeListCount);
-        return;
-      }
-      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
-        e.preventDefault();
-        if (slashTrigger && slashMatches[selectedAcIndex]) {
-          applySlashCompletion(slashMatches[selectedAcIndex].name);
-        } else if (mentionTrigger && mentionMatches[selectedAcIndex]) {
-          applyMentionCompletion(mentionMatches[selectedAcIndex]);
-        }
-        return;
-      }
+    if (e.nativeEvent.defaultPrevented || composerIme.isComposing(e)) return;
+
+    if (isAutocompleteOpen) {
       if (e.key === 'Escape') {
         e.preventDefault();
-        setCursorPos(0);
+        pendingMentionPickRef.current = null;
+        if (rawTriggerKey) setDismissedTrigger(rawTriggerKey);
+        return;
+      }
+      if (showMentionPopover && mentionSearch.isStale) {
+        if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey)) {
+          e.preventDefault();
+          if (mentionTrigger) pendingMentionPickRef.current = mentionTrigger.query;
+          return;
+        }
+      }
+      if (activeListCount > 0) {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          setSelectedAcIndex((i) => (i + 1) % activeListCount);
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          setSelectedAcIndex((i) => (i - 1 + activeListCount) % activeListCount);
+          return;
+        }
+        if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey)) {
+          e.preventDefault();
+          if (showSlashPopover && slashMatches[selectedAcIndex]) {
+            applySlashCompletion(slashMatches[selectedAcIndex].name);
+          } else if (showMentionPopover && !mentionSearch.isStale && mentionMatches[selectedAcIndex]) {
+            applyMentionCompletion(mentionMatches[selectedAcIndex].path);
+          }
+          return;
+        }
+      }
+    }
+
+    if (e.key === 'Escape') {
+      if (plusMenuOpen || modeMenuOpen || modelMenuOpen || contextPopoverOpen) {
+        e.preventDefault();
+        setPlusMenuOpen(false);
+        setModeMenuOpen(false);
+        setModelMenuOpen(false);
+        setContextPopoverOpen(false);
+        return;
+      }
+      if (editQueueStash) {
+        e.preventDefault();
+        cancelEditingQueueItem();
+        return;
+      }
+      if (isRunning) {
+        e.preventDefault();
+        if (escArmed) {
+          disarmEsc();
+          void cancelActiveTurn();
+        } else {
+          armEsc();
+        }
         return;
       }
     }
 
-    if (e.key === 'Escape' && isRunning) {
+    // Alt+ArrowUp when input is empty recalls the latest queued prompt for editing (T3 Code convention)
+    if (
+      e.key === 'ArrowUp' &&
+      e.altKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.shiftKey &&
+      text.length === 0 &&
+      trayItems.length > 0
+    ) {
       e.preventDefault();
-      void cancelActiveTurn();
+      e.stopPropagation();
+      startEditingQueueItem(trayItems[trayItems.length - 1]);
       return;
+    }
+
+    // Per-thread prompt history cycling when caret rests on line 1 / last line
+    if (!e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !editQueueStash) {
+      const targetEl = e.currentTarget;
+      const selStart = targetEl.selectionStart ?? cursorPos;
+      const selEnd = targetEl.selectionEnd ?? selStart;
+      if (e.key === 'ArrowUp' && isCaretOnFirstLine(text, selStart, selEnd)) {
+        const history = loadPromptHistory(threadKey);
+        const stepped = stepPromptHistory(historyNavRef.current, history, text, 'up');
+        if (stepped) {
+          e.preventDefault();
+          historyNavRef.current = stepped.state;
+          liveDraftRef.current.text = stepped.text;
+          setText(stepped.text);
+          const pos = stepped.text.length;
+          setCursorPos(pos);
+          requestAnimationFrame(() => textareaRef.current?.setSelectionRange(pos, pos));
+          return;
+        }
+      } else if (
+        e.key === 'ArrowDown' &&
+        historyNavRef.current.cursor >= 0 &&
+        isCaretOnLastLine(text, selStart, selEnd)
+      ) {
+        const history = loadPromptHistory(threadKey);
+        const stepped = stepPromptHistory(historyNavRef.current, history, text, 'down');
+        if (stepped) {
+          e.preventDefault();
+          historyNavRef.current = stepped.state;
+          liveDraftRef.current.text = stepped.text;
+          setText(stepped.text);
+          const pos = stepped.text.length;
+          setCursorPos(pos);
+          requestAnimationFrame(() => textareaRef.current?.setSelectionRange(pos, pos));
+          return;
+        }
+      }
+    }
+
+    // Ctrl+Enter / Cmd+Shift+Enter promotes queued head immediately (always claimed when queue is non-empty)
+    const isSteerHeadChord =
+      e.key === 'Enter' &&
+      !e.altKey &&
+      ((e.ctrlKey && !e.metaKey) || (e.metaKey && e.shiftKey && !e.ctrlKey));
+    if (isSteerHeadChord && trayItems.length > 0) {
+      e.preventDefault();
+      if (!editQueueStash && promotingQueueId === null) {
+        void handlePromoteQueued(trayItems[0].queue_id);
+      }
+      return;
+    }
+
+    // Alt+Enter explicitly appends to the persisted thread queue while streaming
+    if (e.key === 'Enter' && e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+      if (isRunning && activeSessionId && !editQueueStash && !/^\/btw(?:\s|$)/i.test(text.trim())) {
+        e.preventDefault();
+        handleQueueCurrentDraft();
+        return;
+      }
     }
 
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -391,8 +899,26 @@ export function Composer() {
     }
   };
 
+  const handleDragEnter = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDraggingOver(true);
+  };
+
+  const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+  };
+
+  const handleDragLeave = () => {
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDraggingOver(false);
+    }
+  };
+
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
+    dragDepthRef.current = 0;
     setIsDraggingOver(false);
     const files = Array.from(e.dataTransfer?.files ?? []);
     if (files.length > 0) {
@@ -409,15 +935,18 @@ export function Composer() {
   );
   const modelOption = findModelConfigOption(effectiveConfig);
   const thinkingOption = findThinkingConfigOption(effectiveConfig);
-  const modes = activeSessionId ? (config?.modes ?? []) : [];
-  const isBypassActive =
-    Boolean(activeSession?.auto_approve_all) ||
-    Boolean(config?.auto_approve_all) ||
-    activeSession?.mode === 'bypass' ||
-    config?.current_mode_id === 'bypass';
+  const modes = activeSessionId ? (config?.modes ?? []) : (configTemplate?.modes ?? []);
+  const isBypassActive = activeSessionId
+    ? Boolean(activeSession?.auto_approve_all) ||
+      Boolean(config?.auto_approve_all) ||
+      activeSession?.mode === 'bypass' ||
+      config?.current_mode_id === 'bypass'
+    : draftAutoApproveAll || draftMode === 'bypass' || draftMode === 'auto_approve_all';
   const currentModeId = isBypassActive
     ? 'bypass'
-    : config?.current_mode_id || activeSession?.mode || 'default';
+    : activeSessionId
+      ? config?.current_mode_id || activeSession?.mode || 'default'
+      : draftMode || configTemplate?.current_mode_id || 'default';
 
   const modeOptions = useMemo(() => {
     const base = modes.filter((m) => m.id !== 'bypass');
@@ -566,48 +1095,59 @@ export function Composer() {
         </div>
       )}
 
-      {/* Queued Prompts Strip — each item has 1-click "立即发送" + Cancel */}
-      {queuedPrompts.length > 0 && (
-        <div className="mb-2 space-y-1.5" data-testid="queued-prompts-strip">
-          {queuedPrompts.map((q, idx) => (
-            <div
-              key={q.queue_id}
-              className="flex items-center justify-between gap-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1.5 text-[12px]"
-            >
-              <div className="flex min-w-0 items-center gap-2">
-                <span className="shrink-0 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-ink)]">
-                  排队 #{idx + 1}
-                </span>
-                <span className="truncate text-[var(--ink-secondary)]">{q.text}</span>
-              </div>
-              <div className="flex shrink-0 items-center gap-1">
-                <button
-                  type="button"
-                  data-testid={`send-queued-now-${q.queue_id}`}
-                  onClick={() => void sendQueuedPromptNow(q.queue_id)}
-                  className="inline-flex items-center gap-1 rounded-full bg-[var(--ink-primary)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--bg-surface)] transition hover:opacity-90"
-                >
-                  <Send className="h-2.5 w-2.5" />
-                  <span>立即发送</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void cancelQueuedPrompt(q.queue_id)}
-                  title="取消排队消息"
-                  aria-label="Cancel queued prompt"
-                  className="flex h-6 w-6 items-center justify-center rounded-full text-[var(--ink-faint)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            </div>
-          ))}
+      {/* Subtle session security warning from ACP `_meta['agy.security.warning']` */}
+      {securityWarning && activeSessionId && (
+        <div
+          role="status"
+          data-testid="session-security-warning"
+          className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-[var(--warn)]/30 bg-[var(--warn-soft)] px-3 py-1.5 text-[12px] text-[var(--warn)]"
+        >
+          <div className="flex min-w-0 items-center gap-1.5">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate" title={securityWarning}>
+              {securityWarning}
+            </span>
+          </div>
+          <button
+            type="button"
+            aria-label="Dismiss security warning"
+            onClick={() => dismissSessionSecurityWarning(activeServerId, activeSessionId)}
+            className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full opacity-75 transition hover:opacity-100"
+          >
+            <X className="h-3 w-3" />
+          </button>
         </div>
       )}
 
-      {/* Autocomplete & 2-Layer Docked Rounded Composer */}
+      {/* Autocomplete, Recessed Queued Runs Pullout & 2-Layer Docked Rounded Composer */}
       <div className="relative">
-        {slashTrigger && slashMatches.length > 0 && (
+        <QueuedRunsTray
+          items={trayItems}
+          isRunning={isRunning}
+          isParked={isQueueParked}
+          editingQueueId={editQueueStash?.queueId ?? null}
+          promotingQueueId={promotingQueueId}
+          onPromote={(qid) => void handlePromoteQueued(qid)}
+          onEdit={startEditingQueueItem}
+          onRemove={(item) => {
+            if (editQueueStash?.queueId === item.queue_id) {
+              cancelEditingQueueItem();
+            }
+            if (item.isLocal) {
+              removeLocalQueuedPrompt(item.queue_id);
+            } else {
+              void cancelQueuedPrompt(item.queue_id);
+            }
+          }}
+          onReorderLocal={reorderLocalQueuedPrompts}
+          onResume={() => void resumeQueuedPrompts()}
+          onClearAll={() => {
+            if (editQueueStash) cancelEditingQueueItem();
+            void clearQueuedPrompts();
+          }}
+        />
+
+        {showSlashPopover && (
           <div
             role="listbox"
             aria-label="Slash commands"
@@ -620,6 +1160,9 @@ export function Composer() {
             {slashMatches.map((cmd, idx) => (
               <button
                 key={cmd.name}
+                ref={(el) => {
+                  acOptionRefs.current[idx] = el;
+                }}
                 type="button"
                 role="option"
                 aria-selected={idx === selectedAcIndex}
@@ -642,54 +1185,121 @@ export function Composer() {
           </div>
         )}
 
-        {mentionTrigger && mentionMatches.length > 0 && (
+        {showMentionPopover && (
           <div
             role="listbox"
             aria-label="Workspace file mentions"
+            aria-busy={mentionSearch.isSearching}
             className="absolute bottom-full left-0 right-0 z-30 mb-2 max-h-60 overflow-y-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-popover)]"
           >
-            <div className="mb-1 flex items-center gap-1.5 px-2.5 text-[11px] font-medium text-[var(--ink-faint)]">
-              <AtSign className="h-3 w-3" />
-              <span>引用工作区文件</span>
+            <div className="mb-1 flex items-center justify-between gap-2 px-2.5 text-[11px] font-medium text-[var(--ink-faint)]">
+              <span className="inline-flex items-center gap-1.5">
+                <AtSign className="h-3 w-3" />
+                <span>引用工作区文件</span>
+              </span>
+              {mentionSearch.isSearching ? (
+                <span className="inline-flex items-center gap-1 text-[10.5px]">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  <span>搜索中…</span>
+                </span>
+              ) : mentionSearch.truncated ? (
+                <span className="text-[10.5px]">仅显示前 2000 项</span>
+              ) : null}
             </div>
-            {mentionMatches.map((path, idx) => (
-              <button
-                key={path}
-                type="button"
-                role="option"
-                aria-selected={idx === selectedAcIndex}
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  applyMentionCompletion(path);
-                }}
-                className={`flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left font-mono text-[12px] transition ${
-                  idx === selectedAcIndex
-                    ? 'bg-[var(--bg-surface-hover)] text-[var(--ink-primary)]'
-                    : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-surface-subtle)]'
-                }`}
-              >
-                <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--ink-faint)]" />
-                <span className="truncate">{path}</span>
-              </button>
-            ))}
+
+            {mentionSearch.error ? (
+              <div className="px-2.5 py-2 text-[12px] text-[var(--danger)]">
+                {mentionSearch.error}
+              </div>
+            ) : mentionMatches.length === 0 ? (
+              <div className="px-2.5 py-2 text-[12px] text-[var(--ink-faint)]">
+                {mentionSearch.isSearching ? '正在索引工作区文件…' : '无匹配文件'}
+              </div>
+            ) : (
+              <div className={mentionSearch.isStale ? 'opacity-65 transition-opacity' : ''}>
+                {mentionMatches.map((item, idx) => {
+                  const selected = !mentionSearch.isStale && idx === selectedAcIndex;
+                  return (
+                    <button
+                      key={item.path}
+                      ref={(el) => {
+                        acOptionRefs.current[idx] = el;
+                      }}
+                      type="button"
+                      role="option"
+                      aria-selected={selected}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        if (!mentionSearch.isStale) {
+                          applyMentionCompletion(item.path);
+                        }
+                      }}
+                      title={refChipLabel('file', item.path)}
+                      className={`flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-1.5 text-left font-mono text-[12px] transition ${
+                        selected
+                          ? 'bg-[var(--bg-surface-hover)] text-[var(--ink-primary)]'
+                          : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-surface-subtle)]'
+                      }`}
+                    >
+                      <span className="flex min-w-0 shrink items-center gap-2">
+                        <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--ink-faint)]" />
+                        <span className="truncate font-medium text-[var(--ink-primary)]">
+                          <HighlightRuns text={item.name} indices={item.nameMatches} />
+                        </span>
+                      </span>
+                      {item.dir && (
+                        <span className="min-w-0 truncate text-right text-[11px] text-[var(--ink-faint)]">
+                          <HighlightRuns text={item.dir} indices={item.dirMatches} />
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 
 
         {/* Main Soft-Rounded Composer Card */}
         <div
-          onDragOver={(e) => {
-            e.preventDefault();
-            setIsDraggingOver(true);
-          }}
-          onDragLeave={() => setIsDraggingOver(false)}
+          onDragEnter={handleDragEnter}
+          onDragOver={handleDragOver}
+          onDragLeave={handleDragLeave}
           onDrop={handleDrop}
           className={`relative z-10 rounded-[22px] border bg-[var(--bg-surface)] shadow-[var(--shadow-composer)] transition-colors ${
             isDraggingOver
               ? 'border-[var(--accent)] ring-2 ring-[var(--accent-soft)]'
-              : 'border-[var(--border-card)] focus-within:border-[var(--border-strong)]'
+              : editQueueStash
+                ? 'border-[var(--accent)]/60'
+                : 'border-[var(--border-card)] focus-within:border-[var(--border-strong)]'
           }`}
         >
+          {/* Inline editing status indicator for a local queued prompt */}
+          {editQueueStash && (
+            <div
+              data-testid="editing-queued-banner"
+              className="flex items-center justify-between gap-2 rounded-t-[21px] border-b border-[var(--border-subtle)] bg-[var(--accent-soft)]/55 px-4 py-1.5 text-[11.5px] text-[var(--accent-ink)]"
+            >
+              <span className="font-medium">正在编辑待发送队列消息</span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={cancelEditingQueueItem}
+                  className="text-[var(--ink-muted)] transition hover:text-[var(--ink-primary)]"
+                >
+                  取消 (Esc)
+                </button>
+                <button
+                  type="button"
+                  onClick={saveEditingQueueItem}
+                  className="font-medium underline-offset-2 hover:underline"
+                >
+                  保存 (Enter)
+                </button>
+              </div>
+            </div>
+          )}
           {/* Optional Staged Attachments & Draft Additional Directories */}
           {(stagedAttachments.length > 0 || (!activeSessionId && draftAdditionalDirs.length > 0)) && (
             <div className="flex flex-wrap gap-1.5 border-b border-[var(--border-subtle)] px-3.5 pt-2.5 pb-2">
@@ -792,20 +1402,27 @@ export function Composer() {
               aria-label="Prompt input"
               value={text}
               onChange={(e) => {
+                historyNavRef.current = INITIAL_HISTORY_NAV;
+                liveDraftRef.current.text = e.target.value;
                 setText(e.target.value);
                 setCursorPos(e.target.selectionStart ?? e.target.value.length);
               }}
               onSelect={(e) =>
                 setCursorPos((e.target as HTMLTextAreaElement).selectionStart ?? text.length)
               }
+              {...composerIme.compositionProps}
               onKeyDown={handleKeyDown}
               onPaste={handlePaste}
               placeholder={
-                activeSessionId
-                  ? '随心输入…（/ 命令 · /btw 侧边提问 · @ 文件）'
-                  : draftProject
-                    ? `在 ${draftProject.name} 中随心输入…`
-                    : '随心输入…'
+                editQueueStash
+                  ? '编辑排队消息…（Enter 保存 · Esc 取消）'
+                  : isRunning
+                    ? '输入以插话 (Enter) · 加入队列 (Alt+Enter) · 双击 Esc 停止'
+                    : activeSessionId
+                      ? '随心输入…（/ 命令 · /btw 侧边提问 · @ 文件）'
+                      : draftProject
+                        ? `在 ${draftProject.name} 中随心输入…`
+                        : '随心输入…'
               }
               className="max-h-[180px] min-h-[44px] w-full resize-none bg-transparent text-[14px] leading-[1.6] text-[var(--ink-primary)] placeholder:text-[var(--ink-faint)] focus:outline-none"
             />
@@ -929,7 +1546,9 @@ export function Composer() {
                             <input
                               value={extraDirInput}
                               onChange={(e) => setExtraDirInput(e.target.value)}
+                              {...extraDirIme.compositionProps}
                               onKeyDown={(e) => {
+                                if (extraDirIme.isComposing(e)) return;
                                 if (e.key === 'Enter') {
                                   e.preventDefault();
                                   handleAddExtraDir();
@@ -954,9 +1573,8 @@ export function Composer() {
                 )}
               </div>
 
-              {/* Execution Mode Soft Button (Codex-style calm amber for Full Access, custom rounded popover) */}
-              {(activeSessionId || modes.length > 0) && (
-                <div className="relative" ref={modeRef}>
+              {/* Execution Mode Soft Button (available both in active sessions and on new-thread drafts) */}
+              <div className="relative" ref={modeRef}>
                   <button
                     type="button"
                     data-testid={isBypassActive ? 'allow-all-pill' : 'execution-mode-trigger'}
@@ -983,7 +1601,7 @@ export function Composer() {
                       className="absolute bottom-full left-0 z-40 mb-2 w-[272px] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-popover)]"
                     >
                       <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--ink-faint)]">
-                        执行权限模式
+                        {activeSessionId ? '执行权限模式' : '新对话默认执行权限模式'}
                       </div>
                       <div className="space-y-0.5">
                         {modeOptions.map((m) => {
@@ -995,7 +1613,9 @@ export function Composer() {
                               type="button"
                               onClick={() => {
                                 setModeMenuOpen(false);
-                                if (isBypassOpt) {
+                                if (!activeSessionId) {
+                                  setDraftMode(isBypassOpt ? 'bypass' : m.id, isBypassOpt);
+                                } else if (isBypassOpt) {
                                   void patchActiveSessionConfig({
                                     mode: 'bypass',
                                     auto_approve_all: true,
@@ -1033,8 +1653,7 @@ export function Composer() {
                       </div>
                     </div>
                   )}
-                </div>
-              )}
+              </div>
             </div>
 
             {/* Right Group (ALWAYS pinned strictly to far bottom-right!): Unified Model+Thinking & Circular Send/Stop */}
@@ -1201,12 +1820,15 @@ export function Composer() {
                   </span>
                 )}
 
-              {/* Circular Stop / Send Action Button(s) strictly at far bottom-right */}
-              {isRunning && !hasDraftInput ? (
+              {/* Circular Stop / Queue / Send Action Button(s) strictly at far bottom-right */}
+              {isRunning && !hasDraftInput && !editQueueStash ? (
                 <button
                   type="button"
-                  onClick={(e) => void cancelActiveTurn({ restoreToDraft: e.shiftKey })}
-                  title="停止生成 (Esc，Shift+点击停止并撤回输入)"
+                  onClick={(e) => {
+                    disarmEsc();
+                    void cancelActiveTurn({ restoreToDraft: e.shiftKey });
+                  }}
+                  title="停止生成（双击 Esc，Shift+点击停止并撤回输入）"
                   aria-label="Stop generation"
                   className="flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-full bg-[var(--ink-primary)] text-[var(--bg-surface)] transition hover:opacity-90"
                 >
@@ -1214,11 +1836,30 @@ export function Composer() {
                 </button>
               ) : (
                 <div className="flex shrink-0 items-center gap-1.5">
+                  {isRunning &&
+                    activeSessionId &&
+                    !editQueueStash &&
+                    text.trim().length > 0 &&
+                    !/^\/btw(?:\s|$)/i.test(text.trim()) && (
+                      <button
+                        type="button"
+                        data-testid="queue-prompt-button"
+                        onClick={handleQueueCurrentDraft}
+                        title="加入待发送队列，等待当前轮次完成 (Alt+Enter)"
+                        className="inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface-subtle)] px-2.5 text-[11.5px] font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
+                      >
+                        <ListPlus className="h-3.5 w-3.5" />
+                        <span>排队</span>
+                      </button>
+                    )}
                   {isRunning && (
                     <button
                       type="button"
-                      onClick={(e) => void cancelActiveTurn({ restoreToDraft: e.shiftKey })}
-                      title="停止当前生成 (Esc)"
+                      onClick={(e) => {
+                        disarmEsc();
+                        void cancelActiveTurn({ restoreToDraft: e.shiftKey });
+                      }}
+                      title="停止当前生成（双击 Esc）"
                       aria-label="Stop generation"
                       className="flex h-[32px] w-[32px] shrink-0 items-center justify-center rounded-full bg-[var(--bg-surface-subtle)] text-[var(--ink-secondary)] transition hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
                     >
@@ -1227,23 +1868,27 @@ export function Composer() {
                   )}
                   <button
                     type="button"
-                    disabled={!canSend}
+                    disabled={editQueueStash ? !text.trim() : !canSend}
                     onClick={() => void handleSubmit()}
                     title={
-                      isRunning
-                        ? '立即插话发送 (Enter)'
-                        : activeSessionId
-                          ? '发送 (Enter)'
-                          : '开始对话并发送 (Enter)'
+                      editQueueStash
+                        ? '保存排队消息 (Enter)'
+                        : isRunning
+                          ? '立即插话发送 (Enter) · 加入队列 (Alt+Enter)'
+                          : activeSessionId
+                            ? '发送 (Enter)'
+                            : '开始对话并发送 (Enter)'
                     }
-                    aria-label="Send prompt"
+                    aria-label={editQueueStash ? 'Save queued prompt' : 'Send prompt'}
                     className={`flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-full transition ${
-                      canSend
+                      (editQueueStash ? Boolean(text.trim()) : canSend)
                         ? 'bg-[var(--ink-primary)] text-[var(--bg-surface)] hover:opacity-90'
                         : 'bg-[#9e9ea4]/65 text-white dark:bg-[#4a4a52]/75 dark:text-[#1a1a1e]'
                     }`}
                   >
-                    {isSendingPrompt ? (
+                    {editQueueStash ? (
+                      <Check className="h-4 w-4" strokeWidth={2.3} />
+                    ) : isSendingPrompt ? (
                       <Loader2 className="h-4 w-4 animate-spin" />
                     ) : (
                       <ArrowUp className="h-[17px] w-[17px]" strokeWidth={2.25} />
@@ -1282,6 +1927,15 @@ export function Composer() {
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
+            {escArmed && isRunning && (
+              <span
+                role="status"
+                data-testid="double-esc-hint"
+                className="inline-flex shrink-0 items-center rounded-full bg-[var(--warn-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--warn)]"
+              >
+                再按一次 Esc 停止生成
+              </span>
+            )}
             {(contextUsage || resolvedMetrics) && (
               <div className="relative" ref={contextRef}>
                 <button
@@ -1331,6 +1985,26 @@ export function Composer() {
         </div>
       </div>
     </div>
+  );
+}
+
+function HighlightRuns({ text, indices }: { text: string; indices: readonly number[] }) {
+  const runs = splitHighlightRuns(text, indices);
+  return (
+    <>
+      {runs.map((run, idx) =>
+        run.matched ? (
+          <mark
+            key={idx}
+            className="rounded-[2px] bg-[var(--accent-soft)] px-0 font-semibold text-[var(--accent-ink)]"
+          >
+            {run.text}
+          </mark>
+        ) : (
+          <span key={idx}>{run.text}</span>
+        )
+      )}
+    </>
   );
 }
 
