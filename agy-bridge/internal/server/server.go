@@ -1484,8 +1484,8 @@ func (s *Server) runSyncSessionsFromACP(ctx context.Context) (bool, bool, uint64
 			UpdatedAt: updated,
 		}); uerr == nil {
 			sessionsChanged = true
+			s.markACPSessionCommitted(sessionID)
 		}
-		s.markACPSessionCommitted(sessionID)
 		s.acpMgr.RegisterSessionPool(sessionID, pool)
 	}
 

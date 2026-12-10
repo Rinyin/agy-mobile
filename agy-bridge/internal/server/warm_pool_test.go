@@ -1297,3 +1297,279 @@ func TestPrewarmEndpointAndInfoWarmPoolPayload(t *testing.T) {
 		t.Fatalf("expected 202 disabled, got %d %+v", rDis.StatusCode, disResp)
 	}
 }
+
+func TestWarmPoolClaimRejectsReadySlotDrainedDuringLiveCheck(t *testing.T) {
+	cases := []struct {
+		name        string
+		expectClose bool
+		drain       func(srv *Server, gen uint64)
+	}{
+		{
+			name:        "pause",
+			expectClose: true,
+			drain:       func(srv *Server, _ uint64) { srv.warmPool.Pause(acp.AuthStatusUnauthenticated) },
+		},
+		{
+			name:        "begin_reload",
+			expectClose: true,
+			drain:       func(srv *Server, _ uint64) { srv.warmPool.BeginReload(context.Background()) },
+		},
+		{
+			name:        "shutdown",
+			expectClose: true,
+			drain:       func(srv *Server, _ uint64) { srv.warmPool.Shutdown(context.Background()) },
+		},
+		{
+			name:        "invalidate_pool",
+			expectClose: false,
+			drain:       func(srv *Server, gen uint64) { srv.warmPool.InvalidatePool(acp.PoolStandard, gen) },
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newWarmFakeACP()
+			_, srv, _, dirs := setupWarmPoolTestEnv(t, config.WarmPoolConfig{InitialIdle: intPtr(1), MinIdle: intPtr(0), MaxOverflow: intPtr(1)}, []string{"p1"}, fake, nil, true)
+			waitWarmCond(t, 5*time.Second, "1 ready slot", func() bool {
+				return srv.warmPool.Snapshot().ReadyCount == 1
+			})
+			srv.warmPool.mu.Lock()
+			sid := srv.warmPool.slots[0].sessionID
+			gen := srv.warmPool.slots[0].poolGen
+			srv.warmPool.mu.Unlock()
+
+			var once sync.Once
+			srv.warmPool.isSessionLiveFn = func(id, _ string, _ uint64) bool {
+				if id == sid {
+					once.Do(func() { tc.drain(srv, gen) })
+				}
+				return true
+			}
+
+			meta, _, ok := srv.warmPool.Claim(context.Background(), acp.PoolStandard, "p1", dirs["p1"])
+			if ok || meta != nil {
+				t.Fatalf("expected Claim to reject concurrently drained slot %s, got ok=%v meta=%+v", sid, ok, meta)
+			}
+			snap := srv.warmPool.Snapshot()
+			if snap.Hits != 0 || snap.Misses != 1 {
+				t.Fatalf("expected hits=0 misses=1, got %+v", snap)
+			}
+			waitWarmCond(t, 5*time.Second, "drained slot retired", func() bool {
+				retired, err := srv.store.ListRetiredACPSessions(context.Background())
+				return err == nil && slices.Contains(retired, sid)
+			})
+			if tc.expectClose {
+				waitWarmCond(t, 5*time.Second, "drained slot closed once", func() bool {
+					return slices.Contains(fake.getClosedIDs(), sid)
+				})
+				time.Sleep(30 * time.Millisecond)
+				closeCount := 0
+				for _, cid := range fake.getClosedIDs() {
+					if cid == sid {
+						closeCount++
+					}
+				}
+				if closeCount != 1 {
+					t.Fatalf("expected exactly 1 CloseSession call for %s, got %d", sid, closeCount)
+				}
+			}
+		})
+	}
+}
+
+func TestWarmPoolHintAfterStaleDiscardRespectsLifecycleGuards(t *testing.T) {
+	cases := []struct {
+		name       string
+		transition func(srv *Server)
+	}{
+		{"shutdown", func(srv *Server) { srv.warmPool.Shutdown(context.Background()) }},
+		{"begin_reload", func(srv *Server) { srv.warmPool.BeginReload(context.Background()) }},
+		{"pause", func(srv *Server) { srv.warmPool.Pause(acp.AuthStatusUnauthenticated) }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newWarmFakeACP()
+			_, srv, _, dirs := setupWarmPoolTestEnv(t, config.WarmPoolConfig{InitialIdle: intPtr(1), MinIdle: intPtr(0), MaxOverflow: intPtr(1)}, []string{"p1"}, fake, nil, true)
+			waitWarmCond(t, 5*time.Second, "1 ready slot", func() bool {
+				return srv.warmPool.Snapshot().ReadyCount == 1
+			})
+			beforeNews := len(fake.getNewReqs())
+
+			srv.warmPool.isSessionLiveFn = func(_, _ string, _ uint64) bool { return false }
+			var once sync.Once
+			srv.warmPool.onDiscardStaleFn = func(_ string) {
+				once.Do(func() { tc.transition(srv) })
+			}
+
+			got := srv.warmPool.Hint(acp.PoolStandard, "p1", dirs["p1"])
+			if got != "skipped" {
+				t.Fatalf("expected skipped after %s during stale discard, got %q", tc.name, got)
+			}
+			time.Sleep(30 * time.Millisecond)
+			if afterNews := len(fake.getNewReqs()); afterNews != beforeNews {
+				t.Fatalf("expected no session/new spawned after %s, before=%d after=%d", tc.name, beforeNews, afterNews)
+			}
+			snap := srv.warmPool.Snapshot()
+			if snap.ReadyCount != 0 || snap.WarmingCount != 0 {
+				t.Fatalf("expected empty pool after %s, got %+v", tc.name, snap)
+			}
+		})
+	}
+}
+
+func TestWarmPoolRecoveryGenSurvivesStopBeforeOldDefer(t *testing.T) {
+	fake := newWarmFakeACP()
+	oldInInit := make(chan struct{}, 1)
+	releaseOldInit := make(chan struct{})
+	fake.initErrFn = func(pool string, spawnNum int) *acp.RPCError {
+		if pool == acp.PoolStandard && spawnNum == 2 {
+			select {
+			case oldInInit <- struct{}{}:
+			default:
+			}
+			<-releaseOldInit
+			return &acp.RPCError{Code: -32603, Message: "old attempt failed"}
+		}
+		return nil
+	}
+
+	_, srv, _, _ := setupWarmPoolTestEnv(t, config.WarmPoolConfig{InitialIdle: intPtr(1), MinIdle: intPtr(1), MaxOverflow: intPtr(1)}, []string{"p1"}, fake, nil, false)
+	srv.warmPool.backoffSchedule = []time.Duration{10 * time.Millisecond, 15 * time.Millisecond}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := srv.StartACP(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitWarmCond(t, 5*time.Second, "initial ready slot", func() bool {
+		return srv.warmPool.Snapshot().ReadyCount == 1
+	})
+
+	// Crash standard so recovery loop #1 blocks inside initialize (spawnNum == 2).
+	fake.crashPool(acp.PoolStandard)
+	select {
+	case <-oldInInit:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first recovery attempt")
+	}
+
+	// Trigger reload stop+restart BEFORE recovery loop #1 exits and runs its defer.
+	epoch := srv.warmPool.BeginReload(context.Background())
+	srv.warmPool.FinishReload(epoch, fmt.Errorf("transient reload start failure"))
+
+	srv.warmPool.mu.Lock()
+	recActive := srv.warmPool.recovering
+	newGen := srv.warmPool.recoveryGen
+	srv.warmPool.mu.Unlock()
+	if !recActive || newGen == 0 {
+		close(releaseOldInit)
+		t.Fatalf("expected replacement recovery loop started across stopRecoveryLocked, recovering=%v recoveryGen=%d", recActive, newGen)
+	}
+
+	// Releasing the stale attempt lets its defer run; recoveryGen prevents clearing the new loop's state.
+	close(releaseOldInit)
+	waitWarmCond(t, 5*time.Second, "replacement recovery loop spawns standard and reseeds", func() bool {
+		return fake.getSpawnCount(acp.PoolStandard) >= 3 && srv.warmPool.Snapshot().ReadyCount == 1
+	})
+}
+
+func TestWarmPoolIgnoresExtraAppDataDirExit(t *testing.T) {
+	fake := newWarmFakeACP()
+	_, srv, _, _ := setupWarmPoolTestEnv(t, config.WarmPoolConfig{InitialIdle: intPtr(2), MinIdle: intPtr(1), MaxOverflow: intPtr(1)}, []string{"p1"}, fake, nil, true)
+	waitWarmCond(t, 5*time.Second, "2 standard ready slots", func() bool {
+		return srv.warmPool.Snapshot().ReadyCount == 2
+	})
+	gen := srv.acpMgr.PoolGeneration(acp.PoolStandard)
+	srv.warmPool.mu.Lock()
+	origIDs := []string{srv.warmPool.slots[0].sessionID, srv.warmPool.slots[1].sessionID}
+	srv.warmPool.mu.Unlock()
+
+	srv.warmPool.InvalidatePool("appdir:antigravity-cli", gen)
+	srv.warmPool.HandleUnexpectedExit("appdir:antigravity-cli", gen)
+
+	srv.warmPool.mu.Lock()
+	gotIDs := make([]string, len(srv.warmPool.slots))
+	for i, sl := range srv.warmPool.slots {
+		gotIDs[i] = sl.sessionID
+	}
+	recovering := srv.warmPool.recovering
+	srv.warmPool.mu.Unlock()
+	if !slices.Equal(gotIDs, origIDs) || recovering {
+		t.Fatalf("appdir exit affected standard pool: gotIDs=%v origIDs=%v recovering=%v", gotIDs, origIDs, recovering)
+	}
+	if len(fake.getClosedIDs()) != 0 || fake.getSpawnCount(acp.PoolStandard) != 1 {
+		t.Fatalf("expected no closes or respawns, closed=%v spawns=%d", fake.getClosedIDs(), fake.getSpawnCount(acp.PoolStandard))
+	}
+}
+
+func TestWarmPoolRejectsDefaultCwdGeminiSymlinkAndBlankEnsureMinIdle(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	fakeGemini := filepath.Join(fakeHome, ".gemini")
+	if err := os.MkdirAll(fakeGemini, 0700); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(t.TempDir(), "ws-link")
+	if err := os.Symlink(fakeGemini, linkDir); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	nestedUnderLink := filepath.Join(linkDir, "nested")
+	danglingLink := filepath.Join(t.TempDir(), "dangling-link")
+	if err := os.Symlink(filepath.Join(fakeGemini, "missing-leaf"), danglingLink); err != nil {
+		t.Fatalf("dangling symlink: %v", err)
+	}
+
+	for _, candidate := range []string{linkDir, nestedUnderLink, danglingLink} {
+		if _, ok := isSafeDefaultWorkspacePath(candidate); ok {
+			t.Fatalf("expected isSafeDefaultWorkspacePath to reject %q", candidate)
+		}
+	}
+
+	fake := newWarmFakeACP()
+	_, srv, _, _ := setupWarmPoolTestEnv(t, config.WarmPoolConfig{}, []string{"p1"}, fake, nil, false)
+	srv.cfgMu.Lock()
+	srv.cfg.Agy.DefaultCwd = linkDir
+	srv.cfgMu.Unlock()
+	got := targetPairs(srv.warmPool.planStartupTargets())
+	want := []string{"p1:most_active", "p1:recent"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("expected __none__ omitted for symlinked defaultCwd, got %v want %v", got, want)
+	}
+
+	// With zero configured projects and blocked defaultCwd, no startup targets are emitted.
+	srv.cfgMu.Lock()
+	srv.cfg.Projects = nil
+	srv.cfgMu.Unlock()
+	if gotEmpty := srv.warmPool.planStartupTargets(); len(gotEmpty) != 0 {
+		t.Fatalf("expected empty startup targets, got %v", gotEmpty)
+	}
+
+	// Ensure runWarmSlot refuses a warmNoProjectID slot pointing at nestedUnderLink without invoking session/new.
+	srv.warmPool.mu.Lock()
+	srv.warmPool.nextSlotID++
+	sl := &warmSlot{
+		id:        srv.warmPool.nextSlotID,
+		pool:      acp.PoolStandard,
+		projectID: warmNoProjectID,
+		cwd:       nestedUnderLink,
+		cwdKey:    normalizeCwdKey(nestedUnderLink),
+		role:      warmRoleNoProject,
+		state:     warmStateWarming,
+	}
+	srv.warmPool.spawnSlotLocked(sl)
+	done := sl.done
+	srv.warmPool.mu.Unlock()
+	<-done
+	if sl.err == nil {
+		t.Fatalf("expected runWarmSlot to fail for symlinked defaultCwd")
+	}
+	if _, statErr := os.Lstat(nestedUnderLink); !os.IsNotExist(statErr) {
+		t.Fatalf("expected nested dir under symlinked .gemini not created, statErr=%v", statErr)
+	}
+
+	// Whitespace-only cwd to EnsureMinIdle must be ignored rather than cleaned to ".".
+	srv.warmPool.EnsureMinIdle(acp.PoolStandard, "p1", "   ")
+	if len(fake.getNewReqs()) != 0 {
+		t.Fatalf("expected 0 session/new calls, got %+v", fake.getNewReqs())
+	}
+}
