@@ -630,6 +630,20 @@ func TestGitDiff_UntrackedPreviews(t *testing.T) {
 	}
 }
 
+func TestGitDiff_OversizedUTF8SampleBoundary(t *testing.T) {
+	root := setupGitWorkspace(t)
+	data := []byte(strings.Repeat("x", 8191) + "世" + strings.Repeat("x", int(MaxUntrackedFileBytes)))
+	writeWorkspaceFile(t, root, "oversized-utf8.txt", data)
+
+	res, err := GitDiff(context.Background(), root, "oversized-utf8.txt", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Truncated || !strings.Contains(res.Diff, "[untracked file truncated: exceeds 256 KiB preview limit]") || strings.Contains(res.Diff, "Binary files") {
+		t.Fatalf("oversized UTF-8 preview = %+v", res)
+	}
+}
+
 func TestGitDiff_UntrackedCredentialsAndLinks(t *testing.T) {
 	root := setupGitWorkspace(t)
 	for _, dir := range []string{".gemini", ".GEMINI.", ".GeMiNi. "} {
@@ -691,6 +705,15 @@ func TestGitDiff_UntrackedCaps(t *testing.T) {
 			t.Fatalf("byte cap length=%d, truncated=%v, err=%v", len(res.Diff), res.Truncated, err)
 		}
 	})
+}
+
+func TestGitShow_NonGitDirectory(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not installed")
+	}
+	if _, err := GitShow(context.Background(), t.TempDir(), strings.Repeat("a", 40)); !errors.Is(err, ErrNotGitRepo) {
+		t.Fatalf("expected ErrNotGitRepo, got %v", err)
+	}
 }
 
 func TestGitShow_MetadataValidationAndUnknownCommit(t *testing.T) {

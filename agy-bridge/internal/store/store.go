@@ -653,12 +653,14 @@ func (s *Store) UpdateSessionMeta(ctx context.Context, sessionID string, patch S
 		return nil, fmt.Errorf("read session meta %s: %w", sessionID, err)
 	}
 
-	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	now := time.Now().UTC()
+	nowStr := now.Format(time.RFC3339Nano)
 	titleChanged := false
 	if patch.Title != nil {
 		title := strings.TrimSpace(*patch.Title)
 		if title != sess.Title {
 			sess.Title = title
+			sess.UpdatedAt = now
 			titleChanged = true
 		}
 	}
@@ -688,10 +690,6 @@ UPDATE sessions SET title = ?, pinned = ?, pinned_at = ?, archived = ?, archived
 WHERE session_id = ?;`, sess.Title, sess.Pinned, sess.PinnedAt, sess.Archived, sess.ArchivedAt,
 		titleChanged, nowStr, sessionID); err != nil {
 		return nil, fmt.Errorf("update session meta %s: %w", sessionID, err)
-	}
-	sess, err = scanSession(tx.QueryRowContext(ctx, selectQuery, sessionID))
-	if err != nil {
-		return nil, fmt.Errorf("get updated session meta %s: %w", sessionID, err)
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit session meta tx: %w", err)

@@ -312,9 +312,6 @@ func hasWindowsDrivePrefix(p string) bool {
 func ListFiles(ctx context.Context, projectRoot, relPath, query string, limit int) (*FileIndexResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, DefaultFileIndexTimeout)
 	defer cancel()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	realRoot, err := resolveRealRoot(projectRoot)
 	if err != nil {
 		return nil, err
@@ -412,9 +409,6 @@ func ListFiles(ctx context.Context, projectRoot, relPath, query string, limit in
 		}
 		return res.Files[i].Path < res.Files[j].Path
 	})
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	res.Total = len(res.Files)
 	if res.Total > limit {
 		res.Files = res.Files[:limit]

@@ -313,7 +313,7 @@ func GitDiff(ctx context.Context, projectRoot, relPath string, staged bool) (*Gi
 		original := filepath.Join(realRoot, filepath.FromSlash(strings.ReplaceAll(strings.TrimSpace(relPath), `\`, "/")))
 		info, err := os.Lstat(original)
 		if err != nil || isLinkOrJunction(info.Mode()) || !info.Mode().IsRegular() {
-			return res, ctx.Err()
+			return res, nil
 		}
 		untracked, stderr, _, err := runGit(ctx, realRoot, "ls-files", "--others", "--exclude-standard", "-z", "--", cleanRel)
 		if err != nil {
@@ -340,9 +340,8 @@ func GitDiff(ctx context.Context, projectRoot, relPath string, staged bool) (*Gi
 		}
 		paths := splitNullTerminated(untracked)
 		sort.Strings(paths)
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
+		var diff strings.Builder
+		diff.WriteString(out)
 		appended, totalBytes := 0, 0
 		for _, p := range paths {
 			if err := ctx.Err(); err != nil {
@@ -360,30 +359,25 @@ func GitDiff(ctx context.Context, projectRoot, relPath string, staged bool) (*Gi
 			if patch == "" {
 				continue
 			}
-			if totalBytes+len(patch) > MaxTotalUntrackedDiffBytes && (len(res.Diff) > 0 || appended > 0) {
+			if totalBytes+len(patch) > MaxTotalUntrackedDiffBytes && (diff.Len() > 0 || appended > 0) {
 				res.Truncated = true
 				break
 			}
-			if res.Diff != "" && !strings.HasSuffix(res.Diff, "\n") {
-				res.Diff += "\n"
+			if diff.Len() > 0 && !strings.HasSuffix(diff.String(), "\n") {
+				diff.WriteByte('\n')
 			}
-			res.Diff += patch
+			diff.WriteString(patch)
 			res.Truncated = res.Truncated || truncated
 			appended++
 			totalBytes += len(patch)
 		}
+		res.Diff = diff.String()
 	}
 
-	return res, ctx.Err()
+	return res, nil
 }
 
 func untrackedPatch(ctx context.Context, realRoot, p string) (string, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return "", false, err
-	}
-	if hasCredentialSegment(p) {
-		return "", false, nil
-	}
 	resolved, err := SafeResolvePath(realRoot, p)
 	if err != nil {
 		return "", false, nil
@@ -402,9 +396,6 @@ func untrackedPatch(ctx context.Context, realRoot, p string) (string, bool, erro
 	}
 	data, readErr := io.ReadAll(io.LimitReader(f, readLimit))
 	f.Close()
-	if err := ctx.Err(); err != nil {
-		return "", false, err
-	}
 	if readErr != nil {
 		return "", false, readErr
 	}
@@ -414,6 +405,14 @@ func untrackedPatch(ctx context.Context, realRoot, p string) (string, bool, erro
 		sample := data
 		if len(sample) > 8192 {
 			sample = sample[:8192]
+		}
+		for start := len(sample) - 1; start >= 0 && len(sample)-start < utf8.UTFMax; start-- {
+			if utf8.RuneStart(sample[start]) {
+				if !utf8.FullRune(sample[start:]) {
+					sample = sample[:start]
+				}
+				break
+			}
 		}
 		if isBinaryContent(sample) {
 			fmt.Fprintf(&patch, "Binary files /dev/null and b/%s differ\n", p)
@@ -452,7 +451,7 @@ func GitShow(ctx context.Context, projectRoot, hash string) (*GitShowResult, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, DefaultGitTimeout)
 	defer cancel()
-	realRoot, err := resolveRealRoot(projectRoot)
+	realRoot, err := ensureGitRepo(ctx, projectRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -495,7 +494,7 @@ func GitShow(ctx context.Context, projectRoot, hash string) (*GitShowResult, err
 		res.Truncated = true
 	}
 	res.Diff = diff
-	return res, ctx.Err()
+	return res, nil
 }
 
 // GitLog returns recent commits (newest first) in projectRoot.
