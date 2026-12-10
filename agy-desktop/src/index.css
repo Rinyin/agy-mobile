@@ -340,3 +340,51 @@ kbd,
 [data-theme="dark"] .tok-type {
   color: #67d4ea;
 }
+
+/* Non-inherited custom properties for Hermes-style sticky prompt header clipping (degrades smoothly if unsupported) */
+@property --sticky-prompt-clip {
+  syntax: '<number>';
+  inherits: false;
+  initial-value: 0;
+}
+
+@property --sticky-prompt-edge {
+  syntax: '<number>';
+  inherits: false;
+  initial-value: 0;
+}
+
+.tern-sticky-prompt {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  transition: box-shadow 140ms ease, background-color 140ms ease;
+}
+
+.tern-sticky-prompt[data-stuck="true"] {
+  background: color-mix(in srgb, var(--bg-canvas) 88%, transparent);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow: 0 6px 14px -10px rgba(0, 0, 0, 0.22);
+}
+
+.tern-sticky-body {
+  --sticky-prompt-clip: 0;
+  --sticky-prompt-edge: 0;
+  clip-path: inset(calc(var(--sticky-prompt-clip) * 1px) -8px 0px -8px);
+}
+
+@supports (mask-image: linear-gradient(#000, #000)) {
+  .tern-sticky-body {
+    mask-image: linear-gradient(
+      to bottom,
+      transparent calc(var(--sticky-prompt-clip) * 1px),
+      #000 calc((var(--sticky-prompt-clip) + var(--sticky-prompt-edge) * 14) * 1px)
+    );
+    -webkit-mask-image: linear-gradient(
+      to bottom,
+      transparent calc(var(--sticky-prompt-clip) * 1px),
+      #000 calc((var(--sticky-prompt-clip) + var(--sticky-prompt-edge) * 14) * 1px)
+    );
+  }
+}

@@ -297,8 +297,9 @@ describe('Desktop UI Components & Store Transitions', () => {
       expect(screen.getByText('High Risk')).toBeInTheDocument();
     });
 
-    // 1. PermissionBar Allow All in Session -> enables bypass & clears permissions + top-right toast
+    // 1. PermissionBar Allow All in Session -> requires inline 2-step confirmation, then enables bypass
     fireEvent.click(screen.getByRole('button', { name: 'Allow All in Session' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm Allow All' }));
     await waitFor(() => {
       expect(useAppStore.getState().pendingPermissions).toHaveLength(0);
       expect(screen.getByTestId('allow-all-pill')).toBeInTheDocument();

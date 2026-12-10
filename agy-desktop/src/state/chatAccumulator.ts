@@ -3,6 +3,8 @@ import type {
   AttachmentSummary,
   ChatItem,
   ChatTimelineEntry,
+  CheckpointInfo,
+  CheckpointPhase,
   ContextUsage,
   EventEnvelope,
   PlanStep,
@@ -14,7 +16,7 @@ import type {
   TurnMetrics,
 } from '../types/models';
 import { normalizeSlashCommands, parseSessionConfigOptions } from '../api/bridgeClient';
-import { mergeContextUsage, normalizeContextUsage } from '../utils/format';
+import { formatDurationMs, mergeContextUsage, normalizeContextUsage } from '../utils/format';
 import {
   accumulateSessionMetrics,
   computeTurnMetricsFromUsage,
@@ -36,6 +38,168 @@ export interface AccumulatedSessionStatus {
   parkedWaitingSubagents: boolean;
 }
 
+export interface ToolCallTiming {
+  startedAtMs?: number;
+  completedAtMs?: number;
+}
+
+export type SemanticToolKind =
+  | 'read'
+  | 'edit'
+  | 'write'
+  | 'search'
+  | 'shell'
+  | 'web'
+  | 'agent'
+  | 'tool';
+
+const toolTimingMap = new WeakMap<ChatItem, ToolCallTiming>();
+
+function stampToolTiming<T extends ChatItem>(item: T, timing: ToolCallTiming): T {
+  toolTimingMap.set(item, timing);
+  return item;
+}
+
+export function getToolCallTiming(
+  item: Extract<ChatItem, { kind: 'tool_call' }>
+): ToolCallTiming {
+  const stored = toolTimingMap.get(item);
+  if (stored) return stored;
+  const parsed = parseTimestampMs(item.timestamp);
+  return parsed !== null ? { startedAtMs: parsed } : {};
+}
+
+export function getOperationGroupDurationMs(
+  items: readonly ChatItem[],
+  nowMs?: number
+): number | null {
+  let minStart = Infinity;
+  let maxEnd = -Infinity;
+  for (const it of items) {
+    if (it.kind !== 'tool_call') continue;
+    const timing = getToolCallTiming(it);
+    if (timing.startedAtMs === undefined) continue;
+    if (timing.startedAtMs < minStart) minStart = timing.startedAtMs;
+    const end =
+      timing.completedAtMs ??
+      (!isTerminalToolStatus(it.status) && nowMs !== undefined ? nowMs : timing.startedAtMs);
+    if (end > maxEnd) maxEnd = end;
+  }
+  if (!Number.isFinite(minStart) || !Number.isFinite(maxEnd) || maxEnd <= minStart) {
+    return null;
+  }
+  return maxEnd - minStart;
+}
+
+export function classifyToolKind(toolName: string, title = ''): SemanticToolKind {
+  const name = toolName.trim();
+  const combined = `${name} ${title}`;
+  if (/(?:run_command|command_status|send_command_input|\bcommand\b|\bshell\b|\bbash\b|\bzsh\b|\bpowershell\b|\bexec\b|\bterminal\b)/i.test(name)) {
+    return 'shell';
+  }
+  if (/(?:edit_file|replace_file|multi_replace|apply_patch|update_file|\bedit\b|\bpatch\b)/i.test(name)) {
+    return 'edit';
+  }
+  if (/(?:write_file|write_to_file|create_file|save_file|delete_file|remove_file|\bwrite\b)/i.test(name)) {
+    return 'write';
+  }
+  if (/(?:grep_search|find_by_name|list_dir|list_files|\bgrep\b|\bglob\b|\bsearch\b|\bripgrep\b|\bfind\b)/i.test(name)) {
+    return 'search';
+  }
+  if (/(?:search_web|web_search|read_url|web_fetch|\bfetch\b|\bhttp\b|\bbrowser\b)/i.test(name)) {
+    return 'web';
+  }
+  if (/(?:invoke_subagent|run_workflow|\bsubagent\b|\bswarm|\bagent\b)/i.test(name)) {
+    return 'agent';
+  }
+  if (/(?:read_file|view_file|open_file|\bread\b|\bcat\b)/i.test(name)) {
+    return 'read';
+  }
+  if (/\b(?:run|exec|bash|shell)\b/i.test(combined)) return 'shell';
+  return 'tool';
+}
+
+const TOOL_PATH_KEYS = [
+  'Path',
+  'path',
+  'file_path',
+  'filePath',
+  'TargetFile',
+  'target_file',
+  'AbsolutePath',
+  'absolute_path',
+  'File',
+  'file',
+] as const;
+
+const INLINE_PATH_RE =
+  /(?:[A-Za-z]:\\|\/|\.\.?\/|[\w.-]+\/)[\w./\\-]+\.[A-Za-z0-9]{1,12}/;
+
+function hasForbiddenGeminiSegment(rawPath: string): boolean {
+  return rawPath
+    .split(/[\\/]+/)
+    .some((seg) => seg.replace(/[. ]+$/, '').toLowerCase() === '.gemini');
+}
+
+function sanitizeCandidateToolPath(raw: string): string | null {
+  const clean = raw.trim().replace(/^['"`(]+|['"`),:;]+$/g, '');
+  if (!clean || clean.length > 260) return null;
+  if (/^(?:https?|mailto|javascript|data):/i.test(clean)) return null;
+  if (hasForbiddenGeminiSegment(clean)) return null;
+  return clean;
+}
+
+export function extractToolFilePath(
+  item: Extract<ChatItem, { kind: 'tool_call' }>
+): string | null {
+  const rawInput = item.inputSummary.trim();
+  if (rawInput.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(rawInput) as Record<string, unknown>;
+      for (const key of TOOL_PATH_KEYS) {
+        const val = parsed[key];
+        if (typeof val === 'string') {
+          const ok = sanitizeCandidateToolPath(val);
+          if (ok) return ok;
+        }
+      }
+    } catch {
+      // Fall through to inline regex detection for non-JSON summaries.
+    }
+  }
+  for (const source of [item.title, rawInput.split('\n')[0] ?? '']) {
+    const match = INLINE_PATH_RE.exec(source);
+    if (match) {
+      const ok = sanitizeCandidateToolPath(match[0]);
+      if (ok) return ok;
+    }
+  }
+  return null;
+}
+
+const CHECKPOINT_PHASES: ReadonlySet<string> = new Set(['pre', 'post', 'pre_restore', 'restore']);
+
+function parseCheckpointInfo(
+  obj: Record<string, unknown> | null,
+  fallbackTs: string
+): CheckpointInfo | null {
+  if (!obj) return null;
+  const turnId = strField(obj, 'turn_id', 'turnId');
+  if (!turnId) return null;
+  const phase = strField(obj, 'phase') ?? '';
+  return {
+    turn_id: turnId,
+    ref: strField(obj, 'ref') ?? '',
+    commit: strField(obj, 'commit') ?? '',
+    base_commit: strField(obj, 'base_commit', 'baseCommit') ?? '',
+    files_changed: numField(obj, 'files_changed', 'filesChanged'),
+    additions: numField(obj, 'additions'),
+    deletions: numField(obj, 'deletions'),
+    created_at: strField(obj, 'created_at', 'createdAt') ?? fallbackTs,
+    ...(CHECKPOINT_PHASES.has(phase) ? { phase: phase as CheckpointPhase } : {}),
+  };
+}
+
 export interface AccumulatedSessionTimeline {
   items: ChatItem[];
   latestConfig: SessionConfigOptions | null;
@@ -45,6 +209,7 @@ export interface AccumulatedSessionTimeline {
   latestAgentActivity: AgentActivity | null;
   latestCommands: SlashCommandItem[] | null;
   latestSessionStatus: AccumulatedSessionStatus | null;
+  checkpoints?: CheckpointInfo[];
 }
 
 function normalizeSessionStatusValue(raw?: string | null): SessionStatus | null {
@@ -161,7 +326,8 @@ function extractTextOrJson(val: unknown): string {
 
 function extractToolOutput(obj: Record<string, unknown> | null): string {
   if (!obj) return '';
-  const direct = obj.output ?? obj.rawOutput ?? obj.result ?? obj.content;
+  const direct =
+    obj.output ?? obj.combinedOutput ?? obj.combined_output ?? obj.rawOutput ?? obj.result ?? obj.content;
   if (direct === null || direct === undefined) return '';
   if (typeof direct === 'string') return direct;
   if (Array.isArray(direct)) {
@@ -363,7 +529,9 @@ export function reconcileItemsForIdle(items: ChatItem[]): ChatItem[] {
   if (!needsChange) return items;
   return items.map((item) => {
     if (item.kind === 'tool_call' && !isTerminalToolStatus(item.status)) {
-      return { ...item, status: 'completed' };
+      const prior = toolTimingMap.get(item);
+      const next: ChatItem = { ...item, status: 'completed' };
+      return prior ? stampToolTiming(next, prior) : next;
     }
     if ((item.kind === 'agent_message' || item.kind === 'thought_block') && item.isStreaming) {
       return { ...item, isStreaming: false };
@@ -395,6 +563,7 @@ export class IncrementalChatAccumulator {
   latestAgentActivity: AgentActivity | null = null;
   latestCommands: SlashCommandItem[] | null = null;
   latestSessionStatus: AccumulatedSessionStatus | null = null;
+  latestCheckpoints: CheckpointInfo[] = [];
   hasRewindUsage = false;
   hasRewindMetrics = false;
 
@@ -520,6 +689,7 @@ export class IncrementalChatAccumulator {
       latestAgentActivity: this.latestAgentActivity,
       latestCommands: this.latestCommands,
       latestSessionStatus: this.latestSessionStatus,
+      ...(this.latestCheckpoints.length > 0 ? { checkpoints: [...this.latestCheckpoints] } : {}),
     };
   }
 
@@ -548,6 +718,7 @@ export class IncrementalChatAccumulator {
     this.latestAgentActivity = null;
     this.latestCommands = null;
     this.latestSessionStatus = null;
+    this.latestCheckpoints = [];
     this.hasRewindUsage = false;
     this.hasRewindMetrics = false;
 
@@ -569,12 +740,26 @@ export class IncrementalChatAccumulator {
     }
   }
 
-  private settleNonTerminalToolCalls(targetStatus: ToolCallStatus) {
+  private recordCheckpoint(obj: Record<string, unknown> | null, fallbackTs: string) {
+    const cp = parseCheckpointInfo(obj, fallbackTs);
+    if (!cp) return;
+    this.latestCheckpoints = [
+      cp,
+      ...this.latestCheckpoints.filter((entry) => entry.turn_id !== cp.turn_id),
+    ];
+  }
+
+  private settleNonTerminalToolCalls(targetStatus: ToolCallStatus, settledAtMs?: number | null) {
     if (this.unsettledToolIndices.size === 0) return;
     for (const idx of this.unsettledToolIndices) {
       const item = this.items[idx];
       if (item && item.kind === 'tool_call' && !isTerminalToolStatus(item.status)) {
-        this.items[idx] = { ...item, status: targetStatus };
+        const prior = toolTimingMap.get(item) ?? {};
+        const next: ChatItem = { ...item, status: targetStatus };
+        this.items[idx] = stampToolTiming(next, {
+          ...prior,
+          ...(settledAtMs && !prior.completedAtMs ? { completedAtMs: settledAtMs } : {}),
+        });
       }
     }
     this.unsettledToolIndices.clear();
@@ -598,10 +783,11 @@ export class IncrementalChatAccumulator {
       }
 
       case 'turn.started': {
+        const eventTsMs = parseTimestampMs(env.ts);
         this.finalizeStreamingItems();
-        this.settleNonTerminalToolCalls('completed');
+        this.settleNonTerminalToolCalls('completed', eventTsMs);
         this.currentTurnPlanIndex = null;
-        this.currentTurnStartedAtMs = parseTimestampMs(env.ts) ?? Date.now();
+        this.currentTurnStartedAtMs = eventTsMs ?? Date.now();
         this.currentTurnFirstChunkAtMs = null;
         this.latestSessionStatus = { status: 'running', parkedWaitingSubagents: false };
         const turnId = strField(payload, 'turn_id', 'turnId') ?? '';
@@ -681,7 +867,7 @@ export class IncrementalChatAccumulator {
               this.items[this.items.length - 1] = { ...last, text: last.text + delta };
             } else {
               this.finalizeStreamingItems();
-              this.settleNonTerminalToolCalls('completed');
+              this.settleNonTerminalToolCalls('completed', chunkTs);
               this.items.push({
                 kind: 'agent_message',
                 id: `msg_${env.seq}`,
@@ -786,26 +972,38 @@ export class IncrementalChatAccumulator {
               strField(payload, 'diff_preview', 'diffPreview') ??
               null;
 
+            const eventTsMs = parseTimestampMs(env.ts) ?? undefined;
             const existingIdx = this.toolIndexById.get(toolId);
             if (existingIdx !== undefined && this.items[existingIdx]?.kind === 'tool_call') {
               const existing = this.items[existingIdx];
+              const priorTiming = toolTimingMap.get(existing) ?? {
+                startedAtMs: parseTimestampMs(existing.timestamp) ?? undefined,
+              };
               let nextStatus: ToolCallStatus = existing.status;
               if (resolvedIncoming && isTerminalToolStatus(resolvedIncoming)) {
                 nextStatus = resolvedIncoming;
               } else if (!isTerminalToolStatus(existing.status) && resolvedIncoming) {
                 nextStatus = resolvedIncoming;
               }
-              const updated: ChatItem = {
-                ...existing,
-                toolName: toolName || existing.toolName,
-                title: title || existing.title,
-                status: nextStatus,
-                inputSummary: inputSummary || existing.inputSummary,
-                output: mergeToolOutput(existing.output, output),
-                diffPreview: diffPreview || existing.diffPreview,
-              };
+              const becameTerminal = isTerminalToolStatus(nextStatus);
+              const updated: ChatItem = stampToolTiming(
+                {
+                  ...existing,
+                  toolName: toolName || existing.toolName,
+                  title: title || existing.title,
+                  status: nextStatus,
+                  inputSummary: inputSummary || existing.inputSummary,
+                  output: mergeToolOutput(existing.output, output),
+                  diffPreview: diffPreview || existing.diffPreview,
+                },
+                {
+                  startedAtMs: priorTiming.startedAtMs ?? eventTsMs,
+                  completedAtMs:
+                    priorTiming.completedAtMs ?? (becameTerminal ? eventTsMs : undefined),
+                }
+              );
               this.items[existingIdx] = updated;
-              if (isTerminalToolStatus(nextStatus)) {
+              if (becameTerminal) {
                 this.unsettledToolIndices.delete(existingIdx);
               } else {
                 this.unsettledToolIndices.add(existingIdx);
@@ -813,23 +1011,30 @@ export class IncrementalChatAccumulator {
             } else {
               this.finalizeStreamingItems();
               const initialStatus: ToolCallStatus = resolvedIncoming || 'running';
-              const card: ChatItem = {
-                kind: 'tool_call',
-                id: `tool_${toolId}`,
-                seq: env.seq,
-                timestamp: env.ts,
-                toolCallId: toolId,
-                toolName: toolName || title || 'Tool',
-                title: title || toolName,
-                status: initialStatus,
-                inputSummary,
-                output,
-                diffPreview,
-              };
+              const isInitiallyTerminal = isTerminalToolStatus(initialStatus);
+              const card: ChatItem = stampToolTiming(
+                {
+                  kind: 'tool_call',
+                  id: `tool_${toolId}`,
+                  seq: env.seq,
+                  timestamp: env.ts,
+                  toolCallId: toolId,
+                  toolName: toolName || title || 'Tool',
+                  title: title || toolName,
+                  status: initialStatus,
+                  inputSummary,
+                  output,
+                  diffPreview,
+                },
+                {
+                  startedAtMs: eventTsMs,
+                  ...(isInitiallyTerminal && eventTsMs ? { completedAtMs: eventTsMs } : {}),
+                }
+              );
               const newIdx = this.items.length;
               this.toolIndexById.set(toolId, newIdx);
               this.items.push(card);
-              if (!isTerminalToolStatus(initialStatus)) {
+              if (!isInitiallyTerminal) {
                 this.unsettledToolIndices.add(newIdx);
               }
             }
@@ -943,11 +1148,17 @@ export class IncrementalChatAccumulator {
         break;
       }
 
+      case 'turn.checkpoint': {
+        this.recordCheckpoint(payload, env.ts);
+        break;
+      }
+
       case 'turn.completed': {
         this.finalizeStreamingItems();
         const stopReason = strField(payload, 'stop_reason', 'stopReason') ?? '';
         const isCancelled = stopReason.toLowerCase() === 'cancelled' || stopReason.toLowerCase() === 'canceled';
-        this.settleNonTerminalToolCalls(isCancelled ? 'cancelled' : 'completed');
+        this.settleNonTerminalToolCalls(isCancelled ? 'cancelled' : 'completed', parseTimestampMs(env.ts));
+        this.recordCheckpoint(asObj(payload.checkpoint), env.ts);
         this.latestSessionStatus = { status: 'idle', parkedWaitingSubagents: false };
         const usage = extractContextUsage(payload, env.ts);
         if (usage) {
@@ -1034,7 +1245,7 @@ export class IncrementalChatAccumulator {
           errorCode.toLowerCase() === 'cancelled' ||
           errorCode.toLowerCase() === 'canceled' ||
           message.toLowerCase().includes('cancel');
-        this.settleNonTerminalToolCalls(isCancelled ? 'cancelled' : 'failed');
+        this.settleNonTerminalToolCalls(isCancelled ? 'cancelled' : 'failed', parseTimestampMs(env.ts));
         this.latestSessionStatus = {
           status: isCancelled ? 'idle' : 'error',
           parkedWaitingSubagents: false,
@@ -1143,15 +1354,33 @@ export function formatOperationSummary(
   let thoughts = 0;
   let tools = 0;
   let plans = 0;
+  const kindCounts: Partial<Record<SemanticToolKind, number>> = {};
   for (const it of items) {
     if (it.kind === 'thought_block') thoughts++;
-    else if (it.kind === 'tool_call') tools++;
-    else if (it.kind === 'plan_card') plans++;
+    else if (it.kind === 'tool_call') {
+      tools++;
+      const kind = classifyToolKind(it.toolName, it.title);
+      kindCounts[kind] = (kindCounts[kind] ?? 0) + 1;
+    } else if (it.kind === 'plan_card') plans++;
   }
 
+  const semanticLabels: [SemanticToolKind, string, string][] = [
+    ['read', '1 read', 'reads'],
+    ['search', '1 search', 'searches'],
+    ['edit', '1 edit', 'edits'],
+    ['write', '1 write', 'writes'],
+    ['shell', '1 cmd', 'cmds'],
+    ['web', '1 web', 'web'],
+    ['agent', '1 agent', 'agents'],
+  ];
   const parts: string[] = [];
   if (thoughts === 1) parts.push('Thought');
   else if (thoughts > 1) parts.push(`${thoughts} thoughts`);
+  for (const [kind, singular, plural] of semanticLabels) {
+    const count = kindCounts[kind] ?? 0;
+    if (count === 1) parts.push(singular);
+    else if (count > 1) parts.push(`${count} ${plural}`);
+  }
   if (tools === 1) parts.push('1 tool call');
   else if (tools > 1) parts.push(`${tools} tool calls`);
   if (plans > 0) parts.push('plan');
@@ -1164,5 +1393,7 @@ export function formatOperationSummary(
         ? `Ran ${items.length} steps · with errors`
         : `Explored ${items.length} steps`;
 
-  return parts.length > 0 ? `${prefix} (${parts.join(' · ')})` : prefix;
+  const durationMs = !isActive ? getOperationGroupDurationMs(items) : null;
+  const durationSuffix = durationMs !== null && durationMs >= 100 ? ` · ${formatDurationMs(durationMs)}` : '';
+  return parts.length > 0 ? `${prefix} (${parts.join(' · ')})${durationSuffix}` : `${prefix}${durationSuffix}`;
 }

@@ -1,29 +1,85 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowLeft,
   Clock,
   Folder,
+  Info,
   KeyRound,
   MessageSquare,
   RefreshCw,
   Shield,
+  ShieldAlert,
   Users,
+  X,
 } from 'lucide-react';
+import { useStickyPromptClip } from '../lib/useStickyPromptClip';
 import { buildChatTimelineEntries } from '../state/chatAccumulator';
 import { PROJECT_FILTER_NONE, sessionKey, useAppStore } from '../state/useAppStore';
-import type { ChatItem, ProjectSummary, SessionSummary } from '../types/models';
+import type {
+  AttachmentSummary,
+  ChatItem,
+  ChatTimelineEntry,
+  CheckpointInfo,
+  PendingPermission,
+  ProjectSummary,
+  SessionSummary,
+} from '../types/models';
 import { BranchSwitcher } from './BranchSwitcher';
 import { BrandMark } from './BrandMark';
 import { Composer } from './Composer';
 import { PermissionBar } from './PermissionBar';
-import { TimelineEntryView } from './TimelineItems';
+import { CheckpointTurnFooter, TimelineEntryView } from './TimelineItems';
 
 const EMPTY_SESSIONS: SessionSummary[] = [];
 const EMPTY_PROJECTS: ProjectSummary[] = [];
 const EMPTY_CHAT_ITEMS: ChatItem[] = [];
+const EMPTY_CHECKPOINTS: CheckpointInfo[] = [];
+
+interface TimelineTurnSection {
+  turnKey: string;
+  turnId: string;
+  userEntry: Extract<ChatTimelineEntry, { type: 'single' }> | null;
+  bodyEntries: ChatTimelineEntry[];
+  checkpointTargetKey: string | null;
+}
+
+function groupEntriesByTurn(entries: readonly ChatTimelineEntry[]): TimelineTurnSection[] {
+  const sections: TimelineTurnSection[] = [];
+  let current: TimelineTurnSection | null = null;
+
+  for (const entry of entries) {
+    if (entry.type === 'single' && entry.item.kind === 'user_message') {
+      current = {
+        turnKey: entry.stableKey,
+        turnId: entry.item.turnId,
+        userEntry: entry,
+        bodyEntries: [],
+        checkpointTargetKey: null,
+      };
+      sections.push(current);
+      continue;
+    }
+    if (!current) {
+      current = {
+        turnKey: `lead_${entry.stableKey}`,
+        turnId: '',
+        userEntry: null,
+        bodyEntries: [],
+        checkpointTargetKey: null,
+      };
+      sections.push(current);
+    }
+    current.bodyEntries.push(entry);
+    if (entry.type === 'single' && entry.item.kind === 'agent_message' && !entry.item.isStreaming) {
+      current.checkpointTargetKey = entry.stableKey;
+    }
+  }
+  return sections;
+}
 
 export function ChatCanvas() {
+  const demoMode = useAppStore((s) => s.demoMode);
   const servers = useAppStore((s) => s.servers);
   const activeServerId = useAppStore((s) => s.activeServerId);
   const activeSessionId = useAppStore((s) => s.activeSessionId);
@@ -33,9 +89,14 @@ export function ChatCanvas() {
   const draftSandbox = useAppStore((s) => s.draftSandbox);
   const parentBreadcrumb = useAppStore((s) => s.parentBreadcrumb);
   const pendingPermissions = useAppStore((s) => s.pendingPermissions);
+  const checkpointsUnsupported = useAppStore((s) =>
+    Boolean(s.unsupportedCapabilitiesByServer[s.activeServerId]?.checkpoints)
+  );
 
   const key = activeSessionId ? sessionKey(activeServerId, activeSessionId) : '';
   const items = useAppStore((s) => (key ? s.chatItemsBySession[key] : undefined)) ?? EMPTY_CHAT_ITEMS;
+  const checkpoints =
+    useAppStore((s) => (key ? s.checkpointsBySession[key] : undefined)) ?? EMPTY_CHECKPOINTS;
   const pendingDraftMessage = useAppStore((s) => s.pendingDraftMessage);
   const parkedFromStore = useAppStore((s) => (key ? Boolean(s.parkedBySession[key]) : false));
 
@@ -49,6 +110,9 @@ export function ChatCanvas() {
   const openFileLink = useAppStore((s) => s.openFileLink);
   const rewindSession = useAppStore((s) => s.rewindSession);
   const forkSession = useAppStore((s) => s.forkSession);
+  const loadCheckpoints = useAppStore((s) => s.loadCheckpoints);
+  const getCheckpointDiff = useAppStore((s) => s.getCheckpointDiff);
+  const restoreCheckpoint = useAppStore((s) => s.restoreCheckpoint);
 
   const activeServer = useMemo(
     () => servers.find((s) => s.id === activeServerId) ?? null,
@@ -97,6 +161,18 @@ export function ChatCanvas() {
     [displayItems, isSessionActive, isSessionParked]
   );
 
+  const turnSections = useMemo(() => groupEntriesByTurn(entries), [entries]);
+
+  const checkpointByTurnId = useMemo(() => {
+    const map = new Map<string, CheckpointInfo>();
+    for (const cp of checkpoints) {
+      if (cp.turn_id && !map.has(cp.turn_id)) {
+        map.set(cp.turn_id, cp);
+      }
+    }
+    return map;
+  }, [checkpoints]);
+
   const activeSessionPerms = useMemo(
     () =>
       pendingPermissions.filter(
@@ -105,34 +181,173 @@ export function ChatCanvas() {
     [pendingPermissions, activeServerId, activeSessionId]
   );
 
+  const mainRef = useRef<HTMLElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const footerDockRef = useRef<HTMLDivElement>(null);
+  const approvalHostRef = useRef<HTMLDivElement>(null);
+  const prevItemCountRef = useRef(displayItems.length);
+  const prevTailLenRef = useRef(0);
+
   const [autoScroll, setAutoScroll] = useState(true);
+  const [unseenUpdates, setUnseenUpdates] = useState(0);
+  const [rewindNoticeVisible, setRewindNoticeVisible] = useState(false);
+
+  // Hydrate recorded checkpoints for live sessions (graceful no-op on 404/405 legacy bridges)
+  useEffect(() => {
+    if (
+      demoMode ||
+      !activeSessionId ||
+      activeServer?.connectionState !== 'connected' ||
+      checkpointsUnsupported
+    ) {
+      return;
+    }
+    void loadCheckpoints(activeServerId, activeSessionId).catch(() => {});
+  }, [
+    demoMode,
+    activeServerId,
+    activeSessionId,
+    activeServer?.connectionState,
+    checkpointsUnsupported,
+    loadCheckpoints,
+  ]);
+
+  // Deterministically re-enable autoScroll & reset transient banners on session switch
+  useEffect(() => {
+    setAutoScroll(true);
+    setUnseenUpdates(0);
+    setRewindNoticeVisible(false);
+    prevItemCountRef.current = displayItems.length;
+    const tail = displayItems[displayItems.length - 1];
+    prevTailLenRef.current = tail && 'text' in tail ? tail.text.length : 0;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeServerId, activeSessionId]);
+
+  // Expose live measured footer dock height as `--composer-height`
+  useEffect(() => {
+    const mainEl = mainRef.current;
+    const dockEl = footerDockRef.current;
+    if (!mainEl || !dockEl) return;
+    const syncHeight = () => {
+      mainEl.style.setProperty('--composer-height', `${Math.round(dockEl.getBoundingClientRect().height)}px`);
+    };
+    syncHeight();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(syncHeight);
+    ro.observe(dockEl);
+    return () => ro.disconnect();
+  }, []);
+
+  useStickyPromptClip(scrollRef, key, turnSections.length);
 
   useEffect(() => {
-    const el = scrollRef.current;
-    if (!el || !autoScroll) return;
-    el.scrollTop = el.scrollHeight;
-  }, [entries, autoScroll, activeSessionId]);
+    const tail = displayItems[displayItems.length - 1];
+    const tailLen = tail && 'text' in tail ? tail.text.length : 0;
+    const added = Math.max(0, displayItems.length - prevItemCountRef.current);
+    const tailGrew = displayItems.length === prevItemCountRef.current && tailLen > prevTailLenRef.current;
+    prevItemCountRef.current = displayItems.length;
+    prevTailLenRef.current = tailLen;
 
-  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (autoScroll) {
+      if (el) el.scrollTop = el.scrollHeight;
+      return;
+    }
+    if (added > 0) {
+      setUnseenUpdates((n) => n + added);
+    } else if (tailGrew) {
+      setUnseenUpdates((n) => Math.max(1, n));
+    }
+  }, [displayItems, entries, autoScroll, activeSessionId]);
+
+  const handleScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setAutoScroll(distanceFromBottom < 80);
-  };
+    const atBottom = distanceFromBottom < 80;
+    setAutoScroll(atBottom);
+    if (atBottom) setUnseenUpdates(0);
+  }, []);
 
-  const scrollToBottom = () => {
+  const scrollToBottom = useCallback(() => {
     const el = scrollRef.current;
-    if (!el) return;
-    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    if (el) {
+      el.scrollTo?.({ top: el.scrollHeight, behavior: 'smooth' });
+      if (!el.scrollTo) el.scrollTop = el.scrollHeight;
+    }
     setAutoScroll(true);
-  };
+    setUnseenUpdates(0);
+  }, []);
+
+  const jumpToApproval = useCallback(() => {
+    const stackEl = approvalHostRef.current?.querySelector<HTMLElement>('[data-approval-stack]');
+    stackEl?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    scrollToBottom();
+  }, [scrollToBottom]);
+
+  // Stabilized callbacks preserving React.memo across streaming updates
+  const handlePreviewAttachment = useCallback(
+    (att: AttachmentSummary) => {
+      setPreviewAttachment({
+        filename: att.filename,
+        url: att.local_preview_url,
+        mimeType: att.mime_type,
+        size: att.size,
+      });
+    },
+    [setPreviewAttachment]
+  );
+
+  const handleRewind = useCallback(
+    (seq: number) => {
+      void rewindSession(seq).then((ok) => {
+        if (ok) setRewindNoticeVisible(true);
+      });
+    },
+    [rewindSession]
+  );
+
+  const handleEditAndResend = useCallback(
+    (seq: number, nextText: string) => {
+      void rewindSession(seq, nextText).then((ok) => {
+        if (ok) setRewindNoticeVisible(true);
+      });
+    },
+    [rewindSession]
+  );
+
+  const handleFork = useCallback(
+    (seq: number) => {
+      void forkSession({ upToSeq: seq });
+    },
+    [forkSession]
+  );
+
+  const handleAllowAllInSession = useCallback(
+    (perm: PendingPermission) => allowAllInSession(perm.server_id, perm.session_id),
+    [allowAllInSession]
+  );
+
+  const handleLoadCheckpointDiff = useCallback(
+    (turnId: string) => getCheckpointDiff(turnId),
+    [getCheckpointDiff]
+  );
+
+  const handleRestoreCheckpoint = useCallback(
+    (turnId: string) => restoreCheckpoint(turnId),
+    [restoreCheckpoint]
+  );
 
   const needsAuth = activeServer?.info?.auth_status === 'unauthenticated';
   const proxyPendingReload = Boolean(activeServer?.proxyStatus?.reload_pending);
+  const hasPendingApproval = activeSessionPerms.length > 0;
+  const showJumpPill = !autoScroll && Boolean(activeSession) && entries.length > 0;
 
   return (
-    <main className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]">
+    <main
+      ref={mainRef}
+      className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]"
+    >
       {/* Subtle Thread Header (only shown in active session or breadcrumb; empty draft canvas stays pure Codex airy!) */}
       {(activeSession || parentBreadcrumb) && (
         <div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)]/80 px-5">
@@ -239,105 +454,224 @@ export function ChatCanvas() {
         </div>
       )}
 
-      {/* Scrollable Reading Column */}
-      <div
-        ref={scrollRef}
-        onScroll={handleScroll}
-        className="relative min-h-0 flex-1 overflow-y-auto px-6 py-4"
-      >
-        {!activeSession && entries.length === 0 ? (
-          /* Codex-Style Ultra-Calm Empty Draft Canvas */
-          <div
-            data-testid="draft-canvas"
-            className="mx-auto flex h-full max-w-[600px] flex-col items-center justify-center pb-10 text-center"
-          >
-            <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--bg-surface-subtle)] text-[var(--ink-muted)] ring-1 ring-[var(--border-subtle)]">
-              <BrandMark size={26} />
-            </div>
-
-            <h2 className="m-0 text-[22px] font-medium tracking-[-0.02em] text-[var(--ink-primary)]">
-              {draftProject ? (
-                <>
-                  我们应该在{' '}
-                  <span
-                    title={draftProject.path}
-                    className="border-b border-dashed border-[var(--border-strong)] pb-0.5"
-                  >
-                    {draftProject.name}
-                  </span>{' '}
-                  中做些什么？
-                </>
-              ) : (
-                '我们今天想做些什么？'
-              )}
-            </h2>
-
-            {draftSandbox && (
-              <div className="mt-3 inline-flex items-center gap-1.5 rounded-full bg-[var(--ok-soft)] px-2.5 py-0.5 text-[11.5px] font-medium text-[var(--ok)]">
-                <Shield className="h-3 w-3" />
-                <span>Sandbox 隔离模式已开启</span>
+      {/* Relative timeline viewport host (anchors scroll-to-bottom / Jump-to-approval pill cleanly above dock) */}
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        <div
+          ref={scrollRef}
+          onScroll={handleScroll}
+          className="relative min-h-0 flex-1 overflow-y-auto px-6 py-4"
+        >
+          {!activeSession && entries.length === 0 ? (
+            /* Codex-Style Ultra-Calm Empty Draft Canvas */
+            <div
+              data-testid="draft-canvas"
+              className="mx-auto flex h-full max-w-[600px] flex-col items-center justify-center pb-10 text-center"
+            >
+              <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--bg-surface-subtle)] text-[var(--ink-muted)] ring-1 ring-[var(--border-subtle)]">
+                <BrandMark size={26} />
               </div>
-            )}
-          </div>
-        ) : entries.length === 0 ? (
-          <div className="mx-auto flex h-full max-w-[520px] flex-col items-center justify-center pb-10 text-center">
-            <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--bg-surface-subtle)] ring-1 ring-[var(--border-subtle)]">
-              <BrandMark size={24} />
+
+              <h2 className="m-0 text-[22px] font-medium tracking-[-0.02em] text-[var(--ink-primary)]">
+                {draftProject ? (
+                  <>
+                    我们应该在{' '}
+                    <span
+                      title={draftProject.path}
+                      className="border-b border-dashed border-[var(--border-strong)] pb-0.5"
+                    >
+                      {draftProject.name}
+                    </span>{' '}
+                    中做些什么？
+                  </>
+                ) : (
+                  '我们今天想做些什么？'
+                )}
+              </h2>
+
+              {draftSandbox && (
+                <div className="mt-3 inline-flex items-center gap-1.5 rounded-full bg-[var(--ok-soft)] px-2.5 py-0.5 text-[11.5px] font-medium text-[var(--ok)]">
+                  <Shield className="h-3 w-3" />
+                  <span>Sandbox 隔离模式已开启</span>
+                </div>
+              )}
             </div>
-            <h2 className="m-0 text-[18px] font-medium text-[var(--ink-primary)]">
-              {activeSession?.title || '新对话'}
-            </h2>
-            <p className="mt-1.5 text-[13px] text-[var(--ink-muted)]">
-              输入内容直接开始，或使用 <code className="rounded-md bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono text-[11.5px]">/btw</code> 随时侧边提问。
-            </p>
-          </div>
-        ) : (
-          <div className="mx-auto max-w-[740px] space-y-1.5 pb-4">
-            {entries.map((entry) => (
-              <TimelineEntryView
-                key={entry.stableKey}
-                entry={entry}
-                onPreviewAttachment={(att) =>
-                  setPreviewAttachment({
-                    filename: att.filename,
-                    url: att.local_preview_url,
-                    mimeType: att.mime_type,
-                    size: att.size,
-                  })
-                }
-                onOpenFileLink={openFileLink}
-                onRewind={(seq) => void rewindSession(seq)}
-                onEditAndResend={(seq, nextText) => void rewindSession(seq, nextText)}
-                onFork={(seq) => void forkSession({ upToSeq: seq })}
-              />
-            ))}
+          ) : entries.length === 0 ? (
+            <div className="mx-auto flex h-full max-w-[520px] flex-col items-center justify-center pb-10 text-center">
+              <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--bg-surface-subtle)] ring-1 ring-[var(--border-subtle)]">
+                <BrandMark size={24} />
+              </div>
+              <h2 className="m-0 text-[18px] font-medium text-[var(--ink-primary)]">
+                {activeSession?.title || '新对话'}
+              </h2>
+              <p className="mt-1.5 text-[13px] text-[var(--ink-muted)]">
+                输入内容直接开始，或使用{' '}
+                <code className="rounded-md bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono text-[11.5px]">
+                  /btw
+                </code>{' '}
+                随时侧边提问。
+              </p>
+            </div>
+          ) : (
+            <div className="mx-auto max-w-[740px] space-y-2 pb-4">
+              {turnSections.map((section) => {
+                const checkpoint = section.turnId
+                  ? checkpointByTurnId.get(section.turnId) ?? null
+                  : null;
+                const renderStandaloneCheckpoint =
+                  Boolean(checkpoint) && !section.checkpointTargetKey;
+                const enableSticky = Boolean(section.userEntry) && section.bodyEntries.length > 0;
+
+                return (
+                  <section
+                    key={section.turnKey}
+                    data-turn-section=""
+                    data-turn-id={section.turnId || undefined}
+                    className="space-y-1"
+                  >
+                    {section.userEntry && (
+                      <div
+                        data-sticky-prompt={enableSticky ? '' : undefined}
+                        className={enableSticky ? 'tern-sticky-prompt' : undefined}
+                      >
+                        <TimelineEntryView
+                          entry={section.userEntry}
+                          onPreviewAttachment={handlePreviewAttachment}
+                          onOpenFileLink={openFileLink}
+                          onRewind={handleRewind}
+                          onEditAndResend={handleEditAndResend}
+                          onFork={handleFork}
+                        />
+                      </div>
+                    )}
+                    {section.bodyEntries.length > 0 && (
+                      <div
+                        data-sticky-body={enableSticky ? '' : undefined}
+                        className={enableSticky ? 'tern-sticky-body space-y-1.5' : 'space-y-1.5'}
+                      >
+                        {section.bodyEntries.map((entry) => {
+                          const attachCheckpoint =
+                            checkpoint && entry.stableKey === section.checkpointTargetKey
+                              ? checkpoint
+                              : null;
+                          return (
+                            <TimelineEntryView
+                              key={entry.stableKey}
+                              entry={entry}
+                              checkpoint={attachCheckpoint}
+                              isSessionActive={isSessionActive}
+                              onPreviewAttachment={handlePreviewAttachment}
+                              onOpenFileLink={openFileLink}
+                              onRewind={handleRewind}
+                              onEditAndResend={handleEditAndResend}
+                              onFork={handleFork}
+                              onLoadCheckpointDiff={handleLoadCheckpointDiff}
+                              onRestoreCheckpoint={handleRestoreCheckpoint}
+                            />
+                          );
+                        })}
+                        {renderStandaloneCheckpoint && checkpoint && (
+                          <CheckpointTurnFooter
+                            checkpoint={checkpoint}
+                            isSessionActive={isSessionActive}
+                            onLoadCheckpointDiff={handleLoadCheckpointDiff}
+                            onRestoreCheckpoint={handleRestoreCheckpoint}
+                          />
+                        )}
+                      </div>
+                    )}
+                  </section>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Dynamic Jump-to-bottom / Jump-to-approval pill (adapted from Hermes scroll-to-bottom-button.tsx, MIT) */}
+        {showJumpPill && (
+          <div className="pointer-events-none absolute bottom-3 left-1/2 z-20 -translate-x-1/2">
+            {hasPendingApproval ? (
+              <button
+                type="button"
+                data-testid="jump-to-approval-pill"
+                onClick={jumpToApproval}
+                className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-[var(--accent)] bg-[var(--bg-surface)] px-3.5 py-1 text-[11.5px] font-semibold text-[var(--accent-ink)] shadow-[var(--shadow-popover)] ring-2 ring-[var(--accent-soft)] transition hover:bg-[var(--accent-soft)]"
+              >
+                <ShieldAlert className="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span>Jump to approval</span>
+                {activeSessionPerms.length > 1 && (
+                  <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-px font-mono text-[10px] tabular-nums">
+                    {activeSessionPerms.length}
+                  </span>
+                )}
+              </button>
+            ) : (
+              <button
+                type="button"
+                data-testid="scroll-to-bottom-pill"
+                onClick={scrollToBottom}
+                className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-[var(--border-card)] bg-[var(--bg-surface)] px-3 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-popover)] transition hover:bg-[var(--bg-surface-hover)]"
+              >
+                <ArrowDown className="h-3.5 w-3.5" />
+                <span>回到底部</span>
+                {unseenUpdates > 0 && (
+                  <span
+                    data-testid="scroll-unread-count"
+                    className="rounded-full bg-[var(--accent-soft)] px-1.5 py-px font-mono text-[10px] font-semibold tabular-nums text-[var(--accent-ink)]"
+                  >
+                    {unseenUpdates > 99 ? '99+' : unseenUpdates}
+                  </span>
+                )}
+                {unseenUpdates === 0 && isSessionActive && (
+                  <span
+                    aria-hidden="true"
+                    className="h-1.5 w-1.5 rounded-full bg-[var(--accent)] agy-pulse"
+                  />
+                )}
+              </button>
+            )}
           </div>
         )}
       </div>
 
-      {/* Floating Jump-to-bottom pill */}
-      {!autoScroll && activeSession && entries.length > 0 && (
-        <div className="pointer-events-none absolute bottom-[164px] left-1/2 z-20 -translate-x-1/2">
-          <button
-            type="button"
-            onClick={scrollToBottom}
-            className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-[var(--border-card)] bg-[var(--bg-surface)] px-3 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-popover)] transition hover:bg-[var(--bg-surface-hover)]"
+      {/* Subtle conversation-only rewind clarity notice */}
+      <div ref={footerDockRef} className="shrink-0">
+        {rewindNoticeVisible && (
+          <div
+            role="status"
+            data-testid="rewind-context-notice"
+            className="mx-auto mb-2 flex w-full max-w-[740px] items-center justify-between gap-2 px-5"
           >
-            <ArrowDown className="h-3.5 w-3.5" />
-            <span>回到底部</span>
-          </button>
-        </div>
-      )}
+            <div className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-xl border border-[var(--border-card)] bg-[var(--bg-surface-subtle)] px-3 py-1.5 text-[11.5px] text-[var(--ink-secondary)]">
+              <span className="flex min-w-0 items-center gap-1.5">
+                <Info className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
+                <span className="truncate">
+                  已仅回退对话上下文（约 16k 字符摘要），工作区文件未被还原
+                  {checkpoints.length > 0 ? '；如需恢复文件，请使用对应轮次的检查点快照。' : '。'}
+                </span>
+              </span>
+              <button
+                type="button"
+                aria-label="关闭提示"
+                onClick={() => setRewindNoticeVisible(false)}
+                className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[var(--ink-faint)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          </div>
+        )}
 
-      {/* Sticky Permission Approval Bar + 2-Layer Codex Composer */}
-      <div className="shrink-0 px-5">
-        <PermissionBar
-          permissions={activeSessionPerms}
-          onRespond={respondPermission}
-          onAllowAllInSession={(perm) => allowAllInSession(perm.server_id, perm.session_id)}
-        />
+        {/* Sticky Permission Approval Bar + 2-Layer Codex Composer */}
+        <div ref={approvalHostRef} className="px-5">
+          <PermissionBar
+            permissions={activeSessionPerms}
+            sessionId={activeSessionId ?? undefined}
+            onRespond={respondPermission}
+            onAllowAllInSession={handleAllowAllInSession}
+          />
+        </div>
+        <Composer />
       </div>
-      <Composer />
     </main>
   );
 }

@@ -1,10 +1,19 @@
-import { memo, useState } from 'react';
-import { ChevronDown, ChevronRight, ShieldAlert, ShieldCheck, Terminal } from 'lucide-react';
+import { memo, useEffect, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ShieldAlert,
+  ShieldCheck,
+  Terminal,
+} from 'lucide-react';
 import type { PendingPermission } from '../types/models';
 import { MiniDiffPreview } from './TimelineItems';
 
 interface PermissionBarProps {
   permissions: PendingPermission[];
+  sessionId?: string;
   onRespond: (perm: PendingPermission, optionId: string) => Promise<void>;
   onAllowAllInSession?: (perm: PendingPermission) => Promise<void>;
 }
@@ -12,23 +21,61 @@ interface PermissionBarProps {
 /**
  * Graded Permission Approval Bar:
  * - Clearly differentiates `low` vs `high` risk (fail-closed HIGH)
- * - Displays full command/path and collapsible/inline Diff preview
- * - Renders ALL dynamic ACP options without ever auto-timing out.
+ * - Paginates queued approvals (`1 / N`) and resets `diffExpanded` + confirm step per `req_id`
+ * - Requires an explicit inline two-step confirmation before enabling Allow All / bypass mode
+ * - Surfaces ACP `_meta['agy.security.warning']` annotations and renders all dynamic options.
  */
 export const PermissionBar = memo(function PermissionBar({
   permissions,
+  sessionId,
   onRespond,
   onAllowAllInSession,
 }: PermissionBarProps) {
+  const [selectedReqId, setSelectedReqId] = useState<string | null>(null);
   const [submittingId, setSubmittingId] = useState<string | null>(null);
   const [diffExpanded, setDiffExpanded] = useState(false);
+  const [confirmAllowAll, setConfirmAllowAll] = useState(false);
+  const cancelConfirmBtnRef = useRef<HTMLButtonElement>(null);
 
-  if (permissions.length === 0) return null;
-  const current = permissions[0];
+  const matchedIdx = selectedReqId
+    ? permissions.findIndex((p) => p.req_id === selectedReqId)
+    : -1;
+  const activeIndex = matchedIdx >= 0 ? matchedIdx : 0;
+  const current = permissions[activeIndex] ?? null;
+  const currentReqId = current?.req_id ?? null;
+
+  useEffect(() => {
+    setDiffExpanded(false);
+    setConfirmAllowAll(false);
+  }, [currentReqId]);
+
+  useEffect(() => {
+    if (confirmAllowAll) {
+      // Focus Cancel so an accidental Enter press cannot enable bypass mode.
+      cancelConfirmBtnRef.current?.focus();
+    }
+  }, [confirmAllowAll]);
+
+  if (!current) return null;
   const isHigh = current.risk_level === 'high';
+  const total = permissions.length;
+  const securityWarnings = Array.from(
+    new Set(
+      current.options
+        .map((o) => o.security_warning?.trim())
+        .filter((w): w is string => Boolean(w))
+    )
+  );
+
+  const stepPage = (delta: -1 | 1) => {
+    if (total <= 1) return;
+    const nextIdx = (activeIndex + delta + total) % total;
+    setSelectedReqId(permissions[nextIdx].req_id);
+  };
 
   const handleChoose = async (optionId: string) => {
     if (submittingId) return;
+    setConfirmAllowAll(false);
     setSubmittingId(optionId);
     try {
       await onRespond(current, optionId);
@@ -37,8 +84,9 @@ export const PermissionBar = memo(function PermissionBar({
     }
   };
 
-  const handleAllowAll = async () => {
+  const handleConfirmAllowAll = async () => {
     if (submittingId || !onAllowAllInSession) return;
+    setConfirmAllowAll(false);
     setSubmittingId('__allow_all__');
     try {
       await onAllowAllInSession(current);
@@ -51,6 +99,8 @@ export const PermissionBar = memo(function PermissionBar({
     <div
       role="region"
       aria-label="Permission approval required"
+      data-approval-stack=""
+      data-session-id={sessionId || current.session_id}
       className={`mx-auto mb-2.5 w-full max-w-[780px] overflow-hidden rounded-2xl border bg-[var(--bg-surface)] shadow-[var(--shadow-composer)] ${
         isHigh ? 'border-[var(--warn)]/45' : 'border-[var(--border-strong)]'
       }`}
@@ -72,10 +122,33 @@ export const PermissionBar = memo(function PermissionBar({
             {current.title}
           </span>
         </div>
-        {permissions.length > 1 && (
-          <span className="shrink-0 rounded-full bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--ink-muted)] ring-1 ring-[var(--border-subtle)]">
-            1 of {permissions.length} pending
-          </span>
+        {total > 1 && (
+          <div
+            data-testid="permission-pager"
+            className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-[var(--bg-surface)] px-1 py-0.5 text-[11px] text-[var(--ink-muted)] ring-1 ring-[var(--border-subtle)]"
+          >
+            <button
+              type="button"
+              aria-label="Previous permission"
+              title="上一条待审批请求"
+              onClick={() => stepPage(-1)}
+              className="flex h-5 w-5 items-center justify-center rounded-full transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
+            >
+              <ChevronLeft className="h-3 w-3" />
+            </button>
+            <span className="px-1 font-mono tabular-nums text-[var(--ink-secondary)]">
+              {activeIndex + 1} / {total}
+            </span>
+            <button
+              type="button"
+              aria-label="Next permission"
+              title="下一条待审批请求"
+              onClick={() => stepPage(1)}
+              className="flex h-5 w-5 items-center justify-center rounded-full transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
+            >
+              <ChevronRight className="h-3 w-3" />
+            </button>
+          </div>
         )}
       </div>
 
@@ -97,6 +170,7 @@ export const PermissionBar = memo(function PermissionBar({
           <div className="overflow-hidden rounded-lg border border-[var(--border-subtle)]">
             <button
               type="button"
+              aria-expanded={diffExpanded}
               onClick={() => setDiffExpanded((v) => !v)}
               className="flex w-full items-center gap-1.5 bg-[var(--bg-surface-subtle)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
             >
@@ -111,18 +185,56 @@ export const PermissionBar = memo(function PermissionBar({
           </div>
         )}
 
+        {securityWarnings.map((warning) => (
+          <div
+            key={warning}
+            className="flex items-start gap-1.5 rounded-lg border border-[var(--warn)]/30 bg-[var(--warn-soft)] px-2.5 py-1.5 text-[11.5px] text-[var(--warn)]"
+          >
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>{warning}</span>
+          </div>
+        ))}
+
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
           {onAllowAllInSession ? (
-            <button
-              type="button"
-              disabled={submittingId !== null}
-              onClick={() => void handleAllowAll()}
-              title="Enable Allow All (Bypass) mode for this session and approve queued commands"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--warn)]/35 bg-[var(--warn-soft)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--warn)] transition hover:brightness-95 disabled:opacity-50"
-            >
-              <ShieldCheck className="h-3.5 w-3.5" />
-              <span>Allow All in Session</span>
-            </button>
+            confirmAllowAll ? (
+              <div
+                data-testid="allow-all-confirm"
+                className="inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-[var(--warn)]/45 bg-[var(--warn-soft)] px-2.5 py-1 text-[11.5px] text-[var(--warn)]"
+              >
+                <span className="font-medium">允许本会话后续全部操作？</span>
+                <button
+                  ref={cancelConfirmBtnRef}
+                  type="button"
+                  onClick={() => setConfirmAllowAll(false)}
+                  className="rounded-md bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] ring-1 ring-[var(--border-subtle)] transition hover:text-[var(--ink-primary)]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={submittingId !== null}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') e.preventDefault();
+                  }}
+                  onClick={() => void handleConfirmAllowAll()}
+                  className="rounded-md bg-[var(--warn)] px-2 py-0.5 text-[11px] font-semibold text-white transition hover:brightness-95 disabled:opacity-50"
+                >
+                  Confirm Allow All
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={submittingId !== null}
+                onClick={() => setConfirmAllowAll(true)}
+                title="Enable Allow All (Bypass) mode for this session after confirmation"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--warn)]/35 bg-[var(--warn-soft)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--warn)] transition hover:brightness-95 disabled:opacity-50"
+              >
+                <ShieldCheck className="h-3.5 w-3.5" />
+                <span>Allow All in Session</span>
+              </button>
+            )
           ) : (
             <span />
           )}
@@ -137,6 +249,7 @@ export const PermissionBar = memo(function PermissionBar({
                   type="button"
                   disabled={submittingId !== null}
                   onClick={() => void handleChoose(opt.option_id)}
+                  title={opt.security_warning || undefined}
                   className={`rounded-lg px-3 py-1.5 text-[12px] font-medium transition disabled:opacity-50 ${
                     isPrimary
                       ? 'bg-[var(--ink-primary)] text-[var(--bg-surface)] hover:opacity-90'
