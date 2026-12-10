@@ -38,6 +38,14 @@ var (
 	ErrNotGitRepo      = errors.New("project root is not a git repository")
 	ErrInvalidRevision = errors.New("invalid git commit hash")
 	ErrCommitNotFound  = errors.New("git commit not found")
+	ErrInvalidPath     = errors.New("invalid git path selection")
+	ErrWorktreeDirty   = errors.New("worktree has uncommitted changes")
+	ErrWorktreeLocked  = errors.New("worktree is locked")
+	ErrWorktreeNotFound = errors.New("worktree not found")
+	ErrWorktreeExists  = errors.New("worktree already exists")
+	ErrInvalidWorktree = errors.New("invalid worktree path or name")
+	ErrGitConflict     = errors.New("git operation conflict")
+	ErrNothingToCommit = errors.New("nothing staged to commit")
 )
 
 type IndexedFile struct {
@@ -263,6 +271,10 @@ func hasCredentialSegment(p string) bool {
 	return false
 }
 
+func HasGeminiSegment(rel string) bool {
+	return hasCredentialSegment(rel)
+}
+
 func isWithinRoot(realRoot, candidate string) bool {
 	realRoot = filepath.Clean(realRoot)
 	candidate = filepath.Clean(candidate)
@@ -422,7 +434,7 @@ func skipIndexDirectory(name string) bool {
 		return true
 	}
 	switch strings.ToLower(name) {
-	case ".git", "node_modules", "dist", "target", "build", ".gradle", ".next", ".turbo", "__pycache__", ".venv":
+	case ".git", ".worktrees", "node_modules", "dist", "target", "build", ".gradle", ".next", ".turbo", "__pycache__", ".venv":
 		return true
 	}
 	return false

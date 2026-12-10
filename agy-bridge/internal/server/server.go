@@ -571,7 +571,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/v1/permissions/pending", authed(s.handleListPendingPermissions))
 	s.mux.Handle("POST /api/v1/permissions/{req_id}/respond", authed(s.handleRespondPermission))
 
-	// Read-only Files & Git
+	// Files & Git
 	s.mux.Handle("GET /api/v1/projects/{pid}/tree", authed(s.handleProjectTree))
 	s.mux.Handle("GET /api/v1/projects/{pid}/files", authed(s.handleProjectFiles))
 	s.mux.Handle("GET /api/v1/projects/{pid}/file", authed(s.handleProjectFile))
@@ -579,6 +579,15 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/v1/projects/{pid}/git/diff", authed(s.handleProjectGitDiff))
 	s.mux.Handle("GET /api/v1/projects/{pid}/git/log", authed(s.handleProjectGitLog))
 	s.mux.Handle("GET /api/v1/projects/{pid}/git/show", authed(s.handleProjectGitShow))
+	s.mux.Handle("GET /api/v1/projects/{pid}/worktrees", authed(s.handleListProjectWorktrees))
+	s.mux.Handle("POST /api/v1/projects/{pid}/worktrees", authed(s.handleCreateProjectWorktree))
+	s.mux.Handle("DELETE /api/v1/projects/{pid}/worktrees", authed(s.handleDeleteProjectWorktree))
+	s.mux.Handle("GET /api/v1/projects/{pid}/git/branches", authed(s.handleProjectGitBranches))
+	s.mux.Handle("POST /api/v1/projects/{pid}/git/checkout", authed(s.handleProjectGitCheckout))
+	s.mux.Handle("POST /api/v1/projects/{pid}/git/stage", authed(s.handleProjectGitStage))
+	s.mux.Handle("POST /api/v1/projects/{pid}/git/unstage", authed(s.handleProjectGitUnstage))
+	s.mux.Handle("POST /api/v1/projects/{pid}/git/discard", authed(s.handleProjectGitDiscard))
+	s.mux.Handle("POST /api/v1/projects/{pid}/git/commit", authed(s.handleProjectGitCommit))
 
 	// WebSocket Event Bus
 	s.mux.Handle("GET /api/v1/ws", authed(s.hub.ServeWS))
@@ -1803,6 +1812,7 @@ func (s *Server) handlePrewarmSession(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ProjectID      string   `json:"project_id"`
+		WorktreePath   string   `json:"worktree_path"`
 		Sandbox        bool     `json:"sandbox"`
 		Title          string   `json:"title"`
 		AdditionalDirs []string `json:"additional_dirs"`
@@ -1811,6 +1821,11 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 		writeError(w, http.StatusBadRequest, CodeBadRequest, "invalid JSON request body")
+		return
+	}
+	useWorktree := strings.TrimSpace(req.WorktreePath) != ""
+	if useWorktree && isProjectlessID(req.ProjectID) {
+		writeError(w, http.StatusBadRequest, CodeBadRequest, "worktree_path requires project_id")
 		return
 	}
 
@@ -1824,6 +1839,14 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	if errCode != "" {
 		writeError(w, statusCode, errCode, errMsg)
 		return
+	}
+	if useWorktree {
+		verified, err := fsgit.ResolveVerifiedWorktree(r.Context(), cwd, req.WorktreePath)
+		if err != nil {
+			s.writeFSGitError(w, err)
+			return
+		}
+		cwd = verified
 	}
 
 	pool := store.PoolStandard
@@ -1847,7 +1870,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		usedWarmClaim bool
 		err           error
 	)
-	if s.warmPool != nil && s.warmPool.Enabled() && len(additionalDirs) == 0 {
+	if !useWorktree && s.warmPool != nil && s.warmPool.Enabled() && len(additionalDirs) == 0 {
 		meta, abortSession, usedWarmClaim = s.warmPool.Claim(ctx, pool, warmProjID, cwd)
 	}
 	if !usedWarmClaim {
@@ -1927,7 +1950,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	committed = true
 	if s.warmPool != nil {
 		resumedSeed := s.warmPool.syncAuthFromManager()
-		if !resumedSeed && !usedWarmClaim {
+		if !useWorktree && !resumedSeed && !usedWarmClaim {
 			s.warmPool.EnsureMinIdle(pool, warmProjID, cwd)
 		}
 	}
@@ -2142,17 +2165,28 @@ func (s *Server) handleActivateSession(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) resolveSafeActivateCwd(ctx context.Context, sess *store.Session, parentSessionID string) string {
 	cwd := strings.TrimSpace(sess.Cwd)
-	isWorktreePath := strings.Contains(strings.ToLower(strings.ReplaceAll(cwd, `\`, "/")), "/worktrees/")
+	normalized := strings.ToLower(strings.ReplaceAll(cwd, `\`, "/"))
+	isWorktreePath := strings.Contains(normalized, "/worktrees/") || strings.Contains(normalized, "/.worktrees/")
 	needFallback := cwd == "" || (isWorktreePath && !dirExists(cwd)) || (parentSessionID != "" && !dirExists(cwd))
 	if !needFallback {
 		return cwd
 	}
 	if parentSessionID != "" {
-		if parent, err := s.store.GetSession(ctx, parentSessionID); err == nil && parent != nil && dirExists(parent.Cwd) {
-			return parent.Cwd
+		if parent, err := s.store.GetSession(ctx, parentSessionID); err == nil && parent != nil {
+			if dirExists(parent.Cwd) {
+				return parent.Cwd
+			}
+			if proj, ok := s.projectByID(parent.ProjectID); ok && dirExists(proj.Path) {
+				return proj.Path
+			}
 		}
 	}
+	if proj, ok := s.projectByID(sess.ProjectID); ok && dirExists(proj.Path) {
+		return proj.Path
+	}
+	s.cfgMu.RLock()
 	def := s.cfg.DefaultWorkspaceDir()
+	s.cfgMu.RUnlock()
 	if def != "" {
 		_ = os.MkdirAll(def, 0755)
 		return def
@@ -3875,16 +3909,14 @@ func (s *Server) handleProjectFile(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleProjectGitStatus(w http.ResponseWriter, r *http.Request) {
 	pid := r.PathValue("pid")
-	proj, ok := s.projectByID(pid)
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	dir, ok := s.resolveProjectGitDir(ctx, w, pid, r.URL.Query().Get("worktree_path"))
 	if !ok {
-		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("project %q not found", pid))
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-
-	st, err := fsgit.GitStatus(ctx, proj.Path)
+	st, err := fsgit.GitStatus(ctx, dir)
 	if err != nil {
 		s.writeFSGitError(w, err)
 		return
@@ -3941,19 +3973,17 @@ func (s *Server) handleProjectGitStatus(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleProjectGitDiff(w http.ResponseWriter, r *http.Request) {
 	pid := r.PathValue("pid")
-	proj, ok := s.projectByID(pid)
-	if !ok {
-		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("project %q not found", pid))
-		return
-	}
-
 	relPath := r.URL.Query().Get("path")
 	staged := strings.EqualFold(r.URL.Query().Get("staged"), "true")
 
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+	dir, ok := s.resolveProjectGitDir(ctx, w, pid, r.URL.Query().Get("worktree_path"))
+	if !ok {
+		return
+	}
 
-	res, err := fsgit.GitDiff(ctx, proj.Path, relPath, staged)
+	res, err := fsgit.GitDiff(ctx, dir, relPath, staged)
 	if err != nil {
 		s.writeFSGitError(w, err)
 		return
@@ -3964,12 +3994,6 @@ func (s *Server) handleProjectGitDiff(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleProjectGitLog(w http.ResponseWriter, r *http.Request) {
 	pid := r.PathValue("pid")
-	proj, ok := s.projectByID(pid)
-	if !ok {
-		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("project %q not found", pid))
-		return
-	}
-
 	limit := fsgit.DefaultGitLogLimit
 	if raw := r.URL.Query().Get("limit"); raw != "" {
 		v, err := strconv.Atoi(raw)
@@ -3982,8 +4006,12 @@ func (s *Server) handleProjectGitLog(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+	dir, ok := s.resolveProjectGitDir(ctx, w, pid, r.URL.Query().Get("worktree_path"))
+	if !ok {
+		return
+	}
 
-	commits, err := fsgit.GitLog(ctx, proj.Path, limit)
+	commits, err := fsgit.GitLog(ctx, dir, limit)
 	if err != nil {
 		s.writeFSGitError(w, err)
 		return
@@ -3993,7 +4021,7 @@ func (s *Server) handleProjectGitLog(w http.ResponseWriter, r *http.Request) {
 		Hash      string `json:"hash"`
 		ShortHash string `json:"short_hash"`
 		Author    string `json:"author"`
-		Email     string `json:"email,omitempty"`
+		Email     string `json:"email"`
 		Date      string `json:"date"`
 		Message   string `json:"message"`
 		Subject   string `json:"subject"`
@@ -4016,14 +4044,13 @@ func (s *Server) handleProjectGitLog(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleProjectGitShow(w http.ResponseWriter, r *http.Request) {
 	pid := r.PathValue("pid")
-	proj, ok := s.projectByID(pid)
-	if !ok {
-		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("project %q not found", pid))
-		return
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), fsgit.DefaultGitTimeout)
 	defer cancel()
-	res, err := fsgit.GitShow(ctx, proj.Path, r.URL.Query().Get("hash"))
+	dir, ok := s.resolveProjectGitDir(ctx, w, pid, r.URL.Query().Get("worktree_path"))
+	if !ok {
+		return
+	}
+	res, err := fsgit.GitShow(ctx, dir, r.URL.Query().Get("hash"))
 	if err != nil {
 		s.writeFSGitError(w, err)
 		return
@@ -4041,6 +4068,12 @@ func (s *Server) writeACPError(w http.ResponseWriter, err error) {
 
 func (s *Server) writeFSGitError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, fsgit.ErrWorktreeDirty), errors.Is(err, fsgit.ErrWorktreeLocked), errors.Is(err, fsgit.ErrWorktreeExists), errors.Is(err, fsgit.ErrGitConflict), errors.Is(err, fsgit.ErrNothingToCommit):
+		writeError(w, http.StatusConflict, CodeConflict, err.Error())
+	case errors.Is(err, fsgit.ErrWorktreeNotFound):
+		writeError(w, http.StatusNotFound, CodeNotFound, err.Error())
+	case errors.Is(err, fsgit.ErrInvalidWorktree), errors.Is(err, fsgit.ErrInvalidPath):
+		writeError(w, http.StatusBadRequest, CodeBadRequest, err.Error())
 	case errors.Is(err, fsgit.ErrPathOutOfBounds):
 		writeError(w, http.StatusForbidden, CodePathOutOfBounds, err.Error())
 	case errors.Is(err, fsgit.ErrFileTooLarge):

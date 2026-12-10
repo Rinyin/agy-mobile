@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -83,9 +84,10 @@ type GitCommit struct {
 	Hash      string `json:"hash"`
 	ShortHash string `json:"short_hash"`
 	Author    string `json:"author"`
-	Email     string `json:"email,omitempty"`
+	Email     string `json:"email"`
 	Date      string `json:"date"`
 	Subject   string `json:"subject"`
+	Message   string `json:"message"`
 }
 
 type numStat struct {
@@ -95,32 +97,52 @@ type numStat struct {
 }
 
 func runGit(ctx context.Context, dir string, args ...string) (string, string, int, error) {
+	return runHardenedGit(ctx, dir, nil, true, args...)
+}
+
+func runHardenedGit(ctx context.Context, dir string, extraEnv []string, isolateConfig bool, args ...string) (string, string, int, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		ctx, cancel = context.WithTimeout(ctx, DefaultGitTimeout)
-		defer cancel()
+	timeout := DefaultGitTimeout
+	if len(args) > 0 && (args[0] == "checkout" || args[0] == "commit" || args[0] == "worktree" && len(args) > 1 && args[1] != "list") {
+		timeout = 30 * time.Second
 	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
-	fullArgs := make([]string, 0, len(args)+2)
-	fullArgs = append(fullArgs, "-c", "core.quotepath=false")
+	fullArgs := []string{"-c", "core.quotepath=false", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "credential.helper="}
 	fullArgs = append(fullArgs, args...)
 
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
 	cmd.Dir = dir
 	cmd.Stdin = bytes.NewReader(nil)
-	cmd.Env = append(os.Environ(),
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		switch strings.ToUpper(key) {
+		case "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_EXTERNAL_DIFF", "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS":
+			continue
+		}
+		cmd.Env = append(cmd.Env, entry)
+	}
+	cmd.Env = append(cmd.Env,
 		"GIT_TERMINAL_PROMPT=0",
+		"GCM_INTERACTIVE=Never",
 		"LC_ALL=C",
 	)
+	if isolateConfig {
+		cmd.Env = append(cmd.Env, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	}
+	cmd.Env = append(cmd.Env, extraEnv...)
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
 	err := cmd.Run()
+	if err != nil && ctx.Err() != nil {
+		err = ctx.Err()
+	}
 	exitCode := 0
 	if err != nil {
 		var exitErr *exec.ExitError
@@ -131,6 +153,26 @@ func runGit(ctx context.Context, dir string, args ...string) (string, string, in
 		}
 	}
 	return stdout.String(), stderr.String(), exitCode, err
+}
+
+func ValidateBranchRefName(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || strings.HasPrefix(name, "-") || strings.HasPrefix(name, "/") || strings.HasPrefix(name, ".") ||
+		strings.HasSuffix(name, "/") || strings.HasSuffix(name, ".") || strings.Contains(name, "@{") ||
+		strings.Contains(name, "..") || strings.Contains(name, "//") {
+		return "", ErrInvalidRevision
+	}
+	for _, r := range name {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) || strings.ContainsRune("~^:?*[\\", r) {
+			return "", ErrInvalidRevision
+		}
+	}
+	for _, component := range strings.Split(name, "/") {
+		if strings.HasPrefix(component, ".") || strings.HasSuffix(component, ".lock") {
+			return "", ErrInvalidRevision
+		}
+	}
+	return name, nil
 }
 
 func ensureGitRepo(ctx context.Context, projectRoot string) (string, error) {
@@ -292,7 +334,7 @@ func GitDiff(ctx context.Context, projectRoot, relPath string, staged bool) (*Gi
 		}
 	}
 
-	args := []string{"diff", "--no-color", "--unified=3"}
+	args := []string{"diff", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=3"}
 	if staged {
 		args = append(args, "--cached")
 	}
@@ -456,7 +498,7 @@ func GitShow(ctx context.Context, projectRoot, hash string) (*GitShowResult, err
 		return nil, err
 	}
 	format := "%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%s%x1f%b%x1e"
-	out, stderr, _, err := runGit(ctx, realRoot, "show", "--no-color", "--stat", "--patch", "--unified=3", "--format="+format, hash, "--")
+	out, stderr, _, err := runGit(ctx, realRoot, "show", "--no-ext-diff", "--no-textconv", "--no-show-signature", "--no-color", "--stat", "--patch", "--unified=3", "--format="+format, hash, "--")
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -513,7 +555,7 @@ func GitLog(ctx context.Context, projectRoot string, limit int) ([]GitCommit, er
 	}
 
 	format := "%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%s%x1e"
-	out, stderr, _, err := runGit(ctx, realRoot, "log", "-n", strconv.Itoa(limit), "--format="+format)
+	out, stderr, _, err := runGit(ctx, realRoot, "log", "--no-show-signature", "-n", strconv.Itoa(limit), "--format="+format)
 	if err != nil {
 		lowerErr := strings.ToLower(stderr)
 		if strings.Contains(lowerErr, "does not have any commits yet") ||
@@ -541,6 +583,7 @@ func GitLog(ctx context.Context, projectRoot string, limit int) ([]GitCommit, er
 			Email:     fields[3],
 			Date:      fields[4],
 			Subject:   strings.TrimRight(fields[5], "\r\n"),
+			Message:   strings.TrimRight(fields[5], "\r\n"),
 		})
 	}
 	return commits, nil
@@ -623,7 +666,7 @@ func mapStatusCode(code byte) string {
 }
 
 func collectNumStat(ctx context.Context, realRoot string, staged bool) map[string]numStat {
-	args := []string{"diff", "--numstat", "-z"}
+	args := []string{"diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z"}
 	if staged {
 		args = append(args, "--cached")
 	}

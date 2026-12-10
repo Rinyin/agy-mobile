@@ -310,7 +310,10 @@ func TestWSClientCloseSlowIsIdempotent(t *testing.T) {
 	close(start)
 	callers.Wait()
 	cl.closeOnce.Do(func() { t.Error("slow-consumer close did not use closeOnce") })
-	_, _, err := peer.Read(ctx)
+	var err error
+	for err == nil {
+		_, _, err = peer.Read(ctx)
+	}
 	if websocket.CloseStatus(err) != websocket.StatusTryAgainLater {
 		t.Fatalf("slow consumer close status = %v, want %v (%v)", websocket.CloseStatus(err), websocket.StatusTryAgainLater, err)
 	}
