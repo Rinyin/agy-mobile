@@ -53,6 +53,8 @@ describe('DiffFileViewer, DiffInspector, FilesGitInspector & WorktreeModal', () 
     return {
       loadCommitDiff: s.loadCommitDiff,
       loadGitBranches: s.loadGitBranches,
+      gitStage: s.gitStage,
+      gitUnstage: s.gitUnstage,
       gitDiscard: s.gitDiscard,
       startNewDraft: s.startNewDraft,
       loadWorktrees: s.loadWorktrees,
@@ -498,5 +500,131 @@ describe('DiffFileViewer, DiffInspector, FilesGitInspector & WorktreeModal', () 
       });
     });
     expect(screen.getByTestId('active-worktree-pill')).toHaveTextContent('wt:draft-feat');
+  });
+
+  it('renders inline Stage/Unstage/two-step Discard with stopPropagation, hides when omitted/unsupported, and compacts badge below 400px', async () => {
+    const file: GitDiffFile = { ...getSampleFile(), status: '?' };
+    const parentClick = vi.fn();
+    const onToggleCollapse = vi.fn();
+    const onStage = vi.fn().mockResolvedValue(true);
+    const onUnstage = vi.fn().mockResolvedValue(true);
+    const onDiscard = vi.fn().mockResolvedValue(true);
+
+    // 1. Omitted callbacks (commit / checkpoint previews) render zero quick-write buttons.
+    const { rerender } = render(
+      <DiffFileViewer file={file} mode="unified" containerWidth={520} />
+    );
+    expect(screen.queryByRole('button', { name: `Stage ${file.path}` })).toBeNull();
+    expect(screen.queryByRole('button', { name: `Unstage ${file.path}` })).toBeNull();
+    expect(screen.queryByRole('button', { name: `Discard ${file.path}` })).toBeNull();
+    const wideBadge = screen.getByTestId('untracked-badge');
+    expect(wideBadge).toHaveTextContent('Untracked');
+    expect(wideBadge).toHaveAttribute('title', 'Untracked new file');
+
+    // 2. Unstaged wide mode: Stage pill with label + two-step Discard auto-focusing 取消, never bubbling or collapsing.
+    rerender(
+      <div onClick={parentClick}>
+        <DiffFileViewer
+          file={file}
+          mode="unified"
+          containerWidth={520}
+          onToggleCollapse={onToggleCollapse}
+          onStageFile={onStage}
+          onDiscardFile={onDiscard}
+        />
+      </div>
+    );
+    const stageBtn = screen.getByRole('button', { name: `Stage ${file.path}` });
+    expect(stageBtn).toHaveTextContent('暂存');
+    fireEvent.click(stageBtn);
+    expect(onStage).toHaveBeenCalledWith(file.path);
+    expect(parentClick).not.toHaveBeenCalled();
+    expect(onToggleCollapse).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: `Discard ${file.path}` }));
+    expect(onDiscard).not.toHaveBeenCalled();
+    const cancelBtn = screen.getByRole('button', { name: '取消' });
+    expect(document.activeElement).toBe(cancelBtn);
+    fireEvent.click(cancelBtn);
+    expect(onDiscard).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: '确认' })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: `Discard ${file.path}` }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '确认' }));
+    });
+    expect(onDiscard).toHaveBeenCalledWith(file.path);
+    expect(parentClick).not.toHaveBeenCalled();
+    expect(onToggleCollapse).not.toHaveBeenCalled();
+
+    // 3. Staged wide mode + narrow <400px compact icon-only pill and `新` untracked badge.
+    rerender(
+      <div onClick={parentClick}>
+        <DiffFileViewer
+          file={file}
+          mode="unified"
+          containerWidth={340}
+          onStageFile={onStage}
+          onUnstageFile={onUnstage}
+        />
+      </div>
+    );
+    const narrowBadge = screen.getByTestId('untracked-badge');
+    expect(narrowBadge).toHaveTextContent('新');
+    expect(narrowBadge).toHaveAttribute('title', 'Untracked new file');
+    const narrowStage = screen.getByRole('button', { name: `Stage ${file.path}` });
+    expect(narrowStage.textContent).toBe('');
+    const narrowUnstage = screen.getByRole('button', { name: `Unstage ${file.path}` });
+    expect(narrowUnstage.textContent).toBe('');
+    fireEvent.click(narrowUnstage);
+    expect(onUnstage).toHaveBeenCalledWith(file.path);
+    expect(parentClick).not.toHaveBeenCalled();
+  });
+
+  it('wires DiffInspector inline git actions with effectiveWorktreePath and hides them when unsupported', async () => {
+    const gitStage = vi.fn().mockResolvedValue(true);
+    const gitUnstage = vi.fn().mockResolvedValue(true);
+    const file = getSampleFile();
+    const wtPath = '/repo/.worktrees/review-hdr';
+
+    useAppStore.setState({
+      activeServerId: 'srv_wt',
+      activeSessionId: null,
+      draftProjectId: 'p_wt',
+      draftWorktreePath: wtPath,
+      demoMode: false,
+      diffStaged: false,
+      diffFiles: [file],
+      selectedDiffPath: file.path,
+      projectsByServer: {
+        srv_wt: [
+          { id: 'p_wt', name: 'repo', path: '/repo', git_branch: 'dev', dirty_count: 1, active_sessions: 0 },
+        ],
+      },
+      unsupportedCapabilitiesByServer: {},
+      gitStage,
+      gitUnstage,
+    });
+
+    const { rerender } = render(<DiffInspector />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: `Stage ${file.path}` }));
+    });
+    expect(gitStage).toHaveBeenCalledWith({ paths: [file.path], worktree_path: wtPath }, 'p_wt');
+
+    act(() => {
+      useAppStore.setState({ diffStaged: true });
+    });
+    rerender(<DiffInspector />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: `Unstage ${file.path}` }));
+    });
+    expect(gitUnstage).toHaveBeenCalledWith({ paths: [file.path], worktree_path: wtPath }, 'p_wt');
+
+    act(() => {
+      useAppStore.setState({ unsupportedCapabilitiesByServer: { srv_wt: { gitBranches: true } } });
+    });
+    rerender(<DiffInspector />);
+    expect(screen.queryByRole('button', { name: `Unstage ${file.path}` })).toBeNull();
   });
 });

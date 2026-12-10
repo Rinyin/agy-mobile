@@ -10,12 +10,9 @@ import {
   FileDiff,
   Folder,
   FolderOpen,
-  Minus,
   PanelLeft,
-  Plus,
   Rows2,
   Search,
-  Undo2,
   WrapText,
   X,
 } from 'lucide-react';
@@ -25,8 +22,16 @@ import {
 } from '../lib/fileTreeBuilder';
 import { fuzzyMatch } from '../lib/fuzzy';
 import { isImeComposing, useImeComposition } from '../lib/ime';
-import { useAppStore } from '../state/useAppStore';
-import type { GitDiffFile } from '../types/models';
+import { resolveEffectiveWorktreePath } from '../lib/worktreePath';
+import {
+  PROJECT_FILTER_NONE,
+  gitBranchCacheKey,
+  useAppStore,
+} from '../state/useAppStore';
+import type { GitDiffFile, ProjectSummary, SessionSummary } from '../types/models';
+
+const EMPTY_PROJECTS: ProjectSummary[] = [];
+const EMPTY_SESSIONS: SessionSummary[] = [];
 import {
   DiffFileViewer,
   SPLIT_DIFF_MIN_WIDTH_PX,
@@ -65,10 +70,49 @@ export function DiffInspector() {
   const gitStatus = useAppStore((s) => s.gitStatus);
   const rightPaneWidth = useAppStore((s) => s.rightPaneWidth);
   const activeServerId = useAppStore((s) => s.activeServerId);
+  const activeSessionId = useAppStore((s) => s.activeSessionId);
+  const sessions = useAppStore((s) => s.sessionsByServer[s.activeServerId]) ?? EMPTY_SESSIONS;
+  const projects = useAppStore((s) => s.projectsByServer[s.activeServerId]) ?? EMPTY_PROJECTS;
+  const selectedProjectFilter = useAppStore((s) => s.selectedProjectFilter);
+  const draftProjectId = useAppStore((s) => s.draftProjectId);
+  const draftWorktreePath = useAppStore((s) => s.draftWorktreePath);
   const demoMode = useAppStore((s) => s.demoMode);
-  const gitWritesUnsupported = useAppStore(
+  const serverBranchesUnsupported = useAppStore(
     (s) => Boolean(s.unsupportedCapabilitiesByServer[s.activeServerId]?.gitBranches)
   );
+
+  const activeSession = useMemo(
+    () => sessions.find((s) => s.session_id === activeSessionId) ?? null,
+    [sessions, activeSessionId]
+  );
+  const activeProject = useMemo(() => {
+    if (activeSession?.project_id) {
+      return projects.find((p) => p.id === activeSession.project_id) ?? null;
+    }
+    if (!activeSession) {
+      if (draftProjectId === PROJECT_FILTER_NONE) return null;
+      const draftMatch = projects.find((p) => p.id === draftProjectId);
+      if (draftMatch) return draftMatch;
+    }
+    return projects.find((p) => p.id === selectedProjectFilter) ?? projects[0] ?? null;
+  }, [activeSession, draftProjectId, projects, selectedProjectFilter]);
+
+  const effectiveWorktreePath = useMemo(
+    () =>
+      resolveEffectiveWorktreePath({
+        session: activeSession,
+        projectRoot: activeProject?.path,
+        draftWorktreePath,
+      }),
+    [activeSession, activeProject?.path, draftWorktreePath]
+  );
+  const branchCacheKey = activeProject
+    ? gitBranchCacheKey(activeServerId, activeProject.id, effectiveWorktreePath)
+    : '';
+  const cachedBranchesUnsupported = useAppStore((s) =>
+    Boolean(branchCacheKey ? s.gitBranchesByProject[branchCacheKey]?.unsupported : false)
+  );
+  const gitWritesUnsupported = serverBranchesUnsupported || cachedBranchesUnsupported;
 
   const setDiffStaged = useAppStore((s) => s.setDiffStaged);
   const setDiffViewMode = useAppStore((s) => s.setDiffViewMode);
@@ -88,8 +132,7 @@ export function DiffInspector() {
   const [collapsedFiles, setCollapsedFiles] = useState<ReadonlySet<string>>(() => new Set());
   const [activeHunkIndex, setActiveHunkIndex] = useState(-1);
   const [selectedRef, setSelectedRef] = useState<{ path: string; range: DiffLineRange } | null>(null);
-  const [confirmDiscardPath, setConfirmDiscardPath] = useState<string | null>(null);
-  const [busyPath, setBusyPath] = useState<string | null>(null);
+  const [busyPaths, setBusyPaths] = useState<ReadonlySet<string>>(() => new Set());
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const [scrollRoot, setScrollRoot] = useState<HTMLDivElement | null>(null);
@@ -179,7 +222,6 @@ export function DiffInspector() {
 
   useEffect(() => {
     setActiveHunkIndex(-1);
-    setConfirmDiscardPath(null);
     setSelectedRef(null);
   }, [diffStaged, activeServerId]);
 
@@ -331,25 +373,48 @@ export function DiffInspector() {
   );
 
   const runFileGitAction = useCallback(
-    async (path: string, action: 'stage' | 'unstage' | 'discard') => {
-      setBusyPath(path);
+    async (path: string, action: 'stage' | 'unstage' | 'discard'): Promise<boolean> => {
+      setBusyPaths((prev) => {
+        const next = new Set(prev);
+        next.add(path);
+        return next;
+      });
+      const wtField = effectiveWorktreePath ? { worktree_path: effectiveWorktreePath } : {};
       try {
         if (action === 'stage') {
-          await gitStage({ paths: [path] });
-        } else if (action === 'unstage') {
-          await gitUnstage({ paths: [path] });
-        } else {
-          const ok = await gitDiscard({ paths: [path] });
-          if (ok) {
-            setConfirmDiscardPath(null);
-            pushToast({ kind: 'info', title: `已丢弃变更：${path}` });
-          }
+          return await gitStage({ paths: [path], ...wtField }, activeProject?.id);
         }
+        if (action === 'unstage') {
+          return await gitUnstage({ paths: [path], ...wtField }, activeProject?.id);
+        }
+        const ok = await gitDiscard({ paths: [path], ...wtField }, activeProject?.id);
+        if (ok) {
+          pushToast({ kind: 'info', title: `已丢弃变更：${path}` });
+        }
+        return ok;
       } finally {
-        setBusyPath(null);
+        setBusyPaths((prev) => {
+          if (!prev.has(path)) return prev;
+          const next = new Set(prev);
+          next.delete(path);
+          return next;
+        });
       }
     },
-    [gitDiscard, gitStage, gitUnstage, pushToast]
+    [activeProject?.id, effectiveWorktreePath, gitDiscard, gitStage, gitUnstage, pushToast]
+  );
+
+  const handleStageFile = useCallback(
+    (path: string) => runFileGitAction(path, 'stage'),
+    [runFileGitAction]
+  );
+  const handleUnstageFile = useCallback(
+    (path: string) => runFileGitAction(path, 'unstage'),
+    [runFileGitAction]
+  );
+  const handleDiscardFile = useCallback(
+    (path: string) => runFileGitAction(path, 'discard'),
+    [runFileGitAction]
   );
 
   const renderTreeNodes = (nodes: readonly FileTreeNode[], depth: number) =>
@@ -660,66 +725,6 @@ export function DiffInspector() {
           >
             {displayFiles.map((file, idx) => {
               const isUntracked = !diffStaged && (untrackedPaths.has(file.path) || file.status === '?');
-              const isBusy = busyPath === file.path;
-              const confirmingDiscard = confirmDiscardPath === file.path;
-              const headerActions = canQuickWrite ? (
-                confirmingDiscard ? (
-                  <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--danger)]/35 bg-[var(--danger-soft)] px-1.5 py-0.5 text-[10px]">
-                    <span className="font-medium text-[var(--danger)]">丢弃?</span>
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => void runFileGitAction(file.path, 'discard')}
-                      className="whitespace-nowrap rounded bg-[var(--danger)] px-1.5 py-0.5 font-medium text-white hover:opacity-90 disabled:opacity-50"
-                    >
-                      确认
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => setConfirmDiscardPath(null)}
-                      className="whitespace-nowrap rounded px-1 py-0.5 text-[var(--ink-secondary)] hover:bg-[var(--bg-surface)]"
-                    >
-                      取消
-                    </button>
-                  </span>
-                ) : diffStaged ? (
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => void runFileGitAction(file.path, 'unstage')}
-                    title="取消暂存 (Unstage)"
-                    aria-label={`Unstage ${file.path}`}
-                    className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-40"
-                  >
-                    <Minus className="h-3 w-3" />
-                  </button>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => void runFileGitAction(file.path, 'stage')}
-                      title="暂存文件 (Stage)"
-                      aria-label={`Stage ${file.path}`}
-                      className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] transition hover:bg-[var(--ok-soft)] hover:text-[var(--ok)] disabled:opacity-40"
-                    >
-                      <Plus className="h-3 w-3" />
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => setConfirmDiscardPath(file.path)}
-                      title="丢弃文件变更 (Discard)"
-                      aria-label={`Discard ${file.path}`}
-                      className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] transition hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] disabled:opacity-40"
-                    >
-                      <Undo2 className="h-3 w-3" />
-                    </button>
-                  </>
-                )
-              ) : undefined;
-
               return (
                 <DiffFileViewer
                   key={`${diffStaged ? 's' : 'u'}:${file.path}`}
@@ -737,7 +742,10 @@ export function DiffInspector() {
                   lazy={lazyRender}
                   observerRoot={scrollRoot}
                   activeHunkId={activeHunkId}
-                  headerActions={headerActions}
+                  onStageFile={canQuickWrite && !diffStaged ? handleStageFile : undefined}
+                  onUnstageFile={canQuickWrite && diffStaged ? handleUnstageFile : undefined}
+                  onDiscardFile={canQuickWrite && !diffStaged ? handleDiscardFile : undefined}
+                  actionBusy={busyPaths.has(file.path)}
                   onOpenFile={handleOpenFile}
                   isSelected={selectedDiffPath === file.path}
                 />

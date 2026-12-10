@@ -7,8 +7,11 @@ import {
   Copy,
   ExternalLink,
   FileWarning,
+  Loader2,
+  Minus,
   Plus,
   Rows2,
+  Undo2,
 } from 'lucide-react';
 import { normalizeChangeStatus, type FileChangeStatus } from '../lib/fileTreeBuilder';
 import { computeHunkWordDiffs, type DiffSpan } from '../lib/wordDiff';
@@ -57,6 +60,12 @@ export interface DiffFileViewerProps {
   maxInitialLines?: number;
   fileIndex?: number;
   activeHunkId?: string | null;
+  /** Working-tree-only inline git actions (omit for commit/checkpoint previews). */
+  onStageFile?: (path: string) => void | Promise<void | boolean>;
+  onUnstageFile?: (path: string) => void | Promise<void | boolean>;
+  onDiscardFile?: (path: string) => void | boolean | Promise<void | boolean>;
+  /** Disables inline file git actions and shows a compact spinner while in flight. */
+  actionBusy?: boolean;
   headerActions?: ReactNode;
   onOpenFile?: (path: string) => void;
   cardId?: string;
@@ -245,6 +254,10 @@ export const DiffFileViewer = memo(function DiffFileViewer({
   maxInitialLines = DEFAULT_MAX_INITIAL_LINES,
   fileIndex = 0,
   activeHunkId = null,
+  onStageFile,
+  onUnstageFile,
+  onDiscardFile,
+  actionBusy = false,
   headerActions,
   onOpenFile,
   cardId,
@@ -266,6 +279,8 @@ export const DiffFileViewer = memo(function DiffFileViewer({
   const [hasEnteredViewport, setHasEnteredViewport] = useState(() => !lazy || !canObserve || isSelected);
   const [showAllLines, setShowAllLines] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
+  const [confirmingDiscard, setConfirmingDiscard] = useState(false);
+  const cancelDiscardBtnRef = useRef<HTMLButtonElement>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const anchorLineRef = useRef<number | null>(null);
@@ -275,7 +290,20 @@ export const DiffFileViewer = memo(function DiffFileViewer({
     anchorLineRef.current = null;
     setLocalRange(null);
     setShowAllLines(false);
+    setConfirmingDiscard(false);
   }, [file.path]);
+
+  useEffect(() => {
+    if (!onDiscardFile) {
+      setConfirmingDiscard(false);
+    }
+  }, [onDiscardFile]);
+
+  useEffect(() => {
+    if (confirmingDiscard) {
+      cancelDiscardBtnRef.current?.focus();
+    }
+  }, [confirmingDiscard]);
 
   useEffect(() => {
     if (!lazy || !canObserve || isSelected) {
@@ -446,6 +474,135 @@ export const DiffFileViewer = memo(function DiffFileViewer({
     );
   };
 
+  const handleConfirmDiscard = useCallback(
+    async (event: MouseEvent<HTMLButtonElement>) => {
+      event.stopPropagation();
+      if (!onDiscardFile || actionBusy) return;
+      const result = await onDiscardFile(file.path);
+      if (result !== false) {
+        setConfirmingDiscard(false);
+      }
+    },
+    [actionBusy, file.path, onDiscardFile]
+  );
+
+  const inlineGitActions =
+    onStageFile || onUnstageFile || onDiscardFile ? (
+      confirmingDiscard && onDiscardFile ? (
+        <span
+          role="group"
+          aria-label={`Confirm discard ${file.path}`}
+          onClick={(e) => e.stopPropagation()}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              e.stopPropagation();
+              setConfirmingDiscard(false);
+            }
+          }}
+          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--danger)]/35 bg-[var(--danger-soft)] px-1.5 py-0.5 text-[10px]"
+        >
+          <span className="font-medium text-[var(--danger)]">放弃?</span>
+          <button
+            type="button"
+            disabled={actionBusy}
+            onClick={(e) => void handleConfirmDiscard(e)}
+            title="确认放弃文件变更"
+            className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded bg-[var(--danger)] px-1.5 py-0.5 font-medium text-white transition hover:opacity-90 disabled:opacity-50"
+          >
+            {actionBusy && <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin" />}
+            <span>确认</span>
+          </button>
+          <button
+            ref={cancelDiscardBtnRef}
+            type="button"
+            disabled={actionBusy}
+            onClick={(e) => {
+              e.stopPropagation();
+              setConfirmingDiscard(false);
+            }}
+            title="取消放弃"
+            className="shrink-0 whitespace-nowrap rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-medium text-[var(--ink-secondary)] ring-1 ring-[var(--border-subtle)] transition hover:text-[var(--ink-primary)] disabled:opacity-50"
+          >
+            取消
+          </button>
+        </span>
+      ) : (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="flex shrink-0 items-center gap-1"
+        >
+          {onUnstageFile && (
+            <button
+              type="button"
+              disabled={actionBusy}
+              onClick={(e) => {
+                e.stopPropagation();
+                void onUnstageFile(file.path);
+              }}
+              title="取消暂存 (Unstage)"
+              aria-label={`Unstage ${file.path}`}
+              className={
+                isNarrowHeader
+                  ? 'flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-40'
+                  : 'inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 text-[10.5px] font-medium text-[var(--ink-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)] disabled:opacity-40'
+              }
+            >
+              {actionBusy ? (
+                <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+              ) : (
+                <Minus className="h-3 w-3 shrink-0" />
+              )}
+              {!isNarrowHeader && <span>取消暂存</span>}
+            </button>
+          )}
+          {onStageFile && (
+            <button
+              type="button"
+              disabled={actionBusy}
+              onClick={(e) => {
+                e.stopPropagation();
+                void onStageFile(file.path);
+              }}
+              title="暂存文件 (Stage)"
+              aria-label={`Stage ${file.path}`}
+              className={
+                isNarrowHeader
+                  ? 'flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] transition hover:bg-[var(--ok-soft)] hover:text-[var(--ok)] disabled:opacity-40'
+                  : 'inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 text-[10.5px] font-medium text-[var(--ink-secondary)] transition hover:border-[var(--ok)]/40 hover:bg-[var(--ok-soft)] hover:text-[var(--ok)] disabled:opacity-40'
+              }
+            >
+              {actionBusy ? (
+                <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+              ) : (
+                <Plus className="h-3 w-3 shrink-0" />
+              )}
+              {!isNarrowHeader && <span>暂存</span>}
+            </button>
+          )}
+          {onDiscardFile && (
+            <button
+              type="button"
+              disabled={actionBusy}
+              onClick={(e) => {
+                e.stopPropagation();
+                setConfirmingDiscard(true);
+              }}
+              title="放弃文件变更 (Discard)"
+              aria-label={`Discard ${file.path}`}
+              className={
+                isNarrowHeader
+                  ? 'flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] transition hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] disabled:opacity-40'
+                  : 'inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 text-[10.5px] font-medium text-[var(--ink-secondary)] transition hover:border-[var(--danger)]/40 hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] disabled:opacity-40'
+              }
+            >
+              <Undo2 className="h-3 w-3 shrink-0" />
+              {!isNarrowHeader && <span>放弃</span>}
+            </button>
+          )}
+        </div>
+      )
+    ) : null;
+
   return (
     <section
       ref={cardRef}
@@ -501,9 +658,10 @@ export const DiffFileViewer = memo(function DiffFileViewer({
             {untracked && (
               <span
                 data-testid="untracked-badge"
+                title="Untracked new file"
                 className="shrink-0 whitespace-nowrap rounded-full border border-[var(--ok)]/30 bg-[var(--ok-soft)] px-1.5 py-0.5 text-[9.5px] font-semibold leading-none text-[var(--ok)]"
               >
-                Untracked
+                {isNarrowHeader ? '新' : 'Untracked'}
               </span>
             )}
           </div>
@@ -556,6 +714,7 @@ export const DiffFileViewer = memo(function DiffFileViewer({
                 </button>
               </div>
             )}
+            {inlineGitActions}
             {headerActions}
             <button
               type="button"
