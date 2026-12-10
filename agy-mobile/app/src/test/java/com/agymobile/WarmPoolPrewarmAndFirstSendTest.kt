@@ -388,6 +388,144 @@ class WarmPoolPrewarmAndFirstSendTest {
     }
 
     @Test
+    fun `AgyMainViewModel ignores unrelated session emissions on draft and during eager createSession`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            val repo = PrewarmFakeRepository()
+            repo.serversFlow.value = listOf(
+                ServerProfile(id = "srv_1", name = "Dev", baseUrl = "http://10.0.0.1:8787")
+            )
+            repo.projectsByServer["srv_1"] = MutableStateFlow(
+                listOf(ProjectSummary(id = "proj_a", name = "Alpha"))
+            )
+            repo.sessionsByServer["srv_1"] = MutableStateFlow(
+                listOf(SessionSummary(sessionId = "sess_existing", projectId = "proj_a", title = "Existing"))
+            )
+
+            val vm = AgyMainViewModel(repo)
+            advanceUntilIdle()
+            assertEquals("sess_existing", vm.uiState.value.activeSessionId)
+            assertTrue(repo.prewarmCalls.isEmpty())
+            repo.activateCalls.clear()
+
+            vm.startNewDraft()
+            advanceUntilIdle()
+            assertNull(vm.uiState.value.activeSessionId)
+            assertEquals(listOf(PrewarmCall("srv_1", "proj_a", false)), repo.prewarmCalls)
+            repo.prewarmCalls.clear()
+
+            // Unrelated Room session updates while staying on draft do not re-trigger prewarm
+            repo.sessionsByServer["srv_1"]!!.value = listOf(
+                SessionSummary(sessionId = "sess_existing", projectId = "proj_a", title = "Updated"),
+                SessionSummary(sessionId = "sess_bg", projectId = "proj_a", title = "Background")
+            )
+            advanceUntilIdle()
+            assertNull(vm.uiState.value.activeSessionId)
+            assertTrue(repo.prewarmCalls.isEmpty())
+
+            // Unrelated Room emission mid-debounce does not cancel a pending NewSessionDialog sandbox prewarm
+            vm.scheduleDraftPrewarm("proj_a", sandbox = true)
+            runCurrent()
+            advanceTimeBy(150L)
+            runCurrent()
+            repo.sessionsByServer["srv_1"]!!.value = listOf(
+                SessionSummary(sessionId = "sess_bg", projectId = "proj_a", title = "Background 2")
+            )
+            advanceUntilIdle()
+            assertEquals(listOf(PrewarmCall("srv_1", "proj_a", true)), repo.prewarmCalls)
+            repo.prewarmCalls.clear()
+
+            // Early Room emission during eager createSession from draft does not re-arm prewarm or activate
+            val draftCreate = CompletableDeferred<Result<SessionSummary>>()
+            repo.nextCreateDeferred = draftCreate
+            vm.scheduleDraftPrewarm("proj_a", sandbox = true)
+            runCurrent()
+            vm.createSession(projectId = "proj_a", sandbox = true, title = "From Draft")
+            runCurrent()
+
+            val draftCreated = SessionSummary(
+                sessionId = "sess_from_draft",
+                projectId = "proj_a",
+                pool = "sandbox",
+                title = "From Draft"
+            )
+            repo.sessionsByServer["srv_1"]!!.value = listOf(
+                draftCreated,
+                SessionSummary(sessionId = "sess_bg", projectId = "proj_a", title = "Background 2")
+            )
+            advanceTimeBy(500L)
+            runCurrent()
+            assertTrue(repo.prewarmCalls.isEmpty())
+            assertTrue(repo.activateCalls.isEmpty())
+
+            draftCreate.complete(Result.success(draftCreated))
+            advanceUntilIdle()
+            assertEquals("sess_from_draft", vm.uiState.value.activeSessionId)
+            assertTrue(repo.prewarmCalls.isEmpty())
+            assertTrue(repo.activateCalls.isEmpty())
+
+            // Transitioning to empty sessions or changing default project while eager createSession is in flight
+            // must not schedule a draft prewarm; the in-flight guard resets once creation completes.
+            val eagerRepo = PrewarmFakeRepository()
+            eagerRepo.serversFlow.value = listOf(
+                ServerProfile(id = "srv_1", name = "Dev", baseUrl = "http://10.0.0.1:8787")
+            )
+            eagerRepo.projectsByServer["srv_1"] = MutableStateFlow(
+                listOf(ProjectSummary(id = "proj_a", name = "Alpha"))
+            )
+            eagerRepo.sessionsByServer["srv_1"] = MutableStateFlow(
+                listOf(SessionSummary(sessionId = "sess_1", projectId = "proj_a", title = "One"))
+            )
+
+            val eagerVm = AgyMainViewModel(eagerRepo)
+            advanceUntilIdle()
+            assertEquals("sess_1", eagerVm.uiState.value.activeSessionId)
+            assertTrue(eagerRepo.prewarmCalls.isEmpty())
+            eagerRepo.activateCalls.clear()
+
+            val eagerCreate = CompletableDeferred<Result<SessionSummary>>()
+            eagerRepo.nextCreateDeferred = eagerCreate
+            eagerVm.createSession(projectId = "proj_a", sandbox = true, title = "Eager")
+            runCurrent()
+
+            eagerRepo.sessionsByServer["srv_1"]!!.value = emptyList()
+            advanceTimeBy(500L)
+            runCurrent()
+            assertTrue(eagerRepo.prewarmCalls.isEmpty())
+
+            eagerRepo.projectsByServer["srv_1"]!!.value = listOf(
+                ProjectSummary(id = "proj_b", name = "Beta")
+            )
+            advanceTimeBy(500L)
+            runCurrent()
+            assertTrue(eagerRepo.prewarmCalls.isEmpty())
+
+            val eagerCreated = SessionSummary(
+                sessionId = "sess_eager",
+                projectId = "proj_b",
+                pool = "sandbox",
+                title = "Eager"
+            )
+            eagerCreate.complete(Result.success(eagerCreated))
+            runCurrent()
+            eagerRepo.sessionsByServer["srv_1"]!!.value = listOf(eagerCreated)
+            advanceUntilIdle()
+            assertEquals("sess_eager", eagerVm.uiState.value.activeSessionId)
+            assertTrue(eagerRepo.prewarmCalls.isEmpty())
+            assertTrue(eagerRepo.activateCalls.isEmpty())
+
+            // After eager createSession settles, falling back to an empty session list resumes draft prewarm
+            eagerRepo.sessionsByServer["srv_1"]!!.value = emptyList()
+            advanceUntilIdle()
+            assertNull(eagerVm.uiState.value.activeSessionId)
+            assertEquals(listOf(PrewarmCall("srv_1", "proj_b", false)), eagerRepo.prewarmCalls)
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
     fun `AgyMainViewModel sets pendingDraftPromptText immediately, blocks draft double-tap, and clears on completion or failure`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         Dispatchers.setMain(dispatcher)

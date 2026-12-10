@@ -74,6 +74,7 @@ class AgyMainViewModel(
     private val inFlightThumbnailIds = mutableSetOf<String>()
     private val failedThumbnailIds = mutableSetOf<String>()
     private var inExplicitDraftMode = false
+    private var inFlightCreateCount = 0
     private var pendingDraftPromptToken = 0L
 
     init {
@@ -282,6 +283,7 @@ class AgyMainViewModel(
                 val after = _uiState.value
                 if (after.activeSessionId == null &&
                     !after.isSendingPrompt &&
+                    inFlightCreateCount == 0 &&
                     after.effectiveDraftProjectId != prevEffective
                 ) {
                     scheduleDraftPrewarm(after.effectiveDraftProjectId, sandbox = false)
@@ -290,7 +292,11 @@ class AgyMainViewModel(
         }
 
         sessionsJob = viewModelScope.launch {
+            var hasEmitted = false
             repository.observeSessions(serverId).collectLatest { sessions ->
+                val isFirstEmission = !hasEmitted
+                hasEmitted = true
+                val prevEffective = _uiState.value.effectiveDraftProjectId
                 val currentSession = _uiState.value.activeSessionId
                 val nextSession = when {
                     inExplicitDraftMode && currentSession == null -> null
@@ -345,8 +351,12 @@ class AgyMainViewModel(
                         )
                     }
                     bindDraftConfig(serverId)
-                    if (!_uiState.value.isSendingPrompt) {
-                        scheduleDraftPrewarm(_uiState.value.effectiveDraftProjectId, sandbox = false)
+                    val after = _uiState.value
+                    if (!after.isSendingPrompt &&
+                        inFlightCreateCount == 0 &&
+                        (isFirstEmission || currentSession != null || after.effectiveDraftProjectId != prevEffective)
+                    ) {
+                        scheduleDraftPrewarm(after.effectiveDraftProjectId, sandbox = false)
                     }
                 }
             }
@@ -1169,47 +1179,52 @@ class AgyMainViewModel(
         val normalizedProjectId = projectId?.trim()?.takeUnless {
             it.isEmpty() || it == PROJECT_FILTER_NONE
         }
+        inFlightCreateCount++
         viewModelScope.launch {
-            repository.createSession(
-                serverId = serverId,
-                projectId = normalizedProjectId,
-                sandbox = sandbox,
-                title = title.ifBlank { null }
-            ).onSuccess { session ->
-                inExplicitDraftMode = false
-                clearPendingDraftPrompt()
-                val label = when {
-                    sandbox && session.isProjectless -> "已创建无项目沙箱会话"
-                    sandbox -> "已创建沙箱会话"
-                    session.isProjectless -> "已创建无项目 (No Project) 会话"
-                    else -> "已创建新会话"
+            try {
+                repository.createSession(
+                    serverId = serverId,
+                    projectId = normalizedProjectId,
+                    sandbox = sandbox,
+                    title = title.ifBlank { null }
+                ).onSuccess { session ->
+                    inExplicitDraftMode = false
+                    clearPendingDraftPrompt()
+                    val label = when {
+                        sandbox && session.isProjectless -> "已创建无项目沙箱会话"
+                        sandbox -> "已创建沙箱会话"
+                        session.isProjectless -> "已创建无项目 (No Project) 会话"
+                        else -> "已创建新会话"
+                    }
+                    _uiState.update {
+                        it.copy(
+                            activeSessionId = session.sessionId,
+                            parentSessionBreadcrumb = null,
+                            selectedTab = WorkspaceTab.CHAT,
+                            draftProjectId = null,
+                            lastProjectByServer = it.lastProjectByServer + (
+                                serverId to session.projectId.ifBlank { PROJECT_FILTER_NONE }
+                                ),
+                            diffFiles = emptyList(),
+                            rawUnifiedDiff = "",
+                            treeEntries = emptyList(),
+                            openedFile = null,
+                            gitStatus = null,
+                            gitLog = emptyList(),
+                            snackbarMessage = label
+                        )
+                    }
+                    bindActiveSession(serverId, session.sessionId, skipActivate = true)
+                }.onFailure { err ->
+                    if (wasDraft && _uiState.value.activeSessionId == null) {
+                        inExplicitDraftMode = prevExplicitDraftMode
+                    }
+                    _uiState.update {
+                        it.copy(snackbarMessage = "新建会话失败：${err.message}")
+                    }
                 }
-                _uiState.update {
-                    it.copy(
-                        activeSessionId = session.sessionId,
-                        parentSessionBreadcrumb = null,
-                        selectedTab = WorkspaceTab.CHAT,
-                        draftProjectId = null,
-                        lastProjectByServer = it.lastProjectByServer + (
-                            serverId to session.projectId.ifBlank { PROJECT_FILTER_NONE }
-                            ),
-                        diffFiles = emptyList(),
-                        rawUnifiedDiff = "",
-                        treeEntries = emptyList(),
-                        openedFile = null,
-                        gitStatus = null,
-                        gitLog = emptyList(),
-                        snackbarMessage = label
-                    )
-                }
-                bindActiveSession(serverId, session.sessionId, skipActivate = true)
-            }.onFailure { err ->
-                if (wasDraft && _uiState.value.activeSessionId == null) {
-                    inExplicitDraftMode = prevExplicitDraftMode
-                }
-                _uiState.update {
-                    it.copy(snackbarMessage = "新建会话失败：${err.message}")
-                }
+            } finally {
+                inFlightCreateCount = (inFlightCreateCount - 1).coerceAtLeast(0)
             }
         }
     }
