@@ -458,6 +458,36 @@ export const bridgeClient = {
     };
   },
 
+  async prewarmSession(
+    target: BridgeTarget,
+    projectId: string,
+    sandbox: boolean
+  ): Promise<{ unsupported?: boolean }> {
+    const normalizedProjectId =
+      !projectId || projectId === '__all__' || projectId === '__none__' || projectId === '__cli__'
+        ? ''
+        : projectId;
+    try {
+      await requestJson<Record<string, unknown>>(
+        target,
+        'POST',
+        ['api', 'v1', 'sessions', 'prewarm'],
+        {
+          body: {
+            project_id: normalizedProjectId,
+            sandbox: Boolean(sandbox),
+          },
+        }
+      );
+      return {};
+    } catch (err) {
+      if (err instanceof BridgeApiError && (err.status === 404 || err.status === 405)) {
+        return { unsupported: true };
+      }
+      throw err;
+    }
+  },
+
   async activateSession(
     target: BridgeTarget,
     sessionId: string,

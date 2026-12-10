@@ -2,8 +2,12 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as tauri from '../api/tauri';
 import { App } from '../App';
+import { bridgeClient } from '../api/bridgeClient';
+import { ChatCanvas } from './ChatCanvas';
+import { NewSessionModal } from './modals/ServerModals';
 import { PermissionBar } from './PermissionBar';
 import {
+  DRAFT_PREWARM_DEBOUNCE_MS,
   LAST_PROJECT_STORAGE_KEY,
   PROJECT_FILTER_NONE,
   useAppStore,
@@ -534,5 +538,115 @@ describe('Desktop UI Components & Store Transitions', () => {
       expect(created?.model).toBe('gemini-2.5-pro');
       expect(created?.thinking_level).toBe('low');
     });
+  });
+
+  it('renders pendingDraftMessage in ChatCanvas for the active server while activeSessionId is null', () => {
+    useAppStore.setState({
+      demoMode: false,
+      activeServerId: 'local',
+      activeSessionId: null,
+      servers: [
+        {
+          id: 'local',
+          isLocal: true,
+          name: 'This PC',
+          baseUrl: 'http://127.0.0.1:18787',
+          remoteUrl: '',
+          token: 'tok',
+          bypassProxy: true,
+          pairingUri: '',
+          connectionState: 'connected',
+          latencyMs: 1,
+          platform: 'windows/amd64',
+          info: null,
+          proxyStatus: null,
+          lastAckedSeq: 0,
+          error: null,
+        },
+      ],
+      sessionsByServer: { local: [] },
+      projectsByServer: { local: [] },
+      pendingDraftMessage: {
+        serverId: 'local',
+        localId: 'opt_render_1',
+        text: 'Visible before create resolves',
+        attachments: [],
+        timestamp: '2026-12-02T00:00:00Z',
+      },
+    });
+
+    render(<ChatCanvas />);
+    expect(screen.queryByTestId('draft-canvas')).not.toBeInTheDocument();
+    expect(screen.getByText('Visible before create resolves')).toBeInTheDocument();
+
+    // Pending draft for another server must not leak onto the current server canvas
+    act(() => {
+      useAppStore.setState({ activeServerId: 'remote_1' });
+    });
+    expect(screen.getByTestId('draft-canvas')).toBeInTheDocument();
+    expect(screen.queryByText('Visible before create resolves')).not.toBeInTheDocument();
+  });
+
+  it('triggers debounced prewarm when NewSessionModal opens or changes project/sandbox and cancels on unmount', async () => {
+    vi.useFakeTimers();
+    try {
+      const prewarmSpy = vi.spyOn(bridgeClient, 'prewarmSession').mockResolvedValue({});
+      useAppStore.setState({
+        demoMode: false,
+        activeServerId: 'local',
+        activeSessionId: 'sess_existing',
+        draftProjectId: PROJECT_FILTER_NONE,
+        selectedProjectFilter: '__all__',
+        servers: [
+          {
+            id: 'local',
+            isLocal: true,
+            name: 'This PC',
+            baseUrl: 'http://127.0.0.1:18787',
+            remoteUrl: '',
+            token: 'tok',
+            bypassProxy: true,
+            pairingUri: '',
+            connectionState: 'connected',
+            latencyMs: 1,
+            platform: 'windows/amd64',
+            info: null,
+            proxyStatus: null,
+            lastAckedSeq: 0,
+            error: null,
+          },
+        ],
+        projectsByServer: {
+          local: [
+            { id: 'proj_x', name: 'Proj X', path: 'C:\\x', git_branch: 'main', dirty_count: 0, active_sessions: 0 },
+          ],
+        },
+      });
+
+      const { unmount } = render(<NewSessionModal />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(DRAFT_PREWARM_DEBOUNCE_MS);
+      });
+      expect(prewarmSpy).toHaveBeenCalledTimes(1);
+      expect(prewarmSpy).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'local' }), '', false);
+
+      fireEvent.change(screen.getByLabelText(/Primary Workspace/i), { target: { value: 'proj_x' } });
+      fireEvent.click(screen.getByRole('switch', { name: 'Sandbox mode' }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(DRAFT_PREWARM_DEBOUNCE_MS);
+      });
+      expect(prewarmSpy).toHaveBeenCalledTimes(2);
+      expect(prewarmSpy).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'local' }), 'proj_x', true);
+
+      // Changing option and closing before debounce cancels the pending timer
+      fireEvent.click(screen.getByRole('switch', { name: 'Sandbox mode' }));
+      unmount();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(DRAFT_PREWARM_DEBOUNCE_MS);
+      });
+      expect(prewarmSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

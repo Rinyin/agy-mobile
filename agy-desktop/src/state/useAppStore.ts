@@ -13,6 +13,7 @@ import type {
   AgentItem,
   AppPreferences,
   AppPreferencesPatch,
+  AttachmentSummary,
   BtwCardState,
   ChatItem,
   ConfigOption,
@@ -99,10 +100,19 @@ export interface ChildInspectorState {
   error: string | null;
 }
 
+export interface PendingDraftMessage {
+  serverId: string;
+  localId: string;
+  text: string;
+  attachments: AttachmentSummary[];
+  timestamp: string;
+}
+
 export const PROJECT_FILTER_ALL = '__all__';
 export const PROJECT_FILTER_NONE = '__none__';
 export const LAST_PROJECT_STORAGE_KEY = 'agy-desktop-last-project-v1';
 export const LAST_MODEL_CONFIG_STORAGE_KEY = 'agy-desktop-last-model-config-v1';
+export const DRAFT_PREWARM_DEBOUNCE_MS = 300;
 
 export const MODEL_CONFIG_KEYS = ['model'] as const;
 export const THINKING_CONFIG_KEYS = [
@@ -325,6 +335,8 @@ export function resolveTheme(mode: ThemeMode): ResolvedTheme {
 const accumulators = new Map<string, IncrementalChatAccumulator>();
 const optimisticBySession = new Map<string, OptimisticUserMessage[]>();
 const reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const draftPrewarmTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const prewarmUnsupportedServers = new Set<string>();
 const sessionHistoryLoads = new Map<string, { liveAfterSeq: number }>();
 const initialStreamSeqByServer = new Map<string, number>();
 const snapshotSeqByServer = new Map<string, number>();
@@ -470,6 +482,7 @@ export interface AppState {
 
   // Composer state (per-session staged attachments)
   stagedAttachments: StagedAttachment[];
+  pendingDraftMessage: PendingDraftMessage | null;
   isSendingPrompt: boolean;
 
   // Right pane data (for active project)
@@ -538,6 +551,11 @@ export interface AppState {
   removeProject: (projectId: string) => Promise<void>;
 
   // Draft canvas & session actions
+  scheduleDraftPrewarm: (
+    serverId?: string,
+    opts?: { projectId?: string | null; sandbox?: boolean }
+  ) => void;
+  cancelDraftPrewarm: (serverId?: string) => void;
   startNewDraft: (opts?: { projectId?: string; focusComposer?: boolean }) => void;
   setDraftProjectId: (projectId: string) => void;
   setDraftModelConfig: (patch: RecentModelConfig) => void;
@@ -687,6 +705,319 @@ function applyDocumentTheme(resolved: ResolvedTheme) {
 }
 
 export const useAppStore = create<AppState>((set, get) => {
+  const clearDraftPrewarmTimer = (serverId?: string) => {
+    if (serverId !== undefined) {
+      const existing = draftPrewarmTimers.get(serverId);
+      if (existing !== undefined) {
+        clearTimeout(existing);
+        draftPrewarmTimers.delete(serverId);
+      }
+      return;
+    }
+    for (const timer of draftPrewarmTimers.values()) {
+      clearTimeout(timer);
+    }
+    draftPrewarmTimers.clear();
+  };
+
+  const isSessionCurrentlyIdle = (serverId: string, sessionId: string): boolean => {
+    const state = get();
+    const key = sessionKey(serverId, sessionId);
+    const sess = (state.sessionsByServer[serverId] ?? []).find((s) => s.session_id === sessionId);
+    return sess
+      ? sess.status === 'idle' || sess.status === 'error' || Boolean(sess.parked_waiting_subagents)
+      : Boolean(state.parkedBySession[key]);
+  };
+
+  const upsertOptimisticMessage = (
+    serverId: string,
+    sessionId: string,
+    optMsg: OptimisticUserMessage,
+    clearPendingDraftId?: string
+  ) => {
+    const key = sessionKey(serverId, sessionId);
+    const acc = getOrCreateAccumulator(key, get().configBySession[key] ?? null);
+    const prev = optimisticBySession.get(key) ?? [];
+    const idx = prev.findIndex((o) => o.localId === optMsg.localId);
+    const nextOpts = idx === -1 ? [...prev, optMsg] : prev.map((o, i) => (i === idx ? optMsg : o));
+    const remaining = nextOpts.filter((o) => !acc.isConfirmedByServer(o));
+    if (remaining.length > 0) {
+      optimisticBySession.set(key, remaining);
+    } else {
+      optimisticBySession.delete(key);
+    }
+    const snapItems = acc.snapshot(remaining, false).items;
+    set((s) => ({
+      ...(clearPendingDraftId && s.pendingDraftMessage?.localId === clearPendingDraftId
+        ? { pendingDraftMessage: null }
+        : {}),
+      chatItemsBySession: {
+        ...s.chatItemsBySession,
+        [key]: snapItems,
+      },
+    }));
+  };
+
+  const removeOptimisticMessage = (
+    serverId: string,
+    sessionId: string | null,
+    localId: string,
+    clearPendingDraftId?: string
+  ) => {
+    if (!sessionId) {
+      if (clearPendingDraftId) {
+        set((s) =>
+          s.pendingDraftMessage?.localId === clearPendingDraftId
+            ? { pendingDraftMessage: null }
+            : {}
+        );
+      }
+      return;
+    }
+    const key = sessionKey(serverId, sessionId);
+    const prev = optimisticBySession.get(key);
+    if (!prev || !prev.some((o) => o.localId === localId)) {
+      if (clearPendingDraftId) {
+        set((s) =>
+          s.pendingDraftMessage?.localId === clearPendingDraftId
+            ? { pendingDraftMessage: null }
+            : {}
+        );
+      }
+      return;
+    }
+    const remaining = prev.filter((o) => o.localId !== localId);
+    if (remaining.length > 0) {
+      optimisticBySession.set(key, remaining);
+    } else {
+      optimisticBySession.delete(key);
+    }
+    const acc = accumulators.get(key);
+    const sessionExists = (get().sessionsByServer[serverId] ?? []).some(
+      (s) => s.session_id === sessionId
+    );
+    const isIdle = isSessionCurrentlyIdle(serverId, sessionId);
+    set((s) => ({
+      ...(clearPendingDraftId && s.pendingDraftMessage?.localId === clearPendingDraftId
+        ? { pendingDraftMessage: null }
+        : {}),
+      ...(acc && (sessionExists || key in s.chatItemsBySession)
+        ? {
+            chatItemsBySession: {
+              ...s.chatItemsBySession,
+              [key]: acc.snapshot(remaining, isIdle).items,
+            },
+          }
+        : {}),
+    }));
+  };
+
+  const createSessionInternal = async (
+    {
+      projectId,
+      sandbox,
+      title,
+      additionalDirs,
+    }: { projectId?: string; sandbox?: boolean; title?: string; additionalDirs?: string[] },
+    initialOptimistic?: { optMsg: OptimisticUserMessage; pendingDraftLocalId: string }
+  ): Promise<SessionSummary | null> => {
+    const serverId = get().activeServerId;
+    clearDraftPrewarmTimer(serverId);
+    if (additionalDirs?.some(isForbiddenGeminiPath)) {
+      get().pushToast({
+        kind: 'error',
+        title: 'Blocked .gemini path',
+        detail: 'Additional directories cannot include .gemini.',
+      });
+      return null;
+    }
+
+    const normalizedProjectId = normalizeProjectTarget(projectId);
+    const recentModelConfig = get().lastModelConfigByServer[serverId];
+
+    if (get().demoMode) {
+      const sid = `sess_${Date.now().toString(36)}`;
+      const proj = normalizedProjectId
+        ? (get().projectsByServer[serverId] ?? []).find((p) => p.id === normalizedProjectId)
+        : undefined;
+      const now = new Date().toISOString();
+      const baseTemplate = get().configTemplateByServer[serverId] ?? DEMO_CONFIG_OPTIONS;
+      const resolvedDemoConfig =
+        applyRecentConfigToTemplate(baseTemplate, recentModelConfig) ?? baseTemplate;
+      const resolvedModel = findModelConfigOption(resolvedDemoConfig)?.current_value ?? '';
+      const resolvedThinking = findThinkingConfigOption(resolvedDemoConfig)?.current_value ?? '';
+      const newSess: SessionSummary = {
+        session_id: sid,
+        project_id: proj?.id ?? '',
+        cwd: proj?.path ?? 'C:\\Users\\Rinyi\\AppData\\Local\\agy-bridge\\workspace',
+        pool: sandbox ? 'sandbox' : 'standard',
+        title: title?.trim() || 'New Thread',
+        status: 'idle',
+        model: resolvedModel,
+        thinking_level: resolvedThinking,
+        mode: resolvedDemoConfig.current_mode_id || 'default',
+        subagent_count: 0,
+        running_subagent_count: 0,
+        has_swarm: false,
+        swarm_working_count: 0,
+        swarm_member_count: 0,
+        created_at: now,
+        updated_at: now,
+      };
+      const key = sessionKey(serverId, sid);
+      const nextLast = persistLastProject(serverId, newSess.project_id);
+      set((s) => ({
+        lastProjectByServer: nextLast,
+        draftProjectId: toDraftProjectValue(newSess.project_id),
+        draftProjectManuallySelected: false,
+        draftModelManuallySelected: false,
+        draftSandbox: false,
+        draftAdditionalDirs: [],
+        sessionsByServer: {
+          ...s.sessionsByServer,
+          [serverId]: upsertSession(s.sessionsByServer[serverId] ?? [], newSess),
+        },
+        ...(s.activeServerId === serverId && (!initialOptimistic || s.activeSessionId === null)
+          ? { activeSessionId: sid }
+          : {}),
+        parentBreadcrumb: null,
+        activeModal: null,
+        chatItemsBySession: { ...s.chatItemsBySession, [key]: s.chatItemsBySession[key] ?? [] },
+        configBySession: { ...s.configBySession, [key]: resolvedDemoConfig },
+        configTemplateByServer: { ...s.configTemplateByServer, [serverId]: resolvedDemoConfig },
+        commandsBySession: { ...s.commandsBySession, [key]: DEMO_SLASH_COMMANDS },
+      }));
+      return newSess;
+    }
+
+    const target = getTarget(get().servers, serverId);
+    if (!target) return null;
+    try {
+      const res = await bridgeClient.createSession(target, {
+        project_id: normalizedProjectId,
+        sandbox,
+        title,
+        additional_dirs: additionalDirs,
+        model: recentModelConfig?.model,
+        thinking_level: recentModelConfig?.thinking_level,
+      });
+
+      let finalSession = res.session;
+      let finalConfig = res.config;
+      let finalCommands = res.available_commands;
+
+      // Compatibility fallback for older remote agy-bridge instances that do not auto-apply
+      // recent model/thinking defaults on POST /api/v1/sessions: apply model first (only if
+      // valid in returned config_options and different from current_value), inspect refreshed
+      // config_options, then apply thinking intensity if valid and different.
+      if (recentModelConfig?.model) {
+        const modelOpt = findModelConfigOption(finalConfig);
+        const matchedModel = matchConfigOptionValue(modelOpt, recentModelConfig.model);
+        if (matchedModel && modelOpt && matchedModel !== modelOpt.current_value) {
+          try {
+            const patched = await bridgeClient.patchSessionConfig(target, res.session_id, {
+              model: matchedModel,
+            });
+            finalConfig = patched.config;
+            if (patched.session) finalSession = patched.session;
+            if (patched.available_commands.length > 0) {
+              finalCommands = patched.available_commands;
+            }
+          } catch {
+            // Keep bridge/ACP default cleanly; never fail session creation
+          }
+        }
+      }
+
+      if (recentModelConfig?.thinking_level) {
+        const thinkingOpt = findThinkingConfigOption(finalConfig);
+        const matchedThinking = matchConfigOptionValue(
+          thinkingOpt,
+          recentModelConfig.thinking_level
+        );
+        if (matchedThinking && thinkingOpt && matchedThinking !== thinkingOpt.current_value) {
+          try {
+            const patched = await bridgeClient.patchSessionConfig(target, res.session_id, {
+              thinking_level: matchedThinking,
+            });
+            finalConfig = patched.config;
+            if (patched.session) finalSession = patched.session;
+            if (patched.available_commands.length > 0) {
+              finalCommands = patched.available_commands;
+            }
+          } catch {
+            // Keep bridge/ACP default cleanly; never fail session creation
+          }
+        }
+      }
+
+      const key = sessionKey(serverId, res.session_id);
+      const nextLast = persistLastProject(serverId, finalSession?.project_id ?? normalizedProjectId);
+
+      let promotedChatItems: ChatItem[] | undefined;
+      if (initialOptimistic) {
+        const acc = getOrCreateAccumulator(key, finalConfig);
+        const prevOpts = optimisticBySession.get(key) ?? [];
+        const nextOpts = prevOpts.some((o) => o.localId === initialOptimistic.optMsg.localId)
+          ? prevOpts
+          : [...prevOpts, initialOptimistic.optMsg];
+        const remaining = nextOpts.filter((o) => !acc.isConfirmedByServer(o));
+        if (remaining.length > 0) {
+          optimisticBySession.set(key, remaining);
+        } else {
+          optimisticBySession.delete(key);
+        }
+        promotedChatItems = acc.snapshot(remaining, false).items;
+      }
+
+      set((s) => {
+        const shouldActivate =
+          s.activeServerId === serverId && (!initialOptimistic || s.activeSessionId === null);
+        return {
+          lastProjectByServer: nextLast,
+          draftProjectId: toDraftProjectValue(finalSession?.project_id ?? normalizedProjectId),
+          draftProjectManuallySelected: false,
+          draftModelManuallySelected: false,
+          draftSandbox: false,
+          draftAdditionalDirs: [],
+          sessionsByServer: {
+            ...s.sessionsByServer,
+            [serverId]: upsertSession(s.sessionsByServer[serverId] ?? [], finalSession),
+          },
+          ...(shouldActivate ? { activeSessionId: res.session_id, parentBreadcrumb: null } : {}),
+          ...(initialOptimistic &&
+          s.pendingDraftMessage?.localId === initialOptimistic.pendingDraftLocalId
+            ? { pendingDraftMessage: null }
+            : {}),
+          activeModal: null,
+          chatItemsBySession: {
+            ...s.chatItemsBySession,
+            [key]: promotedChatItems ?? s.chatItemsBySession[key] ?? [],
+          },
+          configBySession: { ...s.configBySession, [key]: finalConfig },
+          ...(finalConfig.config_options.length > 0
+            ? {
+                configTemplateByServer: {
+                  ...s.configTemplateByServer,
+                  [serverId]: finalConfig,
+                },
+              }
+            : {}),
+          commandsBySession: { ...s.commandsBySession, [key]: finalCommands },
+        };
+      });
+      if (get().rightPaneOpen) void get().refreshRightPane();
+      return finalSession;
+    } catch (err) {
+      get().pushToast({
+        kind: 'error',
+        title: 'Failed to create thread',
+        detail: (err as Error).message,
+      });
+      return null;
+    }
+  };
+
   const persistLastProject = (serverId: string, projectId: string | undefined | null) => {
     const nextVal = toDraftProjectValue(projectId);
     const prev = get().lastProjectByServer;
@@ -1325,6 +1656,7 @@ export const useAppStore = create<AppState>((set, get) => {
     globalAutoApproveByServer: {},
 
     stagedAttachments: [],
+    pendingDraftMessage: null,
     isSendingPrompt: false,
 
     gitStatus: null,
@@ -1598,14 +1930,21 @@ export const useAppStore = create<AppState>((set, get) => {
       const localProjects = get().projectsByServer['local'] ?? [];
       if (localSessions.length > 0 && !get().activeSessionId) {
         await get().selectSession('local', localSessions[0].session_id);
-      } else if (!get().activeSessionId && !get().draftProjectManuallySelected) {
-        set({
-          draftProjectId: resolveDefaultDraftProjectId(
-            'local',
-            localProjects,
-            localSessions,
-            get().lastProjectByServer
-          ),
+      } else if (!get().activeSessionId) {
+        const nextDraft = get().draftProjectManuallySelected
+          ? get().draftProjectId
+          : resolveDefaultDraftProjectId(
+              'local',
+              localProjects,
+              localSessions,
+              get().lastProjectByServer
+            );
+        if (!get().draftProjectManuallySelected) {
+          set({ draftProjectId: nextDraft });
+        }
+        get().scheduleDraftPrewarm('local', {
+          projectId: nextDraft,
+          sandbox: get().draftSandbox,
         });
       }
     },
@@ -1615,6 +1954,9 @@ export const useAppStore = create<AppState>((set, get) => {
       unlisteners = [];
       for (const t of reconnectTimers.values()) clearTimeout(t);
       reconnectTimers.clear();
+      clearDraftPrewarmTimer();
+      prewarmUnsupportedServers.clear();
+      optimisticBySession.clear();
       sessionHistoryLoads.clear();
       initialStreamSeqByServer.clear();
       snapshotSeqByServer.clear();
@@ -1728,6 +2070,10 @@ export const useAppStore = create<AppState>((set, get) => {
       })),
 
     selectServer: async (serverId) => {
+      const prevServerId = get().activeServerId;
+      if (prevServerId && prevServerId !== serverId) {
+        clearDraftPrewarmTimer(prevServerId);
+      }
       const cachedProjects = get().projectsByServer[serverId] ?? [];
       const cachedSessions = get().sessionsByServer[serverId] ?? [];
       const nextDraftProject = resolveDefaultDraftProjectId(
@@ -1761,14 +2107,21 @@ export const useAppStore = create<AppState>((set, get) => {
         if (!get().activeSessionId && freshSessions.length > 0) {
           await get().selectSession(serverId, freshSessions[0].session_id);
         } else {
-          if (!get().activeSessionId && !get().draftProjectManuallySelected) {
-            set({
-              draftProjectId: resolveDefaultDraftProjectId(
-                serverId,
-                freshProjects,
-                freshSessions,
-                get().lastProjectByServer
-              ),
+          if (!get().activeSessionId) {
+            const resolvedDraft = get().draftProjectManuallySelected
+              ? get().draftProjectId
+              : resolveDefaultDraftProjectId(
+                  serverId,
+                  freshProjects,
+                  freshSessions,
+                  get().lastProjectByServer
+                );
+            if (!get().draftProjectManuallySelected) {
+              set({ draftProjectId: resolvedDraft });
+            }
+            get().scheduleDraftPrewarm(serverId, {
+              projectId: resolvedDraft,
+              sandbox: get().draftSandbox,
             });
           }
           if (get().rightPaneOpen) {
@@ -1795,6 +2148,18 @@ export const useAppStore = create<AppState>((set, get) => {
         const projects = await bridgeClient.listProjects(target).catch(() => []);
         const proxyStatus =
           info.proxy ?? (await bridgeClient.getSystemProxy(target).catch(() => null));
+
+        const beforeSrv = before.servers.find((srv) => srv.id === serverId);
+        if (
+          beforeSrv &&
+          (beforeSrv.connectionState !== 'connected' ||
+            beforeSrv.baseUrl !== target.baseUrl ||
+            (beforeSrv.info?.bridge_version &&
+              info.bridge_version &&
+              beforeSrv.info.bridge_version !== info.bridge_version))
+        ) {
+          prewarmUnsupportedServers.delete(serverId);
+        }
 
         set((s) => {
           const { sessions, metrics } = reconcileSessionRefresh(serverId, fetchedSessions, before, s);
@@ -2025,6 +2390,7 @@ export const useAppStore = create<AppState>((set, get) => {
         servers: [...s.servers.filter((x) => x.id !== saved.id), managed],
         activeModal: null,
       }));
+      prewarmUnsupportedServers.delete(saved.id);
       await get().refreshServer(saved.id);
       get().pushToast({ kind: 'success', title: `Added ${saved.name}` });
     },
@@ -2032,6 +2398,8 @@ export const useAppStore = create<AppState>((set, get) => {
     removeRemoteServer: async (serverId) => {
       if (serverId === 'local') return;
       cancelReconnect(serverId);
+      clearDraftPrewarmTimer(serverId);
+      prewarmUnsupportedServers.delete(serverId);
       initialStreamSeqByServer.delete(serverId);
       snapshotSeqByServer.delete(serverId);
       legacySessionRefreshes.delete(serverId);
@@ -2052,6 +2420,8 @@ export const useAppStore = create<AppState>((set, get) => {
         get().pushToast({ kind: 'success', title: 'Local bridge restarted' });
         return;
       }
+      clearDraftPrewarmTimer('local');
+      prewarmUnsupportedServers.delete('local');
       const info = await tauri.restartLocalBridge();
       const mergedRemoteUrls = Array.from(
         new Set(
@@ -2134,6 +2504,12 @@ export const useAppStore = create<AppState>((set, get) => {
       });
       if (!get().demoMode && get().rightPaneOpen) {
         void get().refreshRightPane();
+      }
+      if (syncDraft) {
+        get().scheduleDraftPrewarm(get().activeServerId, {
+          projectId: normalizedFilter,
+          sandbox: get().draftSandbox,
+        });
       }
     },
 
@@ -2246,6 +2622,49 @@ export const useAppStore = create<AppState>((set, get) => {
       get().pushToast({ kind: 'info', title: 'Workspace removed from list (files untouched)' });
     },
 
+    scheduleDraftPrewarm: (serverId, opts) => {
+      const state = get();
+      if (state.demoMode) return;
+      const targetServerId = serverId ?? state.activeServerId;
+      if (!targetServerId) return;
+      clearDraftPrewarmTimer(targetServerId);
+      if (prewarmUnsupportedServers.has(targetServerId)) return;
+      const srv = state.servers.find((s) => s.id === targetServerId);
+      if (!srv || !srv.baseUrl || srv.connectionState !== 'connected') return;
+      if (srv.info?.auth_status === 'unauthenticated') return;
+
+      const projectId = normalizeProjectTarget(
+        opts?.projectId !== undefined ? opts.projectId : state.draftProjectId
+      );
+      const sandbox = opts?.sandbox !== undefined ? Boolean(opts.sandbox) : state.draftSandbox;
+
+      const timer = setTimeout(() => {
+        draftPrewarmTimers.delete(targetServerId);
+        const latest = get();
+        if (latest.demoMode || prewarmUnsupportedServers.has(targetServerId)) return;
+        const latestSrv = latest.servers.find((s) => s.id === targetServerId);
+        if (!latestSrv || !latestSrv.baseUrl || latestSrv.connectionState !== 'connected') return;
+        if (latestSrv.info?.auth_status === 'unauthenticated') return;
+        const target = getTarget(latest.servers, targetServerId);
+        if (!target) return;
+        void bridgeClient
+          .prewarmSession(target, projectId, sandbox)
+          .then((res) => {
+            if (res?.unsupported) {
+              prewarmUnsupportedServers.add(targetServerId);
+            }
+          })
+          .catch(() => {
+            // Silent best-effort prewarm hint; never show toasts or error banners.
+          });
+      }, DRAFT_PREWARM_DEBOUNCE_MS);
+      draftPrewarmTimers.set(targetServerId, timer);
+    },
+
+    cancelDraftPrewarm: (serverId) => {
+      clearDraftPrewarmTimer(serverId);
+    },
+
     startNewDraft: (opts) => {
       const state = get();
       const serverId = state.activeServerId;
@@ -2278,6 +2697,8 @@ export const useAppStore = create<AppState>((set, get) => {
             }),
       }));
 
+      get().scheduleDraftPrewarm(serverId, { projectId: nextDraftProject, sandbox: false });
+
       if (!get().demoMode && get().rightPaneOpen) {
         void get().refreshRightPane();
       }
@@ -2298,6 +2719,12 @@ export const useAppStore = create<AppState>((set, get) => {
               selectedFileHighlight: null,
             }),
       }));
+      if (!get().activeSessionId) {
+        get().scheduleDraftPrewarm(get().activeServerId, {
+          projectId: nextVal,
+          sandbox: get().draftSandbox,
+        });
+      }
       if (!get().demoMode && get().rightPaneOpen) {
         void get().refreshRightPane();
       }
@@ -2312,7 +2739,15 @@ export const useAppStore = create<AppState>((set, get) => {
       });
     },
 
-    setDraftSandbox: (sandbox) => set({ draftSandbox: sandbox }),
+    setDraftSandbox: (sandbox) => {
+      set({ draftSandbox: sandbox });
+      if (!get().activeSessionId) {
+        get().scheduleDraftPrewarm(get().activeServerId, {
+          projectId: get().draftProjectId,
+          sandbox,
+        });
+      }
+    },
 
     addDraftAdditionalDir: (dirPath) => {
       const clean = dirPath.trim();
@@ -2449,6 +2884,7 @@ export const useAppStore = create<AppState>((set, get) => {
     closeChildInspector: () => set({ childInspector: null }),
 
     selectSession: async (serverId, sessionId, opts) => {
+      clearDraftPrewarmTimer(serverId);
       const key = sessionKey(serverId, sessionId);
       const existingSess = (get().sessionsByServer[serverId] ?? []).find(
         (s) => s.session_id === sessionId
@@ -2660,173 +3096,7 @@ export const useAppStore = create<AppState>((set, get) => {
       await get().selectSession(parent.serverId, parent.sessionId);
     },
 
-    createSession: async ({ projectId, sandbox, title, additionalDirs }) => {
-      const serverId = get().activeServerId;
-      if (additionalDirs?.some(isForbiddenGeminiPath)) {
-        get().pushToast({
-          kind: 'error',
-          title: 'Blocked .gemini path',
-          detail: 'Additional directories cannot include .gemini.',
-        });
-        return null;
-      }
-
-      const normalizedProjectId = normalizeProjectTarget(projectId);
-      const recentModelConfig = get().lastModelConfigByServer[serverId];
-
-      if (get().demoMode) {
-        const sid = `sess_${Date.now().toString(36)}`;
-        const proj = normalizedProjectId
-          ? (get().projectsByServer[serverId] ?? []).find((p) => p.id === normalizedProjectId)
-          : undefined;
-        const now = new Date().toISOString();
-        const baseTemplate = get().configTemplateByServer[serverId] ?? DEMO_CONFIG_OPTIONS;
-        const resolvedDemoConfig =
-          applyRecentConfigToTemplate(baseTemplate, recentModelConfig) ?? baseTemplate;
-        const resolvedModel = findModelConfigOption(resolvedDemoConfig)?.current_value ?? '';
-        const resolvedThinking = findThinkingConfigOption(resolvedDemoConfig)?.current_value ?? '';
-        const newSess: SessionSummary = {
-          session_id: sid,
-          project_id: proj?.id ?? '',
-          cwd: proj?.path ?? 'C:\\Users\\Rinyi\\AppData\\Local\\agy-bridge\\workspace',
-          pool: sandbox ? 'sandbox' : 'standard',
-          title: title?.trim() || 'New Thread',
-          status: 'idle',
-          model: resolvedModel,
-          thinking_level: resolvedThinking,
-          mode: resolvedDemoConfig.current_mode_id || 'default',
-          subagent_count: 0,
-          running_subagent_count: 0,
-          has_swarm: false,
-          swarm_working_count: 0,
-          swarm_member_count: 0,
-          created_at: now,
-          updated_at: now,
-        };
-        const key = sessionKey(serverId, sid);
-        const nextLast = persistLastProject(serverId, newSess.project_id);
-        set((s) => ({
-          lastProjectByServer: nextLast,
-          draftProjectId: toDraftProjectValue(newSess.project_id),
-          draftProjectManuallySelected: false,
-          draftModelManuallySelected: false,
-          draftSandbox: false,
-          draftAdditionalDirs: [],
-          sessionsByServer: {
-            ...s.sessionsByServer,
-            [serverId]: [newSess, ...(s.sessionsByServer[serverId] ?? [])],
-          },
-          activeSessionId: sid,
-          parentBreadcrumb: null,
-          activeModal: null,
-          chatItemsBySession: { ...s.chatItemsBySession, [key]: [] },
-          configBySession: { ...s.configBySession, [key]: resolvedDemoConfig },
-          configTemplateByServer: { ...s.configTemplateByServer, [serverId]: resolvedDemoConfig },
-          commandsBySession: { ...s.commandsBySession, [key]: DEMO_SLASH_COMMANDS },
-        }));
-        return newSess;
-      }
-
-      const target = getTarget(get().servers, serverId);
-      if (!target) return null;
-      try {
-        const res = await bridgeClient.createSession(target, {
-          project_id: normalizedProjectId,
-          sandbox,
-          title,
-          additional_dirs: additionalDirs,
-          model: recentModelConfig?.model,
-          thinking_level: recentModelConfig?.thinking_level,
-        });
-
-        let finalSession = res.session;
-        let finalConfig = res.config;
-        let finalCommands = res.available_commands;
-
-        // Compatibility fallback for older remote agy-bridge instances that do not auto-apply
-        // recent model/thinking defaults on POST /api/v1/sessions: apply model first (only if
-        // valid in returned config_options and different from current_value), inspect refreshed
-        // config_options, then apply thinking intensity if valid and different.
-        if (recentModelConfig?.model) {
-          const modelOpt = findModelConfigOption(finalConfig);
-          const matchedModel = matchConfigOptionValue(modelOpt, recentModelConfig.model);
-          if (matchedModel && modelOpt && matchedModel !== modelOpt.current_value) {
-            try {
-              const patched = await bridgeClient.patchSessionConfig(target, res.session_id, {
-                model: matchedModel,
-              });
-              finalConfig = patched.config;
-              if (patched.session) finalSession = patched.session;
-              if (patched.available_commands.length > 0) {
-                finalCommands = patched.available_commands;
-              }
-            } catch {
-              // Keep bridge/ACP default cleanly; never fail session creation
-            }
-          }
-        }
-
-        if (recentModelConfig?.thinking_level) {
-          const thinkingOpt = findThinkingConfigOption(finalConfig);
-          const matchedThinking = matchConfigOptionValue(
-            thinkingOpt,
-            recentModelConfig.thinking_level
-          );
-          if (matchedThinking && thinkingOpt && matchedThinking !== thinkingOpt.current_value) {
-            try {
-              const patched = await bridgeClient.patchSessionConfig(target, res.session_id, {
-                thinking_level: matchedThinking,
-              });
-              finalConfig = patched.config;
-              if (patched.session) finalSession = patched.session;
-              if (patched.available_commands.length > 0) {
-                finalCommands = patched.available_commands;
-              }
-            } catch {
-              // Keep bridge/ACP default cleanly; never fail session creation
-            }
-          }
-        }
-
-        const key = sessionKey(serverId, res.session_id);
-        const nextLast = persistLastProject(serverId, finalSession?.project_id ?? normalizedProjectId);
-        set((s) => ({
-          lastProjectByServer: nextLast,
-          draftProjectId: toDraftProjectValue(finalSession?.project_id ?? normalizedProjectId),
-          draftProjectManuallySelected: false,
-          draftModelManuallySelected: false,
-          draftSandbox: false,
-          draftAdditionalDirs: [],
-          sessionsByServer: {
-            ...s.sessionsByServer,
-            [serverId]: [finalSession, ...(s.sessionsByServer[serverId] ?? [])],
-          },
-          activeSessionId: res.session_id,
-          parentBreadcrumb: null,
-          activeModal: null,
-          chatItemsBySession: { ...s.chatItemsBySession, [key]: [] },
-          configBySession: { ...s.configBySession, [key]: finalConfig },
-          ...(finalConfig.config_options.length > 0
-            ? {
-                configTemplateByServer: {
-                  ...s.configTemplateByServer,
-                  [serverId]: finalConfig,
-                },
-              }
-            : {}),
-          commandsBySession: { ...s.commandsBySession, [key]: finalCommands },
-        }));
-        if (get().rightPaneOpen) void get().refreshRightPane();
-        return finalSession;
-      } catch (err) {
-        get().pushToast({
-          kind: 'error',
-          title: 'Failed to create thread',
-          detail: (err as Error).message,
-        });
-        return null;
-      }
-    },
+    createSession: async (opts) => createSessionInternal(opts),
 
     renameSessionLocal: (serverId, sessionId, title) => {
       const clean = title.trim();
@@ -3176,18 +3446,64 @@ export const useAppStore = create<AppState>((set, get) => {
         (a) => a.uploadState === 'uploaded' || a.uploadState === 'staged'
       );
       if (!text && !hasAnyAttachment) return false;
+      clearDraftPrewarmTimer(activeServerId);
 
+      const previewAttachments: AttachmentSummary[] = initial.stagedAttachments
+        .filter((a) => a.uploadState === 'uploaded' || a.uploadState === 'staged')
+        .map(
+          (a) =>
+            a.uploaded ?? {
+              attachment_id: a.localId,
+              kind: a.kind,
+              filename: a.filename,
+              mime_type: a.mimeType,
+              size: a.sizeBytes,
+              local_preview_url: a.previewUrl,
+            }
+        );
+      const localId = `opt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const optimisticTimestamp = new Date().toISOString();
+      const shouldShowOptimistic = !demoMode && mode !== 'queue';
+      let optMsg: OptimisticUserMessage | null = null;
       let resolvedSessionId = initial.activeSessionId;
 
       if (!resolvedSessionId) {
-        set({ isSendingPrompt: true });
+        const initialDraftOpt: OptimisticUserMessage | null = shouldShowOptimistic
+          ? {
+              localId,
+              turnId: '',
+              text,
+              attachments: previewAttachments,
+              baselineMaxSeq: 0,
+              timestamp: optimisticTimestamp,
+            }
+          : null;
+        if (shouldShowOptimistic) {
+          optMsg = initialDraftOpt;
+          set({
+            isSendingPrompt: true,
+            pendingDraftMessage: {
+              serverId: activeServerId,
+              localId,
+              text,
+              attachments: previewAttachments,
+              timestamp: optimisticTimestamp,
+            },
+          });
+        } else {
+          set({ isSendingPrompt: true });
+        }
         const draftProject = normalizeProjectTarget(initial.draftProjectId);
-        const created = await get().createSession({
-          projectId: draftProject,
-          sandbox: initial.draftSandbox,
-          additionalDirs: initial.draftAdditionalDirs,
-        });
+        const created = await createSessionInternal(
+          {
+            projectId: draftProject,
+            sandbox: initial.draftSandbox,
+            additionalDirs: initial.draftAdditionalDirs,
+          },
+          initialDraftOpt ? { optMsg: initialDraftOpt, pendingDraftLocalId: localId } : undefined
+        );
         if (!created) {
+          removeOptimisticMessage(activeServerId, null, localId, localId);
           set({ isSendingPrompt: false });
           return false;
         }
@@ -3201,6 +3517,27 @@ export const useAppStore = create<AppState>((set, get) => {
           if (nextLast !== get().lastProjectByServer) {
             set({ lastProjectByServer: nextLast });
           }
+        }
+        if (shouldShowOptimistic) {
+          if (!getTarget(get().servers, activeServerId)) {
+            set({ isSendingPrompt: false });
+            return false;
+          }
+          const existingKey = sessionKey(activeServerId, resolvedSessionId);
+          const existingAcc = getOrCreateAccumulator(
+            existingKey,
+            get().configBySession[existingKey] ?? null
+          );
+          optMsg = {
+            localId,
+            turnId: '',
+            text,
+            attachments: previewAttachments,
+            baselineMaxSeq: existingAcc.currentMaxSeq(),
+            timestamp: optimisticTimestamp,
+          };
+          set({ isSendingPrompt: true });
+          upsertOptimisticMessage(activeServerId, resolvedSessionId, optMsg);
         }
       }
 
@@ -3227,6 +3564,7 @@ export const useAppStore = create<AppState>((set, get) => {
           }
           const uploadTarget = getTarget(get().servers, activeServerId);
           if (!uploadTarget) {
+            if (optMsg) removeOptimisticMessage(activeServerId, resolvedSessionId, localId, localId);
             set({ isSendingPrompt: false });
             return false;
           }
@@ -3253,6 +3591,7 @@ export const useAppStore = create<AppState>((set, get) => {
               ),
             }));
           } catch (err) {
+            if (optMsg) removeOptimisticMessage(activeServerId, resolvedSessionId, localId, localId);
             set((s) => ({
               isSendingPrompt: false,
               stagedAttachments: s.stagedAttachments.map((a) =>
@@ -3275,6 +3614,7 @@ export const useAppStore = create<AppState>((set, get) => {
         .stagedAttachments.filter((a) => a.uploadState === 'uploaded' && a.uploaded)
         .map((a) => a.uploaded!);
       if (!text && uploadedAtts.length === 0) {
+        if (optMsg) removeOptimisticMessage(activeServerId, resolvedSessionId, localId, localId);
         set({ isSendingPrompt: false });
         return false;
       }
@@ -3363,20 +3703,16 @@ export const useAppStore = create<AppState>((set, get) => {
 
       const target = getTarget(get().servers, activeServerId);
       if (!target) {
+        if (optMsg) removeOptimisticMessage(activeServerId, resolvedSessionId, localId, localId);
         set({ isSendingPrompt: false });
         return false;
       }
       set({ isSendingPrompt: true });
 
-      const acc = getOrCreateAccumulator(key, get().configBySession[key] ?? null);
-      const optMsg: OptimisticUserMessage = {
-        localId: `opt_${Date.now().toString(36)}`,
-        turnId: '',
-        text,
-        attachments: uploadedAtts,
-        baselineMaxSeq: acc.currentMaxSeq(),
-        timestamp: new Date().toISOString(),
-      };
+      if (optMsg && pendingUploads.length > 0) {
+        optMsg = { ...optMsg, attachments: uploadedAtts };
+        upsertOptimisticMessage(activeServerId, resolvedSessionId, optMsg, localId);
+      }
 
       try {
         const res = await bridgeClient.sendPrompt(target, resolvedSessionId, {
@@ -3386,6 +3722,7 @@ export const useAppStore = create<AppState>((set, get) => {
         });
         set({ stagedAttachments: [], isSendingPrompt: false });
         if (res.queued && res.queue_id) {
+          if (optMsg) removeOptimisticMessage(activeServerId, resolvedSessionId, localId, localId);
           const item: QueuedPromptItem = {
             queue_id: res.queue_id,
             session_id: resolvedSessionId,
@@ -3394,25 +3731,34 @@ export const useAppStore = create<AppState>((set, get) => {
             position: res.position || 1,
             created_at: new Date().toISOString(),
           };
-          set((s) => ({
-            queuedPromptsBySession: {
-              ...s.queuedPromptsBySession,
-              [key]: [...(s.queuedPromptsBySession[key] ?? []), item],
-            },
-          }));
+          set((s) => {
+            const list = s.queuedPromptsBySession[key] ?? [];
+            if (list.some((q) => q.queue_id === item.queue_id)) return {};
+            return {
+              queuedPromptsBySession: {
+                ...s.queuedPromptsBySession,
+                [key]: [...list, item],
+              },
+            };
+          });
+        } else if (optMsg) {
+          optMsg = { ...optMsg, turnId: res.turn_id, attachments: uploadedAtts };
+          upsertOptimisticMessage(activeServerId, resolvedSessionId, optMsg, localId);
         } else {
-          optMsg.turnId = res.turn_id;
-          const prevOpts = optimisticBySession.get(key) ?? [];
-          optimisticBySession.set(key, [...prevOpts, optMsg]);
-          set((s) => ({
-            chatItemsBySession: {
-              ...s.chatItemsBySession,
-              [key]: acc.snapshot(optimisticBySession.get(key) ?? [], false).items,
-            },
-          }));
+          const acc = getOrCreateAccumulator(key, get().configBySession[key] ?? null);
+          const fallbackOpt: OptimisticUserMessage = {
+            localId,
+            turnId: res.turn_id,
+            text,
+            attachments: uploadedAtts,
+            baselineMaxSeq: acc.currentMaxSeq(),
+            timestamp: optimisticTimestamp,
+          };
+          upsertOptimisticMessage(activeServerId, resolvedSessionId, fallbackOpt, localId);
         }
         return true;
       } catch (err) {
+        if (optMsg) removeOptimisticMessage(activeServerId, resolvedSessionId, localId, localId);
         set({ isSendingPrompt: false });
         get().pushToast({
           kind: 'error',

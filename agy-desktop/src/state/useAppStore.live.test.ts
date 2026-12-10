@@ -3,6 +3,7 @@ import { bridgeClient } from '../api/bridgeClient';
 import * as tauri from '../api/tauri';
 import type { EventEnvelope, ManagedServer, ProjectSummary, SessionSummary } from '../types/models';
 import {
+  DRAFT_PREWARM_DEBOUNCE_MS,
   LAST_MODEL_CONFIG_STORAGE_KEY,
   LAST_PROJECT_STORAGE_KEY,
   PROJECT_FILTER_ALL,
@@ -119,6 +120,7 @@ describe('useAppStore Live Bridge Behavior', () => {
       composerDraftText: '',
       composerDraftNonce: 0,
       stagedAttachments: [],
+      pendingDraftMessage: null,
       isSendingPrompt: false,
       projectsByServer: {},
       sessionsByServer: {},
@@ -1524,5 +1526,356 @@ describe('useAppStore Live Bridge Behavior', () => {
       model: 'claude-opus-5-5',
       thinking_level: 'low',
     });
+  });
+
+  it('prewarmSession normalizes __none__, bypasses proxy, handles 404/405 without throwing, and rethrows 500', async () => {
+    const httpSpy = vi.spyOn(tauri, 'bridgeHttpRequest');
+    const target = { id: 'local', baseUrl: 'http://127.0.0.1:18787', token: 'tok_test', bypassProxy: true };
+
+    httpSpy.mockResolvedValueOnce({
+      status: 202,
+      body: JSON.stringify({ status: 'queued', pool: 'standard', project_id: '' }),
+      content_type: 'application/json',
+    });
+    expect(await bridgeClient.prewarmSession(target, PROJECT_FILTER_NONE, false)).toEqual({});
+    expect(httpSpy).toHaveBeenCalledWith({
+      method: 'POST',
+      url: 'http://127.0.0.1:18787/api/v1/sessions/prewarm',
+      token: 'tok_test',
+      body: JSON.stringify({ project_id: '', sandbox: false }),
+      content_type: 'application/json; charset=utf-8',
+      bypass_proxy: true,
+    });
+
+    httpSpy.mockResolvedValueOnce({ status: 404, body: 'not found', content_type: 'text/plain' });
+    expect(await bridgeClient.prewarmSession(target, 'proj_a', true)).toEqual({ unsupported: true });
+
+    httpSpy.mockResolvedValueOnce({ status: 405, body: 'method not allowed', content_type: 'text/plain' });
+    expect(await bridgeClient.prewarmSession(target, 'proj_a', false)).toEqual({ unsupported: true });
+
+    httpSpy.mockResolvedValueOnce({ status: 500, body: 'boom', content_type: 'text/plain' });
+    await expect(bridgeClient.prewarmSession(target, 'proj_a', false)).rejects.toThrow('boom');
+  });
+
+  it('debounces draft prewarm hints, coalesces rapid changes, normalizes __none__, and ignores demo/offline servers', async () => {
+    vi.useFakeTimers();
+    try {
+      const prewarmSpy = vi.spyOn(bridgeClient, 'prewarmSession').mockResolvedValue({});
+      useAppStore.setState({
+        projectsByServer: {
+          local: [
+            { id: 'proj_a', name: 'A', path: 'C:\\a', git_branch: 'main', dirty_count: 0, active_sessions: 0 },
+            { id: 'proj_b', name: 'B', path: 'C:\\b', git_branch: 'main', dirty_count: 0, active_sessions: 0 },
+          ],
+        },
+      });
+
+      useAppStore.getState().startNewDraft({ projectId: 'proj_a' });
+      vi.advanceTimersByTime(DRAFT_PREWARM_DEBOUNCE_MS - 50);
+      useAppStore.getState().setDraftProjectId('proj_b');
+      vi.advanceTimersByTime(DRAFT_PREWARM_DEBOUNCE_MS - 50);
+      useAppStore.getState().setDraftSandbox(true);
+      expect(prewarmSpy).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(DRAFT_PREWARM_DEBOUNCE_MS);
+      expect(prewarmSpy).toHaveBeenCalledTimes(1);
+      expect(prewarmSpy).toHaveBeenCalledWith(expect.objectContaining({ id: 'local' }), 'proj_b', true);
+
+      // Normalizes PROJECT_FILTER_NONE to ''
+      useAppStore.getState().setDraftProjectId(PROJECT_FILTER_NONE);
+      useAppStore.getState().setDraftSandbox(false);
+      await vi.advanceTimersByTimeAsync(DRAFT_PREWARM_DEBOUNCE_MS);
+      expect(prewarmSpy).toHaveBeenCalledTimes(2);
+      expect(prewarmSpy).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'local' }), '', false);
+
+      // Skips offline servers and demo mode
+      useAppStore.setState((s) => ({
+        servers: s.servers.map((srv) =>
+          srv.id === 'local' ? { ...srv, connectionState: 'disconnected' } : srv
+        ),
+      }));
+      useAppStore.getState().setDraftProjectId('proj_a');
+      await vi.advanceTimersByTimeAsync(DRAFT_PREWARM_DEBOUNCE_MS);
+      expect(prewarmSpy).toHaveBeenCalledTimes(2);
+
+      useAppStore.setState((s) => ({
+        demoMode: true,
+        servers: s.servers.map((srv) =>
+          srv.id === 'local' ? { ...srv, connectionState: 'connected' } : srv
+        ),
+      }));
+      useAppStore.getState().setDraftProjectId('proj_b');
+      await vi.advanceTimersByTimeAsync(DRAFT_PREWARM_DEBOUNCE_MS);
+      expect(prewarmSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cancels pending draft prewarm on sendPrompt and selectSession, memoizes unsupported per server, and swallows transient errors', async () => {
+    vi.useFakeTimers();
+    try {
+      const prewarmSpy = vi.spyOn(bridgeClient, 'prewarmSession').mockResolvedValue({});
+      vi.spyOn(bridgeClient, 'createSession').mockResolvedValue({
+        session: makeSession('sess_cancel_1', 'proj_a'),
+        session_id: 'sess_cancel_1',
+        config: { config_options: [], modes: [], current_mode_id: 'default' },
+        available_commands: [],
+      });
+      vi.spyOn(bridgeClient, 'sendPrompt').mockResolvedValue({
+        turn_id: 'turn_1', queue_id: '', accepted: true, queued: false, position: 0,
+      });
+      vi.spyOn(bridgeClient, 'activateSession').mockResolvedValue({
+        session: makeSession('sess_existing', 'proj_a'),
+        session_id: 'sess_existing',
+        config: { config_options: [], modes: [], current_mode_id: 'default' },
+        available_commands: [],
+      });
+      vi.spyOn(bridgeClient, 'getSessionEvents').mockResolvedValue({ events: [], latest_seq: 0 });
+      vi.spyOn(bridgeClient, 'getSessionActivity').mockResolvedValue({ activity: null, queued_prompts: [] });
+      vi.spyOn(bridgeClient, 'getSessionCommands').mockResolvedValue([]);
+      vi.spyOn(bridgeClient, 'listSessionBranches').mockResolvedValue({
+        root_session_id: 'sess_existing', current_session_id: 'sess_existing', branches: [],
+      });
+
+      // Cancelled by sendPrompt
+      useAppStore.getState().startNewDraft({ projectId: 'proj_a' });
+      vi.advanceTimersByTime(100);
+      await useAppStore.getState().sendPrompt('Go immediately');
+      await vi.advanceTimersByTimeAsync(DRAFT_PREWARM_DEBOUNCE_MS);
+      expect(prewarmSpy).not.toHaveBeenCalled();
+
+      // Cancelled by selectSession
+      useAppStore.getState().startNewDraft({ projectId: 'proj_a' });
+      vi.advanceTimersByTime(100);
+      await useAppStore.getState().selectSession('local', 'sess_existing');
+      await vi.advanceTimersByTimeAsync(DRAFT_PREWARM_DEBOUNCE_MS);
+      expect(prewarmSpy).not.toHaveBeenCalled();
+
+      // Transient network error is swallowed silently without toasts or disabling future hints
+      useAppStore.setState({ toasts: [] });
+      prewarmSpy.mockRejectedValueOnce(new Error('network blip'));
+      useAppStore.getState().startNewDraft({ projectId: 'proj_a' });
+      await vi.advanceTimersByTimeAsync(DRAFT_PREWARM_DEBOUNCE_MS);
+      expect(prewarmSpy).toHaveBeenCalledTimes(1);
+      expect(useAppStore.getState().toasts).toEqual([]);
+
+      // 404/405 unsupported is memoized per server without blocking remote_1
+      prewarmSpy.mockResolvedValueOnce({ unsupported: true });
+      useAppStore.getState().setDraftProjectId('proj_b');
+      await vi.advanceTimersByTimeAsync(DRAFT_PREWARM_DEBOUNCE_MS);
+      expect(prewarmSpy).toHaveBeenCalledTimes(2);
+
+      useAppStore.getState().setDraftProjectId('proj_a');
+      await vi.advanceTimersByTimeAsync(DRAFT_PREWARM_DEBOUNCE_MS);
+      expect(prewarmSpy).toHaveBeenCalledTimes(2);
+
+      prewarmSpy.mockResolvedValueOnce({});
+      useAppStore.getState().scheduleDraftPrewarm('remote_1', { projectId: 'proj_r', sandbox: false });
+      await vi.advanceTimersByTimeAsync(DRAFT_PREWARM_DEBOUNCE_MS);
+      expect(prewarmSpy).toHaveBeenCalledTimes(3);
+      expect(prewarmSpy).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'remote_1' }), 'proj_r', false);
+
+      // Reconnecting local from a disconnected state clears unsupported memoization
+      vi.spyOn(bridgeClient, 'getInfo').mockResolvedValueOnce({
+        info: {
+          server_name: 'This PC', bridge_version: '1.2.0', agy_version: '1.5',
+          auth_status: 'authenticated', agy_ready: true, latest_seq: 1,
+          active_task_count: 0, pending_permission_count: 0,
+        },
+        latencyMs: 1,
+      });
+      vi.spyOn(bridgeClient, 'listSessions').mockResolvedValueOnce([]);
+      vi.spyOn(bridgeClient, 'listPendingPermissions').mockResolvedValueOnce([]);
+      vi.spyOn(bridgeClient, 'listProjects').mockResolvedValueOnce([]);
+      vi.spyOn(bridgeClient, 'getSystemProxy').mockResolvedValueOnce(null as never);
+      useAppStore.setState((s) => ({
+        servers: s.servers.map((srv) =>
+          srv.id === 'local' ? { ...srv, connectionState: 'reconnecting' } : srv
+        ),
+      }));
+      await useAppStore.getState().refreshServer('local');
+      prewarmSpy.mockResolvedValueOnce({});
+      useAppStore.getState().setDraftProjectId('proj_c');
+      await vi.advanceTimersByTimeAsync(DRAFT_PREWARM_DEBOUNCE_MS);
+      expect(prewarmSpy).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('schedules draft prewarm when initialize or selectServer lands on an empty draft canvas', async () => {
+    vi.useFakeTimers();
+    try {
+      stubLiveBridge(0);
+      const prewarmSpy = vi.spyOn(bridgeClient, 'prewarmSession').mockResolvedValue({});
+      await useAppStore.getState().initialize();
+      expect(useAppStore.getState().activeSessionId).toBeNull();
+      await vi.advanceTimersByTimeAsync(DRAFT_PREWARM_DEBOUNCE_MS);
+      expect(prewarmSpy).toHaveBeenCalledTimes(1);
+      expect(prewarmSpy).toHaveBeenCalledWith(expect.objectContaining({ id: 'local' }), '', false);
+
+      useAppStore.setState((s) => ({
+        servers: [...s.servers, makeServer('remote_empty', 'EmptyBox', 'http://100.64.0.20:8787')],
+      }));
+      await useAppStore.getState().selectServer('remote_empty');
+      await vi.advanceTimersByTimeAsync(DRAFT_PREWARM_DEBOUNCE_MS);
+      expect(prewarmSpy).toHaveBeenCalledTimes(2);
+      expect(prewarmSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({ id: 'remote_empty' }),
+        '',
+        false
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows optimistic user message immediately during lazy draft send, promotes atomically on create, and rolls back on failure', async () => {
+    const { emit } = stubLiveBridge(0);
+    await useAppStore.getState().initialize();
+    useAppStore.setState({ draftProjectId: 'proj_a', activeSessionId: null });
+
+    let resolveCreate!: (val: Awaited<ReturnType<typeof bridgeClient.createSession>>) => void;
+    let resolvePrompt!: (val: Awaited<ReturnType<typeof bridgeClient.sendPrompt>>) => void;
+    const createSpy = vi.spyOn(bridgeClient, 'createSession').mockImplementationOnce(
+      () => new Promise((resolve) => { resolveCreate = resolve; })
+    );
+    const sendSpy = vi.spyOn(bridgeClient, 'sendPrompt').mockImplementationOnce(
+      () => new Promise((resolve) => { resolvePrompt = resolve; })
+    );
+
+    const sawEmptyActiveTimeline: boolean[] = [];
+    const unsub = useAppStore.subscribe((state) => {
+      if (state.activeSessionId === 'sess_draft_opt') {
+        const items = state.chatItemsBySession['local::sess_draft_opt'] ?? [];
+        if (items.length === 0) sawEmptyActiveTimeline.push(true);
+      }
+    });
+
+    const pendingSend = useAppStore.getState().sendPrompt('Hello instantly');
+    expect(useAppStore.getState().isSendingPrompt).toBe(true);
+    expect(useAppStore.getState().pendingDraftMessage).toMatchObject({
+      serverId: 'local',
+      text: 'Hello instantly',
+    });
+
+    resolveCreate({
+      session: makeSession('sess_draft_opt', 'proj_a'),
+      session_id: 'sess_draft_opt',
+      config: { config_options: [], modes: [], current_mode_id: 'default' },
+      available_commands: [],
+    });
+    await vi.waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(1));
+    unsub();
+
+    expect(sawEmptyActiveTimeline).toEqual([]);
+    expect(useAppStore.getState().pendingDraftMessage).toBeNull();
+    expect(useAppStore.getState().chatItemsBySession['local::sess_draft_opt']).toMatchObject([
+      { kind: 'user_message', text: 'Hello instantly' },
+    ]);
+
+    // Confirm WS turn.started arriving before POST /prompt resolves deduplicates cleanly
+    emit(1, 'turn.started', 'sess_draft_opt', { turn_id: 'turn_opt_1', user_message: 'Hello instantly' });
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().chatItemsBySession['local::sess_draft_opt']?.[0]?.seq).toBe(1)
+    );
+
+    resolvePrompt({ turn_id: 'turn_opt_1', queue_id: '', accepted: true, queued: false, position: 0 });
+    expect(await pendingSend).toBe(true);
+    expect(useAppStore.getState().chatItemsBySession['local::sess_draft_opt']).toHaveLength(1);
+    expect(createSpy).toHaveBeenCalledTimes(1);
+
+    // Draft createSession failure clears pendingDraftMessage and returns false
+    useAppStore.getState().startNewDraft({ projectId: 'proj_a' });
+    createSpy.mockRejectedValueOnce(new Error('bridge down'));
+    expect(await useAppStore.getState().sendPrompt('Will fail on create')).toBe(false);
+    expect(useAppStore.getState().pendingDraftMessage).toBeNull();
+    expect(useAppStore.getState().isSendingPrompt).toBe(false);
+  });
+
+  it('shows optimistic user message immediately on active session send, removes when queued, and scopes rollback on failure', async () => {
+    const sessA = makeSession('sess_a', 'proj_a');
+    const sessB = makeSession('sess_b', 'proj_a');
+    useAppStore.setState({
+      sessionsByServer: { local: [sessA, sessB] },
+      activeSessionId: 'sess_a',
+      chatItemsBySession: {
+        'local::sess_b': [
+          {
+            kind: 'user_message',
+            id: 'msg_b_1',
+            seq: 1,
+            timestamp: '2026-12-02T00:00:00Z',
+            turnId: 'tb1',
+            text: 'Keep me in B',
+            attachments: [],
+          },
+        ],
+      },
+    });
+
+    // 1. Failure after user switches away mid-flight removes only sess_a optimistic item
+    let rejectPrompt!: (err: Error) => void;
+    const sendSpy = vi.spyOn(bridgeClient, 'sendPrompt').mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { rejectPrompt = reject; })
+    );
+    const failingSend = useAppStore.getState().sendPrompt('Optimistic A');
+    expect(useAppStore.getState().chatItemsBySession['local::sess_a']).toMatchObject([
+      { kind: 'user_message', text: 'Optimistic A' },
+    ]);
+    useAppStore.setState({ activeSessionId: 'sess_b' });
+    rejectPrompt(new Error('send failed'));
+    expect(await failingSend).toBe(false);
+    expect(useAppStore.getState().chatItemsBySession['local::sess_a']).toEqual([]);
+    expect(useAppStore.getState().chatItemsBySession['local::sess_b']).toMatchObject([
+      { id: 'msg_b_1', text: 'Keep me in B' },
+    ]);
+
+    // 2. Queued response moves the optimistic message out of timeline into queuedPromptsBySession
+    useAppStore.setState({ activeSessionId: 'sess_a' });
+    let resolveQueued!: (val: Awaited<ReturnType<typeof bridgeClient.sendPrompt>>) => void;
+    sendSpy.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveQueued = resolve; })
+    );
+    const queuedSend = useAppStore.getState().sendPrompt('Queued follow-up');
+    expect(useAppStore.getState().chatItemsBySession['local::sess_a']).toMatchObject([
+      { kind: 'user_message', text: 'Queued follow-up' },
+    ]);
+    resolveQueued({ turn_id: '', queue_id: 'q_1', accepted: true, queued: true, position: 1 });
+    expect(await queuedSend).toBe(true);
+    expect(useAppStore.getState().chatItemsBySession['local::sess_a']).toEqual([]);
+    expect(useAppStore.getState().queuedPromptsBySession['local::sess_a']).toMatchObject([
+      { queue_id: 'q_1', text: 'Queued follow-up' },
+    ]);
+  });
+
+  it('deduplicates sessionsByServer in createSession when WS session.created arrives before HTTP 201 resolves', async () => {
+    const { emit } = stubLiveBridge(0);
+    await useAppStore.getState().initialize();
+    const sess = makeSession('sess_race_1', 'proj_a');
+
+    let resolveCreate!: (val: Awaited<ReturnType<typeof bridgeClient.createSession>>) => void;
+    vi.spyOn(bridgeClient, 'createSession').mockImplementationOnce(
+      () => new Promise((resolve) => { resolveCreate = resolve; })
+    );
+
+    const pending = useAppStore.getState().createSession({ projectId: 'proj_a' });
+    emit(1, 'session.created', sess.session_id, { session: sess });
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().sessionsByServer.local).toHaveLength(1)
+    );
+
+    resolveCreate({
+      session: { ...sess, title: 'Authoritative Title' },
+      session_id: sess.session_id,
+      config: { config_options: [], modes: [], current_mode_id: 'default' },
+      available_commands: [],
+    });
+    await pending;
+
+    const list = useAppStore.getState().sessionsByServer.local;
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ session_id: 'sess_race_1', title: 'Authoritative Title' });
   });
 });

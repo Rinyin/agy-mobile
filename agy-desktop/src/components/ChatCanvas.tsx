@@ -36,6 +36,7 @@ export function ChatCanvas() {
 
   const key = activeSessionId ? sessionKey(activeServerId, activeSessionId) : '';
   const items = useAppStore((s) => (key ? s.chatItemsBySession[key] : undefined)) ?? EMPTY_CHAT_ITEMS;
+  const pendingDraftMessage = useAppStore((s) => s.pendingDraftMessage);
   const parkedFromStore = useAppStore((s) => (key ? Boolean(s.parkedBySession[key]) : false));
 
   const returnToParentSession = useAppStore((s) => s.returnToParentSession);
@@ -74,9 +75,26 @@ export function ChatCanvas() {
     !isSessionParked &&
     (activeSession?.status === 'running' || activeSession?.status === 'waiting_permission');
 
+  const displayItems = useMemo<ChatItem[]>(() => {
+    if (!activeSession && pendingDraftMessage && pendingDraftMessage.serverId === activeServerId) {
+      return [
+        {
+          kind: 'user_message',
+          id: `opt_${pendingDraftMessage.localId}`,
+          seq: Number.MAX_SAFE_INTEGER - 1,
+          timestamp: pendingDraftMessage.timestamp,
+          turnId: '',
+          text: pendingDraftMessage.text,
+          attachments: pendingDraftMessage.attachments,
+        },
+      ];
+    }
+    return items;
+  }, [activeSession, pendingDraftMessage, activeServerId, items]);
+
   const entries = useMemo(
-    () => buildChatTimelineEntries(items, isSessionActive, isSessionParked),
-    [items, isSessionActive, isSessionParked]
+    () => buildChatTimelineEntries(displayItems, isSessionActive, isSessionParked),
+    [displayItems, isSessionActive, isSessionParked]
   );
 
   const activeSessionPerms = useMemo(
@@ -227,7 +245,7 @@ export function ChatCanvas() {
         onScroll={handleScroll}
         className="relative min-h-0 flex-1 overflow-y-auto px-6 py-4"
       >
-        {!activeSession ? (
+        {!activeSession && entries.length === 0 ? (
           /* Codex-Style Ultra-Calm Empty Draft Canvas */
           <div
             data-testid="draft-canvas"
@@ -267,7 +285,7 @@ export function ChatCanvas() {
               <BrandMark size={24} />
             </div>
             <h2 className="m-0 text-[18px] font-medium text-[var(--ink-primary)]">
-              {activeSession.title || '新对话'}
+              {activeSession?.title || '新对话'}
             </h2>
             <p className="mt-1.5 text-[13px] text-[var(--ink-muted)]">
               输入内容直接开始，或使用 <code className="rounded-md bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono text-[11.5px]">/btw</code> 随时侧边提问。

@@ -2,6 +2,7 @@ use base64::Engine;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
@@ -95,6 +96,20 @@ fn default_proxy_mode() -> String {
     "system".to_string()
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BridgeWarmPoolYaml {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_idle: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_idle: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_overflow: Option<u32>,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_yaml::Value>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct BridgeAgyYaml {
     #[serde(default)]
@@ -111,6 +126,8 @@ struct BridgeAgyYaml {
     extra_env: Vec<String>,
     #[serde(default)]
     disable_telemetry: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_pool: Option<BridgeWarmPoolYaml>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -818,6 +835,7 @@ fn build_or_migrate_bridge_config(
             auto_discover_workspaces: Some(true),
             extra_env: Vec::new(),
             disable_telemetry: false,
+            warm_pool: None,
         },
         storage: BridgeStorageYaml {
             data_dir: data_dir.to_string_lossy().into_owned(),
@@ -1221,5 +1239,68 @@ agy:
         assert_eq!(args[0], "serve");
         assert_eq!(args[1], "--config");
         assert_eq!(args[2], cfg.as_os_str());
+    }
+
+    #[test]
+    fn preserves_warm_pool_config_and_omits_when_absent() {
+        let fresh = build_or_migrate_bridge_config(
+            None,
+            "127.0.0.1:8787",
+            Vec::new(),
+            "127.0.0.1:8788",
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            Path::new("C:\\data"),
+            Path::new("C:\\uploads"),
+            Path::new("C:\\workspace"),
+        );
+        assert!(fresh.agy.warm_pool.is_none());
+        let fresh_yaml = serde_yaml::to_string(&fresh).expect("serialize fresh config");
+        assert!(!fresh_yaml.contains("warm_pool"));
+
+        let yaml_with_warm_pool = r#"
+server:
+  name: "Warm-PC"
+  listen: "127.0.0.1:8787"
+  token_sha256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+agy:
+  app_data_dir: "antigravity"
+  auto_discover_workspaces: true
+  warm_pool:
+    enabled: false
+    initial_idle: 0
+    min_idle: 0
+    max_overflow: 2
+    custom_hint: "keep"
+"#;
+        let parsed: BridgeConfigYaml =
+            serde_yaml::from_str(yaml_with_warm_pool).expect("parse config with warm_pool");
+        let migrated = build_or_migrate_bridge_config(
+            Some(parsed),
+            "127.0.0.1:8787",
+            Vec::new(),
+            "127.0.0.1:8789",
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            Path::new("C:\\data"),
+            Path::new("C:\\uploads"),
+            Path::new("C:\\workspace"),
+        );
+        let serialized = serde_yaml::to_string(&migrated).expect("serialize migrated config");
+        assert!(serialized.contains("warm_pool:"));
+        assert!(!serialized.contains("extra:"));
+
+        let reparsed: BridgeConfigYaml =
+            serde_yaml::from_str(&serialized).expect("reparse serialized config");
+        let wp = reparsed
+            .agy
+            .warm_pool
+            .expect("warm_pool should survive round-trip");
+        assert_eq!(wp.enabled, Some(false));
+        assert_eq!(wp.initial_idle, Some(0));
+        assert_eq!(wp.min_idle, Some(0));
+        assert_eq!(wp.max_overflow, Some(2));
+        assert_eq!(
+            wp.extra.get("custom_hint"),
+            Some(&serde_yaml::Value::String("keep".to_string()))
+        );
     }
 }

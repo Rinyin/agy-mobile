@@ -190,6 +190,31 @@ export interface RecentModelConfig {
   thinking_level?: string;
 }
 
+export interface WarmPoolSlotStatus {
+  pool: string;
+  project_id: string;
+  role: string;
+  state: string;
+  created_at: string;
+  last_used_at: string;
+}
+
+export interface WarmPoolStatus {
+  enabled: boolean;
+  initial_idle: number;
+  min_idle: number;
+  max_overflow: number;
+  hard_cap: number;
+  ready_count: number;
+  warming_count: number;
+  paused_reason?: string;
+  hits: number;
+  inflight_hits: number;
+  misses: number;
+  evictions: number;
+  slots: WarmPoolSlotStatus[];
+}
+
 export interface ServerInfo {
   server_name: string;
   bridge_version: string;
@@ -204,6 +229,7 @@ export interface ServerInfo {
   remote_listen?: string;
   proxy?: ProxyStatus | null;
   recent_config?: RecentModelConfig | null;
+  warm_pool?: WarmPoolStatus;
 }
 
 export interface ProjectSummary {

@@ -396,6 +396,8 @@ export function NewSessionModal() {
   const draftProjectId = useAppStore((s) => s.draftProjectId);
   const selectedProjectFilter = useAppStore((s) => s.selectedProjectFilter);
   const createSession = useAppStore((s) => s.createSession);
+  const scheduleDraftPrewarm = useAppStore((s) => s.scheduleDraftPrewarm);
+  const cancelDraftPrewarm = useAppStore((s) => s.cancelDraftPrewarm);
   const setActiveModal = useAppStore((s) => s.setActiveModal);
 
   const activeServer = servers.find((s) => s.id === activeServerId);
@@ -408,6 +410,13 @@ export function NewSessionModal() {
   const [additionalDirs, setAdditionalDirs] = useState<string[]>([]);
   const [dirInput, setDirInput] = useState('');
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    scheduleDraftPrewarm(activeServerId, { projectId, sandbox });
+    return () => {
+      cancelDraftPrewarm(activeServerId);
+    };
+  }, [scheduleDraftPrewarm, cancelDraftPrewarm, activeServerId, projectId, sandbox]);
 
   const addDir = (raw: string) => {
     const clean = raw.trim();
