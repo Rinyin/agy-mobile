@@ -58,6 +58,7 @@ import type {
   QuotaSnapshot,
   RecentModelConfig,
   ResolvedTheme,
+  RightPaneFilesSubTab,
   RightPaneTab,
   SaveRemoteServerInput,
   SessionConfigOptions,
@@ -91,27 +92,37 @@ import {
   type LocalQueuedPrompt,
 } from '../lib/composerDraftStore';
 import { isBlockedLogoutPrompt, toIndexedFile } from '../lib/mentionSearch';
+import { loadSoundCueEnabled, playCue, saveSoundCueEnabled } from '../lib/soundCue';
+import {
+  deriveSessionWorktreePath,
+  formatWorktreeSlug,
+  normalizePathSlashes,
+  resolveEffectiveWorktreePath,
+} from '../lib/worktreePath';
 import { isForbiddenGeminiPath } from '../utils/pairing';
 import { IncrementalChatAccumulator, type OptimisticUserMessage } from './chatAccumulator';
-import {
-  DEMO_AGENTS,
-  DEMO_CONFIG_OPTIONS,
-  DEMO_EVENTS_BY_SESSION,
-  DEMO_FILES_BY_PATH,
-  DEMO_GIT_LOG,
-  DEMO_GIT_STATUS,
-  DEMO_MCP_SERVERS,
-  DEMO_PENDING_PERMISSIONS,
-  DEMO_PLUGINS,
-  DEMO_PROJECTS_BY_SERVER,
-  DEMO_QUEUED_PROMPTS,
-  DEMO_QUOTA,
-  DEMO_SERVERS,
-  DEMO_SESSIONS_BY_SERVER,
-  DEMO_SLASH_COMMANDS,
-  DEMO_TREE_BY_PATH,
-  DEMO_UNIFIED_DIFF,
-} from './demoFixtures';
+
+export { deriveSessionWorktreePath, formatWorktreeSlug, resolveEffectiveWorktreePath };
+
+type DemoFixturesModule = typeof import('./demoFixtures');
+let demoFixturesCache: DemoFixturesModule | null = null;
+let demoFixturesPromise: Promise<DemoFixturesModule> | null = null;
+
+async function loadDemoFixtures(): Promise<DemoFixturesModule> {
+  if (demoFixturesCache) return demoFixturesCache;
+  if (!demoFixturesPromise) {
+    demoFixturesPromise = import('./demoFixtures')
+      .then((mod) => {
+        demoFixturesCache = mod;
+        return mod;
+      })
+      .catch((err) => {
+        demoFixturesPromise = null;
+        throw err;
+      });
+  }
+  return demoFixturesPromise;
+}
 import { StreamBatcher } from './streamBatcher';
 import {
   type ChildSessionRegistry,
@@ -269,6 +280,139 @@ export function sessionKey(serverId: string, sessionId: string): string {
 
 export function projectKey(serverId: string, projectId: string): string {
   return `${serverId}::${projectId}`;
+}
+
+export function gitBranchCacheKey(
+  serverId: string,
+  projectId: string,
+  worktreePath?: string | null
+): string {
+  const base = projectKey(serverId, projectId);
+  const norm = worktreePath ? normalizePathSlashes(worktreePath) : '';
+  return norm ? `${base}::wt::${norm.toLowerCase()}` : base;
+}
+
+export const LAYOUT_STORAGE_KEY = 'tern:layout:v1';
+
+export interface PersistedLayout {
+  sidebarWidth: number;
+  rightPaneWidth: number;
+  terminalHeight: number;
+  sidebarOpen: boolean;
+  rightPaneOpen: boolean;
+  rightPaneTab: RightPaneTab;
+}
+
+const DEFAULT_PERSISTED_LAYOUT: PersistedLayout = {
+  sidebarWidth: 268,
+  rightPaneWidth: 360,
+  terminalHeight: 215,
+  sidebarOpen: true,
+  rightPaneOpen: true,
+  rightPaneTab: 'diff',
+};
+
+const VALID_RIGHT_PANE_TABS = new Set<RightPaneTab>(['diff', 'files', 'swarm']);
+const LAYOUT_PERSIST_DEBOUNCE_MS = 150;
+let layoutPersistTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingLayoutSnapshot: PersistedLayout | null = null;
+
+function clampLayoutNumber(raw: unknown, min: number, max: number, fallback: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(raw)));
+}
+
+export function loadPersistedLayout(): PersistedLayout {
+  try {
+    if (typeof localStorage === 'undefined') return { ...DEFAULT_PERSISTED_LAYOUT };
+    const raw = localStorage.getItem(LAYOUT_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_PERSISTED_LAYOUT };
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ...DEFAULT_PERSISTED_LAYOUT };
+    }
+    const tab = parsed.rightPaneTab;
+    return {
+      sidebarWidth: clampLayoutNumber(
+        parsed.sidebarWidth,
+        210,
+        420,
+        DEFAULT_PERSISTED_LAYOUT.sidebarWidth
+      ),
+      rightPaneWidth: clampLayoutNumber(
+        parsed.rightPaneWidth,
+        280,
+        620,
+        DEFAULT_PERSISTED_LAYOUT.rightPaneWidth
+      ),
+      terminalHeight: clampLayoutNumber(
+        parsed.terminalHeight,
+        140,
+        480,
+        DEFAULT_PERSISTED_LAYOUT.terminalHeight
+      ),
+      sidebarOpen:
+        typeof parsed.sidebarOpen === 'boolean'
+          ? parsed.sidebarOpen
+          : DEFAULT_PERSISTED_LAYOUT.sidebarOpen,
+      rightPaneOpen:
+        typeof parsed.rightPaneOpen === 'boolean'
+          ? parsed.rightPaneOpen
+          : DEFAULT_PERSISTED_LAYOUT.rightPaneOpen,
+      rightPaneTab:
+        typeof tab === 'string' && VALID_RIGHT_PANE_TABS.has(tab as RightPaneTab)
+          ? (tab as RightPaneTab)
+          : DEFAULT_PERSISTED_LAYOUT.rightPaneTab,
+    };
+  } catch {
+    return { ...DEFAULT_PERSISTED_LAYOUT };
+  }
+}
+
+export function flushPersistedLayout(): void {
+  if (layoutPersistTimer !== null) {
+    clearTimeout(layoutPersistTimer);
+    layoutPersistTimer = null;
+  }
+  if (!pendingLayoutSnapshot) return;
+  const snapshot = pendingLayoutSnapshot;
+  pendingLayoutSnapshot = null;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(snapshot));
+    }
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
+}
+
+function schedulePersistLayout(
+  state: Pick<
+    AppState,
+    | 'sidebarWidth'
+    | 'sidebarCollapsed'
+    | 'rightPaneOpen'
+    | 'rightPaneWidth'
+    | 'rightPaneTab'
+    | 'terminalHeight'
+  >
+): void {
+  pendingLayoutSnapshot = {
+    sidebarWidth: state.sidebarWidth,
+    rightPaneWidth: state.rightPaneWidth,
+    terminalHeight: state.terminalHeight,
+    sidebarOpen: !state.sidebarCollapsed,
+    rightPaneOpen: state.rightPaneOpen,
+    rightPaneTab: state.rightPaneTab,
+  };
+  if (layoutPersistTimer !== null) {
+    clearTimeout(layoutPersistTimer);
+  }
+  layoutPersistTimer = setTimeout(flushPersistedLayout, LAYOUT_PERSIST_DEBOUNCE_MS);
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('pagehide', flushPersistedLayout);
 }
 
 export function normalizeProjectTarget(projectId: string | undefined | null): string {
@@ -455,26 +599,69 @@ function upsertCheckpointList(
 function resolveActiveWorktreePath(
   state: Pick<
     AppState,
-    'activeServerId' | 'activeSessionId' | 'sessionsByServer' | 'projectsByServer'
+    | 'activeServerId'
+    | 'activeSessionId'
+    | 'draftProjectId'
+    | 'draftWorktreePath'
+    | 'sessionsByServer'
+    | 'projectsByServer'
   >,
   projectId: string | undefined
 ): string | undefined {
-  if (!state.activeSessionId || !projectId) return undefined;
+  if (!projectId) return undefined;
+  const proj = (state.projectsByServer[state.activeServerId] ?? []).find(
+    (p) => p.id === projectId
+  );
+  if (!state.activeSessionId) {
+    const matchesDraftProject =
+      !state.draftProjectId ||
+      state.draftProjectId === PROJECT_FILTER_NONE ||
+      state.draftProjectId === projectId;
+    return resolveEffectiveWorktreePath({
+      session: null,
+      projectRoot: proj?.path,
+      draftWorktreePath: matchesDraftProject ? state.draftWorktreePath : null,
+    });
+  }
   const sess = (state.sessionsByServer[state.activeServerId] ?? []).find(
     (s) => s.session_id === state.activeSessionId
   );
   if (!sess) return undefined;
-  if (sess.worktree_path?.trim()) return sess.worktree_path.trim();
-  const proj = (state.projectsByServer[state.activeServerId] ?? []).find(
-    (p) => p.id === projectId
-  );
-  if (!proj?.path || !sess.cwd) return undefined;
-  const normRoot = proj.path.replace(/\\/g, '/').replace(/\/+$/, '');
-  const normCwd = sess.cwd.replace(/\\/g, '/').replace(/\/+$/, '');
-  if (normCwd !== normRoot && normCwd.startsWith(`${normRoot}/.worktrees/`)) {
-    return sess.cwd;
+  return resolveEffectiveWorktreePath({ session: sess, projectRoot: proj?.path });
+}
+
+function computeGitDirtyCount(status: GitStatusResponse): number {
+  if (typeof status.dirty_count === 'number' && Number.isFinite(status.dirty_count)) {
+    return Math.max(0, status.dirty_count);
   }
-  return undefined;
+  const paths = new Set<string>();
+  for (const entry of status.staged) paths.add(entry.path);
+  for (const entry of status.unstaged) paths.add(entry.path);
+  for (const entry of status.untracked) paths.add(entry.path);
+  return paths.size;
+}
+
+function patchMainProjectGitSummary(
+  projectsByServer: Record<string, ProjectSummary[]>,
+  serverId: string,
+  projectId: string,
+  status: GitStatusResponse | undefined,
+  worktreePath: string | undefined
+): Record<string, ProjectSummary[]> {
+  if (worktreePath || !status) return projectsByServer;
+  const list = projectsByServer[serverId];
+  if (!list) return projectsByServer;
+  const idx = list.findIndex((p) => p.id === projectId);
+  if (idx === -1) return projectsByServer;
+  const current = list[idx];
+  const nextBranch = status.branch?.trim() ? status.branch : current.git_branch;
+  const nextDirty = computeGitDirtyCount(status);
+  if (current.git_branch === nextBranch && current.dirty_count === nextDirty) {
+    return projectsByServer;
+  }
+  const nextList = [...list];
+  nextList[idx] = { ...current, git_branch: nextBranch, dirty_count: nextDirty };
+  return { ...projectsByServer, [serverId]: nextList };
 }
 
 function omitServerCapability(
@@ -577,6 +764,7 @@ export interface AppState {
   isTauriEnv: boolean;
   preferences: AppPreferences;
   resolvedTheme: ResolvedTheme;
+  soundCueEnabled: boolean;
   windowsProxy: WindowsProxyStatus | null;
 
   // Layout & navigation
@@ -585,6 +773,7 @@ export interface AppState {
   rightPaneOpen: boolean;
   rightPaneWidth: number;
   rightPaneTab: RightPaneTab;
+  rightPaneFilesSubTab: RightPaneFilesSubTab;
   terminalOpen: boolean;
   terminalHeight: number;
   activeModal: ModalKind;
@@ -686,11 +875,13 @@ export interface AppState {
   dispose: () => void;
   setTheme: (mode: ThemeMode) => Promise<void>;
   updatePreferences: (patch: AppPreferencesPatch) => Promise<void>;
+  setSoundCueEnabled: (enabled: boolean) => void;
   setSidebarWidth: (w: number) => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
   setRightPaneOpen: (open: boolean) => void;
   setRightPaneWidth: (w: number) => void;
   setRightPaneTab: (tab: RightPaneTab) => void;
+  setRightPaneFilesSubTab: (subTab: RightPaneFilesSubTab, opts?: { openPane?: boolean }) => void;
   setTerminalOpen: (open: boolean) => void;
   setTerminalHeight: (h: number) => void;
   setActiveModal: (modal: ModalKind) => void;
@@ -1074,12 +1265,13 @@ export const useAppStore = create<AppState>((set, get) => {
     const requestedDraftAutoApprove = get().draftAutoApproveAll;
 
     if (get().demoMode) {
+      const demo = await loadDemoFixtures();
       const sid = `sess_${Date.now().toString(36)}`;
       const proj = normalizedProjectId
         ? (get().projectsByServer[serverId] ?? []).find((p) => p.id === normalizedProjectId)
         : undefined;
       const now = new Date().toISOString();
-      const baseTemplate = get().configTemplateByServer[serverId] ?? DEMO_CONFIG_OPTIONS;
+      const baseTemplate = get().configTemplateByServer[serverId] ?? demo.DEMO_CONFIG_OPTIONS;
       const baseDemoConfig =
         applyRecentConfigToTemplate(baseTemplate, recentModelConfig) ?? baseTemplate;
       const resolvedModeId = requestedDraftAutoApprove
@@ -1136,7 +1328,7 @@ export const useAppStore = create<AppState>((set, get) => {
         chatItemsBySession: { ...s.chatItemsBySession, [key]: s.chatItemsBySession[key] ?? [] },
         configBySession: { ...s.configBySession, [key]: resolvedDemoConfig },
         configTemplateByServer: { ...s.configTemplateByServer, [serverId]: resolvedDemoConfig },
-        commandsBySession: { ...s.commandsBySession, [key]: DEMO_SLASH_COMMANDS },
+        commandsBySession: { ...s.commandsBySession, [key]: demo.DEMO_SLASH_COMMANDS },
       }));
       return newSess;
     }
@@ -1358,6 +1550,16 @@ export const useAppStore = create<AppState>((set, get) => {
     let unreadChanged = false;
     let checkpointsChanged = false;
 
+    const isBackgroundTarget = (srvId: string, sessionId: string): boolean => {
+      if (typeof document !== 'undefined' && document.hidden) return true;
+      return Boolean(sessionId) && (state.activeServerId !== srvId || state.activeSessionId !== sessionId);
+    };
+
+    const resolveSessionNoticeTitle = (srvId: string, sessionId: string): string => {
+      const match = (sessionsByServer[srvId] ?? []).find((s) => s.session_id === sessionId);
+      return match?.title?.trim() || 'Tern thread';
+    };
+
     const markUnreadIfBackground = (srvId: string, sessionId: string) => {
       if (!sessionId) return;
       if (state.activeServerId === srvId && state.activeSessionId === sessionId) return;
@@ -1547,6 +1749,9 @@ export const useAppStore = create<AppState>((set, get) => {
             tag: perm.req_id,
             urgency: perm.risk_level === 'high' ? 'high' : 'normal',
           });
+          if (state.soundCueEnabled) {
+            playCue('approval', { enabled: true });
+          }
         }
         if (perm.session_id) {
           sessionsByServer = updateSessionStatusInMap(
@@ -1722,6 +1927,17 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         if (!coveredBySnapshot) {
           markUnreadIfBackground(serverId, sid);
+          if (isBackgroundTarget(serverId, sid)) {
+            void tauri.showNativeNotification({
+              title: 'Turn completed',
+              body: resolveSessionNoticeTitle(serverId, sid),
+              tag: `turn-completed:${key}:${envelope.seq}`,
+              urgency: 'normal',
+            });
+            if (state.soundCueEnabled) {
+              playCue('completed', { enabled: true });
+            }
+          }
         }
       } else if (envelope.type === 'turn.checkpoint') {
         recordCheckpoint(key, payload, envelope.ts);
@@ -1755,6 +1971,19 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         if (!coveredBySnapshot) {
           markUnreadIfBackground(serverId, sid);
+          if (errCode !== 'CANCELLED' && isBackgroundTarget(serverId, sid)) {
+            const detail = String(payload.message ?? payload.error ?? '').trim();
+            const title = resolveSessionNoticeTitle(serverId, sid);
+            void tauri.showNativeNotification({
+              title: 'Turn failed',
+              body: detail ? `${title}: ${detail}` : title,
+              tag: `turn-failed:${key}:${envelope.seq}`,
+              urgency: 'high',
+            });
+            if (state.soundCueEnabled) {
+              playCue('failed', { enabled: true });
+            }
+          }
         }
       } else if (envelope.type === 'session.update') {
         const body = (payload.update && typeof payload.update === 'object'
@@ -2130,20 +2359,24 @@ export const useAppStore = create<AppState>((set, get) => {
     scheduleLocalQueueDrain(serverId, sessionId, computeAutoDrainDelayMs(attempt));
   };
 
+  const initialLayout = loadPersistedLayout();
+
   return {
     demoMode: false,
     isTauriEnv: tauri.isTauri(),
     preferences: { close_to_tray: true, launch_at_login: false, theme: 'system' },
     resolvedTheme: resolveTheme('system'),
+    soundCueEnabled: loadSoundCueEnabled(),
     windowsProxy: null,
 
-    sidebarWidth: 268,
-    sidebarCollapsed: false,
-    rightPaneOpen: true,
-    rightPaneWidth: 360,
-    rightPaneTab: 'diff',
+    sidebarWidth: initialLayout.sidebarWidth,
+    sidebarCollapsed: !initialLayout.sidebarOpen,
+    rightPaneOpen: initialLayout.rightPaneOpen,
+    rightPaneWidth: initialLayout.rightPaneWidth,
+    rightPaneTab: initialLayout.rightPaneTab,
+    rightPaneFilesSubTab: 'files',
     terminalOpen: false,
-    terminalHeight: 215,
+    terminalHeight: initialLayout.terminalHeight,
     activeModal: null,
     missionControlOpen: false,
     previewAttachment: null,
@@ -2273,7 +2506,29 @@ export const useAppStore = create<AppState>((set, get) => {
       }
 
       if (demo) {
-        const winProxy = await tauri.getWindowsProxyStatus();
+        const [winProxy, demoData] = await Promise.all([
+          tauri.getWindowsProxyStatus(),
+          loadDemoFixtures(),
+        ]);
+        const {
+          DEMO_AGENTS,
+          DEMO_CONFIG_OPTIONS,
+          DEMO_EVENTS_BY_SESSION,
+          DEMO_FILES_BY_PATH,
+          DEMO_GIT_LOG,
+          DEMO_GIT_STATUS,
+          DEMO_MCP_SERVERS,
+          DEMO_PENDING_PERMISSIONS,
+          DEMO_PLUGINS,
+          DEMO_PROJECTS_BY_SERVER,
+          DEMO_QUEUED_PROMPTS,
+          DEMO_QUOTA,
+          DEMO_SERVERS,
+          DEMO_SESSIONS_BY_SERVER,
+          DEMO_SLASH_COMMANDS,
+          DEMO_TREE_BY_PATH,
+          DEMO_UNIFIED_DIFF,
+        } = demoData;
         const chatItemsBySession: Record<string, ChatItem[]> = {};
         const configBySession: Record<string, SessionConfigOptions> = {};
         const commandsBySession: Record<string, SlashCommandItem[]> = {};
@@ -2559,19 +2814,47 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
-    setSidebarWidth: (w) => set({ sidebarWidth: Math.min(420, Math.max(210, w)) }),
-    setSidebarCollapsed: (collapsed) => set({ sidebarCollapsed: collapsed }),
+    setSoundCueEnabled: (enabled) => {
+      saveSoundCueEnabled(enabled);
+      set({ soundCueEnabled: enabled });
+    },
+
+    setSidebarWidth: (w) => {
+      set({ sidebarWidth: Math.min(420, Math.max(210, w)) });
+      schedulePersistLayout(get());
+    },
+    setSidebarCollapsed: (collapsed) => {
+      set({ sidebarCollapsed: collapsed });
+      schedulePersistLayout(get());
+    },
     setRightPaneOpen: (open) => {
       set({ rightPaneOpen: open });
+      schedulePersistLayout(get());
       if (open) void get().refreshRightPane();
     },
-    setRightPaneWidth: (w) => set({ rightPaneWidth: Math.min(620, Math.max(280, w)) }),
+    setRightPaneWidth: (w) => {
+      set({ rightPaneWidth: Math.min(620, Math.max(280, w)) });
+      schedulePersistLayout(get());
+    },
     setRightPaneTab: (tab) => {
       set({ rightPaneTab: tab, rightPaneOpen: true });
+      schedulePersistLayout(get());
       void get().refreshRightPane();
     },
+    setRightPaneFilesSubTab: (subTab, opts) => {
+      if (opts?.openPane) {
+        set({ rightPaneFilesSubTab: subTab, rightPaneTab: 'files', rightPaneOpen: true });
+        schedulePersistLayout(get());
+        void get().refreshRightPane();
+        return;
+      }
+      set({ rightPaneFilesSubTab: subTab });
+    },
     setTerminalOpen: (open) => set({ terminalOpen: open }),
-    setTerminalHeight: (h) => set({ terminalHeight: Math.min(480, Math.max(140, h)) }),
+    setTerminalHeight: (h) => {
+      set({ terminalHeight: Math.min(480, Math.max(140, h)) });
+      schedulePersistLayout(get());
+    },
     setActiveModal: (modal) => {
       set({ activeModal: modal, missionControlOpen: false });
       if (modal === 'quota') void get().refreshQuota(false);
@@ -3591,6 +3874,7 @@ export const useAppStore = create<AppState>((set, get) => {
           }));
         }
         if (!get().chatItemsBySession[key]) {
+          const demo = await loadDemoFixtures();
           set((s) => ({
             chatItemsBySession: {
               ...s.chatItemsBySession,
@@ -3604,8 +3888,8 @@ export const useAppStore = create<AppState>((set, get) => {
                 },
               ],
             },
-            configBySession: { ...s.configBySession, [key]: DEMO_CONFIG_OPTIONS },
-            commandsBySession: { ...s.commandsBySession, [key]: DEMO_SLASH_COMMANDS },
+            configBySession: { ...s.configBySession, [key]: demo.DEMO_CONFIG_OPTIONS },
+            commandsBySession: { ...s.commandsBySession, [key]: demo.DEMO_SLASH_COMMANDS },
           }));
         }
         void get().refreshSessionBranches(serverId, sessionId);
@@ -3970,7 +4254,8 @@ export const useAppStore = create<AppState>((set, get) => {
               : undefined;
 
       if (demoMode) {
-        const current = get().configBySession[key] ?? DEMO_CONFIG_OPTIONS;
+        const demo = await loadDemoFixtures();
+        const current = get().configBySession[key] ?? demo.DEMO_CONFIG_OPTIONS;
         const nextConfigs = current.config_options.map((c) => {
           const idLow = (c.id || '').toLowerCase();
           const catLow = (c.category || '').toLowerCase();
@@ -4463,7 +4748,11 @@ export const useAppStore = create<AppState>((set, get) => {
           return true;
         }
 
-        const acc = getOrCreateAccumulator(key, get().configBySession[key] ?? DEMO_CONFIG_OPTIONS);
+        const demo = await loadDemoFixtures();
+        const acc = getOrCreateAccumulator(
+          key,
+          get().configBySession[key] ?? demo.DEMO_CONFIG_OPTIONS
+        );
         const baseSeq = acc.currentMaxSeq() + 1;
         const now = new Date().toISOString();
         acc.append({
@@ -5011,14 +5300,16 @@ export const useAppStore = create<AppState>((set, get) => {
       const key = sessionKey(activeServerId, activeSessionId);
 
       if (demoMode) {
-        const acc = getOrCreateAccumulator(key, get().configBySession[key] ?? DEMO_CONFIG_OPTIONS);
+        const demo = await loadDemoFixtures();
+        const fallbackCfg = get().configBySession[key] ?? demo.DEMO_CONFIG_OPTIONS;
+        const acc = getOrCreateAccumulator(key, fallbackCfg);
         const raw = acc.getOrderedEvents();
         const targetItem = (get().chatItemsBySession[key] ?? []).find(
           (it) => it.kind === 'user_message' && it.seq === targetSeq
         );
         const restoredText = targetItem && targetItem.kind === 'user_message' ? targetItem.text : '';
         const kept = raw.filter((ev) => ev.seq < targetSeq);
-        acc.reset(kept, get().configBySession[key] ?? DEMO_CONFIG_OPTIONS);
+        acc.reset(kept, fallbackCfg);
         set((s) => ({
           chatItemsBySession: { ...s.chatItemsBySession, [key]: acc.snapshot([], true).items },
           queuedPromptsBySession: { ...s.queuedPromptsBySession, [key]: [] },
@@ -5134,9 +5425,13 @@ export const useAppStore = create<AppState>((set, get) => {
           created_at: now,
           updated_at: now,
         };
+        const demo = await loadDemoFixtures();
         const newKey = sessionKey(activeServerId, newSid);
-        const newAcc = getOrCreateAccumulator(newKey, get().configBySession[sourceKey] ?? DEMO_CONFIG_OPTIONS);
-        newAcc.reset(copied, get().configBySession[sourceKey] ?? DEMO_CONFIG_OPTIONS);
+        const newAcc = getOrCreateAccumulator(
+          newKey,
+          get().configBySession[sourceKey] ?? demo.DEMO_CONFIG_OPTIONS
+        );
+        newAcc.reset(copied, get().configBySession[sourceKey] ?? demo.DEMO_CONFIG_OPTIONS);
         const nextSessions = [forkedSess, ...(get().sessionsByServer[activeServerId] ?? [])];
         const tree = computeLocalBranches(nextSessions, newSid);
         const nextBranchesBySession = { ...get().branchesBySession };
@@ -5152,11 +5447,11 @@ export const useAppStore = create<AppState>((set, get) => {
           chatItemsBySession: { ...s.chatItemsBySession, [newKey]: newAcc.snapshot([], true).items },
           configBySession: {
             ...s.configBySession,
-            [newKey]: s.configBySession[sourceKey] ?? DEMO_CONFIG_OPTIONS,
+            [newKey]: s.configBySession[sourceKey] ?? demo.DEMO_CONFIG_OPTIONS,
           },
           commandsBySession: {
             ...s.commandsBySession,
-            [newKey]: s.commandsBySession[sourceKey] ?? DEMO_SLASH_COMMANDS,
+            [newKey]: s.commandsBySession[sourceKey] ?? demo.DEMO_SLASH_COMMANDS,
           },
           branchesBySession: nextBranchesBySession,
         }));
@@ -5400,8 +5695,9 @@ export const useAppStore = create<AppState>((set, get) => {
     allowAllInSession: async (serverId, sessionId) => {
       const key = sessionKey(serverId, sessionId);
       if (get().demoMode) {
+        const demo = await loadDemoFixtures();
         set((s) => {
-          const curCfg = s.configBySession[key] ?? DEMO_CONFIG_OPTIONS;
+          const curCfg = s.configBySession[key] ?? demo.DEMO_CONFIG_OPTIONS;
           return {
             configBySession: {
               ...s.configBySession,
@@ -5669,7 +5965,8 @@ export const useAppStore = create<AppState>((set, get) => {
     openProjectFile: async (path, opts) => {
       const lineRange = opts?.lineRange ?? null;
       if (get().demoMode) {
-        const found = DEMO_FILES_BY_PATH[path];
+        const demo = await loadDemoFixtures();
+        const found = demo.DEMO_FILES_BY_PATH[path];
         const projectId = opts?.projectId || resolveActiveProjectId(get()) || 'proj_agy';
         set((s) => ({
           selectedFile: found ?? {
@@ -6187,12 +6484,12 @@ export const useAppStore = create<AppState>((set, get) => {
       const serverId = state.activeServerId;
       const projectId = projectIdOverride || resolveActiveProjectId(state);
       if (!projectId) return null;
-      const pk = projectKey(serverId, projectId);
-      if (state.demoMode) return state.gitBranchesByProject[pk] ?? null;
+      const worktreePath = opts?.worktreePath ?? resolveActiveWorktreePath(state, projectId);
+      const branchKey = gitBranchCacheKey(serverId, projectId, worktreePath);
+      if (state.demoMode) return state.gitBranchesByProject[branchKey] ?? null;
       if (state.unsupportedCapabilitiesByServer[serverId]?.gitBranches) return null;
       const target = getTarget(state.servers, serverId);
       if (!target) return null;
-      const worktreePath = opts?.worktreePath ?? resolveActiveWorktreePath(state, projectId);
 
       try {
         const res = await bridgeClient.listGitBranches(target, projectId, { worktreePath });
@@ -6206,7 +6503,7 @@ export const useAppStore = create<AppState>((set, get) => {
           return null;
         }
         set((s) => ({
-          gitBranchesByProject: { ...s.gitBranchesByProject, [pk]: res },
+          gitBranchesByProject: { ...s.gitBranchesByProject, [branchKey]: res },
         }));
         return res;
       } catch (err) {
@@ -6221,8 +6518,9 @@ export const useAppStore = create<AppState>((set, get) => {
 
     gitCheckout: async (req, projectIdOverride) => {
       const state = get();
+      const serverId = state.activeServerId;
       const projectId = projectIdOverride || resolveActiveProjectId(state);
-      const target = getTarget(state.servers, state.activeServerId);
+      const target = getTarget(state.servers, serverId);
       if (!target || !projectId || state.demoMode) return false;
       const worktreePath = req.worktree_path ?? resolveActiveWorktreePath(state, projectId);
       try {
@@ -6230,7 +6528,16 @@ export const useAppStore = create<AppState>((set, get) => {
           ...req,
           ...(worktreePath ? { worktree_path: worktreePath } : {}),
         });
-        set({ gitStatus: res.status });
+        set((s) => ({
+          gitStatus: res.status,
+          projectsByServer: patchMainProjectGitSummary(
+            s.projectsByServer,
+            serverId,
+            projectId,
+            res.status,
+            worktreePath
+          ),
+        }));
         await Promise.all([
           get().refreshRightPane(),
           get().loadGitBranches(projectId, { worktreePath }).catch(() => null),
@@ -6250,8 +6557,9 @@ export const useAppStore = create<AppState>((set, get) => {
 
     gitStage: async (req, projectIdOverride) => {
       const state = get();
+      const serverId = state.activeServerId;
       const projectId = projectIdOverride || resolveActiveProjectId(state);
-      const target = getTarget(state.servers, state.activeServerId);
+      const target = getTarget(state.servers, serverId);
       if (!target || !projectId || state.demoMode) return false;
       const worktreePath = req.worktree_path ?? resolveActiveWorktreePath(state, projectId);
       try {
@@ -6259,7 +6567,16 @@ export const useAppStore = create<AppState>((set, get) => {
           ...req,
           ...(worktreePath ? { worktree_path: worktreePath } : {}),
         });
-        set({ gitStatus: res.status });
+        set((s) => ({
+          gitStatus: res.status,
+          projectsByServer: patchMainProjectGitSummary(
+            s.projectsByServer,
+            serverId,
+            projectId,
+            res.status,
+            worktreePath
+          ),
+        }));
         await get().refreshRightPane();
         return true;
       } catch (err) {
@@ -6276,8 +6593,9 @@ export const useAppStore = create<AppState>((set, get) => {
 
     gitUnstage: async (req, projectIdOverride) => {
       const state = get();
+      const serverId = state.activeServerId;
       const projectId = projectIdOverride || resolveActiveProjectId(state);
-      const target = getTarget(state.servers, state.activeServerId);
+      const target = getTarget(state.servers, serverId);
       if (!target || !projectId || state.demoMode) return false;
       const worktreePath = req.worktree_path ?? resolveActiveWorktreePath(state, projectId);
       try {
@@ -6285,7 +6603,16 @@ export const useAppStore = create<AppState>((set, get) => {
           ...req,
           ...(worktreePath ? { worktree_path: worktreePath } : {}),
         });
-        set({ gitStatus: res.status });
+        set((s) => ({
+          gitStatus: res.status,
+          projectsByServer: patchMainProjectGitSummary(
+            s.projectsByServer,
+            serverId,
+            projectId,
+            res.status,
+            worktreePath
+          ),
+        }));
         await get().refreshRightPane();
         return true;
       } catch (err) {
@@ -6303,8 +6630,9 @@ export const useAppStore = create<AppState>((set, get) => {
     gitDiscard: async (req, projectIdOverride) => {
       if (!req.paths || req.paths.length === 0) return false;
       const state = get();
+      const serverId = state.activeServerId;
       const projectId = projectIdOverride || resolveActiveProjectId(state);
-      const target = getTarget(state.servers, state.activeServerId);
+      const target = getTarget(state.servers, serverId);
       if (!target || !projectId || state.demoMode) return false;
       const worktreePath = req.worktree_path ?? resolveActiveWorktreePath(state, projectId);
       try {
@@ -6312,7 +6640,16 @@ export const useAppStore = create<AppState>((set, get) => {
           ...req,
           ...(worktreePath ? { worktree_path: worktreePath } : {}),
         });
-        set({ gitStatus: res.status });
+        set((s) => ({
+          gitStatus: res.status,
+          projectsByServer: patchMainProjectGitSummary(
+            s.projectsByServer,
+            serverId,
+            projectId,
+            res.status,
+            worktreePath
+          ),
+        }));
         await get().refreshRightPane();
         return true;
       } catch (err) {
@@ -6334,8 +6671,9 @@ export const useAppStore = create<AppState>((set, get) => {
         return false;
       }
       const state = get();
+      const serverId = state.activeServerId;
       const projectId = projectIdOverride || resolveActiveProjectId(state);
-      const target = getTarget(state.servers, state.activeServerId);
+      const target = getTarget(state.servers, serverId);
       if (!target || !projectId || state.demoMode) return false;
       const worktreePath = req.worktree_path ?? resolveActiveWorktreePath(state, projectId);
       try {
@@ -6343,7 +6681,16 @@ export const useAppStore = create<AppState>((set, get) => {
           message,
           ...(worktreePath ? { worktree_path: worktreePath } : {}),
         });
-        set({ gitStatus: res.status });
+        set((s) => ({
+          gitStatus: res.status,
+          projectsByServer: patchMainProjectGitSummary(
+            s.projectsByServer,
+            serverId,
+            projectId,
+            res.status,
+            worktreePath
+          ),
+        }));
         await Promise.all([
           get().refreshRightPane(),
           get().loadGitBranches(projectId, { worktreePath }).catch(() => null),
@@ -6446,7 +6793,8 @@ export const useAppStore = create<AppState>((set, get) => {
 
     refreshQuota: async (force = false) => {
       if (get().demoMode) {
-        set({ quota: DEMO_QUOTA, quotaLoading: false });
+        const demo = await loadDemoFixtures();
+        set({ quota: demo.DEMO_QUOTA, quotaLoading: false });
         return;
       }
       const target = getTarget(get().servers, get().activeServerId);
@@ -6467,12 +6815,13 @@ export const useAppStore = create<AppState>((set, get) => {
 
     refreshEcosystem: async () => {
       if (get().demoMode) {
+        const demo = await loadDemoFixtures();
         set({
-          mcpServers: DEMO_MCP_SERVERS,
+          mcpServers: demo.DEMO_MCP_SERVERS,
           mcpAvailable: true,
-          plugins: DEMO_PLUGINS,
+          plugins: demo.DEMO_PLUGINS,
           pluginsAvailable: true,
-          agents: DEMO_AGENTS,
+          agents: demo.DEMO_AGENTS,
           agentsAvailable: true,
           ecosystemLoading: false,
         });

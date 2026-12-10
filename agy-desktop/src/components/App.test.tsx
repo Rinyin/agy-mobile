@@ -30,6 +30,7 @@ describe('Desktop UI Components & Store Transitions', () => {
     await waitFor(() => {
       expect(screen.getByTestId('workspace-sheet')).toBeInTheDocument();
       expect(screen.getByTestId('machine-switcher-trigger')).toBeInTheDocument();
+      expect(useAppStore.getState().servers.length).toBeGreaterThan(0);
     });
 
     // Open Codex-style Machine Switcher dropdown -> shows Local PC + Remote server

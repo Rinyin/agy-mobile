@@ -18,6 +18,7 @@ export type PromptMode = 'auto' | 'steer' | 'queue' | 'interrupt';
 export type ProxyMode = 'system' | 'env' | 'manual' | 'direct';
 
 export type RightPaneTab = 'diff' | 'files' | 'swarm';
+export type RightPaneFilesSubTab = 'files' | 'git';
 
 export type ModalKind =
   | null
@@ -711,6 +712,8 @@ export interface GitStatusResponse {
   branch: string;
   ahead: number;
   behind: number;
+  dirty_count?: number;
+  clean?: boolean;
   staged: GitStatusEntry[];
   unstaged: GitStatusEntry[];
   untracked: GitStatusEntry[];
