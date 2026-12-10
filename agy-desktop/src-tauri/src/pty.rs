@@ -8,6 +8,8 @@ use uuid::Uuid;
 
 use crate::security::validate_safe_user_path;
 
+pub const MAX_PTY_SESSIONS: usize = 16;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct PtySpawnRequest {
     pub cwd: String,
@@ -59,12 +61,18 @@ struct PtySession {
 
 pub struct PtyManager {
     sessions: Arc<Mutex<HashMap<String, PtySession>>>,
+    max_sessions: usize,
 }
 
 impl PtyManager {
     pub fn new() -> Self {
+        Self::with_max_sessions(MAX_PTY_SESSIONS)
+    }
+
+    pub fn with_max_sessions(max_sessions: usize) -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            max_sessions,
         }
     }
 
@@ -104,6 +112,19 @@ impl PtyManager {
         let cols = req.cols.unwrap_or(100).clamp(10, 500);
         let rows = req.rows.unwrap_or(28).clamp(4, 200);
 
+        {
+            let map = self
+                .sessions
+                .lock()
+                .map_err(|_| "PTY session registry lock poisoned".to_string())?;
+            if map.len() >= self.max_sessions {
+                return Err(format!(
+                    "Maximum concurrent terminal sessions ({}) reached",
+                    self.max_sessions
+                ));
+            }
+        }
+
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -122,26 +143,47 @@ impl PtyManager {
         cmd.cwd(&safe_cwd);
         cmd.env("TERM", "xterm-256color");
 
-        let child = pair
+        let mut child = pair
             .slave
             .spawn_command(cmd)
             .map_err(|e| format!("Failed to spawn shell {shell_program:?}: {e}"))?;
         drop(pair.slave);
 
-        let mut reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|e| format!("Failed to attach PTY reader: {e}"))?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|e| format!("Failed to attach PTY writer: {e}"))?;
+        let mut reader = match pair.master.try_clone_reader() {
+            Ok(reader) => reader,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed to attach PTY reader: {e}"));
+            }
+        };
+        let writer = match pair.master.take_writer() {
+            Ok(writer) => writer,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed to attach PTY writer: {e}"));
+            }
+        };
 
         let pty_id = format!("pty_{}", Uuid::new_v4().simple());
-        let child_arc: Arc<Mutex<Box<dyn Child + Send + Sync>>> = Arc::new(Mutex::new(child));
 
-        {
-            let mut map = self.sessions.lock().expect("pty sessions lock poisoned");
+        let child_arc = {
+            let mut map = self.sessions.lock().map_err(|_| {
+                let _ = child.kill();
+                let _ = child.wait();
+                "PTY session registry lock poisoned".to_string()
+            })?;
+            if map.len() >= self.max_sessions {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(pair.master);
+                return Err(format!(
+                    "Maximum concurrent terminal sessions ({}) reached",
+                    self.max_sessions
+                ));
+            }
+            let child_arc: Arc<Mutex<Box<dyn Child + Send + Sync>>> = Arc::new(Mutex::new(child));
             map.insert(
                 pty_id.clone(),
                 PtySession {
@@ -150,7 +192,8 @@ impl PtyManager {
                     child: Arc::clone(&child_arc),
                 },
             );
-        }
+            child_arc
+        };
 
         let sessions_ref = Arc::clone(&self.sessions);
         let id_for_thread = pty_id.clone();
@@ -198,7 +241,10 @@ impl PtyManager {
     }
 
     pub fn write(&self, req: &PtyWriteRequest) -> Result<(), String> {
-        let mut map = self.sessions.lock().expect("pty sessions lock poisoned");
+        let mut map = self
+            .sessions
+            .lock()
+            .map_err(|_| "PTY session registry lock poisoned".to_string())?;
         let sess = map
             .get_mut(&req.pty_id)
             .ok_or_else(|| format!("PTY session {:?} not found.", req.pty_id))?;
@@ -209,7 +255,10 @@ impl PtyManager {
     }
 
     pub fn resize(&self, req: &PtyResizeRequest) -> Result<(), String> {
-        let map = self.sessions.lock().expect("pty sessions lock poisoned");
+        let map = self
+            .sessions
+            .lock()
+            .map_err(|_| "PTY session registry lock poisoned".to_string())?;
         let sess = map
             .get(&req.pty_id)
             .ok_or_else(|| format!("PTY session {:?} not found.", req.pty_id))?;
@@ -225,7 +274,10 @@ impl PtyManager {
 
     pub fn kill(&self, pty_id: &str) -> Result<(), String> {
         let removed = {
-            let mut map = self.sessions.lock().expect("pty sessions lock poisoned");
+            let mut map = self
+                .sessions
+                .lock()
+                .map_err(|_| "PTY session registry lock poisoned".to_string())?;
             map.remove(pty_id)
         };
         if let Some(sess) = removed {
@@ -239,7 +291,7 @@ impl PtyManager {
 
     pub fn kill_all(&self) {
         let drained: Vec<PtySession> = {
-            let mut map = self.sessions.lock().expect("pty sessions lock poisoned");
+            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             map.drain().map(|(_, s)| s).collect()
         };
         for sess in drained {
@@ -343,6 +395,44 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn rejects_max_sessions_without_spawning() {
+        let mgr = PtyManager::with_max_sessions(0);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let res = mgr.spawn_with_callbacks(
+            PtySpawnRequest {
+                cwd: tmp.path().to_string_lossy().into_owned(),
+                shell: None,
+                cols: None,
+                rows: None,
+            },
+            |_, _| {},
+            |_, _| {},
+        );
+        assert_eq!(
+            res.unwrap_err(),
+            "Maximum concurrent terminal sessions (0) reached"
+        );
+    }
+
+    #[test]
+    fn poisoned_registry_returns_error_and_allows_cleanup() {
+        let mgr = PtyManager::new();
+        let sessions = Arc::clone(&mgr.sessions);
+        assert!(std::thread::spawn(move || {
+            let _guard = sessions.lock().unwrap();
+            panic!("poison PTY session registry");
+        })
+        .join()
+        .is_err());
+
+        assert_eq!(
+            mgr.kill("pty_missing").unwrap_err(),
+            "PTY session registry lock poisoned"
+        );
+        mgr.kill_all();
+    }
 
     #[test]
     fn rejects_gemini_cwd_for_pty() {
