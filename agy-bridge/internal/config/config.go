@@ -899,6 +899,29 @@ func matchesResolvedGeminiRoot(candidates ...string) bool {
 	if len(candidates) == 0 {
 		return false
 	}
+	// Match canonical candidates as well as their original paths: Windows 8.3
+	// aliases must compare against the long paths returned for ~/.gemini.
+	// Resolve the nearest existing ancestor when a candidate has a missing tail.
+	for _, cand := range candidates {
+		if strings.TrimSpace(cand) == "" {
+			continue
+		}
+		ancestor, tail := filepath.Clean(cand), ""
+		for {
+			if resolved, err := filepath.EvalSymlinks(ancestor); err == nil {
+				candidates = append(candidates, filepath.Join(resolved, tail))
+				break
+			} else if !os.IsNotExist(err) {
+				break
+			}
+			parent := filepath.Dir(ancestor)
+			if parent == ancestor {
+				break
+			}
+			tail = filepath.Join(filepath.Base(ancestor), tail)
+			ancestor = parent
+		}
+	}
 	var homes []string
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
 		homes = append(homes, filepath.Clean(home))

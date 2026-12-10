@@ -485,8 +485,18 @@ func TestSafeResolvePath_CredentialSegmentsAndAuthorizedRoot(t *testing.T) {
 
 func TestListFiles_FiltersSortsAndSkips(t *testing.T) {
 	root, _, symlinksSupported := setupFSWorkspace(t)
-	for _, name := range []string{".GIT", "NODE_MODULES", "DIST", "TARGET", "BUILD", ".GRADLE", ".NEXT", ".TURBO", "__PYCACHE__", ".VENV", ".gemini", ".GeMiNi.", ".GEMINI. "} {
+	for _, name := range []string{".GIT", "NODE_MODULES", "DIST", "TARGET", "BUILD", ".GRADLE", ".NEXT", ".TURBO", "__PYCACHE__", ".VENV", ".gemini", ".GeMiNi."} {
 		writeWorkspaceFile(t, root, name+"/hidden.txt", []byte("hidden\n"))
+	}
+	const credentialAlias = ".GEMINI. /hidden.txt"
+	if runtime.GOOS != "windows" {
+		writeWorkspaceFile(t, root, credentialAlias, []byte("hidden\n"))
+	}
+	if _, err := SafeResolvePath(root, credentialAlias); !errors.Is(err, ErrPathOutOfBounds) {
+		t.Errorf("SafeResolvePath(%q) = %v", credentialAlias, err)
+	}
+	if !HasGeminiSegment(credentialAlias) {
+		t.Errorf("HasGeminiSegment(%q) = false", credentialAlias)
 	}
 	writeWorkspaceFile(t, root, "a/A.txt", []byte("A\n"))
 	writeWorkspaceFile(t, root, "a/z.txt", []byte("z\n"))
@@ -646,8 +656,20 @@ func TestGitDiff_OversizedUTF8SampleBoundary(t *testing.T) {
 
 func TestGitDiff_UntrackedCredentialsAndLinks(t *testing.T) {
 	root := setupGitWorkspace(t)
-	for _, dir := range []string{".gemini", ".GEMINI.", ".GeMiNi. "} {
+	for _, dir := range []string{".gemini", ".GEMINI."} {
 		writeWorkspaceFile(t, root, dir+"/token.txt", []byte("private credential\n"))
+	}
+	const credentialAlias = ".GeMiNi. /token.txt"
+	if runtime.GOOS != "windows" {
+		writeWorkspaceFile(t, root, credentialAlias, []byte("private credential\n"))
+	}
+	if _, err := SafeResolvePath(root, credentialAlias); !errors.Is(err, ErrPathOutOfBounds) {
+		t.Errorf("SafeResolvePath(%q) = %v", credentialAlias, err)
+	}
+	if !HasGeminiSegment(credentialAlias) {
+		t.Errorf("HasGeminiSegment(%q) = false", credentialAlias)
+	}
+	for _, dir := range []string{".gemini", ".GEMINI.", ".GeMiNi. "} {
 		if _, err := GitDiff(context.Background(), root, dir+"/token.txt", false); !errors.Is(err, ErrPathOutOfBounds) {
 			t.Errorf("credential path %q = %v", dir, err)
 		}

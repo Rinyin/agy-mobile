@@ -663,8 +663,13 @@ func TestUpdateSessionMeta(t *testing.T) {
 	if noop.PinnedAt != reset.PinnedAt || noop.ArchivedAt != reset.ArchivedAt || !noop.UpdatedAt.Equal(reset.UpdatedAt) {
 		t.Fatalf("empty patch changed metadata: %+v", noop)
 	}
+	// Backdate activity so a coarse system clock cannot hide the next title change.
+	backdatedTime := renamed.UpdatedAt.Add(-time.Hour)
+	if _, err := st.db.ExecContext(ctx, `UPDATE sessions SET updated_at = ? WHERE session_id = 's1';`, backdatedTime.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
 	emptyTitle := " \n\t "
-	if empty := update(SessionMetaPatch{Title: &emptyTitle}); empty.Title != "" || !empty.UpdatedAt.After(renamed.UpdatedAt) {
+	if empty := update(SessionMetaPatch{Title: &emptyTitle}); empty.Title != "" || !empty.UpdatedAt.After(backdatedTime) {
 		t.Fatalf("empty title was not trimmed and saved: %+v", empty)
 	}
 	if _, err := st.UpdateSessionMeta(ctx, "missing", SessionMetaPatch{Pinned: &enabled}); !errors.Is(err, ErrNotFound) {
