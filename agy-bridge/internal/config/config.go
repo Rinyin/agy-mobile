@@ -28,9 +28,15 @@ var (
 )
 
 const (
-	DefaultListenPort        = 8787
-	DefaultMaxUploadMB       = 20
-	DefaultAttachmentTTLHours = 168 // 7 days
+	DefaultListenPort          = 8787
+	DefaultMaxUploadMB         = 20
+	DefaultAttachmentTTLHours  = 168 // 7 days
+	DefaultWarmPoolEnabled     = true
+	DefaultWarmPoolInitialIdle = 3
+	DefaultWarmPoolMinIdle     = 1
+	DefaultWarmPoolMaxOverflow = 1
+	MaxWarmPoolInitialIdle     = 16
+	MaxWarmPoolMaxOverflow     = 8
 )
 
 // Config represents the agy-bridge YAML configuration (DESIGN_SPEC Section 6.4).
@@ -65,15 +71,24 @@ func DefaultProxyMode() string {
 	return "env"
 }
 
+// WarmPoolConfig configures pre-warmed idle ACP sessions kept ready for low-latency creation.
+type WarmPoolConfig struct {
+	Enabled     *bool `yaml:"enabled,omitempty"`
+	InitialIdle *int  `yaml:"initial_idle,omitempty"`
+	MinIdle     *int  `yaml:"min_idle,omitempty"`
+	MaxOverflow *int  `yaml:"max_overflow,omitempty"`
+}
+
 type AgyConfig struct {
-	BinaryPath             string   `yaml:"binary_path"`
-	DefaultCwd             string   `yaml:"default_cwd,omitempty"`
-	AppDataDir             string   `yaml:"app_data_dir,omitempty"`
-	ExtraAppDataDirs       []string `yaml:"extra_app_data_dirs,omitempty"`
-	AutoDiscoverWorkspaces bool     `yaml:"auto_discover_workspaces,omitempty"`
-	AutoApproveAll         bool     `yaml:"auto_approve_all,omitempty"`
-	ExtraEnv               []string `yaml:"extra_env"`
-	DisableTelemetry       bool     `yaml:"disable_telemetry"`
+	BinaryPath             string         `yaml:"binary_path"`
+	DefaultCwd             string         `yaml:"default_cwd,omitempty"`
+	AppDataDir             string         `yaml:"app_data_dir,omitempty"`
+	ExtraAppDataDirs       []string       `yaml:"extra_app_data_dirs,omitempty"`
+	AutoDiscoverWorkspaces bool           `yaml:"auto_discover_workspaces,omitempty"`
+	AutoApproveAll         bool           `yaml:"auto_approve_all,omitempty"`
+	ExtraEnv               []string       `yaml:"extra_env"`
+	DisableTelemetry       bool           `yaml:"disable_telemetry"`
+	WarmPool               WarmPoolConfig `yaml:"warm_pool,omitempty"`
 }
 
 type StorageConfig struct {
@@ -385,6 +400,19 @@ func (c *Config) Validate(allowAllInterfaces bool) error {
 		}
 	}
 
+	initialIdle := c.WarmPoolInitialIdle()
+	if initialIdle < 0 || initialIdle > MaxWarmPoolInitialIdle {
+		return fmt.Errorf("%w: agy.warm_pool.initial_idle must be between 0 and %d", ErrInvalidConfig, MaxWarmPoolInitialIdle)
+	}
+	minIdle := c.WarmPoolMinIdle()
+	if minIdle < 0 || minIdle > initialIdle {
+		return fmt.Errorf("%w: agy.warm_pool.min_idle must be between 0 and initial_idle (%d)", ErrInvalidConfig, initialIdle)
+	}
+	maxOverflow := c.WarmPoolMaxOverflow()
+	if maxOverflow < 0 || maxOverflow > MaxWarmPoolMaxOverflow {
+		return fmt.Errorf("%w: agy.warm_pool.max_overflow must be between 0 and %d", ErrInvalidConfig, MaxWarmPoolMaxOverflow)
+	}
+
 	seenIDs := make(map[string]struct{}, len(c.Projects))
 	for _, p := range c.Projects {
 		if p.ID == "" {
@@ -520,6 +548,42 @@ func (c *Config) MaxUploadBytes() int64 {
 		mb = DefaultMaxUploadMB
 	}
 	return int64(mb) * 1024 * 1024
+}
+
+// WarmPoolEnabled reports whether background ACP session pre-warming is enabled (default true).
+func (c *Config) WarmPoolEnabled() bool {
+	if c != nil && c.Agy.WarmPool.Enabled != nil {
+		return *c.Agy.WarmPool.Enabled
+	}
+	return DefaultWarmPoolEnabled
+}
+
+// WarmPoolInitialIdle returns the target startup warm session count (default 3).
+func (c *Config) WarmPoolInitialIdle() int {
+	if c != nil && c.Agy.WarmPool.InitialIdle != nil {
+		return *c.Agy.WarmPool.InitialIdle
+	}
+	return DefaultWarmPoolInitialIdle
+}
+
+// WarmPoolMinIdle returns the low-watermark idle session count before refilling (default 1,
+// defaulting to 0 when initial_idle is explicitly configured to 0).
+func (c *Config) WarmPoolMinIdle() int {
+	if c != nil && c.Agy.WarmPool.MinIdle != nil {
+		return *c.Agy.WarmPool.MinIdle
+	}
+	if initial := c.WarmPoolInitialIdle(); initial >= 0 && initial < DefaultWarmPoolMinIdle {
+		return initial
+	}
+	return DefaultWarmPoolMinIdle
+}
+
+// WarmPoolMaxOverflow returns the allowed overflow above initial_idle for prewarm hints (default 1).
+func (c *Config) WarmPoolMaxOverflow() int {
+	if c != nil && c.Agy.WarmPool.MaxOverflow != nil {
+		return *c.Agy.WarmPool.MaxOverflow
+	}
+	return DefaultWarmPoolMaxOverflow
 }
 
 // DefaultWorkspaceDir returns the directory used as `cwd` for projectless / CLI sessions.

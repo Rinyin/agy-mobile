@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"strings"
 	"time"
 )
 
@@ -43,6 +44,46 @@ func (s *Store) CompleteTurnWithEvent(ctx context.Context, sessionID string, tm 
 		return Event{}, fmt.Errorf("commit turn completion: %w", err)
 	}
 	return ev, nil
+}
+
+// SessionProjectUsage summarizes a non-child session's project metadata and last update timestamp.
+type SessionProjectUsage struct {
+	ProjectID string
+	Cwd       string
+	UpdatedAt time.Time
+}
+
+// ListNonChildSessionUsage returns project ownership and updated_at for top-level (non-child) sessions.
+func (s *Store) ListNonChildSessionUsage(ctx context.Context) ([]SessionProjectUsage, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT project_id, cwd, updated_at FROM sessions WHERE COALESCE(TRIM(parent_session_id), '') = '' ORDER BY updated_at DESC, session_id ASC;`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SessionProjectUsage
+	for rows.Next() {
+		var (
+			item       SessionProjectUsage
+			updatedStr string
+		)
+		if err := rows.Scan(&item.ProjectID, &item.Cwd, &updatedStr); err != nil {
+			return nil, err
+		}
+		item.UpdatedAt = parseTime(updatedStr)
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// RetireACPSession records an upstream ACP session ID so future session/list syncs skip importing it.
+func (s *Store) RetireACPSession(ctx context.Context, acpID string) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return recordRetiredACPSession(ctx, s.db, strings.TrimSpace(acpID))
 }
 
 func (s *Store) ListRetiredACPSessions(ctx context.Context) ([]string, error) {

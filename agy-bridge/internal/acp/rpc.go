@@ -313,6 +313,11 @@ func (c *RPCClient) Alive() bool {
 	}
 }
 
+// IsClosed reports whether the RPC stream has been closed or its underlying process exited.
+func (c *RPCClient) IsClosed() bool {
+	return !c.Alive()
+}
+
 // Close gracefully closes stdin and terminates the child process if still running.
 func (c *RPCClient) Close() error {
 	if c.closed.Swap(true) {

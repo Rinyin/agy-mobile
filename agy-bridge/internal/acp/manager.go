@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -95,20 +96,23 @@ type ManagerOptions struct {
 	DisableTelemetry bool
 	Logger           *slog.Logger
 
-	OnUpdate       UpdateCallback
-	OnPermission   PermissionCallback
-	OnServerStatus StatusCallback
+	OnUpdate         UpdateCallback
+	OnPermission     PermissionCallback
+	OnServerStatus   StatusCallback
+	OnSessionCreated func(sessionID string)
+	OnPoolExit       func(pool string, generation uint64, intentional bool)
 
 	// Optional override for unit tests with mock stdio processes.
 	ProcessFactory ProcessFactory
 }
 
 type poolState struct {
-	name       string
-	mu         sync.Mutex
-	client     *RPCClient
-	init       *InitializeResult
-	generation uint64
+	name        string
+	mu          sync.Mutex
+	client      *RPCClient
+	init        *InitializeResult
+	generation  uint64
+	intentional *atomic.Bool
 }
 
 // PoolManager orchestrates official `agy acp` process pools:
@@ -238,7 +242,11 @@ func (m *PoolManager) Close() error {
 	for _, ps := range pools {
 		ps.mu.Lock()
 		cl := ps.client
+		if ps.intentional != nil {
+			ps.intentional.Store(true)
+		}
 		ps.client = nil
+		ps.intentional = nil
 		ps.mu.Unlock()
 		if cl != nil {
 			if err := cl.Close(); err != nil && firstErr == nil {
@@ -505,10 +513,17 @@ func (m *PoolManager) NewSession(ctx context.Context, cwd string, sandbox bool, 
 // NewSessionInPool calls `session/new` on an explicit pool ("standard", "sandbox", or "appdir:<dir>"),
 // optionally forwarding validated additionalDirectories when non-empty.
 func (m *PoolManager) NewSessionInPool(ctx context.Context, cwd, pool string, additionalDirs ...string) (*SessionMeta, error) {
+	meta, _, err := m.NewSessionInPoolWithGen(ctx, pool, cwd, additionalDirs)
+	return meta, err
+}
+
+// NewSessionInPoolWithGen calls `session/new` on an explicit pool ("standard", "sandbox", or "appdir:<dir>")
+// and returns the parsed SessionMeta together with the owning pool generation.
+func (m *PoolManager) NewSessionInPoolWithGen(ctx context.Context, pool, cwd string, additionalDirs []string) (*SessionMeta, uint64, error) {
 	pool = m.normalizePool(pool)
-	cl, _, err := m.ensurePool(ctx, pool)
+	cl, _, gen, err := m.ensurePoolWithGen(ctx, pool)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	callCtx, cancel := withDefaultTimeout(ctx, timeoutSessionOp)
@@ -523,13 +538,13 @@ func (m *PoolManager) NewSessionInPool(ctx context.Context, cwd, pool string, ad
 		params["additionalDirectories"] = additionalDirs
 	}
 	if err := cl.Call(callCtx, "session/new", params, &raw); err != nil {
-		return nil, m.classifyRPCError(err)
+		return nil, 0, m.classifyRPCError(err)
 	}
 	m.markAuthenticated()
 
 	meta := parseSessionMetaRaw(raw)
 	if meta.SessionID == "" {
-		return nil, errors.New("acp session/new returned empty sessionId")
+		return nil, 0, errors.New("acp session/new returned empty sessionId")
 	}
 
 	m.metaMu.Lock()
@@ -544,7 +559,47 @@ func (m *PoolManager) NewSessionInPool(ctx context.Context, cwd, pool string, ad
 	}
 	m.metaMu.Unlock()
 
-	return cloneSessionMeta(&meta), nil
+	if m.opts.OnSessionCreated != nil {
+		m.opts.OnSessionCreated(meta.SessionID)
+	}
+
+	return cloneSessionMeta(&meta), gen, nil
+}
+
+// IsSessionLive reports whether sessionID is still registered and active on the live client
+// matching pool and generation.
+func (m *PoolManager) IsSessionLive(sessionID, pool string, generation uint64) bool {
+	if strings.TrimSpace(sessionID) == "" {
+		return false
+	}
+	ps := m.getPoolState(pool)
+	ps.mu.Lock()
+	cl := ps.client
+	curGen := ps.generation
+	ps.mu.Unlock()
+	if cl == nil || cl.IsClosed() || curGen != generation {
+		return false
+	}
+	m.metaMu.RLock()
+	live := m.activePool[sessionID] == cl && m.sessionMetas[sessionID] != nil
+	m.metaMu.RUnlock()
+	return live
+}
+
+// PoolGeneration returns the current spawn generation counter for pool.
+func (m *PoolManager) PoolGeneration(pool string) uint64 {
+	ps := m.getPoolState(pool)
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	return ps.generation
+}
+
+// IsPoolReady reports whether pool currently has an initialized, open RPC client.
+func (m *PoolManager) IsPoolReady(pool string) bool {
+	ps := m.getPoolState(pool)
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	return ps.client != nil && !ps.client.IsClosed()
 }
 
 // ActivateSession ensures a historical session is loaded/resumed inside its ACP pool.
@@ -906,16 +961,23 @@ func (m *PoolManager) getPoolState(pool string) *poolState {
 }
 
 func (m *PoolManager) ensurePool(ctx context.Context, pool string) (*RPCClient, *InitializeResult, error) {
+	cl, initRes, _, err := m.ensurePoolWithGen(ctx, pool)
+	return cl, initRes, err
+}
+
+func (m *PoolManager) ensurePoolWithGen(ctx context.Context, pool string) (*RPCClient, *InitializeResult, uint64, error) {
 	pool = m.normalizePool(pool)
 	ps := m.getPoolState(pool)
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 
 	if ps.client != nil && ps.client.Alive() {
-		return ps.client, ps.init, nil
+		return ps.client, ps.init, ps.generation, nil
 	}
 	ps.generation++
 	generation := ps.generation
+	intentional := &atomic.Bool{}
+	initialized := &atomic.Bool{}
 
 	rpcOpts := RPCOptions{
 		Label:  pool,
@@ -942,6 +1004,9 @@ func (m *PoolManager) ensurePool(ctx context.Context, pool string) (*RPCClient, 
 				m.updateStatus(false, m.AuthStatus())
 			}
 			ps.mu.Unlock()
+			if initialized.Load() && m.opts.OnPoolExit != nil {
+				m.opts.OnPoolExit(pool, generation, intentional.Load())
+			}
 		},
 	}
 
@@ -955,7 +1020,7 @@ func (m *PoolManager) ensurePool(ctx context.Context, pool string) (*RPCClient, 
 		cl, err = m.spawnOfficialAgy(pool, rpcOpts)
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 
 	initCtx, cancel := withDefaultTimeout(ctx, timeoutInitialize)
@@ -971,12 +1036,15 @@ func (m *PoolManager) ensurePool(ctx context.Context, pool string) (*RPCClient, 
 		ClientCapabilities: map[string]any{},
 	}
 	if err := cl.Call(initCtx, "initialize", initParams, &initRes); err != nil {
+		intentional.Store(true)
 		_ = cl.Close()
-		return nil, nil, fmt.Errorf("acp %s initialize failed: %w", pool, m.classifyRPCError(err))
+		return nil, nil, 0, fmt.Errorf("acp %s initialize failed: %w", pool, m.classifyRPCError(err))
 	}
 
 	ps.client = cl
 	ps.init = &initRes
+	ps.intentional = intentional
+	initialized.Store(true)
 
 	m.statusMu.Lock()
 	wasReady := m.agyReady
@@ -1004,7 +1072,7 @@ func (m *PoolManager) ensurePool(ctx context.Context, pool string) (*RPCClient, 
 		"protocol", initRes.ProtocolVersion,
 	)
 
-	return cl, &initRes, nil
+	return cl, &initRes, generation, nil
 }
 
 // BuildOfficialAgyCommand builds the exec.Cmd for spawning an official unmodified `agy acp` pool,

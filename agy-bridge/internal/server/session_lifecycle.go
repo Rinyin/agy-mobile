@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 )
 
 type sessionOperations struct {
@@ -51,22 +53,193 @@ func (s *Server) beginSessionOperation(w http.ResponseWriter, sessionID string, 
 
 // Hold the read lock while applying an ACP update or registering its permission request.
 // Rewind changes the backing and transcript together under the corresponding write lock.
+// Unassigned warm sessions and unknown sessions emitting updates while a session/new RPC is
+// in flight are suppressed so they never persist orphan events or broadcast over WebSocket.
 func (s *Server) beginACPWrite(acpID string) (func(), bool) {
-	s.acpRewindMu.RLock()
-	s.acpAliasMu.RLock()
-	_, retired := s.retiredACPIDs[strings.TrimSpace(acpID)]
-	s.acpAliasMu.RUnlock()
-	if retired {
-		s.acpRewindMu.RUnlock()
-		return nil, false
-	}
-	released := false
-	return func() {
-		if !released {
-			released = true
+	sid := strings.TrimSpace(acpID)
+	checkedStore := false
+	for {
+		s.acpRewindMu.RLock()
+		s.acpAliasMu.RLock()
+		_, retired := s.retiredACPIDs[sid]
+		_, warm := s.warmACPIDs[sid]
+		_, committed := s.committedACPIDs[sid]
+		_, aliased := s.acpToLogical[sid]
+		inFlight := s.inFlightSessionCreates > 0
+		s.acpAliasMu.RUnlock()
+		if retired || warm {
 			s.acpRewindMu.RUnlock()
+			return nil, false
 		}
-	}, true
+		if sid != "" && inFlight && !committed && !aliased && !checkedStore {
+			s.acpRewindMu.RUnlock()
+			checkedStore = true
+			if !s.sessionExistsInStore(sid) {
+				return nil, false
+			}
+			continue
+		}
+		released := false
+		return func() {
+			if !released {
+				released = true
+				s.acpRewindMu.RUnlock()
+			}
+		}, true
+	}
+}
+
+func (s *Server) sessionExistsInStore(sessionID string) bool {
+	if s.store == nil || sessionID == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	sess, err := s.store.GetSession(ctx, sessionID)
+	if err == nil && sess != nil {
+		s.markACPSessionCommitted(sessionID, effectiveACPSessionID(sess))
+		return true
+	}
+	return false
+}
+
+func (s *Server) beginSessionCreate() func() {
+	s.acpAliasMu.Lock()
+	s.inFlightSessionCreates++
+	s.sessionCreateEpoch++
+	s.acpAliasMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.acpAliasMu.Lock()
+			if s.inFlightSessionCreates > 0 {
+				s.inFlightSessionCreates--
+			}
+			s.sessionCreateEpoch++
+			epoch := s.sessionCreateEpoch
+			triggerSync := s.inFlightSessionCreates == 0 && s.syncDeferredAfterCreate && s.lastDeferredSyncEpoch != epoch && !s.shuttingDown.Load()
+			if triggerSync {
+				s.syncDeferredAfterCreate = false
+				s.lastDeferredSyncEpoch = epoch
+			}
+			s.acpAliasMu.Unlock()
+			if triggerSync {
+				s.launchDeferredSessionSync()
+			}
+		})
+	}
+}
+
+func (s *Server) sessionCreateSnapshot() (inFlight int, epoch uint64) {
+	s.acpAliasMu.RLock()
+	inFlight = s.inFlightSessionCreates
+	epoch = s.sessionCreateEpoch
+	s.acpAliasMu.RUnlock()
+	return inFlight, epoch
+}
+
+func (s *Server) scheduleSyncAfterSessionCreate(observedEpoch uint64) {
+	s.acpAliasMu.Lock()
+	if s.shuttingDown.Load() {
+		s.acpAliasMu.Unlock()
+		return
+	}
+	if s.inFlightSessionCreates > 0 {
+		s.syncDeferredAfterCreate = true
+		s.acpAliasMu.Unlock()
+		return
+	}
+	triggerNow := s.lastDeferredSyncEpoch != observedEpoch
+	if triggerNow {
+		s.lastDeferredSyncEpoch = observedEpoch
+	}
+	s.acpAliasMu.Unlock()
+	if triggerNow {
+		s.launchDeferredSessionSync()
+	}
+}
+
+func (s *Server) launchDeferredSessionSync() {
+	if s.shuttingDown.Load() {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(s.rootCtx, 45*time.Second)
+		defer cancel()
+		_ = s.syncSessionsFromACP(ctx, true)
+	}()
+}
+
+// onACPSessionCreated immediately guards newly returned ACP session IDs in warmACPIDs
+// before NewSessionInPoolWithGen returns, skipping IDs already owned by a committed session.
+func (s *Server) onACPSessionCreated(sessionID string) {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return
+	}
+	s.acpAliasMu.Lock()
+	_, committed := s.committedACPIDs[sid]
+	_, aliased := s.acpToLogical[sid]
+	_, retired := s.retiredACPIDs[sid]
+	_, ephemeral := s.ephemeralACP[sid]
+	if !committed && !aliased && !retired && !ephemeral {
+		s.warmACPIDs[sid] = struct{}{}
+	}
+	s.acpAliasMu.Unlock()
+}
+
+func (s *Server) markACPSessionCommitted(ids ...string) {
+	s.acpAliasMu.Lock()
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		delete(s.warmACPIDs, id)
+		s.committedACPIDs[id] = struct{}{}
+	}
+	s.acpAliasMu.Unlock()
+}
+
+func (s *Server) isCommittedACPSession(acpID string) bool {
+	sid := strings.TrimSpace(acpID)
+	if sid == "" {
+		return false
+	}
+	s.acpAliasMu.RLock()
+	_, committed := s.committedACPIDs[sid]
+	_, aliased := s.acpToLogical[sid]
+	s.acpAliasMu.RUnlock()
+	return committed || aliased
+}
+
+// retireWarmACPSession marks an unused/evicted warm ACP session retired both in memory and
+// in SQLite (when available), never disturbing an ID already owned by a committed session.
+func (s *Server) retireWarmACPSession(acpID string) {
+	sid := strings.TrimSpace(acpID)
+	if sid == "" {
+		return
+	}
+	s.acpRewindMu.Lock()
+	s.acpAliasMu.Lock()
+	_, committed := s.committedACPIDs[sid]
+	_, aliased := s.acpToLogical[sid]
+	if committed || aliased {
+		s.acpAliasMu.Unlock()
+		s.acpRewindMu.Unlock()
+		return
+	}
+	delete(s.warmACPIDs, sid)
+	s.retiredACPIDs[sid] = struct{}{}
+	s.acpAliasMu.Unlock()
+	s.acpRewindMu.Unlock()
+
+	if s.store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = s.store.RetireACPSession(ctx, sid)
+		cancel()
+	}
 }
 
 // markRetiredACPSession is called while the caller holds acpRewindMu for writing.
@@ -76,6 +249,8 @@ func (s *Server) markRetiredACPSession(acpID string) {
 	}
 	s.acpAliasMu.Lock()
 	delete(s.acpToLogical, acpID)
+	delete(s.warmACPIDs, acpID)
+	delete(s.committedACPIDs, acpID)
 	s.retiredACPIDs[acpID] = struct{}{}
 	s.acpAliasMu.Unlock()
 }

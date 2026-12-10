@@ -94,10 +94,18 @@ type Server struct {
 	childParentsMu sync.RWMutex
 	childParents   map[string]string // childSessionID -> parentSessionID
 
-	acpAliasMu    sync.RWMutex
-	acpToLogical  map[string]string                      // backing acp_session_id -> logical session_id
-	retiredACPIDs map[string]struct{}                    // replaced/ephemeral ACP IDs excluded from session/list sync
-	ephemeralACP  map[string]func(*acp.NormalizedUpdate) // active /btw ephemeral ACP update listeners
+	acpAliasMu              sync.RWMutex
+	acpToLogical            map[string]string                      // backing acp_session_id -> logical session_id
+	retiredACPIDs           map[string]struct{}                    // replaced/ephemeral ACP IDs excluded from session/list sync
+	warmACPIDs              map[string]struct{}                    // pre-warmed or not-yet-committed ACP IDs hidden from events & sync
+	committedACPIDs         map[string]struct{}                    // logical & backing ACP IDs persisted in SQLite
+	ephemeralACP            map[string]func(*acp.NormalizedUpdate) // active /btw ephemeral ACP update listeners
+	inFlightSessionCreates  int
+	sessionCreateEpoch      uint64
+	syncDeferredAfterCreate bool
+	lastDeferredSyncEpoch   uint64
+
+	warmPool *warmPool
 
 	listCacheMu   sync.RWMutex
 	cachedACPList []acp.SessionListItem
@@ -171,6 +179,8 @@ func New(opts Options) *Server {
 		childParents:     make(map[string]string),
 		acpToLogical:     make(map[string]string),
 		retiredACPIDs:    make(map[string]struct{}),
+		warmACPIDs:       make(map[string]struct{}),
+		committedACPIDs:  make(map[string]struct{}),
 		ephemeralACP:     make(map[string]func(*acp.NormalizedUpdate)),
 		rootCtx:          rootCtx,
 		rootCancel:       rootCancel,
@@ -217,6 +227,8 @@ func New(opts Options) *Server {
 		OnUpdate:         s.onACPUpdate,
 		OnPermission:     s.onACPPermissionRequest,
 		OnServerStatus:   s.onACPServerStatus,
+		OnSessionCreated: s.onACPSessionCreated,
+		OnPoolExit:       s.onACPPoolExit,
 		ProcessFactory:   opts.ProcessFactory,
 	})
 
@@ -235,6 +247,7 @@ func New(opts Options) *Server {
 		if sessions, err := st.ListSessions(ctx, ""); err == nil {
 			for _, sess := range sessions {
 				s.acpMgr.RegisterSessionPool(sess.SessionID, sess.Pool)
+				s.markACPSessionCommitted(sess.SessionID, sess.ACPSessionID)
 				if acpID := strings.TrimSpace(sess.ACPSessionID); acpID != "" && acpID != sess.SessionID {
 					s.bindACPSessionAlias(sess.SessionID, acpID, "")
 					s.acpMgr.RegisterSessionPool(acpID, sess.Pool)
@@ -244,6 +257,8 @@ func New(opts Options) *Server {
 		s.restoreRetiredACPSessions(ctx)
 		cancel()
 	}
+
+	s.warmPool = newWarmPool(s)
 
 	s.mux = http.NewServeMux()
 	s.registerRoutes()
@@ -383,10 +398,20 @@ func (s *Server) Handler() http.Handler {
 	return s.handler
 }
 
-// StartACP initializes the standard `agy acp` pool and performs an initial session/list sync.
+// StartACP initializes the standard `agy acp` pool and kicks off warm-pool seeding and initial session/list sync.
 func (s *Server) StartACP(ctx context.Context) error {
 	if _, err := s.acpMgr.Start(ctx); err != nil {
+		if s.warmPool != nil && s.warmPool.Enabled() {
+			if acp.IsAuthRequiredError(err) {
+				s.warmPool.Pause(acp.AuthStatusUnauthenticated)
+			} else {
+				s.warmPool.startRecoveryLoop()
+			}
+		}
 		return err
+	}
+	if s.warmPool != nil {
+		s.warmPool.SeedStartup()
 	}
 	go func() {
 		syncCtx, cancel := context.WithTimeout(s.rootCtx, 45*time.Second)
@@ -427,6 +452,11 @@ func (s *Server) Shutdown() {
 
 	s.permQueue.CancelAll("shutdown")
 	s.hub.CloseAll()
+	if s.warmPool != nil {
+		warmCtx, warmCancel := context.WithTimeout(context.Background(), warmBatchCloseTimeout)
+		s.warmPool.Shutdown(warmCtx)
+		warmCancel()
+	}
 	_ = s.acpMgr.Close()
 }
 
@@ -472,6 +502,7 @@ func (s *Server) registerRoutes() {
 	// Sessions
 	s.mux.Handle("GET /api/v1/sessions", authed(s.handleListSessions))
 	s.mux.Handle("POST /api/v1/sessions", authed(s.handleCreateSession))
+	s.mux.Handle("POST /api/v1/sessions/prewarm", authed(s.handlePrewarmSession))
 	s.mux.Handle("POST /api/v1/sessions/{id}/activate", authed(s.handleActivateSession))
 	s.mux.Handle("GET /api/v1/sessions/{id}/commands", authed(s.handleGetSessionCommands))
 	s.mux.Handle("DELETE /api/v1/sessions/{id}", authed(s.handleDeleteSession))
@@ -534,6 +565,7 @@ func (s *Server) createSessionWithEvent(ctx context.Context, sess store.Session)
 	if err != nil {
 		return err
 	}
+	s.markACPSessionCommitted(sess.SessionID, sess.ACPSessionID)
 	s.hub.Broadcast(ev)
 	return nil
 }
@@ -945,10 +977,38 @@ func (s *Server) reconcileIdleSessionActivity(ctx context.Context, sessionID str
 }
 
 func (s *Server) onACPServerStatus(agyReady bool, authStatus string) {
+	if s.warmPool != nil {
+		switch authStatus {
+		case acp.AuthStatusUnauthenticated:
+			s.warmPool.Pause(acp.AuthStatusUnauthenticated)
+		case acp.AuthStatusAuthenticated:
+			s.warmPool.Resume()
+		}
+	}
 	s.emitEvent("", "server.status", map[string]any{
 		"agy_ready":   agyReady,
 		"auth_status": authStatus,
 	})
+}
+
+func (s *Server) onACPPoolExit(pool string, generation uint64, intentional bool) {
+	if intentional || s.shuttingDown.Load() || s.warmPool == nil {
+		return
+	}
+	s.warmPool.HandleUnexpectedExit(pool, generation)
+}
+
+func (s *Server) abortUncommittedSession(sessionID string) {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" || s.isCommittedACPSession(sid) {
+		return
+	}
+	s.retireWarmACPSession(sid)
+	if s.acpMgr != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = s.acpMgr.CloseSession(ctx, sid)
+		cancel()
+	}
 }
 
 // onACPPermissionRequest handles `session/request_permission` from `agy acp`.
@@ -1132,6 +1192,9 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	if recentCfg.Model != "" || recentCfg.ThinkingLevel != "" {
 		resp["recent_config"] = recentCfg
 	}
+	if s.warmPool != nil {
+		resp["warm_pool"] = s.warmPool.Snapshot()
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -1247,10 +1310,20 @@ func (s *Server) syncSessionsFromACP(ctx context.Context, force bool) error {
 		runCtx, cancel := context.WithTimeout(s.rootCtx, 45*time.Second)
 		defer cancel()
 
-		changed, err := s.runSyncSessionsFromACP(runCtx)
+		changed, skippedUnknown, observedEpoch, err := s.runSyncSessionsFromACP(runCtx)
+		if err == nil && skippedUnknown {
+			if inFlight, _ := s.sessionCreateSnapshot(); inFlight == 0 {
+				retryChanged, retrySkipped, retryEpoch, retryErr := s.runSyncSessionsFromACP(runCtx)
+				if retryErr == nil {
+					changed = changed || retryChanged
+					skippedUnknown = retrySkipped
+					observedEpoch = retryEpoch
+				}
+			}
+		}
 
 		s.syncMu.Lock()
-		if err == nil {
+		if err == nil && !skippedUnknown {
 			s.lastListSync = time.Now()
 			s.hasSyncedOnce = true
 		}
@@ -1261,6 +1334,9 @@ func (s *Server) syncSessionsFromACP(ctx context.Context, force bool) error {
 		close(fl.done)
 		s.syncMu.Unlock()
 
+		if err == nil && skippedUnknown {
+			s.scheduleSyncAfterSessionCreate(observedEpoch)
+		}
 		if err == nil && changed && !s.shuttingDown.Load() {
 			s.broadcastSyncSnapshot()
 		}
@@ -1274,19 +1350,23 @@ func (s *Server) syncSessionsFromACP(ctx context.Context, force bool) error {
 	}
 }
 
-func (s *Server) runSyncSessionsFromACP(ctx context.Context) (bool, error) {
+func (s *Server) runSyncSessionsFromACP(ctx context.Context) (bool, bool, uint64, error) {
+	startInFlight, startEpoch := s.sessionCreateSnapshot()
 	items, err := s.acpMgr.ListSessions(ctx)
 	if err != nil {
-		return false, err
+		return false, false, startEpoch, err
 	}
 	s.acpDiscoveryMu.RLock()
 	defer s.acpDiscoveryMu.RUnlock()
+	endInFlight, endEpoch := s.sessionCreateSnapshot()
+	overlapped := startInFlight > 0 || endInFlight > 0 || startEpoch != endEpoch
 	s.setCachedACPList(items)
 
 	autoDiscover := s.autoDiscoverWorkspaces()
 	defaultWorkspace := s.cfg.DefaultWorkspaceDir()
 	projectsAdded := false
 	sessionsChanged := false
+	skippedUnknown := false
 
 	for _, it := range items {
 		sessionID := strings.TrimSpace(it.SessionID)
@@ -1294,6 +1374,12 @@ func (s *Server) runSyncSessionsFromACP(ctx context.Context) (bool, error) {
 			continue
 		}
 		if s.shouldSkipSyncedACPSession(sessionID) {
+			continue
+		}
+		existing, getErr := s.store.GetSession(ctx, sessionID)
+		isExisting := getErr == nil && existing != nil
+		if !isExisting && overlapped {
+			skippedUnknown = true
 			continue
 		}
 		pool := strings.TrimSpace(it.Pool)
@@ -1354,8 +1440,7 @@ func (s *Server) runSyncSessionsFromACP(ctx context.Context) (bool, error) {
 			_ = os.MkdirAll(defaultWorkspace, 0755)
 		}
 
-		existing, err := s.store.GetSession(ctx, sessionID)
-		if err == nil && existing != nil {
+		if isExisting {
 			desiredPool := pool
 			if existing.Pool == store.PoolSandbox {
 				desiredPool = store.PoolSandbox
@@ -1400,6 +1485,7 @@ func (s *Server) runSyncSessionsFromACP(ctx context.Context) (bool, error) {
 		}); uerr == nil {
 			sessionsChanged = true
 		}
+		s.markACPSessionCommitted(sessionID)
 		s.acpMgr.RegisterSessionPool(sessionID, pool)
 	}
 
@@ -1411,7 +1497,7 @@ func (s *Server) runSyncSessionsFromACP(ctx context.Context) (bool, error) {
 		s.cfgMu.Unlock()
 	}
 
-	return projectsAdded || sessionsChanged, nil
+	return projectsAdded || sessionsChanged, skippedUnknown, endEpoch, nil
 }
 
 // isValidAutoDiscoverDir verifies that dirPath is an existing local directory outside ~/.gemini
@@ -1505,6 +1591,71 @@ func isProjectlessID(id string) bool {
 	}
 }
 
+func (s *Server) resolveSessionProjectTarget(rawProjectID string, requireDirExists bool) (projectID, cwd string, statusCode int, errCode, errMsg string) {
+	trimmed := strings.TrimSpace(rawProjectID)
+	if proj, ok := s.projectByID(trimmed); ok {
+		cleanPath := filepath.Clean(strings.TrimSpace(proj.Path))
+		if config.IsGeminiPath(cleanPath) {
+			return "", "", http.StatusForbidden, CodeForbiddenPath, "project path cannot reference ~/.gemini"
+		}
+		if resolved, err := filepath.EvalSymlinks(cleanPath); err == nil && config.IsGeminiPath(resolved) {
+			return "", "", http.StatusForbidden, CodeForbiddenPath, "project symlink target cannot reference ~/.gemini"
+		}
+		if requireDirExists {
+			info, err := os.Stat(cleanPath)
+			if err != nil || !info.IsDir() {
+				return "", "", http.StatusBadRequest, CodeBadRequest, fmt.Sprintf("project %q directory does not exist", proj.ID)
+			}
+		}
+		return proj.ID, cleanPath, 0, "", ""
+	}
+	if isProjectlessID(trimmed) {
+		defCwd := filepath.Clean(s.cfg.DefaultWorkspaceDir())
+		if config.IsGeminiPath(defCwd) {
+			return "", "", http.StatusForbidden, CodeForbiddenPath, "default workspace path cannot reference ~/.gemini"
+		}
+		if resolved, err := filepath.EvalSymlinks(defCwd); err == nil && config.IsGeminiPath(resolved) {
+			return "", "", http.StatusForbidden, CodeForbiddenPath, "default workspace symlink target cannot reference ~/.gemini"
+		}
+		if err := os.MkdirAll(defCwd, 0755); err != nil {
+			return "", "", http.StatusInternalServerError, CodeInternalError, fmt.Sprintf("prepare default CLI workspace: %v", err)
+		}
+		return "", defCwd, 0, "", ""
+	}
+	return "", "", http.StatusNotFound, CodeNotFound, fmt.Sprintf("project %q is not in configured whitelist", rawProjectID)
+}
+
+func (s *Server) handlePrewarmSession(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ProjectID string `json:"project_id"`
+		Sandbox   bool   `json:"sandbox"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, CodeBadRequest, "invalid JSON request body")
+			return
+		}
+	}
+	projectID, cwd, statusCode, errCode, errMsg := s.resolveSessionProjectTarget(req.ProjectID, true)
+	if errCode != "" {
+		writeError(w, statusCode, errCode, errMsg)
+		return
+	}
+	pool := acp.PoolStandard
+	if req.Sandbox {
+		pool = acp.PoolSandbox
+	}
+	status := "disabled"
+	if s.warmPool != nil {
+		status = s.warmPool.Hint(pool, canonicalWarmProjectID(projectID), cwd)
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"status":     status,
+		"pool":       pool,
+		"project_id": projectID,
+	})
+}
+
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ProjectID      string   `json:"project_id"`
@@ -1525,36 +1676,53 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rawProjectID := strings.TrimSpace(req.ProjectID)
-	var (
-		projectID string
-		cwd       string
-	)
-	if proj, ok := s.projectByID(rawProjectID); ok {
-		projectID = proj.ID
-		cwd = proj.Path
-	} else if isProjectlessID(rawProjectID) {
-		projectID = ""
-		cwd = s.cfg.DefaultWorkspaceDir()
-		if err := os.MkdirAll(cwd, 0755); err != nil {
-			writeError(w, http.StatusInternalServerError, CodeInternalError, fmt.Sprintf("prepare default CLI workspace: %v", err))
-			return
-		}
-	} else {
-		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("project %q is not in configured whitelist", req.ProjectID))
+	projectID, cwd, statusCode, errCode, errMsg := s.resolveSessionProjectTarget(req.ProjectID, false)
+	if errCode != "" {
+		writeError(w, statusCode, errCode, errMsg)
 		return
 	}
+
+	pool := store.PoolStandard
+	if req.Sandbox {
+		pool = store.PoolSandbox
+	}
+	warmProjID := canonicalWarmProjectID(projectID)
 
 	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
 	defer cancel()
 
-	s.acpDiscoveryMu.Lock()
-	defer s.acpDiscoveryMu.Unlock()
-	meta, err := s.acpMgr.NewSession(ctx, cwd, req.Sandbox, additionalDirs...)
-	if err != nil {
-		s.writeACPError(w, err)
-		return
+	var (
+		meta          *acp.SessionMeta
+		abortSession  func()
+		usedWarmClaim bool
+		err           error
+	)
+	if s.warmPool != nil && s.warmPool.Enabled() && len(additionalDirs) == 0 {
+		meta, abortSession, usedWarmClaim = s.warmPool.Claim(ctx, pool, warmProjID, cwd)
 	}
+	if !usedWarmClaim {
+		if ctx.Err() != nil {
+			s.writeACPError(w, ctx.Err())
+			return
+		}
+		endCreate := s.beginSessionCreate()
+		meta, _, err = s.acpMgr.NewSessionInPoolWithGen(ctx, pool, cwd, additionalDirs)
+		endCreate()
+		if err != nil {
+			s.writeACPError(w, err)
+			return
+		}
+		coldID := meta.SessionID
+		abortSession = func() {
+			s.abortUncommittedSession(coldID)
+		}
+	}
+	committed := false
+	defer func() {
+		if !committed && abortSession != nil {
+			abortSession()
+		}
+	}()
 
 	// Default newly created sessions to the most recently used model and thinking intensity
 	// (or explicit client draft selections), strictly via official ACP `session/set_config_option`.
@@ -1576,10 +1744,6 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		_ = s.store.SaveRecentModelConfig(ctx, saveExplicitModel, saveExplicitThinking)
 	}
 
-	pool := store.PoolStandard
-	if req.Sandbox {
-		pool = store.PoolSandbox
-	}
 	now := time.Now().UTC()
 	sess := store.Session{
 		SessionID:     meta.SessionID,
@@ -1594,12 +1758,28 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:     now,
 		UpdatedAt:     now,
 	}
-	if err := s.createSessionWithEvent(ctx, sess); err != nil {
+	s.acpDiscoveryMu.Lock()
+	err = s.createSessionWithEvent(ctx, sess)
+	s.acpDiscoveryMu.Unlock()
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
 		return
 	}
-
+	committed = true
 	cmds := s.acpMgr.CachedAvailableCommands(sess.SessionID)
+	if len(cmds) > 0 {
+		s.emitEvent(sess.SessionID, "session.update", map[string]any{
+			"kind":     "available_commands",
+			"commands": cmds,
+		})
+	}
+	if s.warmPool != nil {
+		resumedSeed := s.warmPool.Resume()
+		if !resumedSeed && !usedWarmClaim {
+			s.warmPool.EnsureMinIdle(pool, warmProjID, cwd)
+		}
+	}
+
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"session":            sess,
 		"session_id":         sess.SessionID,
@@ -1710,6 +1890,7 @@ func (s *Server) handleActivateSession(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
 			return
 		}
+		s.markACPSessionCommitted(sessionID)
 		s.acpMgr.RegisterSessionPool(sessionID, childSess.Pool)
 		sess = childSess
 		createdChild = true
@@ -1742,6 +1923,9 @@ func (s *Server) handleActivateSession(w http.ResponseWriter, r *http.Request) {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = s.store.DeleteSession(cleanupCtx, sessionID)
 			cleanupCancel()
+			s.acpAliasMu.Lock()
+			delete(s.committedACPIDs, sessionID)
+			s.acpAliasMu.Unlock()
 			s.activityMu.Lock()
 			delete(s.activityTrackers, sessionID)
 			s.activityMu.Unlock()

@@ -313,3 +313,107 @@ func TestURIStyleWindowsGeminiAndProjectMatching(t *testing.T) {
 		t.Fatalf("expected ProjectByPath to match URI-style path %q against %q", uriDir, dir)
 	}
 }
+
+func TestWarmPoolConfigDefaultsAndValidation(t *testing.T) {
+	_, hash, _ := GenerateToken()
+	boolPtr := func(v bool) *bool { return &v }
+	intPtr := func(v int) *int { return &v }
+
+	base := func(wp WarmPoolConfig) *Config {
+		cfg := &Config{
+			Server: ServerConfig{
+				Name:        "warm-test",
+				Listen:      "127.0.0.1:8787",
+				TokenSHA256: hash,
+			},
+			Agy: AgyConfig{
+				WarmPool: wp,
+			},
+		}
+		if err := cfg.ApplyDefaults(); err != nil {
+			t.Fatalf("ApplyDefaults error: %v", err)
+		}
+		return cfg
+	}
+
+	// Default getters when unset.
+	defCfg := base(WarmPoolConfig{})
+	if err := defCfg.Validate(false); err != nil {
+		t.Fatalf("expected default warm_pool valid, got %v", err)
+	}
+	if !defCfg.WarmPoolEnabled() || defCfg.WarmPoolInitialIdle() != 3 || defCfg.WarmPoolMinIdle() != 1 || defCfg.WarmPoolMaxOverflow() != 1 {
+		t.Fatalf("unexpected defaults: enabled=%v initial=%d min=%d overflow=%d",
+			defCfg.WarmPoolEnabled(), defCfg.WarmPoolInitialIdle(), defCfg.WarmPoolMinIdle(), defCfg.WarmPoolMaxOverflow())
+	}
+
+	// Explicit false and zeros are preserved and valid.
+	zeroCfg := base(WarmPoolConfig{
+		Enabled:     boolPtr(false),
+		InitialIdle: intPtr(0),
+		MinIdle:     intPtr(0),
+		MaxOverflow: intPtr(0),
+	})
+	if err := zeroCfg.Validate(false); err != nil {
+		t.Fatalf("expected explicit zero/false warm_pool valid, got %v", err)
+	}
+	if zeroCfg.WarmPoolEnabled() || zeroCfg.WarmPoolInitialIdle() != 0 || zeroCfg.WarmPoolMinIdle() != 0 || zeroCfg.WarmPoolMaxOverflow() != 0 {
+		t.Fatalf("explicit zeros/false not preserved: enabled=%v initial=%d min=%d overflow=%d",
+			zeroCfg.WarmPoolEnabled(), zeroCfg.WarmPoolInitialIdle(), zeroCfg.WarmPoolMinIdle(), zeroCfg.WarmPoolMaxOverflow())
+	}
+
+	// Explicit initial_idle=0 with min_idle omitted defaults min_idle to 0 and stays valid.
+	zeroInitOnly := base(WarmPoolConfig{InitialIdle: intPtr(0)})
+	if err := zeroInitOnly.Validate(false); err != nil {
+		t.Fatalf("expected initial_idle=0 with omitted min_idle valid, got %v", err)
+	}
+	if zeroInitOnly.WarmPoolMinIdle() != 0 {
+		t.Fatalf("expected inferred min_idle=0 when initial_idle=0, got %d", zeroInitOnly.WarmPoolMinIdle())
+	}
+
+	// Upper boundary values are valid.
+	maxCfg := base(WarmPoolConfig{
+		Enabled:     boolPtr(true),
+		InitialIdle: intPtr(16),
+		MinIdle:     intPtr(16),
+		MaxOverflow: intPtr(8),
+	})
+	if err := maxCfg.Validate(false); err != nil {
+		t.Fatalf("expected boundary max warm_pool valid, got %v", err)
+	}
+
+	// YAML round-trip preserves explicit false and 0 values.
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := Save(cfgPath, zeroCfg); err != nil {
+		t.Fatalf("Save error: %v", err)
+	}
+	loaded, err := Load(cfgPath, LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load error: %v", err)
+	}
+	if loaded.WarmPoolEnabled() || loaded.WarmPoolInitialIdle() != 0 || loaded.WarmPoolMinIdle() != 0 || loaded.WarmPoolMaxOverflow() != 0 {
+		t.Fatalf("YAML round-trip lost explicit false/0: enabled=%v initial=%d min=%d overflow=%d",
+			loaded.WarmPoolEnabled(), loaded.WarmPoolInitialIdle(), loaded.WarmPoolMinIdle(), loaded.WarmPoolMaxOverflow())
+	}
+
+	// Invalid bounds rejected with ErrInvalidConfig.
+	invalidCases := []struct {
+		name string
+		wp   WarmPoolConfig
+	}{
+		{"negative initial_idle", WarmPoolConfig{InitialIdle: intPtr(-1)}},
+		{"initial_idle > 16", WarmPoolConfig{InitialIdle: intPtr(17)}},
+		{"negative min_idle", WarmPoolConfig{MinIdle: intPtr(-1)}},
+		{"min_idle > initial_idle explicit", WarmPoolConfig{InitialIdle: intPtr(2), MinIdle: intPtr(3)}},
+		{"min_idle=1 with initial_idle=0", WarmPoolConfig{InitialIdle: intPtr(0), MinIdle: intPtr(1)}},
+		{"min_idle > default initial_idle", WarmPoolConfig{MinIdle: intPtr(4)}},
+		{"negative max_overflow", WarmPoolConfig{MaxOverflow: intPtr(-1)}},
+		{"max_overflow > 8", WarmPoolConfig{MaxOverflow: intPtr(9)}},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := base(tc.wp).Validate(false); !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("expected ErrInvalidConfig for %s, got %v", tc.name, err)
+			}
+		})
+	}
+}

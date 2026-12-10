@@ -157,6 +157,24 @@ func TestHelperDiscoveryMockACP(t *testing.T) {
 					"modes":         map[string]any{"currentModeId": "default", "availableModes": []any{}},
 				},
 			})
+
+		case "session/new":
+			send(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      env.ID,
+				"result": map[string]any{
+					"sessionId":     fmt.Sprintf("disc-warm-%s-%s", pool, string(env.ID)),
+					"configOptions": []any{},
+					"modes":         map[string]any{"currentModeId": "default", "availableModes": []any{}},
+				},
+			})
+
+		case "session/close":
+			send(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      env.ID,
+				"result":  map[string]any{},
+			})
 		}
 	}
 	os.Exit(0)

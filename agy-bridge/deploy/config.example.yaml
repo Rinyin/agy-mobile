@@ -39,6 +39,12 @@ agy:
   # NEVER store Google OAuth credentials here; authenticate directly via `agy acp --login`.
   extra_env: []
   disable_telemetry: false
+  # Optional ACP warm session pool (hard cap = initial_idle + max_overflow).
+  # warm_pool:
+  #   enabled: true       # default: true
+  #   initial_idle: 3     # default: 3 (range: 0..16; standard pool only on boot)
+  #   min_idle: 1         # default: 1 (range: 0..initial_idle; refills once unclaimed drops below min_idle)
+  #   max_overflow: 1     # default: 1 (range: 0..8; extra headroom for draft prewarm hints)
 
 storage:
   data_dir: "/home/youruser/.local/share/agy-bridge"

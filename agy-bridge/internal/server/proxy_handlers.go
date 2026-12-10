@@ -107,17 +107,27 @@ func (s *Server) applyProxyReload(force bool) (reloaded bool, pending bool) {
 	}
 
 	if s.acpMgr != nil {
+		var reloadEpoch uint64
+		if s.warmPool != nil {
+			relCtx, relCancel := context.WithTimeout(context.Background(), warmBatchCloseTimeout)
+			reloadEpoch = s.warmPool.BeginReload(relCtx)
+			relCancel()
+		}
 		if err := s.acpMgr.ReloadWithProxy(env); err != nil {
 			s.logger.Warn("acp pool reload with updated proxy returned error", "err", err)
 		}
 		if !s.shuttingDown.Load() {
-			go func() {
-				ctx, cancel := context.WithTimeout(s.rootCtx, 25*time.Second)
+			go func(ep uint64) {
+				ctx, cancel := context.WithTimeout(s.rootCtx, warmStartPoolTimeout)
 				defer cancel()
-				if _, err := s.acpMgr.Start(ctx); err != nil {
+				_, err := s.acpMgr.Start(ctx)
+				if err != nil {
 					s.logger.Warn("background acp restart after proxy reload failed (will retry on demand)", "err", err)
 				}
-			}()
+				if s.warmPool != nil {
+					s.warmPool.FinishReload(ep, err)
+				}
+			}(reloadEpoch)
 		}
 	}
 

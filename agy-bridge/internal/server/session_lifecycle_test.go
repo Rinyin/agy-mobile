@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"agy-bridge/internal/acp"
+	"agy-bridge/internal/config"
 	"agy-bridge/internal/store"
 )
 
@@ -138,7 +141,44 @@ func TestRewindRejectsConcurrentPromptAndRetiresOldBacking(t *testing.T) {
 		<-proceed
 		return newBacking
 	})
-	ts, srv, token, _ := setupStage2TestServer(t, factory)
+	// Disable warm pool so newCount deterministically observes only the initial session and the rewind replacement.
+	tmp := t.TempDir()
+	projDir := filepath.Join(tmp, "demo")
+	if err := os.MkdirAll(projDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	token, tokHash, err := config.GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	warmDisabled := false
+	cfg := &config.Config{
+		Server:  config.ServerConfig{Name: "lifecycle-test-bridge", Listen: "127.0.0.1:0", TokenSHA256: tokHash},
+		Agy:     config.AgyConfig{WarmPool: config.WarmPoolConfig{Enabled: &warmDisabled}},
+		Storage: config.StorageConfig{DataDir: filepath.Join(tmp, "data"), UploadDir: filepath.Join(tmp, "uploads"), MaxUploadMB: 5, AttachmentTTLHours: 168},
+		Projects: []config.ProjectConfig{
+			{ID: "demo", Name: "Demo", Path: projDir},
+		},
+	}
+	if err := os.MkdirAll(cfg.Storage.DataDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(cfg.Storage.DataDir, "bridge.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	srv := New(Options{Config: cfg, Store: st, ProcessFactory: factory})
+	startCtx, startCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer startCancel()
+	if err := srv.StartACP(startCtx); err != nil {
+		t.Fatalf("StartACP failed: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() {
+		ts.Close()
+		srv.Shutdown()
+	})
 	createLifecycleTestSession(t, ts.URL, token)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

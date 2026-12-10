@@ -46,13 +46,19 @@ func (s *Server) bindACPSessionAlias(logicalID, newACPID, oldACPID string) {
 	s.acpAliasMu.Lock()
 	if oldACPID != "" && oldACPID != newACPID {
 		delete(s.acpToLogical, oldACPID)
+		delete(s.warmACPIDs, oldACPID)
+		delete(s.committedACPIDs, oldACPID)
 		s.retiredACPIDs[oldACPID] = struct{}{}
 	}
 	if newACPID != logicalID {
+		delete(s.warmACPIDs, logicalID)
 		s.retiredACPIDs[logicalID] = struct{}{}
 		s.acpToLogical[newACPID] = logicalID
 	}
 	delete(s.retiredACPIDs, newACPID)
+	delete(s.warmACPIDs, newACPID)
+	s.committedACPIDs[logicalID] = struct{}{}
+	s.committedACPIDs[newACPID] = struct{}{}
 	s.acpAliasMu.Unlock()
 }
 
@@ -62,9 +68,13 @@ func (s *Server) unbindACPSessionAliasesForLogical(logicalID string) {
 		return
 	}
 	s.acpAliasMu.Lock()
+	delete(s.committedACPIDs, logicalID)
+	delete(s.warmACPIDs, logicalID)
 	for acpID, logID := range s.acpToLogical {
 		if logID == logicalID {
 			delete(s.acpToLogical, acpID)
+			delete(s.warmACPIDs, acpID)
+			delete(s.committedACPIDs, acpID)
 			s.retiredACPIDs[acpID] = struct{}{}
 		}
 	}
@@ -101,6 +111,9 @@ func (s *Server) shouldSkipSyncedACPSession(acpID string) bool {
 	if _, ok := s.ephemeralACP[acpID]; ok {
 		return true
 	}
+	if _, ok := s.warmACPIDs[acpID]; ok {
+		return true
+	}
 	return false
 }
 
@@ -121,6 +134,7 @@ func (s *Server) unregisterEphemeralACP(acpID string) {
 	}
 	s.acpAliasMu.Lock()
 	delete(s.ephemeralACP, acpID)
+	delete(s.warmACPIDs, acpID)
 	s.retiredACPIDs[acpID] = struct{}{}
 	s.acpAliasMu.Unlock()
 }
