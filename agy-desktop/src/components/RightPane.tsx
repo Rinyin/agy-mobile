@@ -2,7 +2,9 @@ import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Bot,
+  Check,
   ChevronRight,
+  Copy,
   FileDiff,
   FolderOpen,
   Loader2,
@@ -11,7 +13,7 @@ import {
   Users,
 } from 'lucide-react';
 import { sessionKey, useAppStore } from '../state/useAppStore';
-import type { ChatItem, RightPaneTab } from '../types/models';
+import type { AgentActivity, ChatItem, RightPaneTab } from '../types/models';
 import { buildChatTimelineEntries } from '../state/chatAccumulator';
 import { DiffInspector } from './DiffInspector';
 import { FilesGitInspector } from './FilesGitInspector';
@@ -21,12 +23,85 @@ const WorktreeModal = lazy(() =>
   import('./modals/WorktreeModal').then((m) => ({ default: m.WorktreeModal }))
 );
 
+type SwarmStatusFilter = 'all' | 'active' | 'issue';
+
+const ACTIVE_WORKER_STATES = new Set([
+  'working',
+  'running',
+  'pending',
+  'starting',
+  'queued',
+  'waiting_permission',
+  'in_progress',
+]);
+
+const ISSUE_WORKER_STATES = new Set([
+  'error',
+  'failed',
+  'blocked',
+  'crashed',
+  'killed',
+  'timeout',
+  'timed_out',
+  'cancelled',
+  'canceled',
+]);
+
+const ERROR_DOT_STATES = new Set(['error', 'failed', 'blocked', 'crashed', 'timeout', 'timed_out']);
+
+function isActiveWorkerState(state: string): boolean {
+  return ACTIVE_WORKER_STATES.has((state || '').trim().toLowerCase());
+}
+
+function isIssueWorkerState(state: string): boolean {
+  return ISSUE_WORKER_STATES.has((state || '').trim().toLowerCase());
+}
+
+function workerDotClass(state: string): string {
+  const norm = (state || '').trim().toLowerCase();
+  if (ACTIVE_WORKER_STATES.has(norm)) return 'agy-pulse bg-[var(--accent)]';
+  if (ERROR_DOT_STATES.has(norm)) return 'bg-[var(--danger)]';
+  if (norm === 'killed' || norm === 'stopped' || norm === 'cancelled' || norm === 'canceled') {
+    return 'bg-[var(--ink-faint)]';
+  }
+  return 'bg-[var(--ok)]';
+}
+
+function countActiveSwarmWorkers(activity: AgentActivity): number {
+  const seenIds = new Set<string>();
+  let count = 0;
+  for (const member of activity.swarm?.members ?? []) {
+    if (!isActiveWorkerState(member.state)) continue;
+    const cid = (member.conversation_id || '').trim();
+    if (cid) seenIds.add(cid);
+    count += 1;
+  }
+  for (const sub of activity.subagents) {
+    if (!isActiveWorkerState(sub.status)) continue;
+    const sid = (sub.id || '').trim();
+    if (sid && seenIds.has(sid)) continue;
+    count += 1;
+  }
+  return count;
+}
+
 export function RightPane() {
   const rightPaneOpen = useAppStore((s) => s.rightPaneOpen);
   const rightPaneWidth = useAppStore((s) => s.rightPaneWidth);
   const rightPaneTab = useAppStore((s) => s.rightPaneTab);
   const rightPaneLoading = useAppStore((s) => s.rightPaneLoading);
   const gitStatus = useAppStore((s) => s.gitStatus);
+  const activeServerId = useAppStore((s) => s.activeServerId);
+  const activeSessionId = useAppStore((s) => s.activeSessionId);
+  const activeSessionKey = activeSessionId ? sessionKey(activeServerId, activeSessionId) : '';
+  const activeActivity = useAppStore((s) =>
+    activeSessionKey ? s.activityBySession[activeSessionKey] : undefined
+  );
+  const activeSessionSummary = useAppStore((s) =>
+    activeSessionId
+      ? (s.sessionsByServer[activeServerId] ?? []).find((x) => x.session_id === activeSessionId)
+      : undefined
+  );
   const setRightPaneTab = useAppStore((s) => s.setRightPaneTab);
   const refreshRightPane = useAppStore((s) => s.refreshRightPane);
 
@@ -37,11 +112,29 @@ export function RightPane() {
   const dirtyCount = gitStatus
     ? gitStatus.staged.length + gitStatus.unstaged.length + gitStatus.untracked.length
     : 0;
+  const activeSwarmCount = activeActivity
+    ? countActiveSwarmWorkers(activeActivity)
+    : (activeSessionSummary?.swarm_working_count ?? 0) +
+      (activeSessionSummary?.running_subagent_count ?? 0);
 
-  const tabs: { id: RightPaneTab; label: string; icon: typeof FileDiff; badge?: number }[] = [
+  const tabs: {
+    id: RightPaneTab;
+    label: string;
+    icon: typeof FileDiff;
+    badge?: number;
+    badgeTestId?: string;
+    title?: string;
+  }[] = [
     { id: 'diff', label: 'Diff', icon: FileDiff, badge: dirtyCount > 0 ? dirtyCount : undefined },
     { id: 'files', label: 'Files & Git', icon: FolderOpen },
-    { id: 'swarm', label: 'Swarm', icon: Users },
+    {
+      id: 'swarm',
+      label: 'Swarm',
+      icon: Users,
+      badge: activeSwarmCount > 0 ? activeSwarmCount : undefined,
+      badgeTestId: 'swarm-active-badge',
+      title: activeSwarmCount > 0 ? `Swarm（${activeSwarmCount} 个运行中）` : undefined,
+    },
   ];
 
   return (
@@ -59,6 +152,7 @@ export function RightPane() {
               <button
                 key={tab.id}
                 type="button"
+                title={tab.title}
                 onClick={() => setRightPaneTab(tab.id)}
                 className={`flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[12px] font-medium transition ${
                   active
@@ -71,7 +165,8 @@ export function RightPane() {
                 {tab.badge !== undefined && (
                   <span
                     aria-hidden="true"
-                    className="rounded-full bg-[var(--accent-soft)] px-1.5 text-[9.5px] font-semibold tabular-nums text-[var(--accent-ink)]"
+                    data-testid={tab.badgeTestId}
+                    className="whitespace-nowrap rounded-full bg-[var(--accent-soft)] px-1.5 text-[9.5px] font-semibold tabular-nums text-[var(--accent-ink)]"
                   >
                     {tab.badge}
                   </span>
@@ -121,12 +216,37 @@ function SwarmTabView() {
   const activity = useAppStore((s) => (key ? s.activityBySession[key] : undefined)) ?? null;
   const openChildInspector = useAppStore((s) => s.openChildInspector);
   const childInspector = useAppStore((s) => s.childInspector);
+  const [statusFilter, setStatusFilter] = useState<SwarmStatusFilter>('all');
+
+  useEffect(() => {
+    setStatusFilter('all');
+  }, [key]);
 
   // Subagent transcripts open INSIDE this panel; the main canvas stays on the parent thread.
   const openWorker = (childId: string, title: string, role?: string) => {
     if (!activeSessionId || !childId) return;
     void openChildInspector(activeServerId, activeSessionId, childId, { title, role });
   };
+
+  const allMembers = activity?.swarm?.members ?? [];
+  const allSubagents = activity?.subagents ?? [];
+  const matchesFilter = (state: string) =>
+    statusFilter === 'all'
+      ? true
+      : statusFilter === 'active'
+        ? isActiveWorkerState(state)
+        : isIssueWorkerState(state);
+  const totalWorkerCount = allMembers.length + allSubagents.length;
+  const activeWorkerCount =
+    allMembers.filter((m) => isActiveWorkerState(m.state)).length +
+    allSubagents.filter((sub) => isActiveWorkerState(sub.status)).length;
+  const issueWorkerCount =
+    allMembers.filter((m) => isIssueWorkerState(m.state)).length +
+    allSubagents.filter((sub) => isIssueWorkerState(sub.status)).length;
+  const filteredMembers = allMembers.filter((m) => matchesFilter(m.state));
+  const filteredSubagents = allSubagents.filter((sub) => matchesFilter(sub.status));
+  const filterEmpty =
+    statusFilter !== 'all' && filteredMembers.length === 0 && filteredSubagents.length === 0;
 
   if (
     childInspector &&
@@ -150,8 +270,45 @@ function SwarmTabView() {
     );
   }
 
+  const filterOptions: { id: SwarmStatusFilter; label: string; count: number; showCount: boolean }[] = [
+    { id: 'all', label: '全部', count: totalWorkerCount, showCount: totalWorkerCount > 0 },
+    { id: 'active', label: '运行中', count: activeWorkerCount, showCount: activeWorkerCount > 0 },
+    { id: 'issue', label: '异常', count: issueWorkerCount, showCount: issueWorkerCount > 0 },
+  ];
+
   return (
     <div className="h-full space-y-4 overflow-y-auto p-3">
+      {totalWorkerCount > 0 && (
+        <div
+          role="group"
+          aria-label="Filter Swarm status"
+          data-testid="swarm-status-filters"
+          className="flex flex-wrap items-center gap-1"
+        >
+          {filterOptions.map((opt) => {
+            const selected = statusFilter === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                aria-pressed={selected}
+                onClick={() => setStatusFilter(opt.id)}
+                className={`inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2.5 text-[11px] font-medium transition ${
+                  selected
+                    ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-[var(--shadow-card)] ring-1 ring-[var(--border-strong)]'
+                    : 'bg-[var(--bg-surface-subtle)] text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]'
+                }`}
+              >
+                <span>{opt.label}</span>
+                {opt.showCount && (
+                  <span className="text-[10px] tabular-nums opacity-75">{opt.count}</span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       {/* Swarm Header & Roster */}
       {activity.swarm && (
         <section className="space-y-2.5">
@@ -182,11 +339,16 @@ function SwarmTabView() {
             )}
           </div>
 
+          {(statusFilter === 'all' || filteredMembers.length > 0) && (
           <div className="space-y-1.5">
             <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--ink-faint)]">
-              Roster ({activity.swarm.members.length})
+              Roster (
+              {statusFilter === 'all'
+                ? allMembers.length
+                : `${filteredMembers.length}/${allMembers.length}`}
+              )
             </div>
-            {activity.swarm.members.map((m) => {
+            {filteredMembers.map((m) => {
               const cid = (m.conversation_id || '').trim();
               const isCurrent = Boolean(cid && cid === activeSessionId);
               const canOpen = Boolean(cid && !isCurrent);
@@ -219,15 +381,7 @@ function SwarmTabView() {
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-1.5">
-                      <span
-                        className={`h-2 w-2 shrink-0 rounded-full ${
-                          m.state === 'working'
-                            ? 'agy-pulse bg-[var(--accent)]'
-                            : m.state === 'killed' || m.state === 'stopped'
-                              ? 'bg-[var(--ink-faint)]'
-                              : 'bg-[var(--ok)]'
-                        }`}
-                      />
+                      <span className={`h-2 w-2 shrink-0 rounded-full ${workerDotClass(m.state)}`} />
                       <span className="truncate font-mono text-[12px] font-semibold text-[var(--ink-primary)]">
                         @{m.name}
                       </span>
@@ -268,6 +422,7 @@ function SwarmTabView() {
               );
             })}
           </div>
+          )}
 
           {activity.swarm.messages.length > 0 && (
             <div className="space-y-1.5">
@@ -294,14 +449,36 @@ function SwarmTabView() {
         </section>
       )}
 
+      {filterEmpty && (
+        <div
+          data-testid="swarm-filter-empty"
+          className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]/50 px-4 py-6 text-center text-[12px] text-[var(--ink-muted)]"
+        >
+          <p className="m-0">
+            当前没有「{statusFilter === 'active' ? '运行中' : '异常'}」成员或子代理。
+          </p>
+          <button
+            type="button"
+            onClick={() => setStatusFilter('all')}
+            className="mt-2 inline-flex shrink-0 items-center whitespace-nowrap rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-surface-hover)]"
+          >
+            显示全部
+          </button>
+        </div>
+      )}
+
       {/* Subagents */}
-      {activity.subagents.length > 0 && (
+      {allSubagents.length > 0 && (statusFilter === 'all' || filteredSubagents.length > 0) && (
         <section className="space-y-1.5">
           <div className="flex items-center gap-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--ink-faint)]">
             <Bot className="h-3 w-3" />
-            Subagents ({activity.subagents.length})
+            Subagents (
+            {statusFilter === 'all'
+              ? allSubagents.length
+              : `${filteredSubagents.length}/${allSubagents.length}`}
+            )
           </div>
-          {activity.subagents.map((sub) => {
+          {filteredSubagents.map((sub) => {
             const sid = (sub.id || '').trim();
             const isCurrent = Boolean(sid && sid === activeSessionId);
             const canOpen = Boolean(sid && !isCurrent);
@@ -334,11 +511,7 @@ function SwarmTabView() {
               >
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex min-w-0 items-center gap-1.5">
-                    <span
-                      className={`h-2 w-2 shrink-0 rounded-full ${
-                        sub.status === 'running' ? 'agy-pulse bg-[var(--accent)]' : 'bg-[var(--ok)]'
-                      }`}
-                    />
+                    <span className={`h-2 w-2 shrink-0 rounded-full ${workerDotClass(sub.status)}`} />
                     <span className="truncate text-[12px] font-semibold text-[var(--ink-primary)]">
                       {sub.role || sub.type_name || 'Subagent'}
                     </span>
@@ -417,6 +590,46 @@ function ChildTranscriptPanel() {
     memberState === 'running';
 
   const entries = useMemo(() => buildChatTimelineEntries(items, isRunning, false), [items, isRunning]);
+  const latestReplyText = useMemo(() => {
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const item = items[i];
+      if (item.kind === 'agent_message' && item.text.trim()) {
+        return item.text.trim();
+      }
+    }
+    return '';
+  }, [items]);
+
+  const [copiedReply, setCopiedReply] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearCopyTimer = () => {
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+  };
+  useEffect(() => clearCopyTimer, []);
+  useEffect(() => {
+    clearCopyTimer();
+    setCopiedReply(false);
+  }, [inspector?.sessionId]);
+
+  const handleCopyLatestReply = async () => {
+    if (!latestReplyText || typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(latestReplyText);
+      clearCopyTimer();
+      setCopiedReply(true);
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedReply(false);
+      }, 1500);
+    } catch {
+      // Clipboard write unavailable in restricted context
+    }
+  };
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const [stickToBottom, setStickToBottom] = useState(true);
@@ -452,6 +665,26 @@ function ChildTranscriptPanel() {
             </div>
           )}
         </div>
+        <button
+          type="button"
+          disabled={!latestReplyText}
+          onClick={() => void handleCopyLatestReply()}
+          aria-label="Copy latest reply"
+          title={latestReplyText ? (copiedReply ? '已复制最新回复' : '复制最新回复') : '暂无可复制的回复'}
+          className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2 text-[11px] font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)] disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          {copiedReply ? (
+            <>
+              <Check className="h-3 w-3 shrink-0 text-[var(--ok)]" />
+              <span>已复制</span>
+            </>
+          ) : (
+            <>
+              <Copy className="h-3 w-3 shrink-0" />
+              <span>复制回复</span>
+            </>
+          )}
+        </button>
         <button
           type="button"
           onClick={() => void refreshChildInspector()}
