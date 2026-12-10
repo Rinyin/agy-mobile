@@ -235,7 +235,10 @@ impl PtyManager {
                 }
                 on_exit(id_for_thread, exit_code);
             })
-            .map_err(|e| format!("Failed to start PTY reader thread: {e}"))?;
+            .map_err(|e| {
+                let _ = self.kill(&pty_id);
+                format!("Failed to start PTY reader thread: {e}")
+            })?;
 
         Ok(pty_id)
     }
