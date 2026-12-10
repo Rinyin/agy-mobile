@@ -3,6 +3,7 @@ import {
   BridgeApiError,
   bridgeClient,
   buildWsUrl,
+  isUnsupportedEndpointError,
   normalizePermission,
   normalizeSlashCommands,
   type BridgeTarget,
@@ -17,14 +18,26 @@ import type {
   AttachmentSummary,
   BtwCardState,
   ChatItem,
+  CheckpointDiffResponse,
+  CheckpointInfo,
+  CheckpointPhase,
+  CheckpointRestoreResponse,
+  CommitDiffState,
   ConfigOption,
   ConnectionState,
   ContextUsage,
+  CreateWorktreeRequest,
   EventEnvelope,
   FileContentResponse,
   FileTreeEntry,
+  GitBranchesResponse,
+  GitCheckoutRequest,
+  GitCommitRequest,
   GitDiffFile,
+  GitDiscardRequest,
   GitLogEntry,
+  GitShowResponse,
+  GitStageRequest,
   GitStatusResponse,
   IndexedFile,
   LocalBridgeInfo,
@@ -34,6 +47,7 @@ import type {
   ParentSessionBreadcrumb,
   PatchSessionConfigRequest,
   PatchSessionMetaRequest,
+  PendingComposerInsert,
   PendingPermission,
   PluginItem,
   ProjectFilesResponse,
@@ -53,8 +67,10 @@ import type {
   StagedAttachment,
   ThemeMode,
   ToastNotice,
+  UnsupportedServerCapabilities,
   UpdateProxyRequest,
   WindowsProxyStatus,
+  WorktreeInfo,
 } from '../types/models';
 import { inferImageMimeFromName, isImageFile } from '../utils/clipboardPaste';
 import { parseUnifiedDiff } from '../utils/diffParser';
@@ -251,6 +267,10 @@ export function sessionKey(serverId: string, sessionId: string): string {
   return `${serverId}::${sessionId}`;
 }
 
+export function projectKey(serverId: string, projectId: string): string {
+  return `${serverId}::${projectId}`;
+}
+
 export function normalizeProjectTarget(projectId: string | undefined | null): string {
   if (
     !projectId ||
@@ -395,6 +415,78 @@ function extractSecurityWarning(
   return null;
 }
 
+const MAX_CACHED_CHECKPOINTS_PER_SESSION = 60;
+const VALID_CHECKPOINT_PHASES: ReadonlySet<string> = new Set([
+  'pre',
+  'post',
+  'pre_restore',
+  'restore',
+]);
+
+function parseCheckpointPayload(
+  raw: Record<string, unknown>,
+  fallbackTs = ''
+): CheckpointInfo | null {
+  const turnId = typeof raw.turn_id === 'string' ? raw.turn_id.trim() : '';
+  if (!turnId) return null;
+  const rawPhase = typeof raw.phase === 'string' ? raw.phase.trim() : '';
+  return {
+    turn_id: turnId,
+    ref: typeof raw.ref === 'string' ? raw.ref : '',
+    commit: typeof raw.commit === 'string' ? raw.commit : '',
+    base_commit: typeof raw.base_commit === 'string' ? raw.base_commit : '',
+    files_changed: Number(raw.files_changed ?? 0),
+    additions: Number(raw.additions ?? 0),
+    deletions: Number(raw.deletions ?? 0),
+    created_at:
+      typeof raw.created_at === 'string' && raw.created_at ? raw.created_at : fallbackTs,
+    ...(VALID_CHECKPOINT_PHASES.has(rawPhase) ? { phase: rawPhase as CheckpointPhase } : {}),
+  };
+}
+
+function upsertCheckpointList(
+  list: readonly CheckpointInfo[],
+  item: CheckpointInfo
+): CheckpointInfo[] {
+  const filtered = list.filter((entry) => entry.turn_id !== item.turn_id);
+  return [item, ...filtered].slice(0, MAX_CACHED_CHECKPOINTS_PER_SESSION);
+}
+
+function resolveActiveWorktreePath(
+  state: Pick<
+    AppState,
+    'activeServerId' | 'activeSessionId' | 'sessionsByServer' | 'projectsByServer'
+  >,
+  projectId: string | undefined
+): string | undefined {
+  if (!state.activeSessionId || !projectId) return undefined;
+  const sess = (state.sessionsByServer[state.activeServerId] ?? []).find(
+    (s) => s.session_id === state.activeSessionId
+  );
+  if (!sess) return undefined;
+  if (sess.worktree_path?.trim()) return sess.worktree_path.trim();
+  const proj = (state.projectsByServer[state.activeServerId] ?? []).find(
+    (p) => p.id === projectId
+  );
+  if (!proj?.path || !sess.cwd) return undefined;
+  const normRoot = proj.path.replace(/\\/g, '/').replace(/\/+$/, '');
+  const normCwd = sess.cwd.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (normCwd !== normRoot && normCwd.startsWith(`${normRoot}/.worktrees/`)) {
+    return sess.cwd;
+  }
+  return undefined;
+}
+
+function omitServerCapability(
+  map: Record<string, UnsupportedServerCapabilities>,
+  serverId: string
+): Record<string, UnsupportedServerCapabilities> {
+  if (!(serverId in map)) return map;
+  const next = { ...map };
+  delete next[serverId];
+  return next;
+}
+
 const sessionHistoryLoads = new Map<string, { liveAfterSeq: number }>();
 const initialStreamSeqByServer = new Map<string, number>();
 const snapshotSeqByServer = new Map<string, number>();
@@ -521,10 +613,12 @@ export interface AppState {
   draftMode: string | null;
   draftAutoApproveAll: boolean;
   draftSandbox: boolean;
+  draftWorktreePath: string | null;
   draftAdditionalDirs: string[];
   composerFocusNonce: number;
   composerDraftText: string;
   composerDraftNonce: number;
+  pendingComposerInsert: PendingComposerInsert | null;
 
   // Active session & cached timelines
   chatItemsBySession: Record<string, ChatItem[]>;
@@ -537,6 +631,11 @@ export interface AppState {
   localQueuedPromptsBySession: Record<string, LocalQueuedPrompt[]>;
   parkedQueueBySession: Record<string, boolean>;
   securityWarningBySession: Record<string, string | null>;
+  unreadBySession: Record<string, boolean>;
+  checkpointsBySession: Record<string, CheckpointInfo[]>;
+  worktreesByProject: Record<string, WorktreeInfo[]>;
+  gitBranchesByProject: Record<string, GitBranchesResponse>;
+  unsupportedCapabilitiesByServer: Record<string, UnsupportedServerCapabilities>;
   branchesBySession: Record<string, SessionSummary[]>;
   parkedBySession: Record<string, boolean>;
   btwCard: BtwCardState | null;
@@ -556,6 +655,7 @@ export interface AppState {
   diffViewMode: 'unified' | 'split';
   selectedDiffPath: string | null;
   gitLog: GitLogEntry[];
+  selectedCommitDiff: CommitDiffState | null;
   fileTreeByPath: Record<string, FileTreeEntry[]>;
   workspaceFileIndex: string[];
   currentTreePath: string;
@@ -600,6 +700,8 @@ export interface AppState {
   dismissToast: (id: string) => void;
   focusComposer: () => void;
   injectComposerDraft: (text: string) => void;
+  insertComposerReference: (ref: string) => void;
+  clearSessionUnread: (serverId: string, sessionId: string) => void;
 
   // Server & workspace actions
   selectServer: (serverId: string) => Promise<void>;
@@ -621,11 +723,12 @@ export interface AppState {
     opts?: { projectId?: string | null; sandbox?: boolean }
   ) => void;
   cancelDraftPrewarm: (serverId?: string) => void;
-  startNewDraft: (opts?: { projectId?: string; focusComposer?: boolean }) => void;
+  startNewDraft: (opts?: { projectId?: string; worktreePath?: string | null; focusComposer?: boolean }) => void;
   setDraftProjectId: (projectId: string) => void;
   setDraftModelConfig: (patch: RecentModelConfig) => void;
   setDraftMode: (mode: string | null, autoApproveAll?: boolean) => void;
   setDraftSandbox: (sandbox: boolean) => void;
+  setDraftWorktreePath: (path: string | null) => void;
   addDraftAdditionalDir: (dirPath: string) => boolean;
   removeDraftAdditionalDir: (dirPath: string) => void;
   setSessionSearchQuery: (q: string) => void;
@@ -639,7 +742,14 @@ export interface AppState {
   refreshChildInspector: () => Promise<void>;
   closeChildInspector: () => void;
   returnToParentSession: () => Promise<void>;
-  createSession: (opts: { projectId?: string; sandbox?: boolean; title?: string; additionalDirs?: string[] }) => Promise<SessionSummary | null>;
+  createSession: (opts: {
+    projectId?: string;
+    sandbox?: boolean;
+    title?: string;
+    additionalDirs?: string[];
+    worktreePath?: string;
+  }) => Promise<SessionSummary | null>;
+  fetchSessionItemsForExport: (serverId: string, sessionId: string) => Promise<ChatItem[]>;
   renameSessionLocal: (serverId: string, sessionId: string, title: string) => void;
   patchSessionMeta: (
     serverId: string,
@@ -700,6 +810,34 @@ export interface AppState {
   ) => Promise<ProjectFilesResponse | null>;
   ensureWorkspaceFileIndex: () => Promise<void>;
 
+  // Wave 2: Commit inspection, worktrees, checkpoints & guarded git writes
+  loadCommitDiff: (hash: string, projectId?: string) => Promise<GitShowResponse | null>;
+  clearCommitDiff: () => void;
+  loadWorktrees: (projectId?: string, serverId?: string) => Promise<WorktreeInfo[]>;
+  createWorktree: (projectId: string, req: CreateWorktreeRequest) => Promise<WorktreeInfo | null>;
+  deleteWorktree: (
+    projectId: string,
+    opts: { path: string; force?: boolean; deleteBranch?: boolean }
+  ) => Promise<boolean>;
+  loadCheckpoints: (serverId?: string, sessionId?: string) => Promise<CheckpointInfo[]>;
+  getCheckpointDiff: (
+    turnId: string,
+    opts?: { serverId?: string; sessionId?: string; path?: string }
+  ) => Promise<CheckpointDiffResponse | null>;
+  restoreCheckpoint: (
+    turnId: string,
+    opts?: { serverId?: string; sessionId?: string }
+  ) => Promise<CheckpointRestoreResponse | null>;
+  loadGitBranches: (
+    projectId?: string,
+    opts?: { worktreePath?: string }
+  ) => Promise<GitBranchesResponse | null>;
+  gitCheckout: (req: GitCheckoutRequest, projectId?: string) => Promise<boolean>;
+  gitStage: (req: GitStageRequest, projectId?: string) => Promise<boolean>;
+  gitUnstage: (req: GitStageRequest, projectId?: string) => Promise<boolean>;
+  gitDiscard: (req: GitDiscardRequest, projectId?: string) => Promise<boolean>;
+  gitCommit: (req: GitCommitRequest, projectId?: string) => Promise<boolean>;
+
   // Proxy, Quota, Ecosystem
   refreshProxyStatus: (serverId?: string) => Promise<void>;
   updateProxyConfig: (req: UpdateProxyRequest) => Promise<void>;
@@ -759,6 +897,7 @@ const EMPTY_RIGHT_PANE_STATE = {
   gitDiffTruncated: false,
   selectedDiffPath: null as string | null,
   gitLog: [] as GitLogEntry[],
+  selectedCommitDiff: null as CommitDiffState | null,
   fileTreeByPath: {} as Record<string, FileTreeEntry[]>,
   workspaceFileIndex: [] as string[],
   currentTreePath: '',
@@ -904,16 +1043,27 @@ export const useAppStore = create<AppState>((set, get) => {
       sandbox,
       title,
       additionalDirs,
-    }: { projectId?: string; sandbox?: boolean; title?: string; additionalDirs?: string[] },
+      worktreePath,
+    }: {
+      projectId?: string;
+      sandbox?: boolean;
+      title?: string;
+      additionalDirs?: string[];
+      worktreePath?: string;
+    },
     initialOptimistic?: { optMsg: OptimisticUserMessage; pendingDraftLocalId: string }
   ): Promise<SessionSummary | null> => {
     const serverId = get().activeServerId;
     clearDraftPrewarmTimer(serverId);
-    if (additionalDirs?.some(isForbiddenGeminiPath)) {
+    const resolvedWorktreePath = (worktreePath ?? get().draftWorktreePath ?? '').trim() || undefined;
+    if (
+      additionalDirs?.some(isForbiddenGeminiPath) ||
+      (resolvedWorktreePath && isForbiddenGeminiPath(resolvedWorktreePath))
+    ) {
       get().pushToast({
         kind: 'error',
         title: 'Blocked .gemini path',
-        detail: 'Additional directories cannot include .gemini.',
+        detail: 'Workspace paths cannot include .gemini.',
       });
       return null;
     }
@@ -945,7 +1095,8 @@ export const useAppStore = create<AppState>((set, get) => {
       const newSess: SessionSummary = {
         session_id: sid,
         project_id: proj?.id ?? '',
-        cwd: proj?.path ?? 'C:\\Users\\Rinyi\\AppData\\Local\\agy-bridge\\workspace',
+        cwd: resolvedWorktreePath ?? proj?.path ?? 'C:\\Users\\Rinyi\\AppData\\Local\\agy-bridge\\workspace',
+        ...(resolvedWorktreePath ? { worktree_path: resolvedWorktreePath } : {}),
         pool: sandbox ? 'sandbox' : 'standard',
         title: title?.trim() || 'New Thread',
         status: 'idle',
@@ -971,6 +1122,7 @@ export const useAppStore = create<AppState>((set, get) => {
         draftMode: null,
         draftAutoApproveAll: false,
         draftSandbox: false,
+        draftWorktreePath: null,
         draftAdditionalDirs: [],
         sessionsByServer: {
           ...s.sessionsByServer,
@@ -997,6 +1149,7 @@ export const useAppStore = create<AppState>((set, get) => {
         sandbox,
         title,
         additional_dirs: additionalDirs,
+        ...(resolvedWorktreePath ? { worktree_path: resolvedWorktreePath } : {}),
         model: recentModelConfig?.model,
         thinking_level: recentModelConfig?.thinking_level,
       });
@@ -1101,6 +1254,7 @@ export const useAppStore = create<AppState>((set, get) => {
           draftMode: null,
           draftAutoApproveAll: false,
           draftSandbox: false,
+          draftWorktreePath: null,
           draftAdditionalDirs: [],
           sessionsByServer: {
             ...s.sessionsByServer,
@@ -1183,6 +1337,8 @@ export const useAppStore = create<AppState>((set, get) => {
     let queuedPromptsBySession = state.queuedPromptsBySession;
     let parkedQueueBySession = state.parkedQueueBySession;
     let securityWarningBySession = state.securityWarningBySession;
+    let unreadBySession = state.unreadBySession;
+    let checkpointsBySession = state.checkpointsBySession;
     const touchedSessionKeys = new Set<string>();
     const rewoundSessionKeys = new Set<string>();
     const deletedSessionKeys = new Set<string>();
@@ -1199,6 +1355,30 @@ export const useAppStore = create<AppState>((set, get) => {
     let queueChanged = false;
     let parkedQueueChanged = false;
     let securityWarningChanged = false;
+    let unreadChanged = false;
+    let checkpointsChanged = false;
+
+    const markUnreadIfBackground = (srvId: string, sessionId: string) => {
+      if (!sessionId) return;
+      if (state.activeServerId === srvId && state.activeSessionId === sessionId) return;
+      const sk = sessionKey(srvId, sessionId);
+      if (unreadBySession[sk]) return;
+      if (unreadBySession === state.unreadBySession) {
+        unreadBySession = { ...unreadBySession };
+      }
+      unreadBySession[sk] = true;
+      unreadChanged = true;
+    };
+
+    const recordCheckpoint = (sk: string, raw: Record<string, unknown>, ts: string) => {
+      const cp = parseCheckpointPayload(raw, ts);
+      if (!cp) return;
+      if (checkpointsBySession === state.checkpointsBySession) {
+        checkpointsBySession = { ...checkpointsBySession };
+      }
+      checkpointsBySession[sk] = upsertCheckpointList(checkpointsBySession[sk] ?? [], cp);
+      checkpointsChanged = true;
+    };
 
     for (const { serverId, envelope } of batch) {
       if (envelope.seq > 0) {
@@ -1376,6 +1556,7 @@ export const useAppStore = create<AppState>((set, get) => {
             'waiting_permission'
           );
           sessionsChanged = true;
+          markUnreadIfBackground(serverId, perm.session_id);
         }
         continue;
       }
@@ -1536,6 +1717,14 @@ export const useAppStore = create<AppState>((set, get) => {
         ) {
           idleSessionsForQueueDrain.add(key);
         }
+        if (payload.checkpoint && typeof payload.checkpoint === 'object' && !Array.isArray(payload.checkpoint)) {
+          recordCheckpoint(key, payload.checkpoint as Record<string, unknown>, envelope.ts);
+        }
+        if (!coveredBySnapshot) {
+          markUnreadIfBackground(serverId, sid);
+        }
+      } else if (envelope.type === 'turn.checkpoint') {
+        recordCheckpoint(key, payload, envelope.ts);
       } else if (envelope.type === 'turn.failed') {
         const errCode = String(payload.error_code ?? '');
         sessionsByServer = updateSessionStatusInMap(
@@ -1563,6 +1752,9 @@ export const useAppStore = create<AppState>((set, get) => {
           }
           parkedQueueBySession[key] = true;
           parkedQueueChanged = true;
+        }
+        if (!coveredBySnapshot) {
+          markUnreadIfBackground(serverId, sid);
         }
       } else if (envelope.type === 'session.update') {
         const body = (payload.update && typeof payload.update === 'object'
@@ -1660,6 +1852,12 @@ export const useAppStore = create<AppState>((set, get) => {
     }
     if (securityWarningChanged) {
       patch.securityWarningBySession = securityWarningBySession;
+    }
+    if (unreadChanged) {
+      patch.unreadBySession = unreadBySession;
+    }
+    if (checkpointsChanged) {
+      patch.checkpointsBySession = checkpointsBySession;
     }
 
     if (touchedSessionKeys.size > 0) {
@@ -1766,6 +1964,8 @@ export const useAppStore = create<AppState>((set, get) => {
       savePersistedQueues(nextLocalQueues);
       patch.parkedQueueBySession = omitDeletedSessions(patch.parkedQueueBySession ?? state.parkedQueueBySession);
       patch.securityWarningBySession = omitDeletedSessions(patch.securityWarningBySession ?? state.securityWarningBySession);
+      patch.unreadBySession = omitDeletedSessions(patch.unreadBySession ?? state.unreadBySession);
+      patch.checkpointsBySession = omitDeletedSessions(patch.checkpointsBySession ?? state.checkpointsBySession);
       for (const dk of deletedSessionKeys) {
         clearQueueDrainTimer(dk);
         drainAttemptsByKey.delete(dk);
@@ -1968,10 +2168,12 @@ export const useAppStore = create<AppState>((set, get) => {
     draftMode: null,
     draftAutoApproveAll: false,
     draftSandbox: false,
+    draftWorktreePath: null,
     draftAdditionalDirs: [],
     composerFocusNonce: 0,
     composerDraftText: '',
     composerDraftNonce: 0,
+    pendingComposerInsert: null,
 
     chatItemsBySession: {},
     configBySession: {},
@@ -1983,6 +2185,11 @@ export const useAppStore = create<AppState>((set, get) => {
     localQueuedPromptsBySession: loadPersistedQueues(),
     parkedQueueBySession: {},
     securityWarningBySession: {},
+    unreadBySession: {},
+    checkpointsBySession: {},
+    worktreesByProject: {},
+    gitBranchesByProject: {},
+    unsupportedCapabilitiesByServer: {},
     branchesBySession: {},
     parkedBySession: {},
     btwCard: null,
@@ -2000,6 +2207,7 @@ export const useAppStore = create<AppState>((set, get) => {
     diffViewMode: 'unified',
     selectedDiffPath: null,
     gitLog: [],
+    selectedCommitDiff: null,
     fileTreeByPath: {},
     workspaceFileIndex: [],
     currentTreePath: '',
@@ -2129,6 +2337,7 @@ export const useAppStore = create<AppState>((set, get) => {
           draftMode: null,
           draftAutoApproveAll: false,
           draftSandbox: false,
+          draftWorktreePath: null,
           draftAdditionalDirs: [],
           chatItemsBySession,
           configBySession,
@@ -2141,6 +2350,11 @@ export const useAppStore = create<AppState>((set, get) => {
           localQueuedPromptsBySession: loadPersistedQueues(),
           parkedQueueBySession: {},
           securityWarningBySession: {},
+          unreadBySession: {},
+          checkpointsBySession: {},
+          worktreesByProject: {},
+          gitBranchesByProject: {},
+          unsupportedCapabilitiesByServer: {},
           pendingPermissions: DEMO_PENDING_PERMISSIONS,
           gitStatus: DEMO_GIT_STATUS,
           diffFiles: parsedDiff,
@@ -2420,6 +2634,27 @@ export const useAppStore = create<AppState>((set, get) => {
         composerFocusNonce: s.composerFocusNonce + 1,
       })),
 
+    insertComposerReference: (ref) => {
+      if (!ref) return;
+      set((s) => ({
+        pendingComposerInsert: {
+          text: ref,
+          nonce: (s.pendingComposerInsert?.nonce ?? 0) + 1,
+        },
+        composerFocusNonce: s.composerFocusNonce + 1,
+      }));
+    },
+
+    clearSessionUnread: (serverId, sessionId) => {
+      const key = sessionKey(serverId, sessionId);
+      set((s) => {
+        if (!s.unreadBySession[key]) return {};
+        const next = { ...s.unreadBySession };
+        delete next[key];
+        return { unreadBySession: next };
+      });
+    },
+
     selectServer: async (serverId) => {
       const prevServerId = get().activeServerId;
       if (prevServerId && prevServerId !== serverId) {
@@ -2444,6 +2679,7 @@ export const useAppStore = create<AppState>((set, get) => {
         draftMode: null,
         draftAutoApproveAll: false,
         draftSandbox: false,
+        draftWorktreePath: null,
         draftAdditionalDirs: [],
         ...EMPTY_RIGHT_PANE_STATE,
       });
@@ -2514,6 +2750,12 @@ export const useAppStore = create<AppState>((set, get) => {
           prewarmUnsupportedServers.delete(serverId);
       fileIndexUnsupportedServers.delete(serverId);
       clearServerFileIndexCache(serverId);
+      set((s) => ({
+        unsupportedCapabilitiesByServer: omitServerCapability(
+          s.unsupportedCapabilitiesByServer,
+          serverId
+        ),
+      }));
         }
 
         set((s) => {
@@ -2748,6 +2990,12 @@ export const useAppStore = create<AppState>((set, get) => {
       prewarmUnsupportedServers.delete(saved.id);
       fileIndexUnsupportedServers.delete(saved.id);
       clearServerFileIndexCache(saved.id);
+      set((s) => ({
+        unsupportedCapabilitiesByServer: omitServerCapability(
+          s.unsupportedCapabilitiesByServer,
+          saved.id
+        ),
+      }));
       await get().refreshServer(saved.id);
       get().pushToast({ kind: 'success', title: `Added ${saved.name}` });
     },
@@ -2759,6 +3007,12 @@ export const useAppStore = create<AppState>((set, get) => {
       prewarmUnsupportedServers.delete(serverId);
       fileIndexUnsupportedServers.delete(serverId);
       clearServerFileIndexCache(serverId);
+      set((s) => ({
+        unsupportedCapabilitiesByServer: omitServerCapability(
+          s.unsupportedCapabilitiesByServer,
+          serverId
+        ),
+      }));
       initialStreamSeqByServer.delete(serverId);
       snapshotSeqByServer.delete(serverId);
       legacySessionRefreshes.delete(serverId);
@@ -2783,6 +3037,12 @@ export const useAppStore = create<AppState>((set, get) => {
       prewarmUnsupportedServers.delete('local');
       fileIndexUnsupportedServers.delete('local');
       clearServerFileIndexCache('local');
+      set((s) => ({
+        unsupportedCapabilitiesByServer: omitServerCapability(
+          s.unsupportedCapabilitiesByServer,
+          'local'
+        ),
+      }));
       const info = await tauri.restartLocalBridge();
       const mergedRemoteUrls = Array.from(
         new Set(
@@ -3047,6 +3307,7 @@ export const useAppStore = create<AppState>((set, get) => {
         draftMode: null,
         draftAutoApproveAll: false,
         draftSandbox: false,
+        draftWorktreePath: opts?.worktreePath?.trim() ? opts.worktreePath.trim() : null,
         draftAdditionalDirs: [],
         composerFocusNonce: opts?.focusComposer === false ? s.composerFocusNonce : s.composerFocusNonce + 1,
         ...(s.demoMode
@@ -3122,6 +3383,19 @@ export const useAppStore = create<AppState>((set, get) => {
           sandbox,
         });
       }
+    },
+
+    setDraftWorktreePath: (path) => {
+      const clean = path?.trim() ? path.trim() : null;
+      if (clean && isForbiddenGeminiPath(clean)) {
+        get().pushToast({
+          kind: 'error',
+          title: 'Path blocked (agy ToS)',
+          detail: 'Worktree paths cannot include .gemini.',
+        });
+        return;
+      }
+      set({ draftWorktreePath: clean });
     },
 
     addDraftAdditionalDir: (dirPath) => {
@@ -3268,18 +3542,23 @@ export const useAppStore = create<AppState>((set, get) => {
         !opts?.asChildOf && existingSess
           ? persistLastProject(serverId, existingSess.project_id)
           : get().lastProjectByServer;
-      set({
-        activeServerId: serverId,
-        activeSessionId: sessionId,
-        parentBreadcrumb: opts?.asChildOf ?? null,
-        stagedAttachments: [],
-        lastProjectByServer: nextLastFromCache,
-        ...(!opts?.asChildOf && existingSess
-          ? {
-              draftProjectId: toDraftProjectValue(existingSess.project_id),
-              draftProjectManuallySelected: false,
-            }
-          : {}),
+      set((s) => {
+        const nextUnread = s.unreadBySession[key] ? { ...s.unreadBySession } : s.unreadBySession;
+        if (nextUnread !== s.unreadBySession) delete nextUnread[key];
+        return {
+          activeServerId: serverId,
+          activeSessionId: sessionId,
+          parentBreadcrumb: opts?.asChildOf ?? null,
+          stagedAttachments: [],
+          lastProjectByServer: nextLastFromCache,
+          unreadBySession: nextUnread,
+          ...(!opts?.asChildOf && existingSess
+            ? {
+                draftProjectId: toDraftProjectValue(existingSess.project_id),
+                draftProjectManuallySelected: false,
+              }
+            : {}),
+        };
       });
 
       if (get().demoMode) {
@@ -3473,6 +3752,45 @@ export const useAppStore = create<AppState>((set, get) => {
 
     createSession: async (opts) => createSessionInternal(opts),
 
+    fetchSessionItemsForExport: async (serverId, sessionId) => {
+      const state = get();
+      const key = sessionKey(serverId, sessionId);
+      const cached = state.chatItemsBySession[key];
+      if (cached && cached.length > 0) return cached;
+      if (state.demoMode) return cached ?? [];
+
+      const target = getTarget(state.servers, serverId);
+      if (!target) {
+        const err = new Error('Bridge server is not connected.');
+        get().pushToast({
+          kind: 'error',
+          title: '导出对话失败',
+          detail: err.message,
+        });
+        throw err;
+      }
+      try {
+        const history = await getSessionHistory(target, sessionId);
+        const config = get().configBySession[key] ?? null;
+        const acc = new IncrementalChatAccumulator(config);
+        acc.replaceHistory(history, config, 0);
+        const sess = (get().sessionsByServer[serverId] ?? []).find(
+          (s) => s.session_id === sessionId
+        );
+        const isIdle = sess
+          ? sess.status === 'idle' || sess.status === 'error' || Boolean(sess.parked_waiting_subagents)
+          : true;
+        return acc.snapshot([], isIdle).items;
+      } catch (err) {
+        get().pushToast({
+          kind: 'error',
+          title: '导出对话失败',
+          detail: (err as Error).message,
+        });
+        throw err;
+      }
+    },
+
     renameSessionLocal: (serverId, sessionId, title) => {
       const clean = title.trim();
       if (!clean) return;
@@ -3619,9 +3937,15 @@ export const useAppStore = create<AppState>((set, get) => {
                   s.lastProjectByServer
                 )
             : s.draftProjectId;
+        const nextUnread = { ...s.unreadBySession };
+        delete nextUnread[key];
+        const nextCheckpoints = { ...s.checkpointsBySession };
+        delete nextCheckpoints[key];
         return {
           sessionsByServer: { ...s.sessionsByServer, [serverId]: remaining },
           localQueuedPromptsBySession: nextLocalQueues,
+          unreadBySession: nextUnread,
+          checkpointsBySession: nextCheckpoints,
           activeSessionId: nextActive,
           draftProjectId: nextDraft,
           pendingPermissions: s.pendingPermissions.filter(
@@ -3988,6 +4312,7 @@ export const useAppStore = create<AppState>((set, get) => {
             projectId: draftProject,
             sandbox: initial.draftSandbox,
             additionalDirs: initial.draftAdditionalDirs,
+            ...(initial.draftWorktreePath ? { worktreePath: initial.draftWorktreePath } : {}),
           },
           initialDraftOpt ? { optMsg: initialDraftOpt, pendingDraftLocalId: localId } : undefined
         );
@@ -5253,16 +5578,29 @@ export const useAppStore = create<AppState>((set, get) => {
       }
 
       set({ rightPaneLoading: true });
+      const activeWorktreePath = resolveActiveWorktreePath(get(), projectId);
+      const wtOpts = activeWorktreePath ? { worktreePath: activeWorktreePath } : undefined;
       try {
         const [gitStatus, diffRes, gitLog, rootTree, actRes] = await Promise.all([
-          bridgeClient.getGitStatus(target, projectId).catch(() => null),
-          bridgeClient.getGitDiff(target, projectId, { staged: diffStaged }).catch(() => ({
-            path: '',
-            staged: diffStaged,
-            diff: '',
-            truncated: false,
-          })),
-          bridgeClient.getGitLog(target, projectId, 25).catch(() => []),
+          (wtOpts
+            ? bridgeClient.getGitStatus(target, projectId, wtOpts)
+            : bridgeClient.getGitStatus(target, projectId)
+          ).catch(() => null),
+          bridgeClient
+            .getGitDiff(target, projectId, {
+              staged: diffStaged,
+              ...(activeWorktreePath ? { worktreePath: activeWorktreePath } : {}),
+            })
+            .catch(() => ({
+              path: '',
+              staged: diffStaged,
+              diff: '',
+              truncated: false,
+            })),
+          (wtOpts
+            ? bridgeClient.getGitLog(target, projectId, 25, wtOpts)
+            : bridgeClient.getGitLog(target, projectId, 25)
+          ).catch(() => []),
           bridgeClient.getProjectTree(target, projectId, '').catch(() => ({
             project_id: projectId,
             path: '',
@@ -5605,6 +5943,421 @@ export const useAppStore = create<AppState>((set, get) => {
           title: '加载工作区文件索引失败',
           detail: (err as Error).message,
         });
+      }
+    },
+
+    // --- Wave 2: Commit inspection, worktrees, checkpoints & guarded git writes ---
+    loadCommitDiff: async (hash, projectIdOverride) => {
+      const cleanHash = hash.trim();
+      if (!cleanHash) return null;
+      const state = get();
+      if (state.demoMode) {
+        const entry = state.gitLog.find((c) => c.hash === cleanHash || c.short_hash === cleanHash);
+        const data: GitShowResponse = {
+          hash: entry?.hash ?? cleanHash,
+          short_hash: entry?.short_hash ?? cleanHash.slice(0, 7),
+          author: entry?.author ?? 'Demo Author',
+          date: entry?.date ?? new Date().toISOString(),
+          subject: entry?.message ?? `Commit ${cleanHash.slice(0, 7)}`,
+          message: entry?.message ?? `Commit ${cleanHash.slice(0, 7)}`,
+          body: '',
+          stat: '',
+          diff: '',
+          truncated: false,
+        };
+        set({ selectedCommitDiff: { hash: cleanHash, loading: false, data, error: null } });
+        return data;
+      }
+
+      const target = getTarget(state.servers, state.activeServerId);
+      const projectId = projectIdOverride || resolveActiveProjectId(state);
+      if (!target || !projectId) return null;
+      set({ selectedCommitDiff: { hash: cleanHash, loading: true, data: null, error: null } });
+      try {
+        const data = await bridgeClient.getGitShow(target, projectId, cleanHash);
+        if (get().selectedCommitDiff?.hash === cleanHash) {
+          set({ selectedCommitDiff: { hash: cleanHash, loading: false, data, error: null } });
+        }
+        return data;
+      } catch (err) {
+        const msg = isUnsupportedEndpointError(err)
+          ? '当前 agy-bridge 版本不支持提交详情查看，请先升级。'
+          : (err as Error).message;
+        if (get().selectedCommitDiff?.hash === cleanHash) {
+          set({ selectedCommitDiff: { hash: cleanHash, loading: false, data: null, error: msg } });
+        }
+        return null;
+      }
+    },
+
+    clearCommitDiff: () => set({ selectedCommitDiff: null }),
+
+    loadWorktrees: async (projectIdOverride, serverIdOverride) => {
+      const state = get();
+      const serverId = serverIdOverride ?? state.activeServerId;
+      const projectId = projectIdOverride || resolveActiveProjectId(state);
+      if (!projectId) return [];
+      const pk = projectKey(serverId, projectId);
+      if (state.demoMode) return state.worktreesByProject[pk] ?? [];
+      if (state.unsupportedCapabilitiesByServer[serverId]?.worktrees) return [];
+      const target = getTarget(state.servers, serverId);
+      if (!target) return [];
+
+      try {
+        const res = await bridgeClient.listWorktrees(target, projectId);
+        if (res.unsupported) {
+          set((s) => ({
+            unsupportedCapabilitiesByServer: {
+              ...s.unsupportedCapabilitiesByServer,
+              [serverId]: { ...s.unsupportedCapabilitiesByServer[serverId], worktrees: true },
+            },
+          }));
+          return [];
+        }
+        set((s) => ({
+          worktreesByProject: { ...s.worktreesByProject, [pk]: res.worktrees },
+        }));
+        return res.worktrees;
+      } catch (err) {
+        get().pushToast({
+          kind: 'error',
+          title: '加载 Git Worktrees 失败',
+          detail: (err as Error).message,
+        });
+        throw err;
+      }
+    },
+
+    createWorktree: async (projectId, req) => {
+      const state = get();
+      const serverId = state.activeServerId;
+      const target = getTarget(state.servers, serverId);
+      if (!target || !projectId) return null;
+      try {
+        const created = await bridgeClient.createWorktree(target, projectId, req);
+        const pk = projectKey(serverId, projectId);
+        set((s) => {
+          const prev = s.worktreesByProject[pk] ?? [];
+          return {
+            worktreesByProject: {
+              ...s.worktreesByProject,
+              [pk]: [...prev.filter((w) => w.path !== created.path), created],
+            },
+          };
+        });
+        return created;
+      } catch (err) {
+        if (isUnsupportedEndpointError(err)) {
+          set((s) => ({
+            unsupportedCapabilitiesByServer: {
+              ...s.unsupportedCapabilitiesByServer,
+              [serverId]: { ...s.unsupportedCapabilitiesByServer[serverId], worktrees: true },
+            },
+          }));
+        }
+        get().pushToast({
+          kind: 'error',
+          title: '创建 Worktree 失败',
+          detail: isUnsupportedEndpointError(err)
+            ? '当前 agy-bridge 版本不支持 Git Worktree，请先升级。'
+            : (err as Error).message,
+        });
+        return null;
+      }
+    },
+
+    deleteWorktree: async (projectId, opts) => {
+      const state = get();
+      const serverId = state.activeServerId;
+      const target = getTarget(state.servers, serverId);
+      if (!target || !projectId) return false;
+      try {
+        await bridgeClient.deleteWorktree(target, projectId, opts);
+        const pk = projectKey(serverId, projectId);
+        set((s) => ({
+          worktreesByProject: {
+            ...s.worktreesByProject,
+            [pk]: (s.worktreesByProject[pk] ?? []).filter((w) => w.path !== opts.path),
+          },
+          ...(s.draftWorktreePath === opts.path ? { draftWorktreePath: null } : {}),
+        }));
+        return true;
+      } catch (err) {
+        get().pushToast({
+          kind: 'error',
+          title: '删除 Worktree 失败',
+          detail: isUnsupportedEndpointError(err)
+            ? '当前 agy-bridge 版本不支持 Git Worktree，请先升级。'
+            : (err as Error).message,
+        });
+        return false;
+      }
+    },
+
+    loadCheckpoints: async (serverIdOverride, sessionIdOverride) => {
+      const state = get();
+      const serverId = serverIdOverride ?? state.activeServerId;
+      const sessionId = sessionIdOverride ?? state.activeSessionId;
+      if (!sessionId) return [];
+      const sk = sessionKey(serverId, sessionId);
+      if (state.demoMode) return state.checkpointsBySession[sk] ?? [];
+      if (state.unsupportedCapabilitiesByServer[serverId]?.checkpoints) return [];
+      const target = getTarget(state.servers, serverId);
+      if (!target) return [];
+
+      try {
+        const res = await bridgeClient.listCheckpoints(target, sessionId);
+        if (res.unsupported) {
+          set((s) => ({
+            unsupportedCapabilitiesByServer: {
+              ...s.unsupportedCapabilitiesByServer,
+              [serverId]: { ...s.unsupportedCapabilitiesByServer[serverId], checkpoints: true },
+            },
+          }));
+          return [];
+        }
+        set((s) => ({
+          checkpointsBySession: { ...s.checkpointsBySession, [sk]: res.checkpoints },
+        }));
+        return res.checkpoints;
+      } catch (err) {
+        get().pushToast({
+          kind: 'error',
+          title: '加载检查点列表失败',
+          detail: (err as Error).message,
+        });
+        throw err;
+      }
+    },
+
+    getCheckpointDiff: async (turnId, opts) => {
+      const state = get();
+      const serverId = opts?.serverId ?? state.activeServerId;
+      const sessionId = opts?.sessionId ?? state.activeSessionId;
+      if (!sessionId || state.demoMode) return null;
+      const target = getTarget(state.servers, serverId);
+      if (!target) return null;
+      try {
+        return await bridgeClient.getCheckpointDiff(target, sessionId, turnId, opts?.path);
+      } catch (err) {
+        get().pushToast({
+          kind: 'error',
+          title: '加载检查点差异失败',
+          detail: isUnsupportedEndpointError(err)
+            ? '当前 agy-bridge 版本不支持检查点，请先升级。'
+            : (err as Error).message,
+        });
+        return null;
+      }
+    },
+
+    restoreCheckpoint: async (turnId, opts) => {
+      const state = get();
+      const serverId = opts?.serverId ?? state.activeServerId;
+      const sessionId = opts?.sessionId ?? state.activeSessionId;
+      if (!sessionId || state.demoMode) return null;
+      const target = getTarget(state.servers, serverId);
+      if (!target) return null;
+      try {
+        const res = await bridgeClient.restoreCheckpoint(target, sessionId, turnId);
+        get().pushToast({
+          kind: 'success',
+          title: '已恢复到指定检查点',
+          detail: res.undo_turn_id ? `已自动保存撤销快照：${res.undo_turn_id}` : undefined,
+        });
+        void get().loadCheckpoints(serverId, sessionId).catch(() => {});
+        if (get().activeServerId === serverId && get().activeSessionId === sessionId) {
+          void get().refreshRightPane();
+        }
+        return res;
+      } catch (err) {
+        get().pushToast({
+          kind: 'error',
+          title: '恢复检查点失败',
+          detail: isUnsupportedEndpointError(err)
+            ? '当前 agy-bridge 版本不支持检查点，请先升级。'
+            : (err as Error).message,
+        });
+        return null;
+      }
+    },
+
+    loadGitBranches: async (projectIdOverride, opts) => {
+      const state = get();
+      const serverId = state.activeServerId;
+      const projectId = projectIdOverride || resolveActiveProjectId(state);
+      if (!projectId) return null;
+      const pk = projectKey(serverId, projectId);
+      if (state.demoMode) return state.gitBranchesByProject[pk] ?? null;
+      if (state.unsupportedCapabilitiesByServer[serverId]?.gitBranches) return null;
+      const target = getTarget(state.servers, serverId);
+      if (!target) return null;
+      const worktreePath = opts?.worktreePath ?? resolveActiveWorktreePath(state, projectId);
+
+      try {
+        const res = await bridgeClient.listGitBranches(target, projectId, { worktreePath });
+        if (res.unsupported) {
+          set((s) => ({
+            unsupportedCapabilitiesByServer: {
+              ...s.unsupportedCapabilitiesByServer,
+              [serverId]: { ...s.unsupportedCapabilitiesByServer[serverId], gitBranches: true },
+            },
+          }));
+          return null;
+        }
+        set((s) => ({
+          gitBranchesByProject: { ...s.gitBranchesByProject, [pk]: res },
+        }));
+        return res;
+      } catch (err) {
+        get().pushToast({
+          kind: 'error',
+          title: '加载 Git 分支失败',
+          detail: (err as Error).message,
+        });
+        throw err;
+      }
+    },
+
+    gitCheckout: async (req, projectIdOverride) => {
+      const state = get();
+      const projectId = projectIdOverride || resolveActiveProjectId(state);
+      const target = getTarget(state.servers, state.activeServerId);
+      if (!target || !projectId || state.demoMode) return false;
+      const worktreePath = req.worktree_path ?? resolveActiveWorktreePath(state, projectId);
+      try {
+        const res = await bridgeClient.gitCheckout(target, projectId, {
+          ...req,
+          ...(worktreePath ? { worktree_path: worktreePath } : {}),
+        });
+        set({ gitStatus: res.status });
+        await Promise.all([
+          get().refreshRightPane(),
+          get().loadGitBranches(projectId, { worktreePath }).catch(() => null),
+        ]);
+        return true;
+      } catch (err) {
+        get().pushToast({
+          kind: 'error',
+          title: '切换分支失败',
+          detail: isUnsupportedEndpointError(err)
+            ? '当前 agy-bridge 版本不支持分支切换，请先升级。'
+            : (err as Error).message,
+        });
+        return false;
+      }
+    },
+
+    gitStage: async (req, projectIdOverride) => {
+      const state = get();
+      const projectId = projectIdOverride || resolveActiveProjectId(state);
+      const target = getTarget(state.servers, state.activeServerId);
+      if (!target || !projectId || state.demoMode) return false;
+      const worktreePath = req.worktree_path ?? resolveActiveWorktreePath(state, projectId);
+      try {
+        const res = await bridgeClient.gitStage(target, projectId, {
+          ...req,
+          ...(worktreePath ? { worktree_path: worktreePath } : {}),
+        });
+        set({ gitStatus: res.status });
+        await get().refreshRightPane();
+        return true;
+      } catch (err) {
+        get().pushToast({
+          kind: 'error',
+          title: '暂存变更失败',
+          detail: isUnsupportedEndpointError(err)
+            ? '当前 agy-bridge 版本不支持 Git 暂存，请先升级。'
+            : (err as Error).message,
+        });
+        return false;
+      }
+    },
+
+    gitUnstage: async (req, projectIdOverride) => {
+      const state = get();
+      const projectId = projectIdOverride || resolveActiveProjectId(state);
+      const target = getTarget(state.servers, state.activeServerId);
+      if (!target || !projectId || state.demoMode) return false;
+      const worktreePath = req.worktree_path ?? resolveActiveWorktreePath(state, projectId);
+      try {
+        const res = await bridgeClient.gitUnstage(target, projectId, {
+          ...req,
+          ...(worktreePath ? { worktree_path: worktreePath } : {}),
+        });
+        set({ gitStatus: res.status });
+        await get().refreshRightPane();
+        return true;
+      } catch (err) {
+        get().pushToast({
+          kind: 'error',
+          title: '取消暂存失败',
+          detail: isUnsupportedEndpointError(err)
+            ? '当前 agy-bridge 版本不支持取消暂存，请先升级。'
+            : (err as Error).message,
+        });
+        return false;
+      }
+    },
+
+    gitDiscard: async (req, projectIdOverride) => {
+      if (!req.paths || req.paths.length === 0) return false;
+      const state = get();
+      const projectId = projectIdOverride || resolveActiveProjectId(state);
+      const target = getTarget(state.servers, state.activeServerId);
+      if (!target || !projectId || state.demoMode) return false;
+      const worktreePath = req.worktree_path ?? resolveActiveWorktreePath(state, projectId);
+      try {
+        const res = await bridgeClient.gitDiscard(target, projectId, {
+          ...req,
+          ...(worktreePath ? { worktree_path: worktreePath } : {}),
+        });
+        set({ gitStatus: res.status });
+        await get().refreshRightPane();
+        return true;
+      } catch (err) {
+        get().pushToast({
+          kind: 'error',
+          title: '丢弃变更失败',
+          detail: isUnsupportedEndpointError(err)
+            ? '当前 agy-bridge 版本不支持丢弃变更，请先升级。'
+            : (err as Error).message,
+        });
+        return false;
+      }
+    },
+
+    gitCommit: async (req, projectIdOverride) => {
+      const message = req.message.trim();
+      if (!message) {
+        get().pushToast({ kind: 'warning', title: '请输入提交说明' });
+        return false;
+      }
+      const state = get();
+      const projectId = projectIdOverride || resolveActiveProjectId(state);
+      const target = getTarget(state.servers, state.activeServerId);
+      if (!target || !projectId || state.demoMode) return false;
+      const worktreePath = req.worktree_path ?? resolveActiveWorktreePath(state, projectId);
+      try {
+        const res = await bridgeClient.gitCommit(target, projectId, {
+          message,
+          ...(worktreePath ? { worktree_path: worktreePath } : {}),
+        });
+        set({ gitStatus: res.status });
+        await Promise.all([
+          get().refreshRightPane(),
+          get().loadGitBranches(projectId, { worktreePath }).catch(() => null),
+        ]);
+        return true;
+      } catch (err) {
+        get().pushToast({
+          kind: 'error',
+          title: '提交变更失败',
+          detail: isUnsupportedEndpointError(err)
+            ? '当前 agy-bridge 版本不支持提交变更，请先升级。'
+            : (err as Error).message,
+        });
+        return false;
       }
     },
 

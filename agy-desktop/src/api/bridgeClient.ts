@@ -6,15 +6,28 @@ import type {
   BtwResponse,
   CancelTurnRequest,
   CancelTurnResponse,
+  CheckpointDiffResponse,
+  CheckpointListResponse,
+  CheckpointRestoreResponse,
   ConfigOption,
+  CreateWorktreeRequest,
+  DeleteWorktreeResponse,
   EventEnvelope,
   FileContentResponse,
   FileTreeResponse,
   ForkSessionRequest,
   ForkSessionResponse,
+  GitBranchesResponse,
+  GitCheckoutRequest,
+  GitCheckoutResponse,
+  GitCommitRequest,
+  GitCommitResponse,
   GitDiffResponse,
+  GitDiscardRequest,
+  GitDiscardResponse,
   GitLogEntry,
   GitShowResponse,
+  GitStageRequest,
   GitStatusResponse,
   McpListResponse,
   ModeOption,
@@ -40,6 +53,8 @@ import type {
   SlashCommandItem,
   SystemPermissionsStatus,
   UpdateProxyRequest,
+  WorktreeInfo,
+  WorktreeListResponse,
 } from '../types/models';
 import { bridgeHttpRequest, bridgeUploadFile, fileToBase64 } from './tauri';
 
@@ -55,6 +70,20 @@ export class BridgeApiError extends Error {
   }
 }
 
+export function isUnsupportedEndpointError(err: unknown): boolean {
+  if (!(err instanceof BridgeApiError)) return false;
+  if (err.status === 405) return true;
+  if (err.status !== 404) return false;
+  const msg = err.message.toLowerCase();
+  return !(
+    msg.includes('project not found') ||
+    msg.includes('session not found') ||
+    msg.includes('worktree not found') ||
+    msg.includes('checkpoint not found') ||
+    msg.includes('commit not found')
+  );
+}
+
 export interface BridgeTarget {
   id: string;
   baseUrl: string;
@@ -67,6 +96,7 @@ export interface CreateSessionInput {
   sandbox?: boolean;
   title?: string;
   additional_dirs?: string[];
+  worktree_path?: string;
   model?: string;
   thinking_level?: string;
 }
@@ -454,6 +484,7 @@ export const bridgeClient = {
         ...(input.additional_dirs && input.additional_dirs.length > 0
           ? { additional_dirs: input.additional_dirs }
           : {}),
+        ...(input.worktree_path?.trim() ? { worktree_path: input.worktree_path.trim() } : {}),
         ...(input.model?.trim() ? { model: input.model.trim() } : {}),
         ...(input.thinking_level?.trim() ? { thinking_level: input.thinking_level.trim() } : {}),
       },
@@ -807,18 +838,23 @@ export const bridgeClient = {
     });
   },
 
-  async getGitStatus(target: BridgeTarget, projectId: string): Promise<GitStatusResponse> {
+  async getGitStatus(
+    target: BridgeTarget,
+    projectId: string,
+    opts?: { worktreePath?: string }
+  ): Promise<GitStatusResponse> {
     return requestJson<GitStatusResponse>(
       target,
       'GET',
-      ['api', 'v1', 'projects', projectId, 'git', 'status']
+      ['api', 'v1', 'projects', projectId, 'git', 'status'],
+      { query: { worktree_path: opts?.worktreePath || undefined } }
     );
   },
 
   async getGitDiff(
     target: BridgeTarget,
     projectId: string,
-    opts?: { path?: string; staged?: boolean }
+    opts?: { path?: string; staged?: boolean; worktreePath?: string }
   ): Promise<GitDiffResponse> {
     const raw = await requestJson<Record<string, unknown>>(
       target,
@@ -828,6 +864,7 @@ export const bridgeClient = {
         query: {
           path: opts?.path ?? '',
           staged: opts?.staged ? 'true' : 'false',
+          worktree_path: opts?.worktreePath || undefined,
         },
       }
     );
@@ -866,15 +903,230 @@ export const bridgeClient = {
     };
   },
 
-  async getGitLog(target: BridgeTarget, projectId: string, limit = 30): Promise<GitLogEntry[]> {
+  async getGitLog(
+    target: BridgeTarget,
+    projectId: string,
+    limit = 30,
+    opts?: { worktreePath?: string }
+  ): Promise<GitLogEntry[]> {
     const raw = await requestJson<{ entries?: GitLogEntry[]; commits?: GitLogEntry[] } | GitLogEntry[]>(
       target,
       'GET',
       ['api', 'v1', 'projects', projectId, 'git', 'log'],
-      { query: { limit } }
+      { query: { limit, worktree_path: opts?.worktreePath || undefined } }
     );
     if (Array.isArray(raw)) return raw;
     return raw.entries ?? raw.commits ?? [];
+  },
+
+  // --- Wave 2: Git Worktrees ---
+  async listWorktrees(target: BridgeTarget, projectId: string): Promise<WorktreeListResponse> {
+    try {
+      const raw = await requestJson<Partial<WorktreeListResponse>>(
+        target,
+        'GET',
+        ['api', 'v1', 'projects', projectId, 'worktrees']
+      );
+      return {
+        project_id: String(raw.project_id ?? projectId),
+        worktrees: Array.isArray(raw.worktrees) ? raw.worktrees : [],
+      };
+    } catch (err) {
+      if (isUnsupportedEndpointError(err)) {
+        return { project_id: projectId, worktrees: [], unsupported: true };
+      }
+      throw err;
+    }
+  },
+
+  async createWorktree(
+    target: BridgeTarget,
+    projectId: string,
+    req: CreateWorktreeRequest
+  ): Promise<WorktreeInfo> {
+    const raw = await requestJson<{ worktree: WorktreeInfo }>(
+      target,
+      'POST',
+      ['api', 'v1', 'projects', projectId, 'worktrees'],
+      { body: req }
+    );
+    return raw.worktree;
+  },
+
+  async deleteWorktree(
+    target: BridgeTarget,
+    projectId: string,
+    opts: { path: string; force?: boolean; deleteBranch?: boolean }
+  ): Promise<DeleteWorktreeResponse> {
+    const raw = await requestJson<Partial<DeleteWorktreeResponse>>(
+      target,
+      'DELETE',
+      ['api', 'v1', 'projects', projectId, 'worktrees'],
+      {
+        query: {
+          path: opts.path,
+          force: opts.force ? 'true' : 'false',
+          delete_branch: opts.deleteBranch ? 'true' : 'false',
+        },
+      }
+    );
+    return {
+      removed: Boolean(raw.removed ?? true),
+      path: String(raw.path ?? opts.path),
+    };
+  },
+
+  // --- Wave 2: Private Git-Ref Turn Checkpoints ---
+  async listCheckpoints(target: BridgeTarget, sessionId: string): Promise<CheckpointListResponse> {
+    try {
+      const raw = await requestJson<Partial<CheckpointListResponse>>(
+        target,
+        'GET',
+        ['api', 'v1', 'sessions', sessionId, 'checkpoints']
+      );
+      return {
+        session_id: String(raw.session_id ?? sessionId),
+        checkpoints: Array.isArray(raw.checkpoints) ? raw.checkpoints : [],
+      };
+    } catch (err) {
+      if (isUnsupportedEndpointError(err)) {
+        return { session_id: sessionId, checkpoints: [], unsupported: true };
+      }
+      throw err;
+    }
+  },
+
+  async getCheckpointDiff(
+    target: BridgeTarget,
+    sessionId: string,
+    turnId: string,
+    path?: string
+  ): Promise<CheckpointDiffResponse> {
+    const raw = await requestJson<Partial<CheckpointDiffResponse>>(
+      target,
+      'GET',
+      ['api', 'v1', 'sessions', sessionId, 'checkpoints', turnId, 'diff'],
+      { query: { path: path || undefined } }
+    );
+    return {
+      turn_id: String(raw.turn_id ?? turnId),
+      base_commit: String(raw.base_commit ?? ''),
+      commit: String(raw.commit ?? ''),
+      files_changed: Number(raw.files_changed ?? 0),
+      additions: Number(raw.additions ?? 0),
+      deletions: Number(raw.deletions ?? 0),
+      diff: String(raw.diff ?? ''),
+      truncated: Boolean(raw.truncated),
+    };
+  },
+
+  async restoreCheckpoint(
+    target: BridgeTarget,
+    sessionId: string,
+    turnId: string
+  ): Promise<CheckpointRestoreResponse> {
+    const raw = await requestJson<Partial<CheckpointRestoreResponse>>(
+      target,
+      'POST',
+      ['api', 'v1', 'sessions', sessionId, 'checkpoints', turnId, 'restore'],
+      { body: {} }
+    );
+    return {
+      restored_turn_id: String(raw.restored_turn_id ?? turnId),
+      undo_turn_id: String(raw.undo_turn_id ?? ''),
+      commit: String(raw.commit ?? ''),
+    };
+  },
+
+  // --- Wave 2: Guarded Git Quick-Writes ---
+  async listGitBranches(
+    target: BridgeTarget,
+    projectId: string,
+    opts?: { worktreePath?: string }
+  ): Promise<GitBranchesResponse> {
+    try {
+      const raw = await requestJson<Partial<GitBranchesResponse>>(
+        target,
+        'GET',
+        ['api', 'v1', 'projects', projectId, 'git', 'branches'],
+        { query: { worktree_path: opts?.worktreePath || undefined } }
+      );
+      return {
+        current: String(raw.current ?? ''),
+        detached: Boolean(raw.detached),
+        branches: Array.isArray(raw.branches) ? raw.branches : [],
+      };
+    } catch (err) {
+      if (isUnsupportedEndpointError(err)) {
+        return { current: '', detached: false, branches: [], unsupported: true };
+      }
+      throw err;
+    }
+  },
+
+  async gitCheckout(
+    target: BridgeTarget,
+    projectId: string,
+    req: GitCheckoutRequest
+  ): Promise<GitCheckoutResponse> {
+    return requestJson<GitCheckoutResponse>(
+      target,
+      'POST',
+      ['api', 'v1', 'projects', projectId, 'git', 'checkout'],
+      { body: req }
+    );
+  },
+
+  async gitStage(
+    target: BridgeTarget,
+    projectId: string,
+    req: GitStageRequest
+  ): Promise<{ status: GitStatusResponse }> {
+    return requestJson<{ status: GitStatusResponse }>(
+      target,
+      'POST',
+      ['api', 'v1', 'projects', projectId, 'git', 'stage'],
+      { body: req }
+    );
+  },
+
+  async gitUnstage(
+    target: BridgeTarget,
+    projectId: string,
+    req: GitStageRequest
+  ): Promise<{ status: GitStatusResponse }> {
+    return requestJson<{ status: GitStatusResponse }>(
+      target,
+      'POST',
+      ['api', 'v1', 'projects', projectId, 'git', 'unstage'],
+      { body: req }
+    );
+  },
+
+  async gitDiscard(
+    target: BridgeTarget,
+    projectId: string,
+    req: GitDiscardRequest
+  ): Promise<GitDiscardResponse> {
+    return requestJson<GitDiscardResponse>(
+      target,
+      'POST',
+      ['api', 'v1', 'projects', projectId, 'git', 'discard'],
+      { body: req }
+    );
+  },
+
+  async gitCommit(
+    target: BridgeTarget,
+    projectId: string,
+    req: GitCommitRequest
+  ): Promise<GitCommitResponse> {
+    return requestJson<GitCommitResponse>(
+      target,
+      'POST',
+      ['api', 'v1', 'projects', projectId, 'git', 'commit'],
+      { body: req }
+    );
   },
 
   // --- Official Antigravity Ecosystem (MCP / Plugins / Agents) ---

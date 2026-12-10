@@ -494,4 +494,177 @@ describe('useAppStore Wave 1 queue, file index, metadata, and WS contracts', () 
       });
     });
   });
+
+  it('tracks turn.checkpoint and unreadBySession for background sessions and clears unread on selection', async () => {
+    let onFrame: ((frame: tauri.BridgeWsEventPayload) => void) | undefined;
+    vi.spyOn(tauri, 'isDemoMode').mockReturnValue(false);
+    vi.spyOn(tauri, 'onBridgeWsEvent').mockImplementation(async (cb) => {
+      onFrame = cb;
+      return () => {};
+    });
+    vi.spyOn(tauri, 'onBridgeWsState').mockResolvedValue(() => {});
+    vi.spyOn(tauri, 'onWindowsProxyChanged').mockResolvedValue(() => {});
+    vi.spyOn(tauri, 'onTrayOpenPairing').mockResolvedValue(() => {});
+    vi.spyOn(tauri, 'showNativeNotification').mockResolvedValue(undefined);
+    vi.spyOn(tauri, 'getAppPreferences').mockResolvedValue({
+      close_to_tray: true,
+      launch_at_login: false,
+      theme: 'light',
+    });
+    vi.spyOn(tauri, 'getLocalBridgeInfo').mockResolvedValue({
+      status: 'running',
+      local_url: 'http://127.0.0.1:18787',
+      remote_url: '',
+      token: 'tok_test',
+      server_name: 'PC',
+      pairing_uri: '',
+    });
+    vi.spyOn(tauri, 'listRemoteServers').mockResolvedValue([]);
+    vi.spyOn(tauri, 'getWindowsProxyStatus').mockResolvedValue(null as never);
+    vi.spyOn(bridgeClient, 'getInfo').mockResolvedValue({
+      info: {
+        server_name: 'PC',
+        bridge_version: '1.1.0',
+        agy_version: '1.5',
+        auth_status: 'authenticated',
+        agy_ready: true,
+        latest_seq: 1,
+        active_task_count: 0,
+        pending_permission_count: 0,
+      },
+      latencyMs: 1,
+    });
+    vi.spyOn(bridgeClient, 'listSessions').mockResolvedValue([
+      makeSession('sess_1', 'idle'),
+      makeSession('sess_bg', 'running'),
+    ]);
+    vi.spyOn(bridgeClient, 'listProjects').mockResolvedValue([]);
+    vi.spyOn(bridgeClient, 'listPendingPermissions').mockResolvedValue([]);
+    vi.spyOn(bridgeClient, 'getSystemProxy').mockResolvedValue(null as never);
+    vi.spyOn(bridgeClient, 'activateSession').mockResolvedValue({
+      session: makeSession('sess_bg', 'idle'),
+      session_id: 'sess_bg',
+      config: { config_options: [], modes: [], current_mode_id: 'default' },
+      available_commands: [],
+    });
+    vi.spyOn(bridgeClient, 'getSessionEvents').mockResolvedValue({ events: [], latest_seq: 5 });
+    vi.spyOn(bridgeClient, 'getSessionCommands').mockResolvedValue([]);
+    vi.spyOn(bridgeClient, 'getSessionActivity').mockResolvedValue({
+      activity: null,
+      queued_prompts: [],
+    });
+    vi.spyOn(bridgeClient, 'listSessionBranches').mockResolvedValue({
+      root_session_id: 'sess_bg',
+      current_session_id: 'sess_bg',
+      branches: [],
+    });
+
+    await useAppStore.getState().initialize();
+    useAppStore.setState({ activeSessionId: 'sess_1', unreadBySession: {}, checkpointsBySession: {} });
+
+    onFrame?.({
+      server_id: 'local',
+      data: JSON.stringify({
+        seq: 2,
+        ts: '2026-12-01T00:01:00Z',
+        session_id: 'sess_bg',
+        type: 'turn.checkpoint',
+        payload: {
+          turn_id: 'turn_9',
+          ref: 'refs/tern/checkpoints/sess_bg/turn_9',
+          commit: 'abc1234',
+          base_commit: '0001111',
+          files_changed: 2,
+          additions: 15,
+          deletions: 3,
+          phase: 'post',
+        },
+      }),
+    });
+    onFrame?.({
+      server_id: 'local',
+      data: JSON.stringify({
+        seq: 3,
+        ts: '2026-12-01T00:01:01Z',
+        session_id: 'sess_bg',
+        type: 'turn.completed',
+        payload: {},
+      }),
+    });
+    // Active session completion must not mark unread
+    onFrame?.({
+      server_id: 'local',
+      data: JSON.stringify({
+        seq: 4,
+        ts: '2026-12-01T00:01:02Z',
+        session_id: 'sess_1',
+        type: 'turn.completed',
+        payload: {},
+      }),
+    });
+
+    await vi.waitFor(() => {
+      expect(useAppStore.getState().checkpointsBySession['local::sess_bg']).toHaveLength(1);
+      expect(useAppStore.getState().unreadBySession['local::sess_bg']).toBe(true);
+    });
+    expect(useAppStore.getState().unreadBySession['local::sess_1']).toBeUndefined();
+
+    await useAppStore.getState().selectSession('local', 'sess_bg');
+    expect(useAppStore.getState().unreadBySession['local::sess_bg']).toBeUndefined();
+  });
+
+  it('hydrates unvisited session items for export, emits composer reference insert, and flags 404 unsupported worktrees/checkpoints', async () => {
+    useAppStore.setState({
+      chatItemsBySession: {},
+      unsupportedCapabilitiesByServer: {},
+      pendingComposerInsert: null,
+      composerFocusNonce: 0,
+    });
+    const eventsSpy = vi.spyOn(bridgeClient, 'getSessionEvents').mockResolvedValueOnce({
+      latest_seq: 2,
+      events: [
+        {
+          seq: 1,
+          ts: '2026-12-01T00:00:01Z',
+          session_id: 'sess_unvisited',
+          type: 'turn.started',
+          payload: { turn_id: 't1', user_message: 'Hello export' },
+        },
+        {
+          seq: 2,
+          ts: '2026-12-01T00:00:02Z',
+          session_id: 'sess_unvisited',
+          type: 'session.update',
+          payload: { kind: 'message_chunk', text: 'Exported answer' },
+        },
+      ],
+    });
+    const items = await useAppStore.getState().fetchSessionItemsForExport('local', 'sess_unvisited');
+    expect(eventsSpy).toHaveBeenCalledTimes(1);
+    expect(items).toMatchObject([
+      { kind: 'user_message', text: 'Hello export' },
+      { kind: 'agent_message', text: 'Exported answer' },
+    ]);
+
+    useAppStore.getState().insertComposerReference('@src/App.tsx:L42');
+    expect(useAppStore.getState().pendingComposerInsert).toEqual({
+      text: '@src/App.tsx:L42',
+      nonce: 1,
+    });
+    expect(useAppStore.getState().composerFocusNonce).toBe(1);
+
+    vi.spyOn(tauri, 'bridgeHttpRequest')
+      .mockResolvedValueOnce({ status: 404, body: '404 page not found', content_type: 'text/plain' })
+      .mockResolvedValueOnce({ status: 404, body: '404 page not found', content_type: 'text/plain' })
+      .mockResolvedValueOnce({ status: 500, body: 'boom', content_type: 'text/plain' });
+
+    expect(await useAppStore.getState().loadWorktrees('proj_1')).toEqual([]);
+    expect(useAppStore.getState().unsupportedCapabilitiesByServer.local?.worktrees).toBe(true);
+
+    expect(await useAppStore.getState().loadCheckpoints('local', 'sess_1')).toEqual([]);
+    expect(useAppStore.getState().unsupportedCapabilitiesByServer.local?.checkpoints).toBe(true);
+
+    await expect(useAppStore.getState().loadGitBranches('proj_1')).rejects.toThrow('boom');
+    expect(useAppStore.getState().unsupportedCapabilitiesByServer.local?.gitBranches).toBeUndefined();
+  });
 });

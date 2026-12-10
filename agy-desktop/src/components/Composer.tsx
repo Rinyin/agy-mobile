@@ -140,6 +140,7 @@ export function Composer() {
   const composerFocusNonce = useAppStore((s) => s.composerFocusNonce);
   const composerDraftText = useAppStore((s) => s.composerDraftText);
   const composerDraftNonce = useAppStore((s) => s.composerDraftNonce);
+  const pendingComposerInsert = useAppStore((s) => s.pendingComposerInsert);
   const stagedAttachments = useAppStore((s) => s.stagedAttachments);
   const isSendingPrompt = useAppStore((s) => s.isSendingPrompt);
   const btwCard = useAppStore((s) => s.btwCard);
@@ -232,6 +233,7 @@ export function Composer() {
   const dragDepthRef = useRef(0);
   const escArmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingMentionPickRef = useRef<string | null>(null);
+  const lastInsertNonceRef = useRef(0);
   const historyNavRef = useRef<PromptHistoryNavState>(INITIAL_HISTORY_NAV);
   const prevThreadKeyRef = useRef(threadKey);
   const skipNextDraftScheduleRef = useRef(true);
@@ -412,6 +414,32 @@ export function Composer() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [composerDraftNonce, composerDraftText]);
+
+  // Splice inline references (e.g. `@path:L42-L50` from DiffInspector) at current caret without discarding draft
+  useEffect(() => {
+    if (!pendingComposerInsert || pendingComposerInsert.nonce <= lastInsertNonceRef.current) return;
+    lastInsertNonceRef.current = pendingComposerInsert.nonce;
+    const raw = pendingComposerInsert.text;
+    const el = textareaRef.current;
+    const current = liveDraftRef.current.text;
+    const start = el?.selectionStart ?? current.length;
+    const end = el?.selectionEnd ?? start;
+    const before = current.slice(0, start);
+    const after = current.slice(end);
+    const needsLeadSpace = before.length > 0 && !/\s$/.test(before) && !/^\s/.test(raw);
+    const needsTrailSpace = !/\s$/.test(raw) && (after.length === 0 || !/^\s/.test(after));
+    const inserted = `${needsLeadSpace ? ' ' : ''}${raw}${needsTrailSpace ? ' ' : ''}`;
+    const next = `${before}${inserted}${after}`;
+    const nextPos = before.length + inserted.length;
+    historyNavRef.current = INITIAL_HISTORY_NAV;
+    liveDraftRef.current.text = next;
+    setText(next);
+    setCursorPos(nextPos);
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+      textareaRef.current?.setSelectionRange(nextPos, nextPos);
+    });
+  }, [pendingComposerInsert]);
 
   // Auto-resize textarea smoothly
   useEffect(() => {

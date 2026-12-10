@@ -364,6 +364,7 @@ export interface SessionSummary {
   session_id: string;
   project_id: string;
   cwd: string;
+  worktree_path?: string;
   pool: string;
   title: string;
   pinned?: boolean;
@@ -760,6 +761,145 @@ export interface GitShowResponse {
   stat: string;
   diff: string;
   truncated: boolean;
+}
+
+// --- Wave 2: Git Worktrees, Turn Checkpoints & Guarded Git Quick-Writes ---
+
+export interface WorktreeInfo {
+  path: string;
+  slug: string;
+  branch: string;
+  head: string;
+  is_main: boolean;
+  managed: boolean;
+  locked: boolean;
+  dirty: boolean;
+  dirty_count: number;
+}
+
+export interface WorktreeListResponse {
+  project_id: string;
+  worktrees: WorktreeInfo[];
+  unsupported?: boolean;
+}
+
+export interface CreateWorktreeRequest {
+  name: string;
+  branch?: string;
+  base_ref?: string;
+  create_branch?: boolean;
+}
+
+export interface DeleteWorktreeResponse {
+  removed: boolean;
+  path: string;
+}
+
+export type CheckpointPhase = 'pre' | 'post' | 'pre_restore' | 'restore';
+
+export interface CheckpointInfo {
+  turn_id: string;
+  ref: string;
+  commit: string;
+  base_commit: string;
+  files_changed: number;
+  additions: number;
+  deletions: number;
+  created_at: string;
+  phase?: CheckpointPhase;
+}
+
+export interface CheckpointListResponse {
+  session_id: string;
+  checkpoints: CheckpointInfo[];
+  unsupported?: boolean;
+}
+
+export interface CheckpointDiffResponse {
+  turn_id: string;
+  base_commit: string;
+  commit: string;
+  files_changed: number;
+  additions: number;
+  deletions: number;
+  diff: string;
+  truncated: boolean;
+}
+
+export interface CheckpointRestoreResponse {
+  restored_turn_id: string;
+  undo_turn_id: string;
+  commit: string;
+}
+
+export interface GitBranchInfo {
+  name: string;
+  short_hash: string;
+  upstream: string;
+  current: boolean;
+}
+
+export interface GitBranchesResponse {
+  current: string;
+  detached: boolean;
+  branches: GitBranchInfo[];
+  unsupported?: boolean;
+}
+
+export interface GitCheckoutRequest {
+  branch: string;
+  create?: boolean;
+  base_ref?: string;
+  worktree_path?: string;
+}
+
+export interface GitCheckoutResponse {
+  branch: string;
+  status: GitStatusResponse;
+}
+
+export interface GitStageRequest {
+  paths?: string[];
+  all?: boolean;
+  worktree_path?: string;
+}
+
+export interface GitDiscardRequest {
+  paths: string[];
+  worktree_path?: string;
+}
+
+export interface GitDiscardResponse {
+  discarded: string[];
+  status: GitStatusResponse;
+}
+
+export interface GitCommitRequest {
+  message: string;
+  worktree_path?: string;
+}
+
+export interface GitCommitResponse {
+  commit: GitLogEntry;
+  status: GitStatusResponse;
+}
+
+export interface CommitDiffState {
+  hash: string;
+  loading: boolean;
+  data: GitShowResponse | null;
+  error: string | null;
+}
+
+export interface PendingComposerInsert {
+  text: string;
+  nonce: number;
+}
+
+export interface UnsupportedServerCapabilities {
+  worktrees?: boolean;
+  checkpoints?: boolean;
+  gitBranches?: boolean;
 }
 
 export interface GitLogEntry {

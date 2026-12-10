@@ -7,6 +7,7 @@ import {
   type MentionTrigger,
   type SlashTrigger,
 } from '../utils/mentionFilter';
+import { fuzzyMatch, type FuzzyBand } from './fuzzy';
 
 /**
  * Debounced, stale-guarded `@` mention search machine and prompt reference formatting.
@@ -99,19 +100,9 @@ export function toIndexedFile(rawPath: string): IndexedFile {
   };
 }
 
-// --- Deterministic fuzzy matcher with character highlight indices ---
-// Note: kept self-contained in Wave 1 so fe-composer and fe-palette stay strictly disjoint;
-// can optionally reuse `src/lib/fuzzy.ts` post-merge.
+// --- Shared 5-band fuzzy matcher (`src/lib/fuzzy.ts`) with dir/name split indices ---
 
-export type MentionFuzzyBand = 'exact' | 'prefix' | 'substring' | 'fuzzy' | 'secondary';
-
-const BAND_ORDER: Record<MentionFuzzyBand, number> = {
-  exact: 0,
-  prefix: 1,
-  substring: 2,
-  fuzzy: 3,
-  secondary: 4,
-};
+export type MentionFuzzyBand = FuzzyBand;
 
 export interface RankedMentionFile extends IndexedFile {
   matches: number[];
@@ -121,72 +112,7 @@ export interface RankedMentionFile extends IndexedFile {
   score: number;
 }
 
-function isBoundary(s: string, i: number): boolean {
-  if (i === 0) return true;
-  const prev = s[i - 1] ?? '';
-  const curr = s[i] ?? '';
-  if (/[\s/\\_.-]/.test(prev)) return true;
-  return prev >= 'a' && prev <= 'z' && curr >= 'A' && curr <= 'Z';
-}
-
-function matchWithIndices(
-  rawQuery: string,
-  rawTarget: string
-): { band: MentionFuzzyBand; score: number; matches: number[] } | null {
-  const q = rawQuery.trim().toLowerCase();
-  const t = rawTarget.toLowerCase();
-  if (!q || !t) return null;
-
-  if (t === q) {
-    return {
-      band: 'exact',
-      score: 1,
-      matches: Array.from({ length: q.length }, (_, i) => i),
-    };
-  }
-  if (t.startsWith(q)) {
-    return {
-      band: 'prefix',
-      score: 0.5 + q.length / (2 * t.length),
-      matches: Array.from({ length: q.length }, (_, i) => i),
-    };
-  }
-  const subIdx = t.indexOf(q);
-  if (subIdx !== -1) {
-    return {
-      band: 'substring',
-      score: Math.min(1, 0.5 + q.length / (2 * t.length) + (isBoundary(rawTarget, subIdx) ? 0.1 : 0)),
-      matches: Array.from({ length: q.length }, (_, i) => subIdx + i),
-    };
-  }
-
-  let cur = 0;
-  let prev = -1;
-  let boundaries = 0;
-  let consecutive = 0;
-  let gap = 0;
-  const matches: number[] = [];
-  for (const ch of q) {
-    const idx = t.indexOf(ch, cur);
-    if (idx === -1) return null;
-    matches.push(idx);
-    if (isBoundary(rawTarget, idx)) boundaries += 1;
-    if (prev !== -1) {
-      const dist = idx - prev - 1;
-      if (dist === 0) consecutive += 1;
-      gap += dist;
-    }
-    prev = idx;
-    cur = idx + 1;
-  }
-  const score =
-    0.35 +
-    (boundaries / q.length) * 0.45 +
-    (q.length === 1 ? 0 : consecutive / (q.length - 1)) * 0.25 -
-    (gap / t.length) * 0.1 -
-    ((t.length - q.length) / t.length) * 0.1;
-  return { band: 'fuzzy', score: Math.max(0, Math.min(1, score)), matches };
-}
+const BASENAME_MATCH_BONUS = 600;
 
 function splitPathMatches(
   dir: string,
@@ -217,7 +143,7 @@ export function rankMentionFiles(
       matches: [],
       nameMatches: [],
       dirMatches: [],
-      band: 'secondary',
+      band: 'subsequence',
       score: 0,
     }));
   }
@@ -227,19 +153,18 @@ export function rankMentionFiles(
 
   for (const file of files) {
     const nameOffset = file.dir.length > 0 ? file.dir.length + 1 : 0;
-    const baseHit = !queryHasSlash ? matchWithIndices(query, file.name) : null;
-    const pathHit = matchWithIndices(query, file.path);
+    const baseHit = !queryHasSlash ? fuzzyMatch(query, file.name) : null;
+    const pathHit = fuzzyMatch(query, file.path);
     if (!baseHit && !pathHit) continue;
 
-    if (baseHit && (!pathHit || BAND_ORDER[baseHit.band] <= BAND_ORDER[pathHit.band])) {
-      const shifted = baseHit.matches.map((i) => i + nameOffset);
+    if (baseHit && (!pathHit || baseHit.score + BASENAME_MATCH_BONUS >= pathHit.score)) {
       ranked.push({
         ...file,
-        matches: shifted,
+        matches: baseHit.matches.map((i) => i + nameOffset),
         dirMatches: [],
         nameMatches: baseHit.matches,
         band: baseHit.band,
-        score: baseHit.score + 0.08,
+        score: baseHit.score + BASENAME_MATCH_BONUS,
       });
     } else if (pathHit) {
       const { dirMatches, nameMatches } = splitPathMatches(file.dir, pathHit.matches);
@@ -248,7 +173,7 @@ export function rankMentionFiles(
         matches: pathHit.matches,
         dirMatches,
         nameMatches,
-        band: pathHit.band === 'fuzzy' ? 'secondary' : pathHit.band,
+        band: pathHit.band,
         score: pathHit.score,
       });
     }
@@ -256,7 +181,6 @@ export function rankMentionFiles(
 
   ranked.sort(
     (a, b) =>
-      BAND_ORDER[a.band] - BAND_ORDER[b.band] ||
       b.score - a.score ||
       a.path.length - b.path.length ||
       a.path.localeCompare(b.path)

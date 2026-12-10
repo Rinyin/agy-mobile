@@ -5,6 +5,9 @@
  */
 
 import { useEffect, useRef } from 'react';
+import { isImeComposing, type ImeKeyLike } from './ime';
+
+export { isImeComposing, type ImeKeyLike };
 
 export type ShortcutCategory = 'navigation' | 'session' | 'inspector' | 'composer';
 
@@ -54,32 +57,6 @@ export interface KeybindingContext {
   terminalFocus: boolean;
   hasSession: boolean;
   hasProject: boolean;
-}
-
-export interface ImeKeyLike {
-  isComposing?: boolean;
-  key?: string;
-  keyCode?: number;
-  nativeEvent?: {
-    isComposing?: boolean;
-    key?: string;
-    keyCode?: number;
-  };
-}
-
-/**
- * Guards against CJK / dead-key IME composition commits (Enter, Backspace, arrows, etc.).
- * Inline-exported here so `fe-palette` stays standalone; can be unified with `src/lib/ime.ts` post-merge.
- */
-export function isImeComposing(event: ImeKeyLike): boolean {
-  return Boolean(
-    event.isComposing ||
-      event.nativeEvent?.isComposing ||
-      event.key === 'Process' ||
-      event.nativeEvent?.key === 'Process' ||
-      event.keyCode === 229 ||
-      event.nativeEvent?.keyCode === 229
-  );
 }
 
 export function isMacPlatform(): boolean {

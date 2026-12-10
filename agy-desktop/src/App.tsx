@@ -36,9 +36,8 @@ export function App() {
   const setSidebarWidth = useAppStore((s) => s.setSidebarWidth);
   const setRightPaneWidth = useAppStore((s) => s.setRightPaneWidth);
   const setTerminalHeight = useAppStore((s) => s.setTerminalHeight);
+  const focusComposer = useAppStore((s) => s.focusComposer);
 
-  // Local UI modal state kept standalone so fe-palette compiles cleanly before store merge
-  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [paletteInitialMode, setPaletteInitialMode] = useState<PaletteMode>('all');
   // Lazy-mount TerminalDrawer on first open, then keep alive via CSS hidden so ConPTY shells persist
   const [terminalMounted, setTerminalMounted] = useState(terminalOpen);
@@ -52,17 +51,6 @@ export function App() {
       setTerminalMounted(true);
     }
   }, [terminalOpen]);
-
-  useEffect(() => {
-    if (activeModal !== null && shortcutsOpen) {
-      setShortcutsOpen(false);
-    }
-  }, [activeModal, shortcutsOpen]);
-
-  const focusComposer = useCallback(() => {
-    const el = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Prompt input"]');
-    el?.focus();
-  }, []);
 
   const focusSidebarFilter = useCallback(() => {
     const state = useAppStore.getState();
@@ -130,34 +118,29 @@ export function App() {
   }, []);
 
   const openShortcuts = useCallback(() => {
-    useAppStore.getState().setActiveModal(null);
-    setShortcutsOpen(true);
+    useAppStore.getState().setActiveModal('shortcuts');
   }, []);
 
-  const getKeybindingContext = useCallback(
-    (event: KeyboardEvent): KeybindingContext => {
-      const state = useAppStore.getState();
-      const modalOpen = state.activeModal !== null || shortcutsOpen || state.previewAttachment !== null;
-      const terminalFocus = isTerminalTarget(event.target);
-      const editable = isEditableTarget(event.target);
-      const projects = state.projectsByServer[state.activeServerId] ?? [];
-      return {
-        noModal: !modalOpen,
-        modalOpen,
-        notTyping: !editable,
-        terminalFocus,
-        hasSession: state.activeSessionId !== null,
-        hasProject: projects.length > 0,
-      };
-    },
-    [shortcutsOpen]
-  );
+  const getKeybindingContext = useCallback((event: KeyboardEvent): KeybindingContext => {
+    const state = useAppStore.getState();
+    const modalOpen = state.activeModal !== null || state.previewAttachment !== null;
+    const terminalFocus = isTerminalTarget(event.target);
+    const editable = isEditableTarget(event.target);
+    const projects = state.projectsByServer[state.activeServerId] ?? [];
+    return {
+      noModal: !modalOpen,
+      modalOpen,
+      notTyping: !editable,
+      terminalFocus,
+      hasSession: state.activeSessionId !== null,
+      hasProject: projects.length > 0,
+    };
+  }, []);
 
   const shortcutHandlers = useMemo<ShortcutHandlers>(
     () => ({
       'palette.open': () => {
         const state = useAppStore.getState();
-        setShortcutsOpen(false);
         if (state.activeModal === 'command-palette' && paletteInitialMode === 'all') {
           state.setActiveModal(null);
         } else {
@@ -167,7 +150,6 @@ export function App() {
       },
       'palette.quickOpen': () => {
         const state = useAppStore.getState();
-        setShortcutsOpen(false);
         if (state.activeModal === 'command-palette' && paletteInitialMode === 'files') {
           state.setActiveModal(null);
         } else {
@@ -176,13 +158,8 @@ export function App() {
         }
       },
       'shortcuts.open': () => {
-        setShortcutsOpen((prev) => {
-          const next = !prev;
-          if (next) {
-            useAppStore.getState().setActiveModal(null);
-          }
-          return next;
-        });
+        const state = useAppStore.getState();
+        state.setActiveModal(state.activeModal === 'shortcuts' ? null : 'shortcuts');
       },
       'session.new': () => {
         useAppStore.getState().startNewDraft();
@@ -239,15 +216,10 @@ export function App() {
         }
       },
       'settings.open': () => {
-        setShortcutsOpen(false);
         useAppStore.getState().setActiveModal('settings');
       },
       'modal.close': () => {
         const state = useAppStore.getState();
-        if (shortcutsOpen) {
-          setShortcutsOpen(false);
-          return;
-        }
         if (state.previewAttachment !== null) {
           state.setPreviewAttachment(null);
           return;
@@ -257,7 +229,7 @@ export function App() {
         }
       },
     }),
-    [focusComposer, focusSidebarFilter, paletteInitialMode, shortcutsOpen, switchVisibleSession]
+    [focusComposer, focusSidebarFilter, paletteInitialMode, switchVisibleSession]
   );
 
   useKeybindings(shortcutHandlers, getKeybindingContext);
@@ -316,7 +288,9 @@ export function App() {
           onFocusSidebarFilter={focusSidebarFilter}
         />
       )}
-      {shortcutsOpen && <ShortcutCheatsheetModal onClose={() => setShortcutsOpen(false)} />}
+      {activeModal === 'shortcuts' && (
+        <ShortcutCheatsheetModal onClose={() => useAppStore.getState().setActiveModal(null)} />
+      )}
       <AttachmentPreviewModal />
       <ToastHost />
     </div>
