@@ -388,3 +388,21 @@ kbd,
     );
   }
 }
+
+
+/* In-conversation Find Bar (CSS Custom Highlight API + non-invasive active-row ring) */
+::highlight(tern-find) {
+  background-color: color-mix(in srgb, var(--warn) 28%, transparent);
+  color: inherit;
+}
+
+::highlight(tern-find-active) {
+  background-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  color: inherit;
+}
+
+[data-find-active="true"] {
+  border-radius: 12px;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 55%, transparent);
+  transition: box-shadow 140ms ease;
+}

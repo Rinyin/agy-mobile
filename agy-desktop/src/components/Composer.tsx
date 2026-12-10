@@ -53,7 +53,15 @@ import {
   type LocalQueuedPrompt,
   type PromptHistoryNavState,
 } from '../lib/composerDraftStore';
+import { fuzzyMatch } from '../lib/fuzzy';
 import { useImeComposition } from '../lib/ime';
+import {
+  PROMPT_SNIPPETS_STORAGE_KEY,
+  expandPromptSnippet,
+  loadPromptSnippets,
+  type PromptSnippet,
+} from '../lib/promptSnippets';
+import { resolveEffectiveWorktreePath } from '../lib/worktreePath';
 import {
   detectActiveSlashTrigger,
   detectMentionTrigger,
@@ -70,6 +78,7 @@ import {
   applyRecentConfigToTemplate,
   findModelConfigOption,
   findThinkingConfigOption,
+  gitBranchCacheKey,
   sessionKey,
   useAppStore,
 } from '../state/useAppStore';
@@ -94,7 +103,6 @@ import {
   formatTokenCount,
   formatTps,
 } from '../utils/format';
-import { BranchSwitcher } from './BranchSwitcher';
 import { MarkdownBlock } from './MarkdownBlock';
 import { QueuedRunsTray, type TrayQueueItem } from './QueuedRunsTray';
 import { WorkspaceTargetPicker } from './WorkspaceTargetPicker';
@@ -136,7 +144,10 @@ export function Composer() {
   const draftMode = useAppStore((s) => s.draftMode);
   const draftAutoApproveAll = useAppStore((s) => s.draftAutoApproveAll);
   const draftSandbox = useAppStore((s) => s.draftSandbox);
+  const draftWorktreePath = useAppStore((s) => s.draftWorktreePath);
   const draftAdditionalDirs = useAppStore((s) => s.draftAdditionalDirs);
+  const gitStatus = useAppStore((s) => s.gitStatus);
+  const gitBranchesByProject = useAppStore((s) => s.gitBranchesByProject);
   const composerFocusNonce = useAppStore((s) => s.composerFocusNonce);
   const composerDraftText = useAppStore((s) => s.composerDraftText);
   const composerDraftNonce = useAppStore((s) => s.composerDraftNonce);
@@ -198,6 +209,10 @@ export function Composer() {
     () => sessions.find((s) => s.session_id === activeSessionId) ?? null,
     [sessions, activeSessionId]
   );
+  const activeProject = useMemo(() => {
+    if (!activeSession?.project_id) return null;
+    return projects.find((p) => p.id === activeSession.project_id) ?? null;
+  }, [activeSession?.project_id, projects]);
   const draftProject = useMemo(() => {
     if (!draftProjectId || draftProjectId === PROJECT_FILTER_NONE) return null;
     return projects.find((p) => p.id === draftProjectId) ?? null;
@@ -215,6 +230,8 @@ export function Composer() {
   // Custom rounded popovers (zero native <select>!)
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
+  const [confirmBypassInMenu, setConfirmBypassInMenu] = useState(false);
+  const [savedSnippets, setSavedSnippets] = useState<PromptSnippet[]>(() => loadPromptSnippets());
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [contextPopoverOpen, setContextPopoverOpen] = useState(false);
   const [extraDirInput, setExtraDirInput] = useState('');
@@ -227,6 +244,7 @@ export function Composer() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const plusRef = useRef<HTMLDivElement>(null);
   const modeRef = useRef<HTMLDivElement>(null);
+  const cancelBypassBtnRef = useRef<HTMLButtonElement>(null);
   const modelRef = useRef<HTMLDivElement>(null);
   const contextRef = useRef<HTMLDivElement>(null);
   const acOptionRefs = useRef<(HTMLButtonElement | null)[]>([]);
@@ -516,10 +534,66 @@ export function Composer() {
     searchFiles: searchWorkspaceFiles,
   });
 
+  const isSlashTriggerActive = Boolean(slashTrigger);
+  useEffect(() => {
+    if (isSlashTriggerActive) {
+      setSavedSnippets(loadPromptSnippets());
+    }
+  }, [isSlashTriggerActive]);
+
+  useEffect(() => {
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === null || ev.key === PROMPT_SNIPPETS_STORAGE_KEY) {
+        setSavedSnippets(loadPromptSnippets());
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
+
+  useEffect(() => {
+    if (!modeMenuOpen) {
+      setConfirmBypassInMenu(false);
+    }
+  }, [modeMenuOpen]);
+
+  useEffect(() => {
+    if (confirmBypassInMenu) {
+      cancelBypassBtnRef.current?.focus();
+    }
+  }, [confirmBypassInMenu]);
+
   const slashMatches = useMemo(
     () => (slashTrigger ? filterVisibleSlashCommands(liveCommands, slashTrigger.query) : []),
     [slashTrigger, liveCommands]
   );
+  const liveCommandNames = useMemo(
+    () => new Set(liveCommands.map((c) => c.name.trim().toLowerCase())),
+    [liveCommands]
+  );
+  const snippetMatches = useMemo<PromptSnippet[]>(() => {
+    if (!slashTrigger) return [];
+    const q = slashTrigger.query.trim();
+    const eligible = savedSnippets.filter((snip) => {
+      const trig = snip.trigger.toLowerCase();
+      return trig !== 'logout' && !liveCommandNames.has(trig);
+    });
+    if (!q) return eligible;
+    return eligible
+      .map((snip) => {
+        const triggerHit = fuzzyMatch(q, snip.trigger);
+        const titleHit = fuzzyMatch(q, snip.title);
+        const score = Math.max(
+          triggerHit ? triggerHit.score + 50 : -Infinity,
+          titleHit ? titleHit.score : -Infinity
+        );
+        return { snip, score };
+      })
+      .filter((entry) => Number.isFinite(entry.score))
+      .sort((a, b) => b.score - a.score)
+      .map((entry) => entry.snip);
+  }, [slashTrigger, savedSnippets, liveCommandNames]);
+  const totalSlashEntries = slashMatches.length + snippetMatches.length;
   const mentionMatches = mentionSearch.items;
   const showMentionPopover = Boolean(
     mentionTrigger &&
@@ -529,11 +603,11 @@ export function Composer() {
         mentionSearch.error ||
         (mentionTrigger.query.trim().length > 0 && !mentionSearch.isStale))
   );
-  const showSlashPopover = Boolean(slashTrigger && slashMatches.length > 0);
+  const showSlashPopover = Boolean(slashTrigger && totalSlashEntries > 0);
   const isAutocompleteOpen = showSlashPopover || showMentionPopover;
 
   const activeListCount = showSlashPopover
-    ? slashMatches.length
+    ? totalSlashEntries
     : showMentionPopover && !mentionSearch.isStale
       ? mentionMatches.length
       : 0;
@@ -555,6 +629,42 @@ export function Composer() {
     liveDraftRef.current.text = next;
     setText(next);
     const nextPos = name.length + 2;
+    setCursorPos(nextPos);
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+      textareaRef.current?.setSelectionRange(nextPos, nextPos);
+    });
+  };
+
+  const applySnippetCompletion = (snippet: PromptSnippet) => {
+    if (!slashTrigger) return;
+    const targetProject = activeProject ?? draftProject;
+    const effectiveWorktree = resolveEffectiveWorktreePath({
+      session: activeSession,
+      projectRoot: targetProject?.path,
+      draftWorktreePath,
+    });
+    const cwd = effectiveWorktree || activeSession?.cwd || targetProject?.path || '';
+    const branchKey = targetProject
+      ? gitBranchCacheKey(activeServerId, targetProject.id, effectiveWorktree)
+      : '';
+    const branch =
+      (branchKey ? gitBranchesByProject[branchKey]?.current : undefined) ||
+      gitStatus?.branch ||
+      targetProject?.git_branch ||
+      '';
+    const expanded = expandPromptSnippet(snippet.body, {
+      branch,
+      project: targetProject?.name ?? '',
+      cwd,
+    });
+    const trailing = text.slice(slashTrigger.endIndex).trimStart();
+    const next = trailing ? `${expanded} ${trailing}` : expanded;
+    historyNavRef.current = INITIAL_HISTORY_NAV;
+    setDismissedTrigger(null);
+    liveDraftRef.current.text = next;
+    setText(next);
+    const nextPos = expanded.length;
     setCursorPos(nextPos);
     requestAnimationFrame(() => {
       textareaRef.current?.focus();
@@ -786,8 +896,14 @@ export function Composer() {
         }
         if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey)) {
           e.preventDefault();
-          if (showSlashPopover && slashMatches[selectedAcIndex]) {
-            applySlashCompletion(slashMatches[selectedAcIndex].name);
+          if (showSlashPopover) {
+            const matchedCmd = slashMatches[selectedAcIndex];
+            const matchedSnippet = snippetMatches[selectedAcIndex - slashMatches.length];
+            if (matchedCmd) {
+              applySlashCompletion(matchedCmd.name);
+            } else if (matchedSnippet) {
+              applySnippetCompletion(matchedSnippet);
+            }
           } else if (showMentionPopover && !mentionSearch.isStale && mentionMatches[selectedAcIndex]) {
             applyMentionCompletion(mentionMatches[selectedAcIndex].path);
           }
@@ -834,6 +950,7 @@ export function Composer() {
     ) {
       e.preventDefault();
       e.stopPropagation();
+      e.nativeEvent.stopImmediatePropagation();
       startEditingQueueItem(trayItems[trayItems.length - 1]);
       return;
     }
@@ -1179,37 +1296,85 @@ export function Composer() {
           <div
             role="listbox"
             aria-label="Slash commands"
-            className="absolute bottom-full left-0 right-0 z-30 mb-2 max-h-60 overflow-y-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-popover)]"
+            className="absolute bottom-full -left-1 -right-1 z-30 mb-2 max-h-64 overflow-y-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 shadow-2xl ring-1 ring-[var(--border-strong)]/50"
           >
-            <div className="mb-1 flex items-center gap-1.5 px-2.5 text-[11px] font-medium text-[var(--ink-faint)]">
-              <Slash className="h-3 w-3" />
-              <span>命令</span>
-            </div>
-            {slashMatches.map((cmd, idx) => (
-              <button
-                key={cmd.name}
-                ref={(el) => {
-                  acOptionRefs.current[idx] = el;
-                }}
-                type="button"
-                role="option"
-                aria-selected={idx === selectedAcIndex}
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  applySlashCompletion(cmd.name);
-                }}
-                className={`flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] transition ${
-                  idx === selectedAcIndex
-                    ? 'bg-[var(--bg-surface-hover)] text-[var(--ink-primary)]'
-                    : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-surface-subtle)]'
-                }`}
-              >
-                <span className="font-mono font-medium text-[var(--accent-ink)]">/{cmd.name}</span>
-                <span className="truncate text-[11.5px] text-[var(--ink-muted)]">
-                  {cmd.description}
-                </span>
-              </button>
-            ))}
+            {slashMatches.length > 0 && (
+              <>
+                <div className="mb-1 flex items-center gap-1.5 px-2.5 text-[11px] font-medium text-[var(--ink-faint)]">
+                  <Slash className="h-3 w-3" />
+                  <span>命令</span>
+                </div>
+                {slashMatches.map((cmd, idx) => (
+                  <button
+                    key={cmd.name}
+                    ref={(el) => {
+                      acOptionRefs.current[idx] = el;
+                    }}
+                    type="button"
+                    role="option"
+                    aria-selected={idx === selectedAcIndex}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      applySlashCompletion(cmd.name);
+                    }}
+                    className={`flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] transition ${
+                      idx === selectedAcIndex
+                        ? 'bg-[var(--bg-surface-hover)] text-[var(--ink-primary)]'
+                        : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-surface-subtle)]'
+                    }`}
+                  >
+                    <span className="font-mono font-medium text-[var(--accent-ink)]">/{cmd.name}</span>
+                    <span className="truncate text-[11.5px] text-[var(--ink-muted)]">
+                      {cmd.description}
+                    </span>
+                  </button>
+                ))}
+              </>
+            )}
+            {snippetMatches.length > 0 && (
+              <div className={slashMatches.length > 0 ? 'mt-1.5 border-t border-[var(--border-subtle)] pt-1.5' : ''}>
+                <div className="mb-1 flex items-center gap-1.5 px-2.5 text-[11px] font-medium text-[var(--ink-faint)]">
+                  <Sparkles className="h-3 w-3" />
+                  <span>片段 · Snippets</span>
+                </div>
+                {snippetMatches.map((snip, sIdx) => {
+                  const flatIdx = slashMatches.length + sIdx;
+                  return (
+                    <button
+                      key={snip.id}
+                      ref={(el) => {
+                        acOptionRefs.current[flatIdx] = el;
+                      }}
+                      type="button"
+                      role="option"
+                      data-testid={`slash-snippet-${snip.trigger}`}
+                      aria-selected={flatIdx === selectedAcIndex}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applySnippetCompletion(snip);
+                      }}
+                      className={`flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] transition ${
+                        flatIdx === selectedAcIndex
+                          ? 'bg-[var(--bg-surface-hover)] text-[var(--ink-primary)]'
+                          : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-surface-subtle)]'
+                      }`}
+                    >
+                      <span className="inline-flex min-w-0 items-center gap-1.5">
+                        <span className="font-mono font-medium text-[var(--accent-ink)]">
+                          /{snip.trigger}
+                        </span>
+                        <span className="rounded-full bg-[var(--bg-surface-subtle)] px-1.5 py-px text-[10px] font-medium text-[var(--ink-faint)]">
+                          片段
+                        </span>
+                      </span>
+                      <span className="truncate text-[11.5px] text-[var(--ink-muted)]">
+                        {snip.title}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 
@@ -1218,7 +1383,7 @@ export function Composer() {
             role="listbox"
             aria-label="Workspace file mentions"
             aria-busy={mentionSearch.isSearching}
-            className="absolute bottom-full left-0 right-0 z-30 mb-2 max-h-60 overflow-y-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-popover)]"
+            className="absolute bottom-full -left-1 -right-1 z-30 mb-2 max-h-60 overflow-y-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 shadow-2xl ring-1 ring-[var(--border-strong)]/50"
           >
             <div className="mb-1 flex items-center justify-between gap-2 px-2.5 text-[11px] font-medium text-[var(--ink-faint)]">
               <span className="inline-flex items-center gap-1.5">
@@ -1640,15 +1805,15 @@ export function Composer() {
                               key={m.id}
                               type="button"
                               onClick={() => {
+                                if (isBypassOpt && !isBypassActive) {
+                                  setConfirmBypassInMenu(true);
+                                  return;
+                                }
+                                setConfirmBypassInMenu(false);
                                 setModeMenuOpen(false);
                                 if (!activeSessionId) {
                                   setDraftMode(isBypassOpt ? 'bypass' : m.id, isBypassOpt);
-                                } else if (isBypassOpt) {
-                                  void patchActiveSessionConfig({
-                                    mode: 'bypass',
-                                    auto_approve_all: true,
-                                  });
-                                } else {
+                                } else if (!isBypassOpt) {
                                   void patchActiveSessionConfig({
                                     mode: m.id,
                                     auto_approve_all: false,
@@ -1679,6 +1844,47 @@ export function Composer() {
                           );
                         })}
                       </div>
+                      {confirmBypassInMenu && (
+                        <div
+                          data-testid="composer-bypass-confirm"
+                          className="mt-1.5 rounded-xl border border-[var(--warn)]/45 bg-[var(--warn-soft)] p-2 text-[11.5px] text-[var(--warn)]"
+                        >
+                          <p className="m-0 font-medium leading-snug">
+                            开启后将自动批准所有工具与命令执行，确认切换为完全访问？
+                          </p>
+                          <div className="mt-2 flex items-center justify-end gap-1.5">
+                            <button
+                              ref={cancelBypassBtnRef}
+                              type="button"
+                              onClick={() => setConfirmBypassInMenu(false)}
+                              className="rounded-md bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] ring-1 ring-[var(--border-subtle)] transition hover:text-[var(--ink-primary)]"
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') e.preventDefault();
+                              }}
+                              onClick={() => {
+                                setConfirmBypassInMenu(false);
+                                setModeMenuOpen(false);
+                                if (!activeSessionId) {
+                                  setDraftMode('bypass', true);
+                                } else {
+                                  void patchActiveSessionConfig({
+                                    mode: 'bypass',
+                                    auto_approve_all: true,
+                                  });
+                                }
+                              }}
+                              className="rounded-md bg-[var(--warn)] px-2 py-0.5 text-[11px] font-semibold text-white transition hover:brightness-95"
+                            >
+                              确认开启
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
               </div>
@@ -1943,8 +2149,6 @@ export function Composer() {
             </span>
 
             <WorkspaceTargetPicker placement="up" variant="strip" />
-
-            <BranchSwitcher placement="up" />
 
             {(activeSession?.pool === 'sandbox' || (!activeSessionId && draftSandbox)) && (
               <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--ok-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--ok)]">

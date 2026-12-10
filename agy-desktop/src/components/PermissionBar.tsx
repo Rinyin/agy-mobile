@@ -8,7 +8,7 @@ import {
   ShieldCheck,
   Terminal,
 } from 'lucide-react';
-import type { PendingPermission } from '../types/models';
+import type { PendingPermission, PermissionOption } from '../types/models';
 import { MiniDiffPreview } from './TimelineItems';
 
 interface PermissionBarProps {
@@ -18,11 +18,26 @@ interface PermissionBarProps {
   onAllowAllInSession?: (perm: PendingPermission) => Promise<void>;
 }
 
+type PendingAllowAllTarget =
+  | { mode: 'session'; label: string }
+  | { mode: 'option'; optionId: string; label: string };
+
+function isSessionAllowAllOption(opt: PermissionOption): boolean {
+  const token = `${opt.kind || ''} ${opt.option_id || ''}`;
+  if (/(?:allow[_-]?always|allow[_-]?all|allow[_-]?session|\bbypass\b)/i.test(token)) {
+    return true;
+  }
+  const label = (opt.label || '').trim().toLowerCase();
+  return label === 'allow all in session' || label === 'allow always';
+}
+
 /**
  * Graded Permission Approval Bar:
  * - Clearly differentiates `low` vs `high` risk (fail-closed HIGH)
  * - Paginates queued approvals (`1 / N`) and resets `diffExpanded` + confirm step per `req_id`
- * - Requires an explicit inline two-step confirmation before enabling Allow All / bypass mode
+ * - Deduplicates session-wide allow buttons and requires an explicit inline two-step
+ *   confirmation (`Cancel`-focused, `Enter`-blocked) for both `onAllowAllInSession`
+ *   and any ACP `allow_always` / session-wide allow option
  * - Surfaces ACP `_meta['agy.security.warning']` annotations and renders all dynamic options.
  */
 export const PermissionBar = memo(function PermissionBar({
@@ -34,7 +49,7 @@ export const PermissionBar = memo(function PermissionBar({
   const [selectedReqId, setSelectedReqId] = useState<string | null>(null);
   const [submittingId, setSubmittingId] = useState<string | null>(null);
   const [diffExpanded, setDiffExpanded] = useState(false);
-  const [confirmAllowAll, setConfirmAllowAll] = useState(false);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingAllowAllTarget | null>(null);
   const cancelConfirmBtnRef = useRef<HTMLButtonElement>(null);
 
   const matchedIdx = selectedReqId
@@ -46,19 +61,42 @@ export const PermissionBar = memo(function PermissionBar({
 
   useEffect(() => {
     setDiffExpanded(false);
-    setConfirmAllowAll(false);
+    setPendingConfirm(null);
   }, [currentReqId]);
 
   useEffect(() => {
-    if (confirmAllowAll) {
+    if (pendingConfirm) {
       // Focus Cancel so an accidental Enter press cannot enable bypass mode.
       cancelConfirmBtnRef.current?.focus();
     }
-  }, [confirmAllowAll]);
+  }, [pendingConfirm]);
 
   if (!current) return null;
   const isHigh = current.risk_level === 'high';
   const total = permissions.length;
+  const sessionAllowOptions: PermissionOption[] = [];
+  const regularOptions: PermissionOption[] = [];
+  for (const opt of current.options) {
+    if (isSessionAllowAllOption(opt)) {
+      sessionAllowOptions.push(opt);
+    } else {
+      regularOptions.push(opt);
+    }
+  }
+  const primaryAllowAllTarget: PendingAllowAllTarget | null = onAllowAllInSession
+    ? { mode: 'session', label: 'Allow All in Session' }
+    : sessionAllowOptions.length === 1
+      ? {
+          mode: 'option',
+          optionId: sessionAllowOptions[0].option_id,
+          label: sessionAllowOptions[0].label || 'Allow All in Session',
+        }
+      : null;
+  // Only expose secondary ACP allow_always choices on the right when no single merged handler owns them;
+  // every such button still flows through the identical two-step inline confirmation.
+  const extraAllowAllOptions =
+    !onAllowAllInSession && sessionAllowOptions.length > 1 ? sessionAllowOptions : [];
+
   const securityWarnings = Array.from(
     new Set(
       current.options
@@ -75,7 +113,7 @@ export const PermissionBar = memo(function PermissionBar({
 
   const handleChoose = async (optionId: string) => {
     if (submittingId) return;
-    setConfirmAllowAll(false);
+    setPendingConfirm(null);
     setSubmittingId(optionId);
     try {
       await onRespond(current, optionId);
@@ -85,11 +123,22 @@ export const PermissionBar = memo(function PermissionBar({
   };
 
   const handleConfirmAllowAll = async () => {
-    if (submittingId || !onAllowAllInSession) return;
-    setConfirmAllowAll(false);
-    setSubmittingId('__allow_all__');
+    if (submittingId || !pendingConfirm) return;
+    const target = pendingConfirm;
+    setPendingConfirm(null);
+    if (target.mode === 'session') {
+      if (!onAllowAllInSession) return;
+      setSubmittingId('__allow_all__');
+      try {
+        await onAllowAllInSession(current);
+      } finally {
+        setSubmittingId(null);
+      }
+      return;
+    }
+    setSubmittingId(target.optionId);
     try {
-      await onAllowAllInSession(current);
+      await onRespond(current, target.optionId);
     } finally {
       setSubmittingId(null);
     }
@@ -101,11 +150,11 @@ export const PermissionBar = memo(function PermissionBar({
       aria-label="Permission approval required"
       data-approval-stack=""
       data-session-id={sessionId || current.session_id}
-      className={`mx-auto mb-2.5 w-full max-w-[780px] overflow-hidden rounded-2xl border bg-[var(--bg-surface)] shadow-[var(--shadow-composer)] ${
+      className={`mx-auto mb-2 w-full max-w-[780px] overflow-hidden rounded-2xl border bg-[var(--bg-surface)] shadow-[var(--shadow-composer)] ${
         isHigh ? 'border-[var(--warn)]/45' : 'border-[var(--border-strong)]'
       }`}
     >
-      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3.5 py-2">
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3.5 py-1.5">
         <div className="flex min-w-0 items-center gap-2">
           {isHigh ? (
             <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--warn-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--warn)]">
@@ -152,7 +201,7 @@ export const PermissionBar = memo(function PermissionBar({
         )}
       </div>
 
-      <div className="space-y-2 px-3.5 py-2.5">
+      <div className="space-y-1.5 px-3.5 py-2">
         {current.summary && (
           <p className="m-0 text-[12.5px] text-[var(--ink-secondary)]">{current.summary}</p>
         )}
@@ -195,52 +244,73 @@ export const PermissionBar = memo(function PermissionBar({
           </div>
         ))}
 
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-          {onAllowAllInSession ? (
-            confirmAllowAll ? (
-              <div
-                data-testid="allow-all-confirm"
-                className="inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-[var(--warn)]/45 bg-[var(--warn-soft)] px-2.5 py-1 text-[11.5px] text-[var(--warn)]"
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+          {pendingConfirm ? (
+            <div
+              data-testid="allow-all-confirm"
+              className="inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-[var(--warn)]/45 bg-[var(--warn-soft)] px-2.5 py-1 text-[11.5px] text-[var(--warn)]"
+            >
+              <span className="font-medium">
+                {pendingConfirm.mode === 'session'
+                  ? '允许本会话后续全部操作？'
+                  : `确认启用「${pendingConfirm.label}」？`}
+              </span>
+              <button
+                ref={cancelConfirmBtnRef}
+                type="button"
+                onClick={() => setPendingConfirm(null)}
+                className="rounded-md bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] ring-1 ring-[var(--border-subtle)] transition hover:text-[var(--ink-primary)]"
               >
-                <span className="font-medium">允许本会话后续全部操作？</span>
-                <button
-                  ref={cancelConfirmBtnRef}
-                  type="button"
-                  onClick={() => setConfirmAllowAll(false)}
-                  className="rounded-md bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] ring-1 ring-[var(--border-subtle)] transition hover:text-[var(--ink-primary)]"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  disabled={submittingId !== null}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') e.preventDefault();
-                  }}
-                  onClick={() => void handleConfirmAllowAll()}
-                  className="rounded-md bg-[var(--warn)] px-2 py-0.5 text-[11px] font-semibold text-white transition hover:brightness-95 disabled:opacity-50"
-                >
-                  Confirm Allow All
-                </button>
-              </div>
-            ) : (
+                Cancel
+              </button>
               <button
                 type="button"
                 disabled={submittingId !== null}
-                onClick={() => setConfirmAllowAll(true)}
-                title="Enable Allow All (Bypass) mode for this session after confirmation"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--warn)]/35 bg-[var(--warn-soft)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--warn)] transition hover:brightness-95 disabled:opacity-50"
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') e.preventDefault();
+                }}
+                onClick={() => void handleConfirmAllowAll()}
+                className="rounded-md bg-[var(--warn)] px-2 py-0.5 text-[11px] font-semibold text-white transition hover:brightness-95 disabled:opacity-50"
               >
-                <ShieldCheck className="h-3.5 w-3.5" />
-                <span>Allow All in Session</span>
+                Confirm Allow All
               </button>
-            )
+            </div>
+          ) : primaryAllowAllTarget ? (
+            <button
+              type="button"
+              disabled={submittingId !== null}
+              onClick={() => setPendingConfirm(primaryAllowAllTarget)}
+              title="Enable Allow All (Bypass) mode for this session after confirmation"
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-[var(--warn)]/35 bg-[var(--warn-soft)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--warn)] transition hover:brightness-95 disabled:opacity-50"
+            >
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+              <span>{primaryAllowAllTarget.label}</span>
+            </button>
           ) : (
             <span />
           )}
 
           <div className="flex flex-wrap items-center justify-end gap-1.5">
-            {current.options.map((opt) => {
+            {extraAllowAllOptions.map((opt) => (
+              <button
+                key={opt.option_id}
+                type="button"
+                disabled={submittingId !== null}
+                onClick={() =>
+                  setPendingConfirm({
+                    mode: 'option',
+                    optionId: opt.option_id,
+                    label: opt.label || 'Allow All in Session',
+                  })
+                }
+                title={opt.security_warning || '需要二次确认后启用'}
+                className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--warn)]/35 bg-[var(--warn-soft)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--warn)] transition hover:brightness-95 disabled:opacity-50"
+              >
+                <ShieldCheck className="h-3 w-3 shrink-0" />
+                <span>{opt.label}</span>
+              </button>
+            ))}
+            {regularOptions.map((opt) => {
               const isReject = /reject|deny|cancel/i.test(opt.kind || opt.option_id);
               const isPrimary = /allow_once|allow$/i.test(opt.kind || opt.option_id);
               return (
@@ -250,7 +320,7 @@ export const PermissionBar = memo(function PermissionBar({
                   disabled={submittingId !== null}
                   onClick={() => void handleChoose(opt.option_id)}
                   title={opt.security_warning || undefined}
-                  className={`rounded-lg px-3 py-1.5 text-[12px] font-medium transition disabled:opacity-50 ${
+                  className={`whitespace-nowrap rounded-lg px-3 py-1 text-[12px] font-medium transition disabled:opacity-50 ${
                     isPrimary
                       ? 'bg-[var(--ink-primary)] text-[var(--bg-surface)] hover:opacity-90'
                       : isReject

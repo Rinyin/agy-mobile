@@ -105,7 +105,7 @@ export function QueuedRunsTray({
   return (
     <div
       data-testid="queued-prompts-strip"
-      className="relative z-0 mx-3 -mb-3.5 rounded-t-[18px] border border-b-0 border-[var(--border-card)] bg-[var(--bg-surface-subtle)] px-2 pt-2 pb-[18px]"
+      className="relative z-0 mx-3 -mb-3.5 rounded-t-[18px] border border-b-0 border-[var(--border-card)] bg-[var(--bg-surface-subtle)] px-2 pt-1.5 pb-[16px]"
     >
       {/* Compact pullout header + inline paused bar */}
       <div className="mb-1 flex items-center justify-between gap-2 px-1.5 text-[11px]">
@@ -147,12 +147,12 @@ export function QueuedRunsTray({
           )}
         </div>
 
-        <span className="hidden shrink-0 text-[10.5px] text-[var(--ink-faint)] sm:inline">
+        <span className="hidden shrink-0 whitespace-nowrap text-[10.5px] text-[var(--ink-faint)] sm:inline">
           {editingQueueId
             ? '编辑排队项 · Enter 保存 · Esc 取消'
             : isRunning
-              ? 'Alt+↑ 编辑 · Ctrl+Enter 插话'
-              : 'Alt+↑ 编辑末尾'}
+              ? 'Alt+↑ 编辑 · Ctrl+Enter 立即发 #1'
+              : 'Alt+↑ 编辑末尾 · Ctrl+Enter 发 #1'}
         </span>
       </div>
 
@@ -271,7 +271,15 @@ export function QueuedRunsTray({
                   disabled={promotingQueueId !== null}
                   onPointerDown={(e) => e.preventDefault()}
                   onClick={() => onPromote(item.queue_id)}
-                  title={isRunning ? '插话并立即发送 (Ctrl+Enter)' : '立即发送'}
+                  title={
+                    idx === 0
+                      ? isRunning
+                        ? '立即插话发送队首 #1 (Ctrl+Enter)'
+                        : '立即发送队首 #1 (Ctrl+Enter)'
+                      : isRunning
+                        ? '插话并立即发送'
+                        : '立即发送'
+                  }
                   className={`inline-flex h-6 items-center gap-1 rounded-full px-2 text-[11px] font-medium transition disabled:opacity-50 ${
                     emphasizeHeadAction
                       ? 'bg-[var(--ink-primary)] text-[var(--bg-surface)] hover:opacity-90'

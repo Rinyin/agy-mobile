@@ -28,8 +28,17 @@ import type {
 import { BranchSwitcher } from './BranchSwitcher';
 import { BrandMark } from './BrandMark';
 import { Composer } from './Composer';
+import { ConversationFindBar } from './ConversationFindBar';
 import { PermissionBar } from './PermissionBar';
 import { CheckpointTurnFooter, TimelineEntryView } from './TimelineItems';
+import { TurnOutlineRail, type TurnOutlineItem } from './TurnOutlineRail';
+
+const JUMP_PILL_MIN_SCROLL_DISTANCE_PX = 160;
+
+function isErrorChatItem(item: ChatItem): boolean {
+  if (item.kind === 'error_notice') return true;
+  return item.kind === 'tool_call' && item.status === 'failed';
+}
 
 const EMPTY_SESSIONS: SessionSummary[] = [];
 const EMPTY_PROJECTS: ProjectSummary[] = [];
@@ -181,16 +190,59 @@ export function ChatCanvas() {
     [pendingPermissions, activeServerId, activeSessionId]
   );
 
+  const outlineTurns = useMemo<TurnOutlineItem[]>(
+    () =>
+      turnSections
+        .filter((s) => s.userEntry !== null)
+        .map((section, idx) => {
+          const rawText =
+            section.userEntry?.item.kind === 'user_message' ? section.userEntry.item.text : '';
+          const compact = rawText.replace(/\s+/g, ' ').trim();
+          const label = compact
+            ? compact.length > 110
+              ? `${compact.slice(0, 110)}…`
+              : compact
+            : `Turn ${idx + 1}`;
+          const hasError = section.bodyEntries.some((entry) =>
+            entry.type === 'single'
+              ? isErrorChatItem(entry.item)
+              : entry.items.some(isErrorChatItem)
+          );
+          const checkpoint = section.turnId ? checkpointByTurnId.get(section.turnId) ?? null : null;
+          return { turnKey: section.turnKey, label, hasError, checkpoint };
+        }),
+    [turnSections, checkpointByTurnId]
+  );
+
+  const tailItemForFind = displayItems[displayItems.length - 1];
+  const findContentVersion =
+    displayItems.length * 100_000 +
+    (tailItemForFind && 'text' in tailItemForFind ? tailItemForFind.text.length : 0);
+
   const mainRef = useRef<HTMLElement>(null);
+  const viewportHostRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const footerDockRef = useRef<HTMLDivElement>(null);
   const approvalHostRef = useRef<HTMLDivElement>(null);
   const prevItemCountRef = useRef(displayItems.length);
   const prevTailLenRef = useRef(0);
+  const autoScrollRef = useRef(true);
 
   const [autoScroll, setAutoScroll] = useState(true);
+  const [farFromBottom, setFarFromBottom] = useState(false);
+  const [approvalPinnedVisible, setApprovalPinnedVisible] = useState(false);
+  const [viewportWidth, setViewportWidth] = useState(0);
+  const [scrollClientHeight, setScrollClientHeight] = useState(0);
   const [unseenUpdates, setUnseenUpdates] = useState(0);
   const [rewindNoticeVisible, setRewindNoticeVisible] = useState(false);
+
+  const measureApprovalVisible = useCallback(() => {
+    const el = approvalHostRef.current?.querySelector<HTMLElement>('[data-approval-stack]');
+    if (!el || typeof window === 'undefined') return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.height <= 0) return false;
+    return rect.top >= 0 && rect.bottom <= window.innerHeight + 4;
+  }, []);
 
   // Hydrate recorded checkpoints for live sessions (graceful no-op on 404/405 legacy bridges)
   useEffect(() => {
@@ -214,29 +266,51 @@ export function ChatCanvas() {
 
   // Deterministically re-enable autoScroll & reset transient banners on session switch
   useEffect(() => {
+    autoScrollRef.current = true;
     setAutoScroll(true);
+    setFarFromBottom(false);
     setUnseenUpdates(0);
     setRewindNoticeVisible(false);
+    setApprovalPinnedVisible(measureApprovalVisible());
     prevItemCountRef.current = displayItems.length;
     const tail = displayItems[displayItems.length - 1];
     prevTailLenRef.current = tail && 'text' in tail ? tail.text.length : 0;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeServerId, activeSessionId]);
 
-  // Expose live measured footer dock height as `--composer-height`
+  // Expose live measured footer dock height as `--composer-height` and keep bottom anchor pinned when dock grows
   useEffect(() => {
     const mainEl = mainRef.current;
     const dockEl = footerDockRef.current;
+    const hostEl = viewportHostRef.current;
     if (!mainEl || !dockEl) return;
-    const syncHeight = () => {
+    const syncLayout = () => {
       mainEl.style.setProperty('--composer-height', `${Math.round(dockEl.getBoundingClientRect().height)}px`);
+      if (hostEl) {
+        const nextWidth = Math.round(hostEl.getBoundingClientRect().width);
+        setViewportWidth((prev) => (prev === nextWidth ? prev : nextWidth));
+      }
+      const scroller = scrollRef.current;
+      if (scroller) {
+        const nextH = Math.round(scroller.clientHeight);
+        setScrollClientHeight((prev) => (prev === nextH ? prev : nextH));
+        if (autoScrollRef.current) {
+          scroller.scrollTop = scroller.scrollHeight;
+        }
+      }
+      setApprovalPinnedVisible(measureApprovalVisible());
     };
-    syncHeight();
+    syncLayout();
     if (typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(syncHeight);
+    const ro = new ResizeObserver(syncLayout);
     ro.observe(dockEl);
+    if (hostEl) ro.observe(hostEl);
     return () => ro.disconnect();
-  }, []);
+  }, [measureApprovalVisible]);
+
+  useEffect(() => {
+    setApprovalPinnedVisible(measureApprovalVisible());
+  }, [activeSessionPerms.length, measureApprovalVisible]);
 
   useStickyPromptClip(scrollRef, key, turnSections.length);
 
@@ -265,9 +339,14 @@ export function ChatCanvas() {
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const atBottom = distanceFromBottom < 80;
+    const isFar = distanceFromBottom >= JUMP_PILL_MIN_SCROLL_DISTANCE_PX;
+    autoScrollRef.current = atBottom;
     setAutoScroll(atBottom);
+    setFarFromBottom(isFar);
+    setScrollClientHeight(Math.round(el.clientHeight));
+    setApprovalPinnedVisible(measureApprovalVisible());
     if (atBottom) setUnseenUpdates(0);
-  }, []);
+  }, [measureApprovalVisible]);
 
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current;
@@ -275,7 +354,9 @@ export function ChatCanvas() {
       el.scrollTo?.({ top: el.scrollHeight, behavior: 'smooth' });
       if (!el.scrollTo) el.scrollTop = el.scrollHeight;
     }
+    autoScrollRef.current = true;
     setAutoScroll(true);
+    setFarFromBottom(false);
     setUnseenUpdates(0);
   }, []);
 
@@ -341,7 +422,9 @@ export function ChatCanvas() {
   const needsAuth = activeServer?.info?.auth_status === 'unauthenticated';
   const proxyPendingReload = Boolean(activeServer?.proxyStatus?.reload_pending);
   const hasPendingApproval = activeSessionPerms.length > 0;
-  const showJumpPill = !autoScroll && Boolean(activeSession) && entries.length > 0;
+  const showApprovalJump = hasPendingApproval && !approvalPinnedVisible;
+  const showJumpPill = farFromBottom && !autoScroll && Boolean(activeSession) && entries.length > 0;
+  const isCompactScrollViewport = scrollClientHeight > 0 && scrollClientHeight < 280;
 
   return (
     <main
@@ -454,8 +537,18 @@ export function ChatCanvas() {
         </div>
       )}
 
-      {/* Relative timeline viewport host (anchors scroll-to-bottom / Jump-to-approval pill cleanly above dock) */}
-      <div className="relative flex min-h-0 flex-1 flex-col">
+      {/* Relative timeline viewport host (anchors find bar, outline rail, and jump pill cleanly above dock) */}
+      <div ref={viewportHostRef} className="relative flex min-h-0 flex-1 flex-col">
+        <ConversationFindBar
+          containerRef={scrollRef}
+          sessionId={activeSessionId}
+          contentVersion={findContentVersion}
+        />
+        <TurnOutlineRail
+          turns={outlineTurns}
+          scrollContainerRef={scrollRef}
+          viewportWidth={viewportWidth}
+        />
         <div
           ref={scrollRef}
           onScroll={handleScroll}
@@ -525,11 +618,13 @@ export function ChatCanvas() {
                   <section
                     key={section.turnKey}
                     data-turn-section=""
+                    data-turn-key={section.turnKey}
                     data-turn-id={section.turnId || undefined}
                     className="space-y-1"
                   >
                     {section.userEntry && (
                       <div
+                        data-find-item=""
                         data-sticky-prompt={enableSticky ? '' : undefined}
                         className={enableSticky ? 'tern-sticky-prompt' : undefined}
                       >
@@ -554,19 +649,20 @@ export function ChatCanvas() {
                               ? checkpoint
                               : null;
                           return (
-                            <TimelineEntryView
-                              key={entry.stableKey}
-                              entry={entry}
-                              checkpoint={attachCheckpoint}
-                              isSessionActive={isSessionActive}
-                              onPreviewAttachment={handlePreviewAttachment}
-                              onOpenFileLink={openFileLink}
-                              onRewind={handleRewind}
-                              onEditAndResend={handleEditAndResend}
-                              onFork={handleFork}
-                              onLoadCheckpointDiff={handleLoadCheckpointDiff}
-                              onRestoreCheckpoint={handleRestoreCheckpoint}
-                            />
+                            <div key={entry.stableKey} data-find-item="">
+                              <TimelineEntryView
+                                entry={entry}
+                                checkpoint={attachCheckpoint}
+                                isSessionActive={isSessionActive}
+                                onPreviewAttachment={handlePreviewAttachment}
+                                onOpenFileLink={openFileLink}
+                                onRewind={handleRewind}
+                                onEditAndResend={handleEditAndResend}
+                                onFork={handleFork}
+                                onLoadCheckpointDiff={handleLoadCheckpointDiff}
+                                onRestoreCheckpoint={handleRestoreCheckpoint}
+                              />
+                            </div>
                           );
                         })}
                         {renderStandaloneCheckpoint && checkpoint && (
@@ -588,8 +684,13 @@ export function ChatCanvas() {
 
         {/* Dynamic Jump-to-bottom / Jump-to-approval pill (adapted from Hermes scroll-to-bottom-button.tsx, MIT) */}
         {showJumpPill && (
-          <div className="pointer-events-none absolute bottom-3 left-1/2 z-20 -translate-x-1/2">
-            {hasPendingApproval ? (
+          <div
+            data-find-ignore="true"
+            className={`pointer-events-none absolute z-20 ${
+              isCompactScrollViewport ? 'right-4 bottom-2' : 'bottom-3 left-1/2 -translate-x-1/2'
+            }`}
+          >
+            {showApprovalJump ? (
               <button
                 type="button"
                 data-testid="jump-to-approval-pill"
