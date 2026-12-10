@@ -3,44 +3,40 @@ import {
   ArrowLeft,
   Bot,
   ChevronRight,
-  Code2,
-  Columns2,
-  FileCode2,
   FileDiff,
-  Folder,
   FolderOpen,
-  GitBranch,
-  GitCommitHorizontal,
   Loader2,
   MessageSquare,
   RefreshCw,
-  Rows2,
-  Terminal,
   Users,
 } from 'lucide-react';
-import * as tauri from '../api/tauri';
-import { PROJECT_FILTER_NONE, sessionKey, useAppStore } from '../state/useAppStore';
-import type { ChatItem, GitDiffFile, ProjectSummary, RightPaneTab, SessionSummary } from '../types/models';
+import { sessionKey, useAppStore } from '../state/useAppStore';
+import type { ChatItem, RightPaneTab } from '../types/models';
 import { buildChatTimelineEntries } from '../state/chatAccumulator';
-import { buildSplitDiffRows } from '../utils/diffParser';
-import { detectLanguageFromPath, tokenizeCode } from '../utils/syntax';
+import { DiffInspector } from './DiffInspector';
+import { FilesGitInspector } from './FilesGitInspector';
+import { WorktreeModal } from './modals/WorktreeModal';
 import { TimelineEntryView } from './TimelineItems';
-
-const EMPTY_PROJECTS: ProjectSummary[] = [];
-const EMPTY_SESSIONS: SessionSummary[] = [];
 
 export function RightPane() {
   const rightPaneOpen = useAppStore((s) => s.rightPaneOpen);
   const rightPaneWidth = useAppStore((s) => s.rightPaneWidth);
   const rightPaneTab = useAppStore((s) => s.rightPaneTab);
   const rightPaneLoading = useAppStore((s) => s.rightPaneLoading);
+  const gitStatus = useAppStore((s) => s.gitStatus);
   const setRightPaneTab = useAppStore((s) => s.setRightPaneTab);
   const refreshRightPane = useAppStore((s) => s.refreshRightPane);
 
+  const [worktreeProjectId, setWorktreeProjectId] = useState<string | null>(null);
+
   if (!rightPaneOpen) return null;
 
-  const tabs: { id: RightPaneTab; label: string; icon: typeof FileDiff }[] = [
-    { id: 'diff', label: 'Diff', icon: FileDiff },
+  const dirtyCount = gitStatus
+    ? gitStatus.staged.length + gitStatus.unstaged.length + gitStatus.untracked.length
+    : 0;
+
+  const tabs: { id: RightPaneTab; label: string; icon: typeof FileDiff; badge?: number }[] = [
+    { id: 'diff', label: 'Diff', icon: FileDiff, badge: dirtyCount > 0 ? dirtyCount : undefined },
     { id: 'files', label: 'Files & Git', icon: FolderOpen },
     { id: 'swarm', label: 'Swarm', icon: Users },
   ];
@@ -69,6 +65,14 @@ export function RightPane() {
               >
                 <Icon className="h-3.5 w-3.5" strokeWidth={1.75} />
                 <span>{tab.label}</span>
+                {tab.badge !== undefined && (
+                  <span
+                    aria-hidden="true"
+                    className="rounded-full bg-[var(--accent-soft)] px-1.5 text-[9.5px] font-semibold tabular-nums text-[var(--accent-ink)]"
+                  >
+                    {tab.badge}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -87,594 +91,19 @@ export function RightPane() {
 
       {/* Tab Body */}
       <div className="min-h-0 flex-1 overflow-hidden">
-        {rightPaneTab === 'diff' && <DiffTabView />}
-        {rightPaneTab === 'files' && <FilesGitTabView />}
+        {rightPaneTab === 'diff' && <DiffInspector />}
+        {rightPaneTab === 'files' && (
+          <FilesGitInspector onOpenWorktrees={(pid) => setWorktreeProjectId(pid)} />
+        )}
         {rightPaneTab === 'swarm' && <SwarmTabView />}
       </div>
+
+      <WorktreeModal
+        open={worktreeProjectId !== null}
+        projectId={worktreeProjectId ?? ''}
+        onClose={() => setWorktreeProjectId(null)}
+      />
     </aside>
-  );
-}
-
-function DiffTabView() {
-  const diffFiles = useAppStore((s) => s.diffFiles);
-  const diffStaged = useAppStore((s) => s.diffStaged);
-  const diffViewMode = useAppStore((s) => s.diffViewMode);
-  const selectedDiffPath = useAppStore((s) => s.selectedDiffPath);
-  const gitStatus = useAppStore((s) => s.gitStatus);
-
-  const setDiffStaged = useAppStore((s) => s.setDiffStaged);
-  const setDiffViewMode = useAppStore((s) => s.setDiffViewMode);
-  const selectDiffPath = useAppStore((s) => s.selectDiffPath);
-
-  const activeFile = useMemo(
-    () => diffFiles.find((f) => f.path === selectedDiffPath) ?? diffFiles[0] ?? null,
-    [diffFiles, selectedDiffPath]
-  );
-
-  return (
-    <div className="flex h-full flex-col">
-      {/* Toolbar: Staged/Unstaged + Unified/Split */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3 py-2">
-        <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-0.5 text-[11px]">
-          <button
-            type="button"
-            onClick={() => void setDiffStaged(false)}
-            className={`rounded-md px-2 py-0.5 font-medium transition ${
-              !diffStaged
-                ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-[var(--shadow-card)]'
-                : 'text-[var(--ink-muted)]'
-            }`}
-          >
-            Unstaged
-          </button>
-          <button
-            type="button"
-            onClick={() => void setDiffStaged(true)}
-            className={`rounded-md px-2 py-0.5 font-medium transition ${
-              diffStaged
-                ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-[var(--shadow-card)]'
-                : 'text-[var(--ink-muted)]'
-            }`}
-          >
-            Staged
-          </button>
-        </div>
-
-        <div className="flex items-center gap-1">
-          {gitStatus && (
-            <span className="mr-1 font-mono text-[11px]">
-              <span className="text-[var(--ok)]">+{gitStatus.total_additions}</span>{' '}
-              <span className="text-[var(--danger)]">-{gitStatus.total_deletions}</span>
-            </span>
-          )}
-          <button
-            type="button"
-            onClick={() => setDiffViewMode('unified')}
-            title="Unified diff"
-            className={`rounded p-1 ${
-              diffViewMode === 'unified'
-                ? 'bg-[var(--bg-surface-active)] text-[var(--ink-primary)]'
-                : 'text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)]'
-            }`}
-          >
-            <Rows2 className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setDiffViewMode('split')}
-            title="Side-by-side split diff"
-            className={`rounded p-1 ${
-              diffViewMode === 'split'
-                ? 'bg-[var(--bg-surface-active)] text-[var(--ink-primary)]'
-                : 'text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)]'
-            }`}
-          >
-            <Columns2 className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      </div>
-
-      {/* Changed File List */}
-      {diffFiles.length === 0 ? (
-        <div className="flex flex-1 flex-col items-center justify-center px-6 text-center text-[12.5px] text-[var(--ink-muted)]">
-          <FileDiff className="mb-2 h-7 w-7 text-[var(--ink-faint)]" strokeWidth={1.5} />
-          <p className="m-0 font-medium text-[var(--ink-secondary)]">Working tree clean</p>
-          <p className="mt-1 text-[11.5px] text-[var(--ink-faint)]">
-            No {diffStaged ? 'staged' : 'unstaged'} changes in this workspace.
-          </p>
-        </div>
-      ) : (
-        <div className="flex min-h-0 flex-1 flex-col">
-          <div className="max-h-36 shrink-0 space-y-0.5 overflow-y-auto border-b border-[var(--border-subtle)] p-2">
-            {diffFiles.map((f) => {
-              const selected = activeFile?.path === f.path;
-              return (
-                <button
-                  key={f.path}
-                  type="button"
-                  onClick={() => selectDiffPath(f.path)}
-                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-left text-[12px] transition ${
-                    selected
-                      ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-[var(--shadow-card)] ring-1 ring-[var(--border-subtle)]'
-                      : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-surface-hover)]'
-                  }`}
-                >
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <span
-                      className={`w-3.5 shrink-0 text-center font-mono text-[10.5px] font-bold ${
-                        f.status === 'A'
-                          ? 'text-[var(--ok)]'
-                          : f.status === 'D'
-                            ? 'text-[var(--danger)]'
-                            : 'text-[var(--warn)]'
-                      }`}
-                    >
-                      {f.status}
-                    </span>
-                    <span className="truncate font-mono text-[11.5px]">{f.path}</span>
-                  </span>
-                  <span className="shrink-0 font-mono text-[10.5px]">
-                    <span className="text-[var(--ok)]">+{f.additions}</span>{' '}
-                    <span className="text-[var(--danger)]">-{f.deletions}</span>
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-
-          {activeFile && (
-            <div className="min-h-0 flex-1 overflow-auto bg-[var(--bg-canvas)]">
-              <DiffFileViewer file={activeFile} mode={diffViewMode} />
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function DiffFileViewer({ file, mode }: { file: GitDiffFile; mode: 'unified' | 'split' }) {
-  const lang = detectLanguageFromPath(file.path);
-
-  if (mode === 'split') {
-    return (
-      <div className="font-mono text-[11.5px] leading-[1.5]">
-        {file.hunks.map((hunk, hIdx) => {
-          const rows = buildSplitDiffRows(hunk);
-          return (
-            <div key={hIdx}>
-              {rows.map((row, rIdx) => {
-                if (row.isHeader) {
-                  return (
-                    <div
-                      key={rIdx}
-                      className="border-y border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1 text-[11px] text-[var(--accent-ink)]"
-                    >
-                      {row.headerText}
-                    </div>
-                  );
-                }
-                return (
-                  <div key={rIdx} className="grid grid-cols-2 border-b border-[var(--border-subtle)]/40">
-                    <div
-                      className={`flex min-w-0 border-r border-[var(--border-subtle)] px-1.5 py-0.5 ${
-                        row.left?.type === 'delete'
-                          ? 'bg-[var(--diff-del-bg)] text-[var(--diff-del-ink)]'
-                          : ''
-                      }`}
-                    >
-                      <span className="w-7 shrink-0 select-none text-right pr-1.5 text-[10px] text-[var(--ink-faint)]">
-                        {row.left?.oldLineNumber ?? ''}
-                      </span>
-                      <span className="whitespace-pre-wrap break-all">
-                        {row.left ? <SyntaxLine code={row.left.content} language={lang} /> : ''}
-                      </span>
-                    </div>
-                    <div
-                      className={`flex min-w-0 px-1.5 py-0.5 ${
-                        row.right?.type === 'add'
-                          ? 'bg-[var(--diff-add-bg)] text-[var(--diff-add-ink)]'
-                          : ''
-                      }`}
-                    >
-                      <span className="w-7 shrink-0 select-none text-right pr-1.5 text-[10px] text-[var(--ink-faint)]">
-                        {row.right?.newLineNumber ?? ''}
-                      </span>
-                      <span className="whitespace-pre-wrap break-all">
-                        {row.right ? <SyntaxLine code={row.right.content} language={lang} /> : ''}
-                      </span>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          );
-        })}
-      </div>
-    );
-  }
-
-  return (
-    <div className="font-mono text-[11.5px] leading-[1.5]">
-      {file.hunks.map((hunk, hIdx) => (
-        <div key={hIdx}>
-          {hunk.lines.map((line, lIdx) => {
-            if (line.type === 'header') {
-              return (
-                <div
-                  key={lIdx}
-                  className="border-y border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1 text-[11px] text-[var(--accent-ink)]"
-                >
-                  {line.content}
-                </div>
-              );
-            }
-            const bg =
-              line.type === 'add'
-                ? 'bg-[var(--diff-add-bg)] text-[var(--diff-add-ink)]'
-                : line.type === 'delete'
-                  ? 'bg-[var(--diff-del-bg)] text-[var(--diff-del-ink)]'
-                  : 'text-[var(--ink-secondary)]';
-            const prefix = line.type === 'add' ? '+' : line.type === 'delete' ? '-' : ' ';
-            return (
-              <div key={lIdx} className={`flex min-w-max px-2 py-0.5 ${bg}`}>
-                <span className="w-7 shrink-0 select-none text-right pr-1.5 text-[10px] text-[var(--ink-faint)]">
-                  {line.oldLineNumber ?? ''}
-                </span>
-                <span className="w-7 shrink-0 select-none text-right pr-1.5 text-[10px] text-[var(--ink-faint)]">
-                  {line.newLineNumber ?? ''}
-                </span>
-                <span className="w-3 shrink-0 select-none">{prefix}</span>
-                <span className="whitespace-pre pr-3">
-                  <SyntaxLine code={line.content} language={lang} />
-                </span>
-              </div>
-            );
-          })}
-        </div>
-      ))}
-    </div>
-  );
-}
-
-function FilesGitTabView() {
-  const servers = useAppStore((s) => s.servers);
-  const activeServerId = useAppStore((s) => s.activeServerId);
-  const activeSessionId = useAppStore((s) => s.activeSessionId);
-  const sessions = useAppStore((s) => s.sessionsByServer[s.activeServerId]) ?? EMPTY_SESSIONS;
-  const projects = useAppStore((s) => s.projectsByServer[s.activeServerId]) ?? EMPTY_PROJECTS;
-  const selectedProjectFilter = useAppStore((s) => s.selectedProjectFilter);
-  const draftProjectId = useAppStore((s) => s.draftProjectId);
-  const fileTreeByPath = useAppStore((s) => s.fileTreeByPath);
-  const currentTreePath = useAppStore((s) => s.currentTreePath);
-  const selectedFile = useAppStore((s) => s.selectedFile);
-  const selectedFileHighlight = useAppStore((s) => s.selectedFileHighlight);
-  const selectedFileFocusNonce = useAppStore((s) => s.selectedFileFocusNonce);
-  const gitStatus = useAppStore((s) => s.gitStatus);
-  const gitLog = useAppStore((s) => s.gitLog);
-
-  const loadTreePath = useAppStore((s) => s.loadTreePath);
-  const openProjectFile = useAppStore((s) => s.openProjectFile);
-
-  const [subTab, setSubTab] = useState<'files' | 'git'>('files');
-  const previewContainerRef = useRef<HTMLDivElement>(null);
-  const lastFocusNonceRef = useRef(selectedFileFocusNonce);
-
-  useEffect(() => {
-    if (selectedFileFocusNonce !== lastFocusNonceRef.current) {
-      lastFocusNonceRef.current = selectedFileFocusNonce;
-      setSubTab('files');
-    }
-  }, [selectedFileFocusNonce]);
-
-  const selectedFileLines = useMemo(
-    () => (selectedFile && !selectedFile.is_binary ? selectedFile.content.replace(/\r\n/g, '\n').split('\n') : []),
-    [selectedFile]
-  );
-
-  useEffect(() => {
-    if (subTab !== 'files' || !selectedFile || selectedFile.is_binary) return;
-    const container = previewContainerRef.current;
-    if (!container) return;
-    if (selectedFileHighlight) {
-      const totalLines = Math.max(1, selectedFileLines.length);
-      const targetLine = Math.min(Math.max(1, selectedFileHighlight.startLine), totalLines);
-      const lineEl = container.querySelector<HTMLElement>(`[data-line-number="${targetLine}"]`);
-      lineEl?.scrollIntoView({ block: 'center', behavior: 'smooth' });
-    } else if (selectedFileFocusNonce > 0) {
-      container.scrollTop = 0;
-    }
-  }, [
-    subTab,
-    selectedFile?.project_id,
-    selectedFile?.path,
-    selectedFile?.is_binary,
-    selectedFileLines.length,
-    selectedFileHighlight?.startLine,
-    selectedFileHighlight?.endLine,
-    selectedFileFocusNonce,
-  ]);
-
-  const activeServer = servers.find((s) => s.id === activeServerId);
-  const activeSession = sessions.find((s) => s.session_id === activeSessionId) ?? null;
-  const activeProject = useMemo(() => {
-    if (activeSession?.project_id) {
-      return projects.find((p) => p.id === activeSession.project_id) ?? null;
-    }
-    if (!activeSession) {
-      if (draftProjectId === PROJECT_FILTER_NONE) return null;
-      const draftMatch = projects.find((p) => p.id === draftProjectId);
-      if (draftMatch) return draftMatch;
-    }
-    return projects.find((p) => p.id === selectedProjectFilter) ?? projects[0] ?? null;
-  }, [activeSession, draftProjectId, projects, selectedProjectFilter]);
-
-  const selectedFileProject = useMemo(() => {
-    if (!selectedFile?.project_id) return null;
-    return projects.find((p) => p.id === selectedFile.project_id) ?? null;
-  }, [projects, selectedFile?.project_id]);
-
-  const highlightBadge = useMemo(() => {
-    if (!selectedFileHighlight) return null;
-    return selectedFileHighlight.startLine === selectedFileHighlight.endLine
-      ? `L${selectedFileHighlight.startLine}`
-      : `L${selectedFileHighlight.startLine}-L${selectedFileHighlight.endLine}`;
-  }, [selectedFileHighlight]);
-
-  const entries = fileTreeByPath[currentTreePath] ?? [];
-  const breadcrumbs = currentTreePath ? currentTreePath.split('/').filter(Boolean) : [];
-
-  return (
-    <div className="flex h-full flex-col">
-      <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-3 py-2">
-        <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-0.5 text-[11px]">
-          <button
-            type="button"
-            onClick={() => setSubTab('files')}
-            className={`rounded-md px-2 py-0.5 font-medium ${
-              subTab === 'files'
-                ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-[var(--shadow-card)]'
-                : 'text-[var(--ink-muted)]'
-            }`}
-          >
-            Files
-          </button>
-          <button
-            type="button"
-            onClick={() => setSubTab('git')}
-            className={`rounded-md px-2 py-0.5 font-medium ${
-              subTab === 'git'
-                ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-[var(--shadow-card)]'
-                : 'text-[var(--ink-muted)]'
-            }`}
-          >
-            Git Log
-          </button>
-        </div>
-
-        {activeServer?.isLocal && activeProject && (
-          <div className="flex items-center gap-0.5">
-            <button
-              type="button"
-              onClick={() => void tauri.openInExplorer(activeProject.path)}
-              title="Open in Explorer"
-              className="rounded p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
-            >
-              <FolderOpen className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => void tauri.openInEditor(activeProject.path)}
-              title="Open in VS Code"
-              className="rounded p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
-            >
-              <Code2 className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => void tauri.openInTerminal(activeProject.path)}
-              title="Open External Terminal"
-              className="rounded p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
-            >
-              <Terminal className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        )}
-      </div>
-
-      {subTab === 'files' ? (
-        <div className="flex min-h-0 flex-1 flex-col">
-          {/* Breadcrumb */}
-          <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1.5 text-[11.5px]">
-            <button
-              type="button"
-              onClick={() => void loadTreePath('')}
-              className="font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-            >
-              {activeProject?.name || 'root'}
-            </button>
-            {breadcrumbs.map((seg, i) => {
-              const path = breadcrumbs.slice(0, i + 1).join('/');
-              return (
-                <span key={path} className="flex items-center gap-1">
-                  <ChevronRight className="h-3 w-3 text-[var(--ink-faint)]" />
-                  <button
-                    type="button"
-                    onClick={() => void loadTreePath(path)}
-                    className="text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-                  >
-                    {seg}
-                  </button>
-                </span>
-              );
-            })}
-          </div>
-
-          {/* Directory list */}
-          <div className="max-h-44 shrink-0 space-y-0.5 overflow-y-auto border-b border-[var(--border-subtle)] p-2">
-            {entries.map((entry) => (
-              <button
-                key={entry.path}
-                type="button"
-                onClick={() =>
-                  entry.is_dir ? void loadTreePath(entry.path) : void openProjectFile(entry.path)
-                }
-                className={`flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-[12px] transition ${
-                  selectedFile?.path === entry.path
-                    ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] ring-1 ring-[var(--border-subtle)]'
-                    : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-surface-hover)]'
-                }`}
-              >
-                {entry.is_dir ? (
-                  <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" strokeWidth={1.75} />
-                ) : (
-                  <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--ink-faint)]" strokeWidth={1.75} />
-                )}
-                <span className="truncate font-mono text-[11.5px]">{entry.name}</span>
-              </button>
-            ))}
-            {entries.length === 0 && (
-              <div className="px-2 py-3 text-center text-[11.5px] text-[var(--ink-faint)]">
-                Empty directory
-              </div>
-            )}
-          </div>
-
-          {/* Read-only syntax-highlighted file preview */}
-          <div
-            ref={previewContainerRef}
-            data-testid="file-preview-pane"
-            className="min-h-0 flex-1 overflow-auto bg-[var(--bg-canvas)]"
-          >
-            {selectedFile ? (
-              <div>
-                <div
-                  data-testid="file-preview-header"
-                  className="sticky top-0 z-10 flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1 text-[11px] font-mono text-[var(--ink-muted)]"
-                >
-                  <div className="flex min-w-0 items-center gap-1.5">
-                    {selectedFileProject && selectedFileProject.id !== activeProject?.id && (
-                      <span className="shrink-0 rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-sans font-medium text-[var(--ink-secondary)] ring-1 ring-[var(--border-subtle)]">
-                        {selectedFileProject.name}
-                      </span>
-                    )}
-                    <span className="truncate" title={selectedFile.path}>
-                      {selectedFile.path}
-                    </span>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    {highlightBadge && (
-                      <span
-                        data-testid="file-preview-line-badge"
-                        className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent-ink)]"
-                      >
-                        {highlightBadge}
-                      </span>
-                    )}
-                    <span>{selectedFile.language || detectLanguageFromPath(selectedFile.path) || 'text'}</span>
-                  </div>
-                </div>
-                {selectedFile.is_binary ? (
-                  <div className="p-4 text-[12px] text-[var(--ink-muted)]">
-                    Binary file ({selectedFile.size} bytes) — preview unavailable.
-                  </div>
-                ) : (
-                  <pre className="m-0 py-3 font-mono text-[11.5px] leading-[1.55] text-[var(--ink-primary)]">
-                    {selectedFileLines.map((line, i) => {
-                      const lineNum = i + 1;
-                      const isHighlighted =
-                        selectedFileHighlight !== null &&
-                        lineNum >= selectedFileHighlight.startLine &&
-                        lineNum <= selectedFileHighlight.endLine;
-                      return (
-                        <div
-                          key={i}
-                          data-line-number={lineNum}
-                          data-highlighted={isHighlighted ? 'true' : undefined}
-                          className={`flex border-l-2 pr-3 pl-2.5 ${
-                            isHighlighted
-                              ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
-                              : 'border-transparent'
-                          }`}
-                        >
-                          <span
-                            className={`w-8 shrink-0 select-none pr-2 text-right text-[10.5px] ${
-                              isHighlighted
-                                ? 'font-semibold text-[var(--accent-ink)]'
-                                : 'text-[var(--ink-faint)]'
-                            }`}
-                          >
-                            {lineNum}
-                          </span>
-                          <span className="min-w-0 flex-1 whitespace-pre-wrap break-all">
-                            <SyntaxLine
-                              code={line}
-                              language={selectedFile.language || detectLanguageFromPath(selectedFile.path)}
-                            />
-                          </span>
-                        </div>
-                      );
-                    })}
-                  </pre>
-                )}
-              </div>
-            ) : (
-              <div className="flex h-full items-center justify-center p-4 text-[12px] text-[var(--ink-faint)]">
-                Select a file above to inspect it read-only.
-              </div>
-            )}
-          </div>
-        </div>
-      ) : (
-        <div className="min-h-0 flex-1 overflow-y-auto p-3 space-y-3">
-          {gitStatus && (
-            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 text-[12px]">
-              <div className="flex items-center justify-between">
-                <span className="flex items-center gap-1.5 font-medium text-[var(--ink-primary)]">
-                  <GitBranch className="h-3.5 w-3.5 text-[var(--accent)]" />
-                  {gitStatus.branch || 'detached'}
-                </span>
-                <span className="font-mono text-[11px] text-[var(--ink-muted)]">
-                  ↑{gitStatus.ahead} ↓{gitStatus.behind}
-                </span>
-              </div>
-              <div className="mt-1.5 flex gap-3 text-[11px] text-[var(--ink-muted)]">
-                <span>Staged: {gitStatus.staged.length}</span>
-                <span>Unstaged: {gitStatus.unstaged.length}</span>
-                <span>Untracked: {gitStatus.untracked.length}</span>
-              </div>
-            </div>
-          )}
-
-          <div className="space-y-1.5">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-faint)]">
-              Recent Commits
-            </div>
-            {gitLog.map((c) => (
-              <div
-                key={c.hash}
-                className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2"
-              >
-                <div className="flex items-center justify-between gap-2 text-[11px]">
-                  <span className="flex items-center gap-1 font-mono font-medium text-[var(--accent-ink)]">
-                    <GitCommitHorizontal className="h-3.5 w-3.5" />
-                    {c.short_hash || c.hash.slice(0, 7)}
-                  </span>
-                  <span className="text-[var(--ink-faint)]">{c.date}</span>
-                </div>
-                <div className="mt-0.5 text-[12px] font-medium text-[var(--ink-primary)]">
-                  {c.message}
-                </div>
-                <div className="mt-0.5 text-[11px] text-[var(--ink-muted)]">{c.author}</div>
-              </div>
-            ))}
-            {gitLog.length === 0 && (
-              <div className="text-[12px] text-[var(--ink-faint)]">No commit history loaded.</div>
-            )}
-          </div>
-        </div>
-      )}
-    </div>
   );
 }
 
@@ -941,23 +370,6 @@ function SwarmTabView() {
         </section>
       )}
     </div>
-  );
-}
-
-function SyntaxLine({ code, language }: { code: string; language: string }) {
-  const tokens = useMemo(() => tokenizeCode(code, language), [code, language]);
-  return (
-    <>
-      {tokens.map((t, i) =>
-        t.className ? (
-          <span key={i} className={t.className}>
-            {t.text}
-          </span>
-        ) : (
-          t.text
-        )
-      )}
-    </>
   );
 }
 

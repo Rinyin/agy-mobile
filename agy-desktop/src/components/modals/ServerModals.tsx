@@ -5,6 +5,8 @@ import {
   Check,
   Copy,
   FolderPlus,
+  GitFork,
+  Loader2,
   Plus,
   QrCode,
   RotateCw,
@@ -13,7 +15,8 @@ import {
   X,
 } from 'lucide-react';
 import * as tauri from '../../api/tauri';
-import { normalizeProjectTarget, useAppStore } from '../../state/useAppStore';
+import { useImeComposition } from '../../lib/ime';
+import { normalizeProjectTarget, projectKey, useAppStore } from '../../state/useAppStore';
 import {
   buildPairingUri,
   classifyEndpointKind,
@@ -21,10 +24,11 @@ import {
   normalizeBaseUrl,
   parsePairingUri,
 } from '../../utils/pairing';
-import type { ProjectSummary } from '../../types/models';
+import type { ProjectSummary, WorktreeInfo } from '../../types/models';
 import { ModalShell, ToggleSwitch } from './EcosystemModal';
 
 const EMPTY_PROJECTS: ProjectSummary[] = [];
+const EMPTY_WORKTREES: WorktreeInfo[] = [];
 
 export function AddRemoteServerModal() {
   const setActiveModal = useAppStore((s) => s.setActiveModal);
@@ -106,7 +110,7 @@ export function AddRemoteServerModal() {
   return (
     <ModalShell
       title="Add Remote Machine"
-      subtitle="Connect to any Linux, macOS, or Windows agy-bridge over Tailscale or private LAN"
+      subtitle="Connect Tern to any Linux, macOS, or Windows agy-bridge over Tailscale or private LAN"
       onClose={() => setActiveModal(null)}
       maxWidth="max-w-lg"
     >
@@ -394,7 +398,13 @@ export function NewSessionModal() {
   const activeServerId = useAppStore((s) => s.activeServerId);
   const projects = useAppStore((s) => s.projectsByServer[s.activeServerId]) ?? EMPTY_PROJECTS;
   const draftProjectId = useAppStore((s) => s.draftProjectId);
+  const draftWorktreePath = useAppStore((s) => s.draftWorktreePath);
   const selectedProjectFilter = useAppStore((s) => s.selectedProjectFilter);
+  const worktreesUnsupported = useAppStore(
+    (s) => Boolean(s.unsupportedCapabilitiesByServer[s.activeServerId]?.worktrees)
+  );
+  const addProjectPath = useAppStore((s) => s.addProjectPath);
+  const loadWorktrees = useAppStore((s) => s.loadWorktrees);
   const createSession = useAppStore((s) => s.createSession);
   const scheduleDraftPrewarm = useAppStore((s) => s.scheduleDraftPrewarm);
   const cancelDraftPrewarm = useAppStore((s) => s.cancelDraftPrewarm);
@@ -405,11 +415,23 @@ export function NewSessionModal() {
   const [projectId, setProjectId] = useState(
     normalizeProjectTarget(draftProjectId) || normalizeProjectTarget(selectedProjectFilter)
   );
+  const [worktreePath, setWorktreePath] = useState(draftWorktreePath ?? '');
+  const [loadingWorktrees, setLoadingWorktrees] = useState(false);
+  const [showAddProject, setShowAddProject] = useState(false);
+  const [newProjectPath, setNewProjectPath] = useState('');
+  const [newProjectName, setNewProjectName] = useState('');
+  const [addingProject, setAddingProject] = useState(false);
+  const [projectError, setProjectError] = useState<string | null>(null);
   const [title, setTitle] = useState('');
   const [sandbox, setSandbox] = useState(false);
   const [additionalDirs, setAdditionalDirs] = useState<string[]>([]);
   const [dirInput, setDirInput] = useState('');
   const [error, setError] = useState<string | null>(null);
+
+  const ime = useImeComposition();
+  const pk = projectId ? projectKey(activeServerId, projectId) : '';
+  const worktrees = useAppStore((s) => (pk ? s.worktreesByProject[pk] : undefined)) ?? EMPTY_WORKTREES;
+  const managedWorktrees = worktrees.filter((w) => !w.is_main && w.managed);
 
   useEffect(() => {
     scheduleDraftPrewarm(activeServerId, { projectId, sandbox });
@@ -417,6 +439,57 @@ export function NewSessionModal() {
       cancelDraftPrewarm(activeServerId);
     };
   }, [scheduleDraftPrewarm, cancelDraftPrewarm, activeServerId, projectId, sandbox]);
+
+  const handleLoadWorktrees = async () => {
+    if (!projectId || loadingWorktrees || worktreesUnsupported) return;
+    setLoadingWorktrees(true);
+    try {
+      await loadWorktrees(projectId).catch(() => []);
+    } finally {
+      setLoadingWorktrees(false);
+    }
+  };
+
+  const handlePickNewProjectDir = async () => {
+    const picked = await tauri.pickFolderDialog('Select Workspace Folder');
+    if (picked) {
+      setNewProjectPath(picked);
+      setProjectError(null);
+    }
+  };
+
+  const handleAddProject = async () => {
+    const cleanPath = newProjectPath.trim();
+    if (!cleanPath) {
+      setProjectError('请输入项目绝对路径。');
+      return;
+    }
+    if (isForbiddenGeminiPath(cleanPath)) {
+      setProjectError('Blocked: .gemini directories cannot be added.');
+      return;
+    }
+    setAddingProject(true);
+    setProjectError(null);
+    const beforeIds = new Set(
+      (useAppStore.getState().projectsByServer[activeServerId] ?? []).map((p) => p.id)
+    );
+    try {
+      await addProjectPath(cleanPath, newProjectName.trim() || undefined);
+      const after = useAppStore.getState().projectsByServer[activeServerId] ?? [];
+      const matched =
+        after.find((p) => !beforeIds.has(p.id)) ??
+        after.find((p) => p.path === cleanPath);
+      if (matched) {
+        setProjectId(matched.id);
+        setWorktreePath('');
+        setNewProjectPath('');
+        setNewProjectName('');
+        setShowAddProject(false);
+      }
+    } finally {
+      setAddingProject(false);
+    }
+  };
 
   const addDir = (raw: string) => {
     const clean = raw.trim();
@@ -443,23 +516,46 @@ export function NewSessionModal() {
       sandbox,
       title: title.trim() || undefined,
       additionalDirs,
+      worktreePath: projectId ? worktreePath : '',
     });
   };
 
   return (
     <ModalShell
       title="New Thread"
-      subtitle="Configure workspace, optional sandbox isolation, and multi-directory scope"
+      subtitle="Configure workspace, optional worktree or sandbox isolation, and multi-directory scope"
       onClose={() => setActiveModal(null)}
       maxWidth="max-w-lg"
     >
       <div className="space-y-4">
-        <label className="block text-[12px] font-medium text-[var(--ink-secondary)]">
-          Primary Workspace
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <label
+              htmlFor="new-session-primary-workspace"
+              className="text-[12px] font-medium text-[var(--ink-secondary)]"
+            >
+              Primary Workspace
+            </label>
+            <button
+              type="button"
+              onClick={() => {
+                setShowAddProject((prev) => !prev);
+                setProjectError(null);
+              }}
+              className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] font-medium text-[var(--accent-ink)] transition hover:bg-[var(--accent-soft)]"
+            >
+              <FolderPlus className="h-3.5 w-3.5" />
+              <span>+ Project</span>
+            </button>
+          </div>
           <select
+            id="new-session-primary-workspace"
             value={projectId}
-            onChange={(e) => setProjectId(e.target.value)}
-            className="mt-1 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2 text-[12.5px] text-[var(--ink-primary)] focus:outline-none"
+            onChange={(e) => {
+              setProjectId(e.target.value);
+              setWorktreePath('');
+            }}
+            className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2 text-[12.5px] text-[var(--ink-primary)] focus:outline-none"
           >
             <option value="">No Project (General / projectless conversation)</option>
             {projects.map((p) => (
@@ -468,13 +564,120 @@ export function NewSessionModal() {
               </option>
             ))}
           </select>
-        </label>
+
+          {showAddProject && (
+            <div className="space-y-2 rounded-xl border border-[var(--border-card)] bg-[var(--bg-surface-subtle)] p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11.5px] font-medium text-[var(--ink-primary)]">
+                  {activeServer?.isLocal ? '添加本地项目目录' : '添加远端项目路径'}
+                </span>
+                {activeServer?.isLocal && (
+                  <button
+                    type="button"
+                    onClick={() => void handlePickNewProjectDir()}
+                    className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-soft)]"
+                  >
+                    <FolderPlus className="h-3 w-3" />
+                    Browse…
+                  </button>
+                )}
+              </div>
+              <input
+                value={newProjectPath}
+                onChange={(e) => {
+                  setNewProjectPath(e.target.value);
+                  setProjectError(null);
+                }}
+                {...ime.compositionProps}
+                onKeyDown={(e) => {
+                  if (ime.isComposing(e)) return;
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleAddProject();
+                  }
+                }}
+                placeholder={activeServer?.isLocal ? 'C:\\Projects\\my-repo' : '/home/dev/my-repo'}
+                aria-label="New project path"
+                className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--ink-primary)] focus:border-[var(--border-focus)] focus:outline-none"
+              />
+              <div className="flex items-center gap-1.5">
+                <input
+                  value={newProjectName}
+                  onChange={(e) => setNewProjectName(e.target.value)}
+                  {...ime.compositionProps}
+                  onKeyDown={(e) => {
+                    if (ime.isComposing(e)) return;
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleAddProject();
+                    }
+                  }}
+                  placeholder="显示名称（可选）"
+                  aria-label="New project name"
+                  className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11.5px] text-[var(--ink-primary)] focus:border-[var(--border-focus)] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={addingProject || !newProjectPath.trim()}
+                  onClick={() => void handleAddProject()}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--ink-primary)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--bg-surface)] hover:opacity-90 disabled:opacity-45"
+                >
+                  {addingProject && <Loader2 className="h-3 w-3 animate-spin" />}
+                  <span>添加</span>
+                </button>
+              </div>
+              {projectError && <div className="text-[11px] text-[var(--danger)]">{projectError}</div>}
+            </div>
+          )}
+
+          {projectId && !worktreesUnsupported && (
+            <div className="space-y-1 pt-0.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="new-session-worktree"
+                  className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--ink-muted)]"
+                >
+                  <GitFork className="h-3 w-3" />
+                  <span>Git Worktree（可选）</span>
+                </label>
+                <button
+                  type="button"
+                  disabled={loadingWorktrees}
+                  onClick={() => void handleLoadWorktrees()}
+                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-soft)] disabled:opacity-50"
+                >
+                  {loadingWorktrees && <Loader2 className="h-3 w-3 animate-spin" />}
+                  <span>{worktrees.length > 0 ? '刷新列表' : '加载 worktrees'}</span>
+                </button>
+              </div>
+              {(managedWorktrees.length > 0 || worktreePath) && (
+                <select
+                  id="new-session-worktree"
+                  value={worktreePath}
+                  onChange={(e) => setWorktreePath(e.target.value)}
+                  className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1.5 font-mono text-[11.5px] text-[var(--ink-primary)] focus:outline-none"
+                >
+                  <option value="">主工作区 (Main repository)</option>
+                  {worktreePath && !managedWorktrees.some((w) => w.path === worktreePath) && (
+                    <option value={worktreePath}>{worktreePath}</option>
+                  )}
+                  {managedWorktrees.map((w) => (
+                    <option key={w.path} value={w.path}>
+                      {w.slug} ({w.branch || w.head.slice(0, 7)})
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          )}
+        </div>
 
         <label className="block text-[12px] font-medium text-[var(--ink-secondary)]">
           Optional Title
           <input
             value={title}
             onChange={(e) => setTitle(e.target.value)}
+            {...ime.compositionProps}
             placeholder="e.g. Refactor auth middleware"
             className="mt-1 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1.5 text-[12.5px] text-[var(--ink-primary)] focus:border-[var(--border-focus)] focus:outline-none"
           />
@@ -516,7 +719,14 @@ export function NewSessionModal() {
             <input
               value={dirInput}
               onChange={(e) => setDirInput(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && addDir(dirInput)}
+              {...ime.compositionProps}
+              onKeyDown={(e) => {
+                if (ime.isComposing(e)) return;
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  addDir(dirInput);
+                }
+              }}
               placeholder="Add extra repository path…"
               className="flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1.5 font-mono text-[11.5px] focus:outline-none"
             />
