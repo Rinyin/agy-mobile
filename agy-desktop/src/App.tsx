@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChatCanvas } from './components/ChatCanvas';
 import { CommandPalette, type PaletteMode } from './components/modals/CommandPalette';
 import { ShortcutCheatsheetModal } from './components/modals/ShortcutCheatsheetModal';
@@ -8,13 +8,17 @@ import { Titlebar } from './components/Titlebar';
 import { ToastHost } from './components/ToastHost';
 import {
   isEditableTarget,
+  isImeComposing,
   isTerminalTarget,
+  matchAltDigitJump,
   useKeybindings,
   type KeybindingContext,
   type ShortcutHandlers,
 } from './lib/keybindings';
 import { collectChildSessionIds } from './state/childSessions';
 import { PROJECT_FILTER_ALL, PROJECT_FILTER_NONE, useAppStore } from './state/useAppStore';
+
+export const THREAD_JUMP_HINT_SHOW_DELAY_MS = 200;
 
 // Code-split heavy on-demand panels and modals so initial startup chunk stays lean
 const TerminalDrawer = lazy(() =>
@@ -62,6 +66,13 @@ export function App() {
   const [paletteInitialMode, setPaletteInitialMode] = useState<PaletteMode>('all');
   // Lazy-mount TerminalDrawer on first open, then keep alive via CSS hidden so ConPTY shells persist
   const [terminalMounted, setTerminalMounted] = useState(terminalOpen);
+  const [altHoldVisible, setAltHoldVisible] = useState(false);
+  const altHoldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const visibleJumpIdsRef = useRef<string[]>([]);
+
+  const handleVisibleJumpIdsChange = useCallback((ids: string[]) => {
+    visibleJumpIdsRef.current = ids;
+  }, []);
 
   useEffect(() => {
     void initialize();
@@ -275,12 +286,112 @@ export function App() {
 
   useKeybindings(shortcutHandlers, getKeybindingContext);
 
+  // T3 Code 200ms Hold-Alt quick-jump badges (1..9) + physical Alt+Digit1..9 selection
+  useEffect(() => {
+    const clearAltHold = () => {
+      if (altHoldTimerRef.current !== null) {
+        clearTimeout(altHoldTimerRef.current);
+        altHoldTimerRef.current = null;
+      }
+      setAltHoldVisible(false);
+    };
+
+    const resolveJumpTargetId = (index1Based: number): string | null => {
+      const state = useAppStore.getState();
+      if (!state.sidebarCollapsed && visibleJumpIdsRef.current.length > 0) {
+        return visibleJumpIdsRef.current[index1Based - 1] ?? null;
+      }
+      const serverId = state.activeServerId;
+      const all = state.sessionsByServer[serverId] ?? [];
+      const childIds = collectChildSessionIds(
+        serverId,
+        all,
+        state.activityBySession,
+        state.childSessionRegistry
+      );
+      const visible = all.filter((s) => !childIds.has(s.session_id) && !s.archived);
+      return visible[index1Based - 1]?.session_id ?? null;
+    };
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || isImeComposing(event)) {
+        clearAltHold();
+        return;
+      }
+      const ctx = getKeybindingContext(event);
+
+      // Bare Alt hold -> reveal 1..9 badges after 200ms (suppressed in modals / .xterm)
+      if (
+        event.key === 'Alt' &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.shiftKey
+      ) {
+        if (!ctx.noModal || ctx.terminalFocus) {
+          clearAltHold();
+          return;
+        }
+        if (!event.repeat && altHoldTimerRef.current === null) {
+          altHoldTimerRef.current = setTimeout(() => {
+            altHoldTimerRef.current = null;
+            setAltHoldVisible(true);
+          }, THREAD_JUMP_HINT_SHOW_DELAY_MS);
+        }
+        return;
+      }
+
+      // Check Alt+Digit1..9 quick-jump
+      const jumpIndex = matchAltDigitJump(event, ctx);
+      if (jumpIndex !== null) {
+        clearAltHold();
+        const targetId = resolveJumpTargetId(jumpIndex);
+        if (targetId) {
+          event.preventDefault();
+          event.stopPropagation();
+          const state = useAppStore.getState();
+          if (targetId !== state.activeSessionId) {
+            void state.selectSession(state.activeServerId, targetId);
+          }
+        }
+        return;
+      }
+
+      // Any other non-Alt key immediately hides hold badges
+      clearAltHold();
+    };
+
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.key === 'Alt' || !event.altKey) {
+        clearAltHold();
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) clearAltHold();
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', clearAltHold);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      clearAltHold();
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', clearAltHold);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [getKeybindingContext]);
+
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-shell)] text-[var(--ink-primary)]">
       <Titlebar />
 
       <div className={`flex min-h-0 flex-1 overflow-hidden pr-2 pb-2 ${sidebarCollapsed ? 'pl-2' : ''}`}>
-        <Sidebar />
+        <Sidebar
+          showAltJumpBadges={altHoldVisible}
+          onVisibleJumpIdsChange={handleVisibleJumpIdsChange}
+        />
         {!sidebarCollapsed && (
           <ResizeHandle
             direction="horizontal"

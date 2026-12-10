@@ -22,6 +22,7 @@ export type ShortcutId =
   | 'session.new'
   | 'session.next'
   | 'session.prev'
+  | 'session.jumpRange'
   | 'terminal.toggle'
   | 'inspector.toggle'
   | 'inspector.diff'
@@ -501,6 +502,15 @@ export const SHORTCUTS: readonly ShortcutDescriptor[] = [
     description: 'Select the previous visible thread in the current machine',
   },
   {
+    id: 'session.jumpRange',
+    category: 'navigation',
+    chord: 'Alt+1–9',
+    label: 'Jump to Threads 1–9',
+    labelZh: '快速切换前 9 个会话',
+    description: 'Hold Alt for 200ms to preview badges, press Alt+1..9 to switch',
+    displayOnly: true,
+  },
+  {
     id: 'settings.open',
     category: 'navigation',
     chord: 'Mod+,',
@@ -786,6 +796,31 @@ export function formatChord(chord: string, isMac = isMacPlatform()): string {
     return tokens.join('');
   }
   return tokens.join(' ');
+}
+
+/**
+ * Matches physical `Alt+Digit1`..`Alt+Digit9` quick-jump chords (1-based index `1..9`),
+ * respecting `noModal`, `.xterm`, IME composition, AltGr, and `defaultPrevented`.
+ */
+export function matchAltDigitJump(
+  event: KeyboardEvent,
+  ctx: KeybindingContext,
+  isMac = isMacPlatform()
+): number | null {
+  if (event.defaultPrevented || isImeComposing(event)) return null;
+  if (isShortcutRecorderActive(event.target)) return null;
+  if (!ctx.noModal || ctx.terminalFocus) return null;
+
+  // Reject AltGr (Ctrl+Alt / AltGraph on Windows/Linux) and any extra modifiers
+  if (!isMac && (event.getModifierState?.('AltGraph') || event.ctrlKey)) return null;
+  if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return null;
+
+  const code = typeof event.code === 'string' ? event.code : '';
+  const match = code.match(/^Digit([1-9])$/);
+  if (match) {
+    return Number(match[1]);
+  }
+  return null;
 }
 
 export type ShortcutHandlers = Partial<Record<ShortcutId, (event: KeyboardEvent) => void>>;

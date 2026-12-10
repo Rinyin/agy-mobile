@@ -5,6 +5,7 @@ import {
   formatChordTokens,
   isEditableTarget,
   isImeComposing,
+  matchAltDigitJump,
   matchesChord,
   matchKeybinding,
   type KeybindingContext,
@@ -209,5 +210,21 @@ describe('keybindings registry & matcher', () => {
         false
       )
     ).toBeNull();
+  });
+
+  it('matches physical Alt+Digit1..9 via matchAltDigitJump while blocking xterm, modals, AltGr, and IME', () => {
+    const alt1 = makeKeyEvent({ key: '1', code: 'Digit1', altKey: true });
+    const alt9 = makeKeyEvent({ key: '9', code: 'Digit9', altKey: true });
+    const alt0 = makeKeyEvent({ key: '0', code: 'Digit0', altKey: true });
+    const altGr = makeKeyEvent({ key: '1', code: 'Digit1', altKey: true, ctrlKey: true });
+    const ime = makeKeyEvent({ key: 'Process', code: 'Digit2', altKey: true, isComposing: true });
+
+    expect(matchAltDigitJump(alt1, DEFAULT_CTX, false)).toBe(1);
+    expect(matchAltDigitJump(alt9, DEFAULT_CTX, false)).toBe(9);
+    expect(matchAltDigitJump(alt0, DEFAULT_CTX, false)).toBeNull();
+    expect(matchAltDigitJump(altGr, DEFAULT_CTX, false)).toBeNull();
+    expect(matchAltDigitJump(ime, DEFAULT_CTX, false)).toBeNull();
+    expect(matchAltDigitJump(alt1, { ...DEFAULT_CTX, terminalFocus: true }, false)).toBeNull();
+    expect(matchAltDigitJump(alt1, { ...DEFAULT_CTX, noModal: false, modalOpen: true }, false)).toBeNull();
   });
 });

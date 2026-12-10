@@ -84,7 +84,15 @@ type RowMenu =
   | { kind: 'project'; id: string; anchor: HTMLElement }
   | null;
 
-export function Sidebar() {
+export interface SidebarProps {
+  showAltJumpBadges?: boolean;
+  onVisibleJumpIdsChange?: (sessionIds: string[]) => void;
+}
+
+export function Sidebar({
+  showAltJumpBadges = false,
+  onVisibleJumpIdsChange,
+}: SidebarProps = {}) {
   const sidebarWidth = useAppStore((s) => s.sidebarWidth);
   const sidebarCollapsed = useAppStore((s) => s.sidebarCollapsed);
   const servers = useAppStore((s) => s.servers);
@@ -122,6 +130,7 @@ export function Sidebar() {
   const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
   const [rowMenu, setRowMenu] = useState<RowMenu>(null);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [attentionOnly, setAttentionOnly] = useState(false);
   const [sortMode, setSortMode] = useState<SidebarSortMode>(() => loadSidebarSortMode());
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [archivedOpen, setArchivedOpen] = useState(false);
@@ -223,6 +232,19 @@ export function Sidebar() {
     });
   };
 
+  // Count all non-child, non-archived threads that currently need attention.
+  const attentionCount = useMemo(() => {
+    let count = 0;
+    for (const sess of allSessions) {
+      if (sess.archived) continue;
+      if (childSessionIds.has(sess.session_id) && sess.session_id !== activeSessionId) continue;
+      if (resolveThreadActivity(sess, activityContext) !== 'idle') {
+        count += 1;
+      }
+    }
+    return count;
+  }, [allSessions, childSessionIds, activeSessionId, activityContext]);
+
   // Partition non-child sessions into Pinned, Project-grouped, No-Project, and Archived.
   const { pinnedSessions, sessionsByProject, projectlessSessions, archivedSessions } = useMemo(() => {
     const projectIds = new Set(projects.map((p) => p.id));
@@ -241,7 +263,12 @@ export function Sidebar() {
       if (!matchesThreadSearch(sess, searchQuery, proj)) continue;
 
       if (sess.archived) {
-        archived.push(sess);
+        if (!attentionOnly) {
+          archived.push(sess);
+        }
+        continue;
+      }
+      if (attentionOnly && resolveThreadActivity(sess, activityContext) === 'idle') {
         continue;
       }
       if (sess.pinned) {
@@ -274,7 +301,47 @@ export function Sidebar() {
     activeSessionId,
     sortMode,
     activityContext,
+    attentionOnly,
   ]);
+
+  // Compute exact top 9 visible non-archived session IDs matching rendered Sidebar order for Alt+1..9
+  const visibleJumpIds = useMemo(() => {
+    const ids: string[] = [];
+    const pushIfRoom = (sess: SessionSummary) => {
+      if (ids.length < 9) ids.push(sess.session_id);
+    };
+    for (const sess of pinnedSessions) pushIfRoom(sess);
+    for (const proj of projects) {
+      const threads = sessionsByProject[proj.id] ?? [];
+      const isExpanded = Boolean(expandedGroups[proj.id] || searchQuery || attentionOnly);
+      const visible = isExpanded ? threads : threads.slice(0, MAX_COLLAPSED_THREADS);
+      for (const sess of visible) pushIfRoom(sess);
+    }
+    const noneExpanded = Boolean(expandedGroups['__none__'] || searchQuery || attentionOnly);
+    const visibleNone = noneExpanded
+      ? projectlessSessions
+      : projectlessSessions.slice(0, MAX_COLLAPSED_THREADS);
+    for (const sess of visibleNone) pushIfRoom(sess);
+    return ids;
+  }, [
+    pinnedSessions,
+    projects,
+    sessionsByProject,
+    projectlessSessions,
+    expandedGroups,
+    searchQuery,
+    attentionOnly,
+  ]);
+
+  const jumpIndexBySessionId = useMemo(() => {
+    const map = new Map<string, number>();
+    visibleJumpIds.forEach((id, idx) => map.set(id, idx + 1));
+    return map;
+  }, [visibleJumpIds]);
+
+  useEffect(() => {
+    onVisibleJumpIdsChange?.(visibleJumpIds);
+  }, [visibleJumpIds, onVisibleJumpIdsChange]);
 
   const proxyBadge = useMemo(() => {
     const p = activeServer?.proxyStatus;
@@ -462,34 +529,46 @@ export function Sidebar() {
 
         {!isRenaming && (
           <div className="relative flex h-6 w-7 shrink-0 items-center justify-end">
-            {age && (
-              <span
-                className={`pr-1 text-[11px] font-normal tabular-nums text-[var(--ink-faint)] ${
-                  menuOpenHere ? 'hidden' : 'group-hover:hidden'
-                }`}
+            {showAltJumpBadges && jumpIndexBySessionId.has(sess.session_id) ? (
+              <kbd
+                data-testid={`alt-jump-badge-${jumpIndexBySessionId.get(sess.session_id)}`}
+                aria-label={`Alt+${jumpIndexBySessionId.get(sess.session_id)}`}
+                className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded border border-[var(--border-card)] bg-[var(--bg-surface)] px-1 font-mono text-[10px] font-semibold leading-none text-[var(--ink-primary)] shadow-[var(--shadow-card)]"
               >
-                {age}
-              </span>
+                {jumpIndexBySessionId.get(sess.session_id)}
+              </kbd>
+            ) : (
+              <>
+                {age && (
+                  <span
+                    className={`pr-1 text-[11px] font-normal tabular-nums text-[var(--ink-faint)] ${
+                      menuOpenHere ? 'hidden' : 'group-hover:hidden'
+                    }`}
+                  >
+                    {age}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  aria-label="Thread actions"
+                  title="更多操作"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    const anchor = e.currentTarget;
+                    setRowMenu((cur) =>
+                      cur?.kind === 'thread' && cur.id === sess.session_id
+                        ? null
+                        : { kind: 'thread', id: sess.session_id, anchor }
+                    );
+                  }}
+                  className={`absolute right-0 h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] ${
+                    menuOpenHere ? 'flex' : 'hidden group-hover:flex'
+                  }`}
+                >
+                  <MoreHorizontal className="h-3.5 w-3.5" />
+                </button>
+              </>
             )}
-            <button
-              type="button"
-              aria-label="Thread actions"
-              title="更多操作"
-              onClick={(e) => {
-                e.stopPropagation();
-                const anchor = e.currentTarget;
-                setRowMenu((cur) =>
-                  cur?.kind === 'thread' && cur.id === sess.session_id
-                    ? null
-                    : { kind: 'thread', id: sess.session_id, anchor }
-                );
-              }}
-              className={`absolute right-0 h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] ${
-                menuOpenHere ? 'flex' : 'hidden group-hover:flex'
-              }`}
-            >
-              <MoreHorizontal className="h-3.5 w-3.5" />
-            </button>
           </div>
         )}
       </div>
@@ -497,7 +576,7 @@ export function Sidebar() {
   };
 
   const renderGroupThreads = (groupId: string, threads: SessionSummary[]) => {
-    const isExpanded = Boolean(expandedGroups[groupId] || searchQuery);
+    const isExpanded = Boolean(expandedGroups[groupId] || searchQuery || attentionOnly);
     const visible = isExpanded ? threads : threads.slice(0, MAX_COLLAPSED_THREADS);
     const hiddenCount = threads.length - visible.length;
     const visibleIds = new Set(visible.map((t) => t.session_id));
@@ -712,6 +791,49 @@ export function Sidebar() {
             </kbd>
           </button>
         )}
+        {/* Segmented Attention Filter: All vs Needs Attention */}
+        <div
+          data-testid="sidebar-attention-filter"
+          role="group"
+          aria-label="Filter threads by attention status"
+          className="mt-1 grid grid-cols-2 gap-0.5 rounded-[9px] bg-[var(--bg-surface-subtle)] p-0.5 ring-1 ring-[var(--border-subtle)]"
+        >
+          <button
+            type="button"
+            aria-pressed={!attentionOnly}
+            onClick={() => setAttentionOnly(false)}
+            className={`flex h-6 items-center justify-center rounded-[7px] text-[11.5px] font-medium transition ${
+              !attentionOnly
+                ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-[var(--shadow-card)]'
+                : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
+            }`}
+          >
+            全部
+          </button>
+          <button
+            type="button"
+            aria-pressed={attentionOnly}
+            onClick={() => setAttentionOnly(true)}
+            className={`flex h-6 items-center justify-center gap-1 rounded-[7px] text-[11.5px] font-medium transition ${
+              attentionOnly
+                ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-[var(--shadow-card)]'
+                : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
+            }`}
+          >
+            <span>待关注</span>
+            {attentionCount > 0 && (
+              <span
+                className={`rounded-full px-1.5 py-0.2 font-mono text-[10px] leading-tight tabular-nums ${
+                  attentionOnly
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                    : 'bg-[var(--warn-soft)] text-[var(--warn)]'
+                }`}
+              >
+                {attentionCount}
+              </span>
+            )}
+          </button>
+        </div>
       </div>
 
       {/* Scrollable Thread Tree: Pinned + Projects + No Project + Archived */}
@@ -858,6 +980,7 @@ export function Sidebar() {
         <div className="space-y-2.5">
           {projects.map((proj) => {
             const projThreads = sessionsByProject[proj.id] ?? [];
+            if (attentionOnly && projThreads.length === 0) return null;
             const isProjectSelected =
               activeSession?.project_id === proj.id ||
               (!activeSession && draftProjectId === proj.id) ||
@@ -945,48 +1068,69 @@ export function Sidebar() {
           })}
 
           {/* Dedicated No Project Group */}
-          <div data-testid="project-group-none">
-            <div
-              className={`group flex h-[32px] items-center justify-between gap-1 rounded-[10px] pl-2.5 pr-1 transition hover:bg-[var(--bg-surface-hover)] ${
-                noProjectSelected
-                  ? 'font-medium text-[var(--ink-primary)]'
-                  : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
-              }`}
-            >
-              <button
-                type="button"
-                aria-label="No Project"
-                onClick={() => {
-                  setProjectFilter(PROJECT_FILTER_NONE);
-                  if (!activeSessionId) {
-                    startNewDraft({ projectId: PROJECT_FILTER_NONE, focusComposer: false });
-                  }
-                }}
-                className="flex min-w-0 flex-1 items-center gap-2 text-left"
+          {(!attentionOnly || projectlessSessions.length > 0) && (
+            <div data-testid="project-group-none">
+              <div
+                className={`group flex h-[32px] items-center justify-between gap-1 rounded-[10px] pl-2.5 pr-1 transition hover:bg-[var(--bg-surface-hover)] ${
+                  noProjectSelected
+                    ? 'font-medium text-[var(--ink-primary)]'
+                    : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+                }`}
               >
-                <MessageSquare className="h-[15px] w-[15px] shrink-0 text-[var(--ink-muted)]" strokeWidth={1.6} />
-                <span className="truncate text-[13.5px] leading-[18px]">对话</span>
-                <span className="truncate text-[11px] font-normal text-[var(--ink-faint)]">无项目</span>
-              </button>
-              <div className="hidden shrink-0 items-center group-hover:flex">
                 <button
                   type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    startNewDraft({ projectId: PROJECT_FILTER_NONE });
+                  aria-label="No Project"
+                  onClick={() => {
+                    setProjectFilter(PROJECT_FILTER_NONE);
+                    if (!activeSessionId) {
+                      startNewDraft({ projectId: PROJECT_FILTER_NONE, focusComposer: false });
+                    }
                   }}
-                  title="新建无项目对话"
-                  aria-label="New chat without project"
-                  className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
+                  className="flex min-w-0 flex-1 items-center gap-2 text-left"
                 >
-                  <SquarePen className="h-3.5 w-3.5" strokeWidth={1.7} />
+                  <MessageSquare className="h-[15px] w-[15px] shrink-0 text-[var(--ink-muted)]" strokeWidth={1.6} />
+                  <span className="truncate text-[13.5px] leading-[18px]">对话</span>
+                  <span className="truncate text-[11px] font-normal text-[var(--ink-faint)]">无项目</span>
+                </button>
+                <div className="hidden shrink-0 items-center group-hover:flex">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      startNewDraft({ projectId: PROJECT_FILTER_NONE });
+                    }}
+                    title="新建无项目对话"
+                    aria-label="New chat without project"
+                    className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
+                  >
+                    <SquarePen className="h-3.5 w-3.5" strokeWidth={1.7} />
+                  </button>
+                </div>
+              </div>
+              {renderGroupThreads('__none__', projectlessSessions)}
+            </div>
+          )}
+
+          {attentionOnly &&
+            pinnedSessions.length === 0 &&
+            projectlessSessions.length === 0 &&
+            projects.every((p) => (sessionsByProject[p.id] ?? []).length === 0) && (
+              <div
+                data-testid="attention-empty-state"
+                className="rounded-xl border border-dashed border-[var(--border-subtle)] px-3 py-5 text-center text-[12px] text-[var(--ink-faint)]"
+              >
+                <div>当前没有待处理会话</div>
+                <button
+                  type="button"
+                  onClick={() => setAttentionOnly(false)}
+                  className="mt-2 rounded-md bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-secondary)] ring-1 ring-[var(--border-subtle)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
+                >
+                  显示全部会话
                 </button>
               </div>
-            </div>
-            {renderGroupThreads('__none__', projectlessSessions)}
-          </div>
+            )}
 
-          {projects.length === 0 && projectlessSessions.length === 0 && pinnedSessions.length === 0 && (
+          {!attentionOnly && projects.length === 0 && projectlessSessions.length === 0 && pinnedSessions.length === 0 && (
             <div className="px-3 py-6 text-center text-[12px] text-[var(--ink-faint)]">
               {searchQuery ? '没有匹配的对话' : '打开一个文件夹，或直接在右侧输入开始对话'}
             </div>

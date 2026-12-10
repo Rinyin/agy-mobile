@@ -149,4 +149,149 @@ describe('CommandPalette & ShortcutCheatsheetModal integration', () => {
       expect(composer.value).not.toContain('{{project}}');
     });
   });
+
+  it('reveals 1..9 badges after 200ms Alt hold, clears on blur/keyup, and jumps on Alt+Digit2', async () => {
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('workspace-sheet')).toBeInTheDocument();
+      expect((useAppStore.getState().sessionsByServer['local'] ?? []).length).toBeGreaterThanOrEqual(2);
+    });
+
+    vi.useFakeTimers();
+    try {
+      const selectSpy = vi.spyOn(useAppStore.getState(), 'selectSession').mockResolvedValue(undefined);
+
+      // Hold bare Alt -> badges appear only after 200ms
+      fireEvent.keyDown(window, { key: 'Alt', code: 'AltLeft', altKey: true });
+      expect(screen.queryByTestId('alt-jump-badge-1')).not.toBeInTheDocument();
+
+      act(() => {
+        vi.advanceTimersByTime(210);
+      });
+      expect(screen.getByTestId('alt-jump-badge-1')).toBeInTheDocument();
+      expect(screen.getByTestId('alt-jump-badge-2')).toBeInTheDocument();
+
+      // Blur immediately hides badges
+      fireEvent.blur(window);
+      expect(screen.queryByTestId('alt-jump-badge-1')).not.toBeInTheDocument();
+
+      // Hold Alt again and release before 200ms -> never shows
+      fireEvent.keyDown(window, { key: 'Alt', code: 'AltLeft', altKey: true });
+      act(() => {
+        vi.advanceTimersByTime(100);
+      });
+      fireEvent.keyUp(window, { key: 'Alt', code: 'AltLeft', altKey: false });
+      act(() => {
+        vi.advanceTimersByTime(200);
+      });
+      expect(screen.queryByTestId('alt-jump-badge-1')).not.toBeInTheDocument();
+
+      // Alt+Digit2 jumps directly to the 2nd visible thread
+      fireEvent.keyDown(window, { key: '2', code: 'Digit2', altKey: true });
+      expect(selectSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('debounces cross-session transcript search with abort, dedupe, snippet highlight, and 404 unsupported skip', async () => {
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('workspace-sheet')).toBeInTheDocument();
+    });
+
+    const signals: AbortSignal[] = [];
+    const searchMock = vi.fn().mockImplementation(
+      async (_serverId: string, q: string, opts?: { signal?: AbortSignal }) => {
+        if (opts?.signal) signals.push(opts.signal);
+        return {
+          query: q,
+          truncated: false,
+          results: [
+            {
+              session_id: 'sess_proxy_01',
+              project_id: 'proj_agy',
+              title: 'Windows Proxy Sync',
+              archived: false,
+              pinned: false,
+              match_source: 'title' as const,
+              seq: 0,
+              snippet: 'Windows Proxy Sync',
+              updated_at: '2026-12-10T10:00:00Z',
+            },
+            {
+              session_id: 'sess_remote_hit',
+              project_id: 'proj_agy',
+              title: 'Deep Transcript Thread',
+              archived: false,
+              pinned: false,
+              match_source: 'message' as const,
+              seq: 42,
+              snippet: 'Found oauth_bypass token check inside transcript',
+              updated_at: '2026-12-10T09:00:00Z',
+            },
+          ],
+        };
+      }
+    );
+    const selectSpy = vi.fn().mockResolvedValue(undefined);
+    act(() => {
+      useAppStore.setState({ searchSessions: searchMock, selectSession: selectSpy });
+    });
+
+    vi.useFakeTimers();
+    try {
+      fireEvent.keyDown(window, { key: 'k', code: 'KeyK', ctrlKey: true });
+      const dialog = screen.getByRole('dialog', { name: 'Command Palette' });
+      const input = within(dialog).getByLabelText('Command palette search');
+
+      // 1-char query must NOT invoke searchSessions
+      fireEvent.change(input, { target: { value: 'o' } });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(250);
+      });
+      expect(searchMock).not.toHaveBeenCalled();
+
+      // Rapid typing aborts prior timer/signal and fires only the latest query
+      fireEvent.change(input, { target: { value: 'oa' } });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      fireEvent.change(input, { target: { value: 'oauth_bypass' } });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(250);
+      });
+      expect(searchMock).toHaveBeenCalledTimes(1);
+      expect(searchMock).toHaveBeenCalledWith(
+        'local',
+        'oauth_bypass',
+        expect.objectContaining({ limit: 20, includeArchived: false })
+      );
+
+      // Message match renders with snippet & `消息` badge; clicking selects session
+      const hitOption = within(dialog).getByRole('option', { name: /Deep Transcript Thread/i });
+      expect(hitOption).toHaveTextContent('消息');
+      expect(hitOption).toHaveTextContent('oauth_bypass');
+      fireEvent.click(hitOption);
+      expect(selectSpy).toHaveBeenCalledWith('local', 'sess_remote_hit');
+
+      // When server marks sessionSearch unsupported, palette skips remote calls silently
+      searchMock.mockClear();
+      act(() => {
+        useAppStore.setState({
+          unsupportedCapabilitiesByServer: { local: { sessionSearch: true } },
+        });
+      });
+      fireEvent.keyDown(window, { key: 'k', code: 'KeyK', ctrlKey: true });
+      const dialog2 = screen.getByRole('dialog', { name: 'Command Palette' });
+      const input2 = within(dialog2).getByLabelText('Command palette search');
+      fireEvent.change(input2, { target: { value: 'anything' } });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(250);
+      });
+      expect(searchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

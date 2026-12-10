@@ -336,4 +336,44 @@ describe('Wave 2 fe-sidebar: Sidebar, ConfirmDialog, Titlebar, GitBranchSwitcher
     });
     expect(screen.getByTestId('git-branch-static')).toHaveTextContent('dev');
   });
+
+  it('filters to Needs Attention sessions, shows empty reset state, and overlays Alt+1..9 jump badges', () => {
+    const reportedIds = vi.fn();
+    const { rerender } = render(
+      <Sidebar showAltJumpBadges={false} onVisibleJumpIdsChange={reportedIds} />
+    );
+
+    // Initially 1 session needs attention (`sess_err`)
+    const filterBar = screen.getByTestId('sidebar-attention-filter');
+    const attentionBtn = within(filterBar).getByRole('button', { name: /待关注/ });
+    expect(attentionBtn).toHaveTextContent('1');
+
+    // Click 待关注 -> only `sess_err` visible; idle & pinned idle hidden
+    fireEvent.click(attentionBtn);
+    expect(screen.getByTestId('thread-row-sess_err')).toBeInTheDocument();
+    expect(screen.queryByTestId('thread-row-sess_idle')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('thread-row-sess_pinned')).not.toBeInTheDocument();
+
+    // Clear all attention states -> renders crisp empty state with 1-click reset
+    act(() => {
+      const cur = useAppStore.getState().sessionsByServer.local ?? [];
+      useAppStore.setState({
+        sessionsByServer: {
+          local: cur.map((s) => ({ ...s, status: 'idle' })),
+        },
+      });
+    });
+    const emptyState = screen.getByTestId('attention-empty-state');
+    expect(emptyState).toHaveTextContent('当前没有待处理会话');
+    fireEvent.click(within(emptyState).getByRole('button', { name: '显示全部会话' }));
+    expect(screen.getByTestId('thread-row-sess_idle')).toBeInTheDocument();
+
+    // Enable showAltJumpBadges -> displays hairline 1..3 badges matching reported order
+    rerender(<Sidebar showAltJumpBadges={true} onVisibleJumpIdsChange={reportedIds} />);
+    expect(screen.getByTestId('alt-jump-badge-1')).toHaveTextContent('1');
+    expect(screen.getByTestId('alt-jump-badge-2')).toHaveTextContent('2');
+    expect(screen.getByTestId('alt-jump-badge-3')).toHaveTextContent('3');
+    const lastIds = reportedIds.mock.calls[reportedIds.mock.calls.length - 1][0] as string[];
+    expect(lastIds).toEqual(['sess_pinned', 'sess_idle', 'sess_err']);
+  });
 });

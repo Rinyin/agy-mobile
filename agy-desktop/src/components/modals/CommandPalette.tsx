@@ -12,7 +12,9 @@ import {
   Hash,
   Keyboard,
   Laptop,
+  Loader2,
   MessageSquare,
+  MessageSquareText,
   Minimize2,
   Monitor,
   Moon,
@@ -55,6 +57,7 @@ import {
   sessionKey,
   useAppStore,
 } from '../../state/useAppStore';
+import type { SessionSearchHit } from '../../types/models';
 import { exportSessionAsMarkdown } from '../../utils/format';
 
 export type PaletteMode = 'all' | 'commands' | 'files' | 'sessions';
@@ -96,6 +99,7 @@ interface RankedPaletteItem {
 }
 
 const MAX_PALETTE_RESULTS = 150;
+const TRANSCRIPT_SEARCH_DEBOUNCE_MS = 200;
 const MODE_ORDER: readonly PaletteMode[] = ['all', 'commands', 'files', 'sessions'];
 
 const MODE_CHIPS: readonly { id: PaletteMode; label: string; prefix?: string }[] = [
@@ -130,6 +134,19 @@ function HighlightedText({ text, matches }: { text: string; matches: readonly nu
     i = j;
   }
   return <>{segments}</>;
+}
+
+function findSubstringMatchIndices(text: string, query: string): number[] {
+  const q = query.trim().toLowerCase();
+  if (!q || !text) return [];
+  const lower = text.toLowerCase();
+  const idx = lower.indexOf(q);
+  if (idx === -1) return [];
+  const out: number[] = [];
+  for (let i = 0; i < q.length; i += 1) {
+    out.push(idx + i);
+  }
+  return out;
 }
 
 function splitFilePath(relPath: string): { name: string; dir: string } {
@@ -181,6 +198,10 @@ export function CommandPalette({
   const terminalOpen = useAppStore((s) => s.terminalOpen);
   const draftSandbox = useAppStore((s) => s.draftSandbox);
   const workspaceFileIndex = useAppStore((s) => s.workspaceFileIndex);
+  const unsupportedSessionSearch = useAppStore(
+    (s) => Boolean(s.unsupportedCapabilitiesByServer[s.activeServerId]?.sessionSearch)
+  );
+  const demoMode = useAppStore((s) => s.demoMode);
 
   const setActiveModal = useAppStore((s) => s.setActiveModal);
   const selectServer = useAppStore((s) => s.selectServer);
@@ -209,7 +230,10 @@ export function CommandPalette({
   const [mode, setMode] = useState<PaletteMode>(initialMode);
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [remoteHits, setRemoteHits] = useState<SessionSearchHit[]>([]);
+  const [remoteSearching, setRemoteSearching] = useState(false);
   const snippets = useMemo(() => loadPromptSnippets(), []);
+  const remoteSearchAttemptRef = useRef(0);
 
   const inputRef = useRef<HTMLInputElement>(null);
   const itemRefs = useRef(new Map<number, HTMLButtonElement>());
@@ -231,6 +255,57 @@ export function CommandPalette({
       void ensureWorkspaceFileIndex();
     }
   }, [effectiveMode, ensureWorkspaceFileIndex]);
+
+  // Debounced cross-session transcript search (200ms, AbortController, hold-prior-rows)
+  useEffect(() => {
+    const scopeEligible = effectiveMode === 'all' || effectiveMode === 'sessions';
+    const activeSrv = servers.find((s) => s.id === activeServerId);
+    const serverReady = Boolean(
+      activeServerId &&
+        !unsupportedSessionSearch &&
+        (demoMode || !activeSrv || activeSrv.connectionState === 'connected')
+    );
+
+    if (!scopeEligible || !serverReady || searchQuery.length < 2) {
+      remoteSearchAttemptRef.current += 1;
+      setRemoteHits([]);
+      setRemoteSearching(false);
+      return;
+    }
+
+    const attempt = remoteSearchAttemptRef.current + 1;
+    remoteSearchAttemptRef.current = attempt;
+    const controller = new AbortController();
+    setRemoteSearching(true);
+
+    const timer = setTimeout(() => {
+      void useAppStore
+        .getState()
+        .searchSessions(activeServerId, searchQuery, {
+          limit: 20,
+          includeArchived: false,
+          signal: controller.signal,
+        })
+        .then((res) => {
+          if (controller.signal.aborted || remoteSearchAttemptRef.current !== attempt) return;
+          if (res.unsupported) {
+            setRemoteHits([]);
+          } else {
+            setRemoteHits(res.results ?? []);
+          }
+          setRemoteSearching(false);
+        })
+        .catch(() => {
+          if (controller.signal.aborted || remoteSearchAttemptRef.current !== attempt) return;
+          setRemoteSearching(false);
+        });
+    }, TRANSCRIPT_SEARCH_DEBOUNCE_MS);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [activeServerId, effectiveMode, searchQuery, unsupportedSessionSearch, servers, demoMode]);
 
   const activeSession = useMemo(() => {
     if (!activeSessionId) return null;
@@ -972,11 +1047,65 @@ export function CommandPalette({
       return a.idx - b.idx;
     });
 
+    const localEntries = scored.slice(0, MAX_PALETTE_RESULTS).map((s) => s.entry);
+
+    // Merge cross-session transcript search hits (deduping title hits already in local results)
+    if (
+      remoteHits.length > 0 &&
+      (effectiveMode === 'all' || effectiveMode === 'sessions') &&
+      searchQuery.length >= 2
+    ) {
+      const localSessionIds = new Set<string>();
+      for (const entry of localEntries) {
+        if (entry.item.id.startsWith(`sess_${activeServerId}_`)) {
+          localSessionIds.add(entry.item.id.slice(`sess_${activeServerId}_`.length));
+        }
+      }
+
+      const remoteEntries: RankedPaletteItem[] = [];
+      for (const hit of remoteHits) {
+        if (hit.match_source === 'title' && localSessionIds.has(hit.session_id)) {
+          continue;
+        }
+        const label = hit.title || `Thread ${hit.session_id.slice(0, 8)}`;
+        const snippet = hit.snippet || '';
+        const isMsg = hit.match_source === 'message';
+        const labelMatches =
+          fuzzyMatch(searchQuery, label)?.matches ?? findSubstringMatchIndices(label, searchQuery);
+        const detailMatches = findSubstringMatchIndices(snippet, searchQuery);
+
+        remoteEntries.push({
+          item: {
+            id: `remote_${hit.match_source}_${activeServerId}_${hit.session_id}_${hit.seq}`,
+            bucket: 'sessions',
+            group: isMsg ? '消息' : 'Threads',
+            label,
+            detail: snippet || undefined,
+            badgeTone: isMsg ? 'accent' : undefined,
+            icon: isMsg ? MessageSquareText : MessageSquare,
+            run: () => {
+              setActiveModal(null);
+              void selectSession(activeServerId, hit.session_id);
+            },
+          },
+          labelMatches,
+          detailMatches,
+          score: 0,
+        });
+      }
+
+      const combined = [...localEntries, ...remoteEntries].slice(0, MAX_PALETTE_RESULTS);
+      return {
+        rankedItems: combined,
+        totalMatched: scored.length + remoteEntries.length,
+      };
+    }
+
     return {
-      rankedItems: scored.slice(0, MAX_PALETTE_RESULTS).map((s) => s.entry),
+      rankedItems: localEntries,
       totalMatched: scored.length,
     };
-  }, [allItems, effectiveMode, searchQuery]);
+  }, [allItems, effectiveMode, searchQuery, remoteHits, activeServerId, setActiveModal, selectSession]);
 
   useEffect(() => {
     setSelectedIndex(0);
@@ -1230,11 +1359,19 @@ export function CommandPalette({
 
         {/* Live Result Count & Navigation Footer */}
         <div className="flex shrink-0 items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]/55 px-4 py-2 text-[11px] text-[var(--ink-faint)]">
-          <span data-testid="palette-result-count">
-            {totalMatched > MAX_PALETTE_RESULTS
-              ? `Showing ${rankedItems.length} of ${totalMatched} matches`
-              : `${totalMatched} ${totalMatched === 1 ? 'result' : 'results'}`}
-          </span>
+          <div className="flex items-center gap-2">
+            <span data-testid="palette-result-count">
+              {totalMatched > MAX_PALETTE_RESULTS
+                ? `Showing ${rankedItems.length} of ${totalMatched} matches`
+                : `${totalMatched} ${totalMatched === 1 ? 'result' : 'results'}`}
+            </span>
+            {remoteSearching && (
+              <span className="inline-flex items-center gap-1 text-[10.5px] text-[var(--ink-muted)]">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                <span>检索消息中…</span>
+              </span>
+            )}
+          </div>
           <div className="flex items-center gap-3">
             <span>↑↓ Navigate</span>
             <span>↵ Open</span>
