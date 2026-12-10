@@ -9,12 +9,28 @@ const mockClear = vi.fn();
 const mockWrite = vi.fn();
 const mockWriteln = vi.fn();
 const mockDispose = vi.fn();
+const mockGetSelection = vi.fn(() => '');
+let mockBufferLines: string[] = [];
 
 vi.mock('@xterm/xterm', () => {
   class MockTerminal {
     cols = 100;
     rows = 24;
     options: Record<string, unknown>;
+    buffer = {
+      active: {
+        get length() {
+          return mockBufferLines.length;
+        },
+        getLine: (index: number) =>
+          index >= 0 && index < mockBufferLines.length
+            ? {
+                isWrapped: false,
+                translateToString: () => mockBufferLines[index],
+              }
+            : undefined,
+      },
+    };
     constructor(opts: Record<string, unknown> = {}) {
       this.options = { ...opts };
     }
@@ -23,6 +39,7 @@ vi.mock('@xterm/xterm', () => {
     onData() {
       return { dispose: () => {} };
     }
+    getSelection = mockGetSelection;
     write = mockWrite;
     writeln = mockWriteln;
     clear = mockClear;
@@ -44,6 +61,8 @@ import { MAX_PTY_SESSIONS, TerminalDrawer } from './TerminalDrawer';
 describe('TerminalDrawer ConPTY lifecycle & leak guards', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockGetSelection.mockReturnValue('');
+    mockBufferLines = [];
     useAppStore.getState().dispose();
     window.history.replaceState({}, '', '/?demo=1&theme=light');
     useAppStore.setState({
@@ -254,6 +273,89 @@ describe('TerminalDrawer ConPTY lifecycle & leak guards', () => {
     await waitFor(() => {
       expect(spawnSpy).toHaveBeenCalledWith(expect.objectContaining({ cwd: wtPath }));
     });
+    unmount();
+  });
+
+  it('sends active xterm selection (with ANSI stripped) to composer and focuses composer', async () => {
+    vi.spyOn(tauri, 'ptySpawn').mockResolvedValue({ pty_id: 'pty_sel_1' });
+    vi.spyOn(tauri, 'ptyKill').mockResolvedValue(undefined);
+    const insertSpy = vi.fn();
+    const focusSpy = vi.fn();
+    useAppStore.setState({ insertComposerReference: insertSpy, focusComposer: focusSpy });
+    mockGetSelection.mockReturnValue('\x1b[31mError: ECONNREFUSED 127.0.0.1:8787\x1b[0m\r\n');
+
+    const { unmount } = render(<TerminalDrawer />);
+    await waitFor(() => {
+      expect(screen.getByTestId('send-terminal-to-composer')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId('send-terminal-to-composer'));
+    expect(insertSpy).toHaveBeenCalledTimes(1);
+    const sent = insertSpy.mock.calls[0][0] as string;
+    expect(sent).toContain('Terminal (PowerShell');
+    expect(sent).toContain('selection');
+    expect(sent).toContain('Error: ECONNREFUSED 127.0.0.1:8787');
+    expect(sent).not.toContain('\x1b[');
+    expect(focusSpy).toHaveBeenCalledTimes(1);
+    unmount();
+  });
+
+  it('falls back to last 40 non-trailing-empty buffer lines when selection is empty', async () => {
+    vi.spyOn(tauri, 'ptySpawn').mockResolvedValue({ pty_id: 'pty_buf_1' });
+    vi.spyOn(tauri, 'ptyKill').mockResolvedValue(undefined);
+    const insertSpy = vi.fn();
+    useAppStore.setState({ insertComposerReference: insertSpy });
+
+    mockGetSelection.mockReturnValue('');
+    mockBufferLines = [
+      ...Array.from({ length: 50 }, (_, i) => `line-${i + 1}`),
+      '',
+      '   ',
+    ];
+
+    const { unmount } = render(<TerminalDrawer />);
+    await waitFor(() => {
+      expect(screen.getByTestId('send-terminal-to-composer')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId('send-terminal-to-composer'));
+    expect(insertSpy).toHaveBeenCalledTimes(1);
+    const sent = insertSpy.mock.calls[0][0] as string;
+    expect(sent).toContain('last 40 lines');
+    expect(sent).not.toContain('line-10\n');
+    expect(sent).toContain('line-11');
+    expect(sent).toContain('line-50');
+    unmount();
+  });
+
+  it('supports double-click inline terminal tab rename with IME guard and Esc cancel', async () => {
+    vi.spyOn(tauri, 'ptySpawn').mockResolvedValue({ pty_id: 'pty_ren_1' });
+    vi.spyOn(tauri, 'ptyKill').mockResolvedValue(undefined);
+
+    const { unmount } = render(<TerminalDrawer />);
+    const tabBtn = screen.getByRole('button', { name: 'PowerShell' });
+
+    // Double-click opens rename input
+    fireEvent.doubleClick(tabBtn);
+    const input = screen.getByLabelText('Rename terminal tab') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'API Server' } });
+
+    // IME Enter must NOT commit
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true, keyCode: 229 });
+    expect(screen.getByLabelText('Rename terminal tab')).toBeInTheDocument();
+
+    // Non-IME Enter saves custom label
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(screen.getByRole('button', { name: 'API Server' })).toBeInTheDocument();
+
+    // Double-click again + Esc cancels without altering saved label or closing drawer
+    fireEvent.doubleClick(screen.getByRole('button', { name: 'API Server' }));
+    const input2 = screen.getByLabelText('Rename terminal tab');
+    fireEvent.change(input2, { target: { value: 'Discarded' } });
+    fireEvent.keyDown(input2, { key: 'Escape' });
+    expect(screen.getByRole('button', { name: 'API Server' })).toBeInTheDocument();
+    expect(useAppStore.getState().terminalOpen).toBe(true);
+
     unmount();
   });
 });

@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
 import {
+  ArrowUpRight,
+  Check,
   Eraser,
   FolderOpen,
   FolderSync,
@@ -13,22 +15,97 @@ import {
   X,
 } from 'lucide-react';
 import * as tauri from '../api/tauri';
+import { useImeComposition } from '../lib/ime';
 import { resolveEffectiveWorktreePath } from '../lib/worktreePath';
 import { PROJECT_FILTER_NONE, useAppStore } from '../state/useAppStore';
 import type { ProjectSummary, SessionSummary } from '../types/models';
 
 export const MAX_PTY_SESSIONS = 16;
+export const MAX_COMPOSER_TERMINAL_LINES = 40;
+export const MAX_COMPOSER_TERMINAL_CHARS = 8000;
 
 const EMPTY_SESSIONS: SessionSummary[] = [];
 const EMPTY_PROJECTS: ProjectSummary[] = [];
+// Strip CSI & OSC ANSI escape sequences when copying raw terminal text into Markdown
+const ANSI_ESCAPE_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 
 interface TermTab {
   id: string;
   label: string;
+  customLabel?: boolean;
   shell: 'powershell' | 'cmd';
   ptyId: string | null;
   cwd: string | null;
   exited: boolean;
+}
+
+function defaultTabLabel(shell: 'powershell' | 'cmd'): string {
+  return shell === 'cmd' ? 'CMD' : 'PowerShell';
+}
+
+function stripAnsi(raw: string): string {
+  return raw.replace(ANSI_ESCAPE_RE, '').replace(/\r\n?/g, '\n');
+}
+
+function extractTerminalSnippet(
+  term: Terminal
+): { source: 'selection' | 'buffer'; text: string; truncated: boolean } | null {
+  const rawSelection = typeof term.getSelection === 'function' ? term.getSelection() : '';
+  let source: 'selection' | 'buffer' = 'selection';
+  let text = stripAnsi(rawSelection || '').trimEnd();
+
+  if (!text.trim()) {
+    source = 'buffer';
+    const activeBuf = term.buffer?.active;
+    if (!activeBuf || activeBuf.length <= 0) return null;
+
+    const lines: string[] = [];
+    let sawContent = false;
+    for (let i = activeBuf.length - 1; i >= 0 && lines.length < MAX_COMPOSER_TERMINAL_LINES; i -= 1) {
+      const bufLine = activeBuf.getLine(i);
+      if (!bufLine) continue;
+      let chunk = stripAnsi(bufLine.translateToString(true));
+      while (bufLine.isWrapped && i > 0) {
+        i -= 1;
+        const prevLine = activeBuf.getLine(i);
+        if (!prevLine) break;
+        chunk = stripAnsi(prevLine.translateToString(true)) + chunk;
+        if (!prevLine.isWrapped) break;
+      }
+      if (!sawContent && chunk.trim().length === 0) continue;
+      sawContent = true;
+      lines.push(chunk);
+    }
+
+    if (lines.length === 0) return null;
+    lines.reverse();
+    text = lines.join('\n').trimEnd();
+  }
+
+  if (!text.trim()) return null;
+
+  let truncated = false;
+  if (text.length > MAX_COMPOSER_TERMINAL_CHARS) {
+    const omitted = text.length - MAX_COMPOSER_TERMINAL_CHARS;
+    text = `... (${omitted} earlier chars truncated)\n${text.slice(-MAX_COMPOSER_TERMINAL_CHARS)}`;
+    truncated = true;
+  }
+
+  return { source, text, truncated };
+}
+
+function formatTerminalBlockForComposer(
+  text: string,
+  meta: { shell: 'powershell' | 'cmd'; cwd: string; source: 'selection' | 'buffer' }
+): string {
+  let maxFence = 2;
+  for (const m of text.matchAll(/`+/g)) {
+    if (m[0].length > maxFence) maxFence = m[0].length;
+  }
+  const fence = '`'.repeat(maxFence + 1);
+  const shellName = defaultTabLabel(meta.shell);
+  const scope = meta.source === 'selection' ? 'selection' : `last ${MAX_COMPOSER_TERMINAL_LINES} lines`;
+  return `Terminal (${shellName} · ${meta.cwd} · ${scope}):\n${fence}text\n${text}\n${fence}`;
 }
 
 function makeTabId(): string {
@@ -93,6 +170,12 @@ export function TerminalDrawer() {
     { id: 'tab_1', label: 'PowerShell', shell: 'powershell', ptyId: null, cwd: null, exited: false },
   ]);
   const [activeTabId, setActiveTabId] = useState('tab_1');
+  const [renamingTabId, setRenamingTabId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [sentFeedback, setSentFeedback] = useState(false);
+
+  const renameIme = useImeComposition();
+  const sentFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const containerRefs = useRef(new Map<string, HTMLDivElement>());
   const xtermRefs = useRef(new Map<string, { term: Terminal; fit: FitAddon }>());
@@ -117,6 +200,10 @@ export function TerminalDrawer() {
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
+      if (sentFeedbackTimerRef.current !== null) {
+        clearTimeout(sentFeedbackTimerRef.current);
+        sentFeedbackTimerRef.current = null;
+      }
       for (const ptyId of ptyToTabRef.current.keys()) {
         void tauri.ptyKill(ptyId).catch(() => {});
       }
@@ -427,13 +514,73 @@ export function TerminalDrawer() {
           ? {
               ...t,
               shell,
-              label: shell === 'cmd' ? 'CMD' : 'PowerShell',
+              label: t.customLabel ? t.label : defaultTabLabel(shell),
               ptyId: null,
               exited: false,
             }
           : t
       )
     );
+  };
+
+  const startRenameTab = (tab: TermTab) => {
+    setRenamingTabId(tab.id);
+    setRenameDraft(tab.label);
+  };
+
+  const commitRenameTab = (tab: TermTab) => {
+    const trimmed = renameDraft.trim();
+    setRenamingTabId(null);
+    if (!trimmed) {
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === tab.id ? { ...t, label: defaultTabLabel(t.shell), customLabel: false } : t
+        )
+      );
+      return;
+    }
+    const nextLabel = trimmed.slice(0, 40);
+    setTabs((prev) =>
+      prev.map((t) => (t.id === tab.id ? { ...t, label: nextLabel, customLabel: true } : t))
+    );
+  };
+
+  const handleSendToComposer = () => {
+    if (!activeTab || !isLocal) return;
+    const term = xtermRefs.current.get(activeTab.id)?.term;
+    if (!term) return;
+    const extracted = extractTerminalSnippet(term);
+    if (!extracted) {
+      pushToast({
+        kind: 'info',
+        title: '终端暂无可发送的输出',
+      });
+      return;
+    }
+    const formatted = formatTerminalBlockForComposer(extracted.text, {
+      shell: activeTab.shell,
+      cwd: activeTab.cwd || cwdRef.current,
+      source: extracted.source,
+    });
+    const store = useAppStore.getState();
+    store.insertComposerReference(formatted);
+    store.focusComposer();
+    setSentFeedback(true);
+    if (sentFeedbackTimerRef.current !== null) {
+      clearTimeout(sentFeedbackTimerRef.current);
+    }
+    sentFeedbackTimerRef.current = setTimeout(() => {
+      sentFeedbackTimerRef.current = null;
+      setSentFeedback(false);
+    }, 1500);
+    pushToast({
+      kind: 'success',
+      title:
+        extracted.source === 'selection'
+          ? '已将终端选区发送到输入框'
+          : '已将最近终端输出发送到输入框',
+      detail: extracted.truncated ? `已截断至最近 ${MAX_COMPOSER_TERMINAL_CHARS} 字符` : undefined,
+    });
   };
 
   const handleSyncFolder = () => {
@@ -470,35 +617,72 @@ export function TerminalDrawer() {
         <div className="flex min-w-0 items-center gap-1.5">
           <TerminalSquare className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
           <div className="flex items-center gap-1 overflow-x-auto">
-            {tabs.map((tab, idx) => (
-              <div
-                key={tab.id}
-                className={`flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] font-medium transition ${
-                  tab.id === activeTab?.id
-                    ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] ring-1 ring-[var(--border-subtle)]'
-                    : 'text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)]'
-                }`}
-              >
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveTabId(tab.id);
-                    requestAnimationFrame(() => fitAndResizeTab(tab.id, true));
-                  }}
+            {tabs.map((tab, idx) => {
+              const isRenaming = renamingTabId === tab.id;
+              const displayLabel = tab.customLabel
+                ? tab.label
+                : `${tab.label}${tabs.length > 1 ? ` ${idx + 1}` : ''}`;
+              return (
+                <div
+                  key={tab.id}
+                  className={`flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] font-medium transition ${
+                    tab.id === activeTab?.id
+                      ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] ring-1 ring-[var(--border-subtle)]'
+                      : 'text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)]'
+                  }`}
                 >
-                  {tab.label} {tabs.length > 1 ? idx + 1 : ''}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleCloseTab(tab)}
-                  aria-label="Close terminal tab"
-                  title="Kill and close tab"
-                  className="rounded p-0.5 text-[var(--ink-faint)] hover:text-[var(--ink-primary)]"
-                >
-                  <X className="h-2.5 w-2.5" />
-                </button>
-              </div>
-            ))}
+                  {isRenaming ? (
+                    <input
+                      autoFocus
+                      type="text"
+                      aria-label="Rename terminal tab"
+                      value={renameDraft}
+                      onFocus={(e) => e.currentTarget.select()}
+                      onChange={(e) => setRenameDraft(e.target.value)}
+                      onBlur={() => commitRenameTab(tab)}
+                      {...renameIme.compositionProps}
+                      onKeyDown={(e) => {
+                        if (renameIme.isComposing(e)) return;
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          commitRenameTab(tab);
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setRenamingTabId(null);
+                        }
+                      }}
+                      className="h-5 w-24 rounded border border-[var(--border-focus)] bg-[var(--bg-canvas)] px-1 text-[11px] text-[var(--ink-primary)] focus:outline-none"
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      title="双击重命名终端标签"
+                      onClick={() => {
+                        setActiveTabId(tab.id);
+                        requestAnimationFrame(() => fitAndResizeTab(tab.id, true));
+                      }}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        startRenameTab(tab);
+                      }}
+                    >
+                      {displayLabel}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleCloseTab(tab)}
+                    aria-label="Close terminal tab"
+                    title="Kill and close tab"
+                    className="rounded p-0.5 text-[var(--ink-faint)] hover:text-[var(--ink-primary)]"
+                  >
+                    <X className="h-2.5 w-2.5" />
+                  </button>
+                </div>
+              );
+            })}
           </div>
           {isLocal && (
             <button
@@ -547,6 +731,23 @@ export function TerminalDrawer() {
                   <span>Sync folder</span>
                 </button>
               )}
+
+              <button
+                type="button"
+                data-testid="send-terminal-to-composer"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={handleSendToComposer}
+                title="发送选中文本或最近 40 行终端输出到输入框"
+                aria-label="Send terminal output to composer"
+                className="inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
+              >
+                {sentFeedback ? (
+                  <Check className="h-3 w-3 text-[var(--ok)]" />
+                ) : (
+                  <ArrowUpRight className="h-3 w-3" />
+                )}
+                <span className="hidden sm:inline">{sentFeedback ? '已发送' : '发送到对话'}</span>
+              </button>
 
               <select
                 aria-label="Shell"
