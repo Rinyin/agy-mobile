@@ -15,20 +15,30 @@
   - **DPAPI 硬件级凭证加密库**：通过 Windows `CryptProtectData` 将本地/远程 Bridge Token 加密存储于 `%APPDATA%\agy-desktop\vault.dpapi`。
   - **Job Object 零残留进程清理**：主进程退出或崩溃时，Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) 自动清理 `agy-bridge` 与子进程。
   - **官方生态管理**：内置 MCP Servers、Plugins、Agents 图形管理弹窗、配额/Credits 查看器、系统托盘驻留与一键唤起官方 `agy acp --login`。
+- **Wave 1–4 工作台生产力与交互增强**：
+  - **全局命令面板、快捷键与快速跳转**：支持 `Ctrl/Cmd+K`（全能命令面板，集成跨会话消息全文检索 `GET /api/v1/sessions/search` 与 `/` 常用提示词片段）与 `Ctrl/Cmd+P`（工作区文件直达），内置零依赖 5 段式模糊匹配高亮、上下文感知 `when` 快捷键引擎（物理 `event.code` 匹配与 IME 组合输入防护）、`?` 快捷键速查弹窗；侧边栏支持多端活跃会话 `全部 / 待关注`（`Needs Attention`）筛选以及长按 `Alt`（200ms）显示 `1–9` 徽章并配合 `Alt+1..9` 快速切换会话。
+  - **富交互输入框与队列编排**：支持跨会话持久化草稿、历史提示词回溯（`ArrowUp`/`ArrowDown`）、防抖且带过期拦截的递归模糊 `@` 文件引用、可拖拽/暂停的对话排队与插队转向（Queue & Steer，`Alt+↑` 召回队尾），以及危险执行模式（`allow_always` / `bypass`）二次确认护栏。
+  - **时间线、长对话导航与 Diff/Git 工作区**：支持折叠聚合工具调用批次、非继承 CSS `@property` 吸顶用户气泡裁剪（全宽不透明背景防透字，并在 `<280px` 紧凑视口自动退避）、权限待批动态跳转胶囊、会话内查找栏（`Ctrl/Cmd+F`）、右侧 Turn 大纲导航条；支持 Unified / Split 自适应双栏词级 Diff（窄栏自动降级单栏）、Diff 文件头内联 `暂存 / 取消暂存 / 二次确认放弃` 操作、点击行号插入 `@path:Lxx`、`git log` 提交详情查看、Worktree 隔离弹窗以及可选后台任务提示音。
+  - **持久 ConPTY 抽屉、安全与加载优化**：隐藏终端抽屉时保持活体 PTY 会话与滚动历史（`MAX_PTY_SESSIONS = 16`，并在读线程启动失败时清理残留 PTY），配置严格 WebView2 CSP，并通过路由/面板 `lazy()` 懒加载与 Rollup `manualChunks` 代码分包显著缩减首屏 JS 体积（全程保持零新增第三方 npm 依赖）。
 
 ### 2. 跨平台守护进程（`agy-bridge` · Go 1.23+ 单文件静态二进制）
 - **Linux (`amd64` / `arm64`) & Windows (`amd64`) 全支持**：零 CGO 依赖（纯 Go SQLite WAL），支持 `serve`、`pair`、`doctor`、`token` 命令。
 - **Windows 系统代理感知与智能热重载**：后台每 3 秒监听系统代理变化，空闲时自动无感重载 `agy acp` 进程池；有活跃对话时自动标记 `reload_pending`，延迟到当前轮次结束再切换，绝不中断生成。
 - **动态工作区与官方生态 API**：支持运行时增删白名单工作区目录、配对二维码/Token 轮换、`/api/v1/sessions/{id}/commands` 斜杠命令拉取，以及封装官方 `agy mcp` / `agy plugin` / `agy agents` CLI 的标准 REST 接口。
 - **断网续传与分级权限审批**：SQLite WAL 全局单调事件流（`seq`）支持任意时刻断线补发；分级风险分类器（未知/Shell/删除/越界默认 fail-closed 高危），审批请求永不超时自动拒绝。
+- **Wave 1–4 协议、Worktree 隔离与跨会话检索增强**：
+  - **递归工作区索引与 Diff 加固**：新增 `GET /api/v1/projects/{pid}/files`（`agy-bridge/internal/fsgit/fs.go`），严格继承目录白名单、符号链接越界拦截与 `.gemini`（含 NTFS 尾点/空格及 Windows 8.3 短路径规范化）拒绝策略；`agy-bridge/internal/fsgit/git.go` 支持将未追踪 UTF-8/CJK 文本文件纳入 `git diff` 并新增只读 `GET /api/v1/projects/{pid}/git/show`（含 flag 注入拦截）。
+  - **隔离 Worktree、受限 Git 写操作与私有 Git Ref 回合快照**：新增 `agy-bridge/internal/fsgit/worktree.go` 与 `agy-bridge/internal/server/git_handlers.go`（`GET/POST/DELETE /api/v1/projects/{pid}/worktrees` 与 `worktree_path` 作用域查询）、`agy-bridge/internal/fsgit/git_write.go`（`branches`/`checkout`/`stage`/`unstage`/`discard`/`commit`，绝不自动 push），以及 `agy-bridge/internal/fsgit/checkpoint.go`（基于独立临时 `GIT_INDEX_FILE` 写入私有 `refs/tern/checkpoints/...`，上限保留 30 轮次且零干扰用户分支、暂存区与 `reflog`）。
+  - **会话元数据、跨会话检索与断线补偿**：新增 `PATCH /api/v1/sessions/{id}`（重命名/置顶/归档）、幂等 SQLite `PRAGMA table_info` / `CREATE INDEX IF NOT EXISTS` 增量迁移、跨会话全文检索接口 `GET /api/v1/sessions/search`（`agy-bridge/internal/store/search.go`，匹配标题与非思考链文本载荷）、有界 WebSocket `after_seq` 补发（`sync.truncated` 提示）及 `warm_pool` 运行时状态上报。
 
 ### 3. Android 客户端（`agy-mobile` · Kotlin + Jetpack Compose + Material 3）
 - **实时远程控制多台 Linux / Windows 服务器**：扫码配对（`agybridge://v1/pair?...`）、Android Keystore AES-GCM 加密存储 Token、`remoteMessaging` 前台保活服务、切网秒级断线续传、低危通知栏快捷审批与高危入 App 审阅。
-- **全面同步 v2 能力**：
+- **全面同步 v2 与 Wave 1–4 能力**：
   - **生态管理面板（Ecosystem Sheet）**：移动端直接查看/启停/增删 MCP Servers、安装/管理 Plugins、查看 Agents 列表。
-  - **斜杠命令补全（`/` Slash Command Popover）**：输入 `/` 实时检索当前会话官方 `agy` 支持的斜杠命令。
+  - **斜杠命令与递归 `@` 文件引用**：输入 `/` 实时检索当前会话官方 `agy` 支持的斜杠命令；接入递归工作区文件索引（兼容旧版 Bridge `404/405` 自动回退）、150ms 防抖、过期结果保护及端内多段模糊匹配。
   - **服务端代理状态与切换面板（Proxy Status Sheet）**：实时查看远端 Windows/Linux Bridge 的 `system` / `env` / `manual` / `direct` 代理状态，支持远程修改或手动触发安全重载。
-  - **变更审阅与文件浏览**：行级红绿 Unified Diff、只读文件树、`git status` / `git diff` / `git log`、官方配额与 AI Credits 查看器、附件上传。
+  - **非破坏性 Room 增量迁移与会话搜索**：移除破坏性重建迁移，通过幂等 `MIGRATION_5_6`（`AgyDatabase.kt` v5→v6）完整保留既有服务器、会话与设置；支持本地筛选与防抖跨会话消息全文检索（`GET /api/v1/sessions/search`，不支持时静默回退）、持久化重命名/置顶/归档及删除二次确认。
+  - **移动端 Diff / 分支 / Worktree / 快照视图**：行级红绿 Unified Diff、只读文件树、`git status` / `git diff` / `git log` 及可点击提交详情 Diff 弹窗、分支切换与新建、`wt:<slug>` Worktree 上下文切换、回合 Checkpoints 列表与受保护回滚弹窗、`warm_pool` 预热状态展示与 `Sync` 断线补偿。
 
 ---
 
@@ -65,7 +75,7 @@
 │   ├── build-desktop.ps1               # Windows 一键打包 Tauri v2 NSIS 安装包 + Portable ZIP
 │   └── build-android.sh                # Linux/macOS Android 单元测试与 APK 构建脚本
 └── .github/workflows/
-    ├── ci.yml                          # Push/PR 自动测试与跨平台产物构建（Linux/Windows/Android）
+    ├── ci.yml                          # Push（main/master/dev）/PR 自动测试与跨平台产物构建（Linux/Windows/Android）
     └── release.yml                     # v* 标签自动发版（Bridge 三平台 + Windows 安装包/便携版 + Android APK）
 ```
 
@@ -158,7 +168,7 @@ cd agy-mobile
 
 ## CI/CD 自动化工作流
 
-- **CI (`.github/workflows/ci.yml`)**：每次 `push` / `pull_request` 自动运行：
+- **CI (`.github/workflows/ci.yml`)**：针对 `main`、`master`、`dev` 分支的 `push`、`pull_request` 以及手动 `workflow_dispatch` 自动运行：
   - `bridge-test-and-build`（Ubuntu）：`go vet`、`go test -race`、交叉编译 `linux/amd64` + `linux/arm64` + `windows/amd64` 及 `SHA256SUMS`。
   - `bridge-windows-test`（Windows）：Windows 原生 `go vet` & `go test`（含 WinINET/WinHTTP 代理与路径安全测试）。
   - `desktop-windows-test-and-build`（Windows）：构建 Go Sidecar、运行 `npm test` + `npm run build` + `cargo test`，并通过 `scripts/build-desktop.ps1` 产出真实 NSIS 安装包与便携 ZIP。
@@ -172,3 +182,19 @@ cd agy-mobile
 - 系统架构与协议设计规格书（v1 + v2 跨平台增补）：[DESIGN_SPEC.md](./DESIGN_SPEC.md)
 - Windows 桌面端、免 TUN 系统代理与安全架构详解：[docs/WINDOWS_ARCHITECTURE.md](./docs/WINDOWS_ARCHITECTURE.md)
 - Phase 0 宿主机环境审计与真实 `agy acp` 线协议样本：[docs/ENVIRONMENT_AND_ACP_PROBE.md](./docs/ENVIRONMENT_AND_ACP_PROBE.md)
+
+---
+
+## 开源致谢与引用声明
+
+本项目（`agy-bridge` + `agy-desktop` + `agy-mobile`）在交互体验、状态机设计与本地 Worktree/Git 编排实现过程中，参考并适配了以下开源项目的部分算法逻辑与交互模式（前端能力均以零新增第三方 npm 依赖的方式自行实现，未直接打包上游完整组件库）：
+
+| 上游项目 | 仓库地址 | 开源协议 | 参考版本 (Commit) | 在本仓库中实际适配或借鉴的模块与机制 |
+|---|---|---|---|---|
+| **T3 Code** | [pingdotgg/t3code](https://github.com/pingdotgg/t3code) | MIT | `37abfb40` | `agy-desktop`：`agy-desktop/src/lib/keybindings.ts`（`when` 上下文表达式、物理 `event.code` 与 macOS Option/AltGr 匹配）、`agy-desktop/src/App.tsx` & `agy-desktop/src/components/Sidebar.tsx`（长按 `Alt` 200ms 显示 `1–9` 徽章与 `Alt+Digit1..9` 快速跳转）、`agy-desktop/src/components/QueuedRunsTray.tsx` & `agy-desktop/src/components/Composer.tsx`（排队折叠阈值、焦点保持与 `Alt+ArrowUp` 召回队尾）、`agy-desktop/src/components/DiffStatLabel.tsx`（紧凑等宽 `+N -M` 统计）、`agy-desktop/src/components/TimelineItems.tsx`（折叠工具调用批次）、`agy-desktop/src/lib/threadStatus.ts`（状态派生映射）；`agy-bridge`：`agy-bridge/internal/fsgit/checkpoint.go` & `agy-bridge/internal/server/git_handlers.go`（私有 Git Ref 回合快照、clean-HEAD 快速路径与恢复接口）。 |
+| **Orca** | [stablyai/orca](https://github.com/stablyai/orca) | MIT | `66c1dc41` | `agy-desktop`：`agy-desktop/src/lib/mentionSearch.ts`（`/logout` 会话内屏蔽规则）、`agy-desktop/src/lib/threadStatus.ts`（`approval > failed > running > unread` 优先级排序与 `WeakMap` 搜索缓存）；`agy-bridge`：`agy-bridge/internal/fsgit/worktree.go`（`.git` `gitdir:` 身份校验与 Windows 文件锁重试移除策略）。 |
+| **OpenCode** | [anomalyco/opencode](https://github.com/anomalyco/opencode) | MIT | `8bffead6` | `agy-desktop`：`agy-desktop/src/lib/mentionSearch.ts`（150ms 防抖、加载期间保留旧列表高度与过期结果拦截）、`agy-desktop/src/components/QueuedRunsTray.tsx` & `agy-desktop/src/lib/composerDraftStore.ts`（贴合输入框的排队抽屉、暂停恢复语义与编辑草稿暂存）、`agy-desktop/src/state/chatAccumulator.ts`（工具流折叠归组逻辑）；`agy-mobile`：`agy-mobile/app/src/main/java/com/agymobile/ui/components/FileMentionPopover.kt`、`agy-mobile/app/src/main/java/com/agymobile/state/AgyUiState.kt` & `agy-mobile/app/src/main/java/com/agymobile/state/AgyMainViewModel.kt`（`@` 文件引用防抖与过期点选保护）。 |
+| **Hermes Agent** | [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) | MIT *(仅参考源码逻辑；绝未复用 Nous Google Cloud OAuth Client ID 或任何认证流程)* | `2c696ead` | `agy-desktop`：`agy-desktop/src/lib/composerDraftStore.ts`、`agy-desktop/src/state/useAppStore.ts` & `agy-desktop/src/components/Composer.tsx`（Stop/Esc 排队驻留、有界自动重试退避与 `withPreEditDraft` 编辑冲突草稿回退）、`agy-desktop/src/lib/mentionSearch.ts`（引用标签格式化与带空格路径引号转义）、`agy-desktop/src/lib/useStickyPromptClip.ts` & `agy-desktop/src/index.css`（非继承 `@property` 吸顶裁剪）、`agy-desktop/src/components/ChatCanvas.tsx`（待审批时悬浮胶囊切换为「跳转至审批」）；`agy-bridge`：`agy-bridge/internal/fsgit/git.go`、`agy-bridge/internal/fsgit/worktree.go` & `agy-bridge/internal/fsgit/checkpoint.go`（禁用 `core.hooksPath` / `core.fsmonitor` 与剥离危险环境变量、`skip-worktree` 清理防护及 `GIT_INDEX_FILE` 临时索引构建）。 |
+| **Emdash** | [generalaction/emdash](https://github.com/generalaction/emdash) | Apache-2.0 | `ba9adf09` | `agy-desktop`：`agy-desktop/src/lib/fuzzy.ts` & `agy-desktop/src/lib/mentionSearch.ts`（零依赖 5 段式模糊匹配与高亮索引计算）、`agy-desktop/src/lib/keybindings.ts` & `agy-desktop/src/lib/ime.ts`（`event.code` 位置键规范化与 IME 组合输入防护）、`agy-desktop/src/components/modals/WorktreeModal.tsx`（Worktree Git 执行计划前端对接）；`agy-mobile`：`agy-mobile/app/src/main/java/com/agymobile/model/FileMentionMatcher.kt`（多级路径/文件名模糊排序）；`agy-bridge`：`agy-bridge/internal/fsgit/fs.go`、`agy-bridge/internal/fsgit/git.go`、`agy-bridge/internal/fsgit/worktree.go` & `agy-bridge/internal/fsgit/git_write.go`（Worktree 路径规范化与 `-` 前缀 ref/分支参数注入拦截）。 |
+
+> **Google Antigravity ToS 合规重申**：上述借鉴与适配严格限定于客户端交互体验、本地/工作树纯 Git 编排以及标准 ACP 协议展示层；本项目始终仅通过标准 stdio JSON-RPC 2.0 与官方 CLI 子命令驱动未修改的官方 `agy` 二进制，**绝不读取 `~/.gemini/` 凭证、绝不伪造 `clientInfo`、绝不复用第三方 OAuth Client ID、也绝不提供原始模型推理代理或外部自驱动循环**。
