@@ -82,7 +82,9 @@ class AgyMainViewModel(
     private var btwJob: Job? = null
     private var draftPrewarmJob: Job? = null
     private var mentionSearchJob: Job? = null
+    private var drawerSearchJob: Job? = null
     private var mentionRequestAttempt = 0L
+    private var drawerSearchAttempt = 0L
     private val inFlightThumbnailIds = mutableSetOf<String>()
     private val failedThumbnailIds = mutableSetOf<String>()
     private var inExplicitDraftMode = false
@@ -288,11 +290,18 @@ class AgyMainViewModel(
         pluginsJob = null
         agentsJob?.cancel()
         agentsJob = null
+        drawerSearchJob?.cancel()
+        drawerSearchJob = null
+        drawerSearchAttempt++
         cancelWave3Jobs()
         cancelChildInspectorJobs()
         _uiState.update {
             it.copy(
                 drawerSearchQuery = "",
+                drawerSearchRemoteHits = emptyList(),
+                isSearchingRemoteSessions = false,
+                sessionSearchUnsupported = false,
+                drawerSearchRemoteError = null,
                 activeSessionConfig = repository.observeServerDraftConfig(serverId).value,
                 recentSessionConfig = repository.recentSessionConfigs.value[serverId],
                 childInspector = null,
@@ -506,6 +515,9 @@ class AgyMainViewModel(
         pluginsJob = null
         agentsJob?.cancel()
         agentsJob = null
+        drawerSearchJob?.cancel()
+        drawerSearchJob = null
+        drawerSearchAttempt++
         branchesJob?.cancel()
         branchesJob = null
         cancelWave3Jobs()
@@ -519,6 +531,10 @@ class AgyMainViewModel(
                 selectedProjectId = null,
                 sessions = emptyList(),
                 drawerSearchQuery = "",
+                drawerSearchRemoteHits = emptyList(),
+                isSearchingRemoteSessions = false,
+                sessionSearchUnsupported = false,
+                drawerSearchRemoteError = null,
                 showArchivedSessions = false,
                 activeSessionId = null,
                 activeSessionConfig = SessionConfigOptions(),
@@ -751,6 +767,9 @@ class AgyMainViewModel(
         pluginsJob = null
         agentsJob?.cancel()
         agentsJob = null
+        drawerSearchJob?.cancel()
+        drawerSearchJob = null
+        drawerSearchAttempt++
         branchesJob?.cancel()
         branchesJob = null
         cancelWave3Jobs()
@@ -763,6 +782,10 @@ class AgyMainViewModel(
                 connectionState = repository.connectionStates.value[serverId] ?: ConnectionState.DISCONNECTED,
                 selectedProjectId = null,
                 drawerSearchQuery = "",
+                drawerSearchRemoteHits = emptyList(),
+                isSearchingRemoteSessions = false,
+                sessionSearchUnsupported = false,
+                drawerSearchRemoteError = null,
                 activeSessionId = null,
                 activeSessionConfig = repository.observeServerDraftConfig(serverId).value,
                 recentSessionConfig = repository.recentSessionConfigs.value[serverId],
@@ -923,7 +946,8 @@ class AgyMainViewModel(
         _uiState.update {
             it.copy(
                 gitBranchesUnsupported = false,
-                checkpointsUnsupported = false
+                checkpointsUnsupported = false,
+                sessionSearchUnsupported = false
             )
         }
         viewModelScope.launch {
@@ -1472,15 +1496,94 @@ class AgyMainViewModel(
     // -------------------------------------------------------------------------
 
     fun updateDrawerSearchQuery(query: String) {
-        _uiState.update { it.copy(drawerSearchQuery = query) }
+        drawerSearchJob?.cancel()
+        val attempt = ++drawerSearchAttempt
+        val trimmed = query.trim()
+        val state = _uiState.value
+        val serverId = state.activeServerId
+        _uiState.update {
+            it.copy(
+                drawerSearchQuery = query,
+                drawerSearchRemoteError = null,
+                drawerSearchRemoteHits = if (trimmed.length < 2) emptyList() else it.drawerSearchRemoteHits,
+                isSearchingRemoteSessions = false
+            )
+        }
+        if (serverId == null || trimmed.length < 2 || state.sessionSearchUnsupported) {
+            return
+        }
+        drawerSearchJob = viewModelScope.launch {
+            delay(SESSION_SEARCH_DEBOUNCE_MS)
+            val beforeFetch = _uiState.value
+            if (!isActive ||
+                drawerSearchAttempt != attempt ||
+                beforeFetch.activeServerId != serverId ||
+                beforeFetch.drawerSearchQuery.trim() != trimmed
+            ) {
+                return@launch
+            }
+            _uiState.update { it.copy(isSearchingRemoteSessions = true, drawerSearchRemoteError = null) }
+            repository.searchSessions(
+                serverId = serverId,
+                query = trimmed,
+                limit = 20,
+                includeArchived = beforeFetch.showArchivedSessions
+            ).onSuccess { opt ->
+                val afterFetch = _uiState.value
+                if (!isActive ||
+                    drawerSearchAttempt != attempt ||
+                    afterFetch.activeServerId != serverId ||
+                    afterFetch.drawerSearchQuery.trim() != trimmed
+                ) {
+                    return@onSuccess
+                }
+                when (opt) {
+                    is BridgeOptionalResult.Success -> _uiState.update {
+                        it.copy(
+                            drawerSearchRemoteHits = opt.data.results,
+                            isSearchingRemoteSessions = false,
+                            drawerSearchRemoteError = null,
+                            sessionSearchUnsupported = false
+                        )
+                    }
+                    is BridgeOptionalResult.Unsupported -> _uiState.update {
+                        it.copy(
+                            drawerSearchRemoteHits = emptyList(),
+                            isSearchingRemoteSessions = false,
+                            drawerSearchRemoteError = null,
+                            sessionSearchUnsupported = true
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                val afterFetch = _uiState.value
+                if (!isActive ||
+                    drawerSearchAttempt != attempt ||
+                    afterFetch.activeServerId != serverId ||
+                    afterFetch.drawerSearchQuery.trim() != trimmed
+                ) {
+                    return@onFailure
+                }
+                _uiState.update {
+                    it.copy(
+                        isSearchingRemoteSessions = false,
+                        drawerSearchRemoteError = err.message ?: "搜索会话消息失败"
+                    )
+                }
+            }
+        }
     }
 
     fun setShowArchivedSessions(show: Boolean) {
         _uiState.update { it.copy(showArchivedSessions = show) }
+        val q = _uiState.value.drawerSearchQuery
+        if (q.trim().length >= 2 && !_uiState.value.sessionSearchUnsupported) {
+            updateDrawerSearchQuery(q)
+        }
     }
 
     fun toggleShowArchivedSessions() {
-        _uiState.update { it.copy(showArchivedSessions = !it.showArchivedSessions) }
+        setShowArchivedSessions(!_uiState.value.showArchivedSessions)
     }
 
     fun renameSession(sessionId: String, newTitle: String) {
@@ -4013,6 +4116,9 @@ class AgyMainViewModel(
 
         /** Debounce window before searching workspace files for `@` mentions (OpenCode pattern). */
         internal const val FILE_MENTION_DEBOUNCE_MS = 150L
+
+        /** Debounce window before querying cross-session transcript matches in the drawer. */
+        internal const val SESSION_SEARCH_DEBOUNCE_MS = 200L
 
         fun provideFactory(repository: AgyRepositoryContract): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {

@@ -84,6 +84,7 @@ import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -143,6 +144,7 @@ import com.agymobile.R
 import com.agymobile.model.ConnectionState
 import com.agymobile.model.ProjectSummary
 import com.agymobile.model.ServerProfile
+import com.agymobile.model.SessionSearchHit
 import com.agymobile.model.SessionStatus
 import com.agymobile.model.SessionSummary
 import com.agymobile.model.WorktreePathHelper
@@ -1651,6 +1653,10 @@ private fun AgyDrawerContent(
             val archivedSessions = remember(uiState.filteredSessions) {
                 uiState.filteredSessions.filter { it.archived }
             }
+            val messageMatches = uiState.drawerMessageMatches
+            val showRemoteSearchBlock = uiState.drawerSearchQuery.trim().length >= 2 &&
+                !uiState.sessionSearchUnsupported &&
+                (uiState.isSearchingRemoteSessions || !uiState.drawerSearchRemoteError.isNullOrBlank() || messageMatches.isNotEmpty())
             val projectsById = remember(uiState.projects) {
                 uiState.projects.associateBy { it.id }
             }
@@ -1663,7 +1669,7 @@ private fun AgyDrawerContent(
                     .padding(horizontal = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                if (uiState.filteredSessions.isEmpty()) {
+                if (uiState.filteredSessions.isEmpty() && !showRemoteSearchBlock) {
                     item(key = "empty_sessions", contentType = "empty_sessions") {
                         Column(
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 16.dp),
@@ -1771,6 +1777,58 @@ private fun AgyDrawerContent(
                             )
                         }
                     }
+
+                    if (showRemoteSearchBlock) {
+                        item(key = "group_message_matches", contentType = "group_header") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = if (messageMatches.isNotEmpty()) {
+                                        "消息匹配 · ${messageMatches.size}"
+                                    } else {
+                                        "消息匹配"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f)
+                                )
+                                if (uiState.isSearchingRemoteSessions) {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 1.6.dp,
+                                        modifier = Modifier.size(11.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        if (!uiState.drawerSearchRemoteError.isNullOrBlank()) {
+                            item(key = "msg_match_error", contentType = "message_match_error") {
+                                Text(
+                                    text = uiState.drawerSearchRemoteError,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+
+                        items(
+                            items = messageMatches,
+                            key = { "msg_${it.sessionId}_${it.seq}" },
+                            contentType = { "drawer_message_match" }
+                        ) { hit ->
+                            DrawerMessageMatchRow(
+                                hit = hit,
+                                project = projectsById[hit.projectId],
+                                selected = hit.sessionId == uiState.activeSessionId,
+                                onClick = { onSelectSession(hit.sessionId) }
+                            )
+                        }
+                    }
                 }
             }
 
@@ -1806,6 +1864,75 @@ private fun DrawerGroupSubheader(text: String) {
         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
         modifier = Modifier.padding(start = 10.dp, end = 10.dp, top = 6.dp, bottom = 2.dp)
     )
+}
+
+@Composable
+private fun DrawerMessageMatchRow(
+    hit: SessionSearchHit,
+    project: ProjectSummary?,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = if (selected) MaterialTheme.colorScheme.surfaceContainer else Color.Transparent,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.ChatBubbleOutline,
+                    contentDescription = null,
+                    modifier = Modifier.size(13.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = hit.displayTitle,
+                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (project != null) {
+                    Text(
+                        text = project.name,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (hit.seq > 0L) {
+                    Text(
+                        text = "#${hit.seq}",
+                        style = AgyTheme.codeTypography.badgeMono,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            if (hit.snippet.isNotBlank()) {
+                Text(
+                    text = hit.snippet,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
 }
 
 @Composable

@@ -80,6 +80,7 @@ import com.agymobile.model.SessionActivityResponse
 import com.agymobile.model.SessionBranchesResponse
 import com.agymobile.model.SessionConfigOptions
 import com.agymobile.model.SessionMetrics
+import com.agymobile.model.SessionSearchResponse
 import com.agymobile.model.SessionStatus
 import com.agymobile.model.SessionSummary
 import com.agymobile.model.SessionUpdateKind
@@ -1209,6 +1210,22 @@ class AgyRepository(
             removeCachedSession(serverId, sessionId)
         }
     }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun searchSessions(
+        serverId: String,
+        query: String,
+        limit: Int,
+        includeArchived: Boolean
+    ): Result<BridgeOptionalResult<SessionSearchResponse>> {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) {
+            return Result.success(BridgeOptionalResult.Success(SessionSearchResponse()))
+        }
+        return runCatching {
+            val (server, token) = requireServerCredentials(serverId)
+            restClient.searchSessions(server.baseUrl, token, trimmed, limit, includeArchived)
+        }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+    }
 
     override suspend fun patchSessionMeta(
         serverId: String,

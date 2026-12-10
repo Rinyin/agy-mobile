@@ -32,6 +32,7 @@ import com.agymobile.model.RecentSessionConfig
 import com.agymobile.model.ServerProfile
 import com.agymobile.model.SessionConfigOptions
 import com.agymobile.model.SessionMetrics
+import com.agymobile.model.SessionSearchHit
 import com.agymobile.model.SessionStatus
 import com.agymobile.model.SessionSummary
 import com.agymobile.model.SlashCommandItem
@@ -197,6 +198,10 @@ data class AgyUiState(
     val lastProjectByServer: Map<String, String> = emptyMap(),
     val sessions: List<SessionSummary> = emptyList(),
     val drawerSearchQuery: String = "",
+    val drawerSearchRemoteHits: List<SessionSearchHit> = emptyList(),
+    val isSearchingRemoteSessions: Boolean = false,
+    val sessionSearchUnsupported: Boolean = false,
+    val drawerSearchRemoteError: String? = null,
     val showArchivedSessions: Boolean = false,
     val activeSessionId: String? = null,
     val activeSessionConfig: SessionConfigOptions = SessionConfigOptions(),
@@ -485,6 +490,24 @@ data class AgyUiState(
                     .thenByDescending { it.pinnedAt }
                     .thenByDescending { it.safeUpdatedAt }
             )
+        }
+
+    val drawerMessageMatches: List<SessionSearchHit>
+        get() {
+            if (drawerSearchQuery.trim().length < 2 || sessionSearchUnsupported) return emptyList()
+            val childIds = childSessionIds
+            val localVisibleIds = filteredSessions.mapTo(hashSetOf()) { it.sessionId }
+            return drawerSearchRemoteHits.filter { hit ->
+                if (hit.sessionId.isBlank() || hit.sessionId in childIds) return@filter false
+                val matchesProjectFilter = when (selectedProjectId) {
+                    null -> true
+                    PROJECT_FILTER_NONE -> hit.projectId.isBlank()
+                    else -> hit.projectId == selectedProjectId
+                }
+                if (!matchesProjectFilter) return@filter false
+                if (!showArchivedSessions && hit.archived) return@filter false
+                hit.matchSource.equals("message", ignoreCase = true) || hit.sessionId !in localVisibleIds
+            }
         }
 
     val activeSessionPendingPermissions: List<PendingPermission>

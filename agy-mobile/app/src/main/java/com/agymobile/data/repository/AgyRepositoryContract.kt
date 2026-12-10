@@ -43,6 +43,7 @@ import com.agymobile.model.ServerProfile
 import com.agymobile.model.SessionActivityResponse
 import com.agymobile.model.SessionBranchesResponse
 import com.agymobile.model.SessionConfigOptions
+import com.agymobile.model.SessionSearchResponse
 import com.agymobile.model.SessionSummary
 import com.agymobile.model.SlashCommandItem
 import com.agymobile.model.SystemPermissionsStatus
@@ -150,6 +151,14 @@ interface AgyRepositoryContract {
     suspend fun syncSessionEvents(serverId: String, sessionId: String): Result<Unit>
     suspend fun refreshSessionActivity(serverId: String, sessionId: String): Result<SessionActivityResponse>
     suspend fun deleteSession(serverId: String, sessionId: String): Result<Unit>
+
+    suspend fun searchSessions(
+        serverId: String,
+        query: String,
+        limit: Int = 20,
+        includeArchived: Boolean = false
+    ): Result<BridgeOptionalResult<SessionSearchResponse>> =
+        Result.success(BridgeOptionalResult.Unsupported(404))
 
     suspend fun patchSessionMeta(
         serverId: String,

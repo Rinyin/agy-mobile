@@ -60,6 +60,7 @@ import com.agymobile.model.ServerInfo
 import com.agymobile.model.SessionActivityResponse
 import com.agymobile.model.SessionBranchesResponse
 import com.agymobile.model.SessionCommandsResponse
+import com.agymobile.model.SessionSearchResponse
 import com.agymobile.model.SessionSummary
 import com.agymobile.model.SessionsListResponse
 import com.agymobile.model.SlashCommandItem
@@ -190,6 +191,34 @@ class BridgeRestClient(
             AgyJson.decodeFromString(ListSerializer(SessionSummary.serializer()), trimmed)
         } else {
             AgyJson.decodeFromString(SessionsListResponse.serializer(), trimmed).sessions
+        }
+    }
+
+    suspend fun searchSessions(
+        baseUrl: String,
+        token: String,
+        query: String,
+        limit: Int = 20,
+        includeArchived: Boolean = false
+    ): BridgeOptionalResult<SessionSearchResponse> {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) {
+            return BridgeOptionalResult.Success(SessionSearchResponse())
+        }
+        return executeOptional {
+            val url = buildUrl(baseUrl, "api", "v1", "sessions", "search") {
+                addQueryParameter("q", trimmed)
+                addQueryParameter("limit", limit.coerceIn(1, 50).toString())
+                addQueryParameter("include_archived", includeArchived.toString())
+            }
+            val body = executeJsonRequest(
+                Request.Builder().url(url).get().bearer(token).build()
+            )
+            if (body.isBlank()) {
+                SessionSearchResponse(query = trimmed)
+            } else {
+                AgyJson.decodeFromString(SessionSearchResponse.serializer(), body)
+            }
         }
     }
 

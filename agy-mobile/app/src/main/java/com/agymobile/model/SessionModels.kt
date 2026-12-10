@@ -1217,10 +1217,52 @@ data class PatchSessionMetaRequest(
     val archived: Boolean? = null
 )
 
+@Immutable
 @Serializable
 data class PatchSessionMetaResponse(
     @SerialName("session")
     val session: SessionSummary? = null
+)
+
+@Immutable
+@Serializable
+data class SessionSearchHit(
+    @SerialName("session_id")
+    @JsonNames("sessionId")
+    val sessionId: String = "",
+    @SerialName("project_id")
+    @JsonNames("projectId")
+    val projectId: String = "",
+    @SerialName("title")
+    val title: String = "",
+    @SerialName("archived")
+    val archived: Boolean = false,
+    @SerialName("pinned")
+    val pinned: Boolean = false,
+    @SerialName("match_source")
+    @JsonNames("matchSource")
+    val matchSource: String = "message",
+    @SerialName("seq")
+    val seq: Long = 0L,
+    @SerialName("snippet")
+    val snippet: String = "",
+    @SerialName("updated_at")
+    @JsonNames("updatedAt")
+    val updatedAt: String = ""
+) {
+    val displayTitle: String
+        get() = title.ifBlank { "会话 ${sessionId.take(8)}" }
+}
+
+@Immutable
+@Serializable
+data class SessionSearchResponse(
+    @SerialName("query")
+    val query: String = "",
+    @SerialName("results")
+    val results: List<SessionSearchHit> = emptyList(),
+    @SerialName("truncated")
+    val truncated: Boolean = false
 )
 
 @Serializable
