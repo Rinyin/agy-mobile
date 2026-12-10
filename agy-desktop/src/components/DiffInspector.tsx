@@ -29,6 +29,7 @@ import { useAppStore } from '../state/useAppStore';
 import type { GitDiffFile } from '../types/models';
 import {
   DiffFileViewer,
+  SPLIT_DIFF_MIN_WIDTH_PX,
   statusBadgeClass,
   type DiffLineRange,
   type DiffLineReferenceMeta,
@@ -92,11 +93,34 @@ export function DiffInspector() {
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const [scrollRoot, setScrollRoot] = useState<HTMLDivElement | null>(null);
+  const [viewportWidth, setViewportWidth] = useState<number | null>(null);
   const setScrollContainerNode = useCallback((node: HTMLDivElement | null) => {
     scrollContainerRef.current = node;
     setScrollRoot(node);
   }, []);
   const filterIme = useImeComposition();
+
+  useEffect(() => {
+    if (!scrollRoot) {
+      setViewportWidth(null);
+      return;
+    }
+    const updateWidth = (raw: number) => {
+      if (raw > 0) setViewportWidth((prev) => (prev === Math.round(raw) ? prev : Math.round(raw)));
+    };
+    updateWidth(scrollRoot.getBoundingClientRect().width);
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        updateWidth(entry.contentRect.width);
+      }
+    });
+    observer.observe(scrollRoot);
+    return () => observer.disconnect();
+  }, [scrollRoot]);
+
+  const isAutoUnified =
+    diffViewMode === 'split' && viewportWidth !== null && viewportWidth < SPLIT_DIFF_MIN_WIDTH_PX;
 
   const isWidePane = rightPaneWidth >= SIDE_TREE_MIN_WIDTH;
   const treeVisible = treeToggleOverride ?? isWidePane;
@@ -467,11 +491,11 @@ export function DiffInspector() {
             <PanelLeft className="h-3.5 w-3.5" />
           </button>
 
-          <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-0.5 text-[11px]">
+          <div className="flex shrink-0 items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-0.5 text-[11px]">
             <button
               type="button"
               onClick={() => void setDiffStaged(false)}
-              className={`rounded-md px-2 py-0.5 font-medium transition ${
+              className={`shrink-0 whitespace-nowrap rounded-md px-2 py-0.5 font-medium transition ${
                 !diffStaged
                   ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-[var(--shadow-card)]'
                   : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
@@ -482,7 +506,7 @@ export function DiffInspector() {
             <button
               type="button"
               onClick={() => void setDiffStaged(true)}
-              className={`rounded-md px-2 py-0.5 font-medium transition ${
+              className={`shrink-0 whitespace-nowrap rounded-md px-2 py-0.5 font-medium transition ${
                 diffStaged
                   ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-[var(--shadow-card)]'
                   : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
@@ -559,7 +583,17 @@ export function DiffInspector() {
             </button>
           )}
 
-          <div className="flex items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-0.5">
+          {isAutoUnified && (
+            <span
+              data-testid="auto-unified-badge"
+              title={`当前差异区宽度小于 ${SPLIT_DIFF_MIN_WIDTH_PX}px，已自动切回单栏；加宽右侧栏后自动恢复分栏对比`}
+              className="shrink-0 whitespace-nowrap rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ink-muted)]"
+            >
+              窄栏单栏
+            </span>
+          )}
+
+          <div className="flex shrink-0 items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-0.5">
             <button
               type="button"
               onClick={() => setDiffViewMode('unified')}
@@ -579,7 +613,11 @@ export function DiffInspector() {
               onClick={() => setDiffViewMode('split')}
               aria-label="Split diff"
               aria-pressed={diffViewMode === 'split'}
-              title="Side-by-side split diff"
+              title={
+                isAutoUnified
+                  ? `加宽右侧栏（≥${SPLIT_DIFF_MIN_WIDTH_PX}px）以启用分栏对比`
+                  : 'Side-by-side split diff'
+              }
               className={`rounded p-0.5 transition ${
                 diffViewMode === 'split'
                   ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-[var(--shadow-card)]'
@@ -626,13 +664,13 @@ export function DiffInspector() {
               const confirmingDiscard = confirmDiscardPath === file.path;
               const headerActions = canQuickWrite ? (
                 confirmingDiscard ? (
-                  <span className="inline-flex items-center gap-1 rounded-md border border-[var(--danger)]/35 bg-[var(--danger-soft)] px-1.5 py-0.5 text-[10px]">
+                  <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--danger)]/35 bg-[var(--danger-soft)] px-1.5 py-0.5 text-[10px]">
                     <span className="font-medium text-[var(--danger)]">丢弃?</span>
                     <button
                       type="button"
                       disabled={isBusy}
                       onClick={() => void runFileGitAction(file.path, 'discard')}
-                      className="rounded bg-[var(--danger)] px-1.5 py-0.5 font-medium text-white hover:opacity-90 disabled:opacity-50"
+                      className="whitespace-nowrap rounded bg-[var(--danger)] px-1.5 py-0.5 font-medium text-white hover:opacity-90 disabled:opacity-50"
                     >
                       确认
                     </button>
@@ -640,7 +678,7 @@ export function DiffInspector() {
                       type="button"
                       disabled={isBusy}
                       onClick={() => setConfirmDiscardPath(null)}
-                      className="rounded px-1 py-0.5 text-[var(--ink-secondary)] hover:bg-[var(--bg-surface)]"
+                      className="whitespace-nowrap rounded px-1 py-0.5 text-[var(--ink-secondary)] hover:bg-[var(--bg-surface)]"
                     >
                       取消
                     </button>
@@ -695,6 +733,7 @@ export function DiffInspector() {
                   onInsertLineRef={handleInsertLineRef}
                   collapsed={collapsedFiles.has(file.path)}
                   onToggleCollapse={() => toggleFile(file.path)}
+                  containerWidth={viewportWidth}
                   lazy={lazyRender}
                   observerRoot={scrollRoot}
                   activeHunkId={activeHunkId}
@@ -704,12 +743,12 @@ export function DiffInspector() {
                 />
               );
             })}
-            <div className="pb-1 text-center text-[10.5px] text-[var(--ink-faint)]">
-              提示：点击行号插入 <code className="font-mono">@path:L行号</code>，Shift+点击选择范围，焦点在内时按{' '}
-              <kbd className="rounded border border-[var(--border-subtle)] px-1 font-mono text-[10px]">[</kbd>{' '}
-              /{' '}
-              <kbd className="rounded border border-[var(--border-subtle)] px-1 font-mono text-[10px]">]</kbd>{' '}
-              跳转 hunk。
+            <div
+              data-testid="diff-shortcut-hint"
+              title="点击行号插入 @path:L行号，Shift+点击选择行范围，焦点在面板内时按 [ / ] 跳转 hunk"
+              className="truncate px-2 pb-1 text-center text-[10.5px] text-[var(--ink-faint)]"
+            >
+              点击行号引用 · Shift 选范围 · <kbd className="font-mono text-[10px]">[ ]</kbd> 跳 hunk
             </div>
           </div>
         </div>

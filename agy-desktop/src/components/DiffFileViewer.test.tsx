@@ -1,12 +1,12 @@
 import { useState } from 'react';
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { useAppStore } from '../state/useAppStore';
+import { gitBranchCacheKey, useAppStore } from '../state/useAppStore';
 import type { GitDiffFile } from '../types/models';
 import { parseUnifiedDiff } from '../utils/diffParser';
 import { DiffFileViewer, type DiffViewMode } from './DiffFileViewer';
 import { DiffInspector } from './DiffInspector';
-import { FilesGitInspector } from './FilesGitInspector';
+import { FilesGitInspector, formatCommitTimestamp } from './FilesGitInspector';
 import { WorktreeModal } from './modals/WorktreeModal';
 
 const SAMPLE_DIFF = [
@@ -321,13 +321,182 @@ describe('DiffFileViewer, DiffInspector, FilesGitInspector & WorktreeModal', () 
     const mainRow = screen.getByTestId('worktree-row-main');
     expect(within(mainRow).getByRole('button', { name: 'Remove worktree main' })).toBeDisabled();
 
+    const refreshBtn = screen.getByRole('button', { name: 'Refresh worktrees' });
+    expect(refreshBtn.className).toContain('whitespace-nowrap');
+    expect(refreshBtn.className).toContain('shrink-0');
+
     const linkedRow = screen.getByTestId('worktree-row-fix-ui');
-    fireEvent.click(within(linkedRow).getByRole('button', { name: /New thread here/i }));
+    const newThreadBtn = within(linkedRow).getByRole('button', { name: /在此新建会话/ });
+    expect(newThreadBtn.className).toContain('whitespace-nowrap');
+    expect(newThreadBtn.className).not.toContain('bg-[var(--ink-primary)]');
+    expect(within(linkedRow).getByText('.worktrees/fix-ui')).toHaveAttribute(
+      'title',
+      '/repo/.worktrees/fix-ui'
+    );
+
+    fireEvent.click(newThreadBtn);
     expect(startNewDraft).toHaveBeenCalledWith({
       projectId: 'p1',
       worktreePath: '/repo/.worktrees/fix-ui',
       focusComposer: true,
     });
     expect(onClose).toHaveBeenCalled();
+  });
+
+  it('auto-renders Unified below 580px via ResizeObserver while preserving Split preference, then restores Split on widen', () => {
+    const callbacks: ResizeObserverCallback[] = [];
+    class MockResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        callbacks.push(cb);
+      }
+      observe = vi.fn();
+      disconnect = vi.fn();
+      unobserve = vi.fn();
+    }
+    vi.stubGlobal('ResizeObserver', MockResizeObserver);
+
+    const untrackedNew: GitDiffFile = parseUnifiedDiff(
+      [
+        'diff --git a/agy-desktop/src/components/modals/WorktreeModal.tsx b/agy-desktop/src/components/modals/WorktreeModal.tsx',
+        'new file mode 100644',
+        '--- /dev/null',
+        '+++ b/agy-desktop/src/components/modals/WorktreeModal.tsx',
+        '@@ -0,0 +1,2 @@',
+        '+export const answer = 42;',
+        '+export const ok = true;',
+      ].join('\n')
+    )[0];
+
+    useAppStore.setState({
+      activeServerId: 'local',
+      demoMode: false,
+      rightPaneWidth: 360,
+      diffStaged: false,
+      diffViewMode: 'split',
+      diffFiles: [untrackedNew],
+      selectedDiffPath: untrackedNew.path,
+    });
+
+    render(<DiffInspector />);
+
+    const emitWidth = (width: number) => {
+      act(() => {
+        for (const cb of callbacks) {
+          cb([{ contentRect: { width } } as ResizeObserverEntry], {} as ResizeObserver);
+        }
+      });
+    };
+
+    emitWidth(340);
+    const card = screen.getByTestId('diff-file-card');
+    expect(card).toHaveAttribute('data-diff-mode', 'unified');
+    expect(card).toHaveAttribute('data-requested-diff-mode', 'split');
+    expect(card).toHaveAttribute('data-auto-unified', 'true');
+    expect(screen.getByTestId('auto-unified-badge')).toHaveTextContent('窄栏单栏');
+    expect(useAppStore.getState().diffViewMode).toBe('split');
+    expect(screen.getAllByTestId('unified-diff-row')).toHaveLength(2);
+    // Narrow card header prioritizes basename while keeping full path in title.
+    const toggleBtn = screen.getByRole('button', { name: `Toggle diff for ${untrackedNew.path}` });
+    expect(toggleBtn).toHaveAttribute('title', untrackedNew.path);
+    expect(toggleBtn).toHaveTextContent('WorktreeModal.tsx');
+    expect(toggleBtn.textContent).not.toContain('agy-desktop/src/components/modals/');
+
+    // Widening past 580px restores side-by-side Split mode automatically.
+    emitWidth(620);
+    expect(card).toHaveAttribute('data-diff-mode', 'split');
+    expect(screen.queryByTestId('auto-unified-badge')).toBeNull();
+    expect(screen.getAllByTestId('split-diff-row')).toHaveLength(2);
+    expect(card).toHaveTextContent('export const answer = 42;');
+  });
+
+  it('syncs FilesGitInspector sub-tab from store, derives case-insensitive/draft worktree slugs, and formats relative commit dates', () => {
+    const now = Date.parse('2026-12-11T12:00:00.000Z');
+    vi.spyOn(Date, 'now').mockReturnValue(now);
+
+    expect(formatCommitTimestamp('2026-12-11T11:59:40.000Z')).toBe('刚刚');
+    expect(formatCommitTimestamp('2026-12-11T11:48:00.000Z')).toBe('12m ago');
+    expect(formatCommitTimestamp('2026-12-11T10:00:00.000Z')).toBe('2h ago');
+    expect(formatCommitTimestamp('2026-12-08T12:00:00.000Z')).toBe('3d ago');
+    expect(formatCommitTimestamp('2m ago')).toBe('2m ago');
+
+    const wtPath = 'c:\\Repo\\.worktrees\\win-polish';
+    const branchKey = gitBranchCacheKey('srv_win', 'p_win', wtPath);
+    const isoTwoHoursAgo = '2026-12-11T10:00:00.000Z';
+
+    useAppStore.setState({
+      activeServerId: 'srv_win',
+      activeSessionId: 'sess_1',
+      rightPaneFilesSubTab: 'git',
+      demoMode: false,
+      projectsByServer: {
+        srv_win: [
+          { id: 'p_win', name: 'Repo', path: 'C:\\Repo', git_branch: 'main', dirty_count: 0, active_sessions: 1 },
+        ],
+      },
+      sessionsByServer: {
+        srv_win: [
+          {
+            session_id: 'sess_1',
+            project_id: 'p_win',
+            cwd: `${wtPath}\\agy-desktop`,
+            pool: 'standard',
+            title: 'Win session',
+            status: 'idle',
+            model: 'm',
+            thinking_level: 'low',
+            mode: 'default',
+            subagent_count: 0,
+            running_subagent_count: 0,
+            has_swarm: false,
+            swarm_working_count: 0,
+            swarm_member_count: 0,
+            created_at: isoTwoHoursAgo,
+            updated_at: isoTwoHoursAgo,
+          },
+        ],
+      },
+      gitStatus: {
+        branch: 'tern/win-polish',
+        ahead: 0,
+        behind: 0,
+        staged: [],
+        unstaged: [],
+        untracked: [],
+        total_additions: 0,
+        total_deletions: 0,
+      },
+      gitBranchesByProject: {
+        [branchKey]: {
+          current: 'tern/win-polish',
+          detached: false,
+          branches: [{ name: 'tern/win-polish', short_hash: '1111111', upstream: '', current: true }],
+        },
+      },
+      gitLog: [
+        { hash: '1111111222222', short_hash: '1111111', author: 'Dev', date: isoTwoHoursAgo, message: '' },
+      ],
+      loadGitBranches: vi.fn().mockResolvedValue(null),
+    });
+
+    render(<FilesGitInspector onOpenWorktrees={vi.fn()} />);
+
+    // Opened straight into Git sub-tab via store state (Mod+Shift+G parity).
+    const pill = screen.getByTestId('active-worktree-pill');
+    expect(pill).toHaveTextContent('wt:win-polish');
+    expect(pill).toHaveAttribute('title', wtPath);
+
+    const timeEl = screen.getByText('2h ago');
+    expect(timeEl).toHaveAttribute('title', isoTwoHoursAgo);
+    expect(screen.getByText('(no message)')).toBeInTheDocument();
+
+    // Draft worktree path also surfaces when no session is active.
+    act(() => {
+      useAppStore.setState({
+        activeSessionId: null,
+        draftProjectId: 'p_win',
+        draftWorktreePath: 'C:\\Repo\\.worktrees\\draft-feat',
+      });
+    });
+    expect(screen.getByTestId('active-worktree-pill')).toHaveTextContent('wt:draft-feat');
   });
 });

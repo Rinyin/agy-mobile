@@ -35,15 +35,22 @@ import { rankFuzzy } from '../lib/fuzzy';
 import { useImeComposition } from '../lib/ime';
 import { isMacPlatform } from '../lib/keybindings';
 import {
+  formatWorktreeSlug,
+  normalizePathSlashes,
+  resolveEffectiveWorktreePath,
+} from '../lib/worktreePath';
+import {
   PROJECT_FILTER_NONE,
-  projectKey,
+  gitBranchCacheKey,
   useAppStore,
 } from '../state/useAppStore';
 import type { ProjectSummary, SessionSummary } from '../types/models';
 import { parseUnifiedDiff } from '../utils/diffParser';
+import { formatRelativeTime } from '../utils/format';
 import { detectLanguageFromPath } from '../utils/syntax';
 import {
   DiffFileViewer,
+  SPLIT_DIFF_MIN_WIDTH_PX,
   SyntaxLine,
   formatLineReference,
   statusBadgeClass,
@@ -53,6 +60,33 @@ import {
 
 const EMPTY_PROJECTS: ProjectSummary[] = [];
 const EMPTY_SESSIONS: SessionSummary[] = [];
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+/**
+ * Formats an ISO-8601 git timestamp as a concise relative string (`刚刚` / `12m ago` /
+ * `2h ago` / `3d ago`) or compact calendar date for older commits, preserving already
+ * pre-formatted labels verbatim.
+ */
+export function formatCommitTimestamp(raw: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed || trimmed.startsWith('0001-')) return '';
+  const ts = Date.parse(trimmed);
+  if (Number.isNaN(ts)) return trimmed;
+  const diffSec = Math.floor((Date.now() - ts) / 1000);
+  if (diffSec < 7 * 86400) {
+    const rel = formatRelativeTime(trimmed);
+    return rel === 'just now' ? '刚刚' : rel || trimmed;
+  }
+  const dt = new Date(ts);
+  const nowYear = new Date().getFullYear();
+  if (dt.getFullYear() !== nowYear) {
+    return `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}`;
+  }
+  return `${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())} ${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
+}
 
 export interface FilesGitInspectorProps {
   onOpenWorktrees: (projectId: string) => void;
@@ -67,6 +101,9 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
   const projects = useAppStore((s) => s.projectsByServer[s.activeServerId]) ?? EMPTY_PROJECTS;
   const selectedProjectFilter = useAppStore((s) => s.selectedProjectFilter);
   const draftProjectId = useAppStore((s) => s.draftProjectId);
+  const draftWorktreePath = useAppStore((s) => s.draftWorktreePath);
+  const subTab = useAppStore((s) => s.rightPaneFilesSubTab);
+  const setSubTab = useAppStore((s) => s.setRightPaneFilesSubTab);
   const fileTreeByPath = useAppStore((s) => s.fileTreeByPath);
   const currentTreePath = useAppStore((s) => s.currentTreePath);
   const selectedFile = useAppStore((s) => s.selectedFile);
@@ -93,7 +130,6 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
   const gitDiscard = useAppStore((s) => s.gitDiscard);
   const gitCommit = useAppStore((s) => s.gitCommit);
 
-  const [subTab, setSubTab] = useState<'files' | 'git'>('files');
   const [entryFilter, setEntryFilter] = useState('');
   const [copiedFilePath, setCopiedFilePath] = useState(false);
   const [previewAnchorLine, setPreviewAnchorLine] = useState<number | null>(null);
@@ -113,7 +149,8 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
   const [showCommitStat, setShowCommitStat] = useState(false);
 
   const previewContainerRef = useRef<HTMLDivElement>(null);
-  const commitScrollRef = useRef<HTMLDivElement>(null);
+  const [commitScrollRoot, setCommitScrollRoot] = useState<HTMLDivElement | null>(null);
+  const [commitViewportWidth, setCommitViewportWidth] = useState<number | null>(null);
   const lastFocusNonceRef = useRef(selectedFileFocusNonce);
   const branchFetchKeyRef = useRef<string | null>(null);
   const copyFileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -130,11 +167,30 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
   }, []);
 
   useEffect(() => {
+    if (!commitScrollRoot) {
+      setCommitViewportWidth(null);
+      return;
+    }
+    const updateWidth = (raw: number) => {
+      if (raw > 0) setCommitViewportWidth((prev) => (prev === Math.round(raw) ? prev : Math.round(raw)));
+    };
+    updateWidth(commitScrollRoot.getBoundingClientRect().width);
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        updateWidth(entry.contentRect.width);
+      }
+    });
+    observer.observe(commitScrollRoot);
+    return () => observer.disconnect();
+  }, [commitScrollRoot]);
+
+  useEffect(() => {
     if (selectedFileFocusNonce !== lastFocusNonceRef.current) {
       lastFocusNonceRef.current = selectedFileFocusNonce;
       setSubTab('files');
     }
-  }, [selectedFileFocusNonce]);
+  }, [selectedFileFocusNonce, setSubTab]);
 
   useEffect(() => {
     setPreviewAnchorLine(null);
@@ -159,28 +215,53 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
     return projects.find((p) => p.id === selectedProjectFilter) ?? projects[0] ?? null;
   }, [activeSession, draftProjectId, projects, selectedProjectFilter]);
 
-  const activeProjectKey = activeProject ? projectKey(activeServerId, activeProject.id) : '';
+  const effectiveWorktreePath = useMemo(
+    () =>
+      resolveEffectiveWorktreePath({
+        session: activeSession,
+        projectRoot: activeProject?.path,
+        draftWorktreePath,
+      }) ?? '',
+    [activeSession, activeProject?.path, draftWorktreePath]
+  );
+  const worktreeSlug = useMemo(
+    () => (effectiveWorktreePath ? formatWorktreeSlug(effectiveWorktreePath) : ''),
+    [effectiveWorktreePath]
+  );
+  const branchCacheKey = activeProject
+    ? gitBranchCacheKey(activeServerId, activeProject.id, effectiveWorktreePath || undefined)
+    : '';
   const branchesRes = useAppStore((s) =>
-    activeProjectKey ? s.gitBranchesByProject[activeProjectKey] : undefined
+    branchCacheKey ? s.gitBranchesByProject[branchCacheKey] : undefined
   );
   const gitWritesUnsupported = Boolean(unsupportedCaps?.gitBranches || branchesRes?.unsupported);
   const worktreesUnsupported = Boolean(unsupportedCaps?.worktrees);
-  const activeWorktreePath = activeSession?.worktree_path?.trim() || '';
+  const normalizedWorktreeKey = normalizePathSlashes(effectiveWorktreePath).toLowerCase();
 
   useEffect(() => {
     setConfirmDiscardPath(null);
     setBranchMenuOpen(false);
-  }, [activeProject?.id, activeServerId, activeWorktreePath]);
+  }, [activeProject?.id, activeServerId, normalizedWorktreeKey]);
 
   useEffect(() => {
     if (subTab !== 'git' || demoMode || !activeProject || gitWritesUnsupported) return;
-    const key = `${activeServerId}::${activeProject.id}::${activeWorktreePath}`;
+    const key = `${activeServerId}::${activeProject.id}::${normalizedWorktreeKey}`;
     if (branchFetchKeyRef.current === key) return;
     branchFetchKeyRef.current = key;
-    void loadGitBranches(activeProject.id, activeWorktreePath ? { worktreePath: activeWorktreePath } : undefined).catch(
-      () => null
-    );
-  }, [subTab, demoMode, activeServerId, activeProject, activeWorktreePath, gitWritesUnsupported, loadGitBranches]);
+    void loadGitBranches(
+      activeProject.id,
+      effectiveWorktreePath ? { worktreePath: effectiveWorktreePath } : undefined
+    ).catch(() => null);
+  }, [
+    subTab,
+    demoMode,
+    activeServerId,
+    activeProject,
+    effectiveWorktreePath,
+    normalizedWorktreeKey,
+    gitWritesUnsupported,
+    loadGitBranches,
+  ]);
 
   const selectedFileLines = useMemo(
     () => (selectedFile && !selectedFile.is_binary ? selectedFile.content.replace(/\r\n/g, '\n').split('\n') : []),
@@ -414,7 +495,7 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
 
           {!gitWritesUnsupported && (
             isConfirming ? (
-              <div className="flex shrink-0 items-center gap-1 rounded-md border border-[var(--danger)]/35 bg-[var(--danger-soft)] px-1.5 py-0.5 text-[10px]">
+              <div className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--danger)]/35 bg-[var(--danger-soft)] px-1.5 py-0.5 text-[10px]">
                 <span className="font-medium text-[var(--danger)]">Discard?</span>
                 <button
                   type="button"
@@ -428,7 +509,7 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                       if (ok) setConfirmDiscardPath(null);
                     })
                   }
-                  className="rounded bg-[var(--danger)] px-1.5 py-0.5 font-medium text-white hover:opacity-90 disabled:opacity-50"
+                  className="whitespace-nowrap rounded bg-[var(--danger)] px-1.5 py-0.5 font-medium text-white hover:opacity-90 disabled:opacity-50"
                 >
                   Confirm
                 </button>
@@ -436,7 +517,7 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                   type="button"
                   disabled={isBusy}
                   onClick={() => setConfirmDiscardPath(null)}
-                  className="rounded px-1 py-0.5 text-[var(--ink-secondary)] hover:bg-[var(--bg-surface)]"
+                  className="whitespace-nowrap rounded px-1 py-0.5 text-[var(--ink-secondary)] hover:bg-[var(--bg-surface)]"
                 >
                   Cancel
                 </button>
@@ -500,11 +581,11 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
     <div className="flex h-full flex-col">
       {/* Sub-tab header + Worktrees & native desktop actions */}
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3 py-2">
-        <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-0.5 text-[11px]">
+        <div className="flex shrink-0 items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-0.5 text-[11px]">
           <button
             type="button"
             onClick={() => setSubTab('files')}
-            className={`rounded-md px-2 py-0.5 font-medium transition ${
+            className={`shrink-0 whitespace-nowrap rounded-md px-2 py-0.5 font-medium transition ${
               subTab === 'files'
                 ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-[var(--shadow-card)]'
                 : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
@@ -516,7 +597,7 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
             type="button"
             onClick={() => setSubTab('git')}
             title={dirtyTotal > 0 ? `Git Log (${dirtyTotal} changed)` : 'Git Log'}
-            className={`flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition ${
+            className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 py-0.5 font-medium transition ${
               subTab === 'git'
                 ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-[var(--shadow-card)]'
                 : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
@@ -534,7 +615,7 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
           </button>
         </div>
 
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1">
           {activeProject && (
             <button
               type="button"
@@ -544,13 +625,13 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                   ? '当前 agy-bridge 版本不支持 Git Worktrees'
                   : '管理 Git Worktrees'
               }
-              className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition ${
+              className={`inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 text-[11px] font-medium transition ${
                 worktreesUnsupported
                   ? 'border-[var(--border-subtle)] text-[var(--ink-faint)]'
                   : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]'
               }`}
             >
-              <GitFork className="h-3 w-3" />
+              <GitFork className="h-3 w-3 shrink-0" />
               <span>Worktrees</span>
             </button>
           )}
@@ -813,18 +894,29 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
               type="button"
               onClick={clearCommitDiff}
               aria-label="Back to Git log"
-              className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11.5px] font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1.5 py-1 text-[11.5px] font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
               <span>返回</span>
             </button>
 
             <div className="flex items-center gap-1">
+              {commitDiffMode === 'split' &&
+                commitViewportWidth !== null &&
+                commitViewportWidth < SPLIT_DIFF_MIN_WIDTH_PX && (
+                  <span
+                    data-testid="commit-auto-unified-badge"
+                    title={`当前差异区宽度小于 ${SPLIT_DIFF_MIN_WIDTH_PX}px，已自动切换为单栏；加宽右侧栏后自动恢复分栏对比`}
+                    className="shrink-0 whitespace-nowrap rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--ink-muted)]"
+                  >
+                    窄栏单栏
+                  </span>
+                )}
               <button
                 type="button"
                 onClick={() => void handleCopyCommitHash(selectedCommitDiff.data?.hash ?? selectedCommitDiff.hash)}
                 title={copiedCommitHash ? '已复制完整 SHA' : '复制提交 SHA'}
-                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--accent-ink)] hover:bg-[var(--bg-surface-hover)]"
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--accent-ink)] hover:bg-[var(--bg-surface-hover)]"
               >
                 <span>{selectedCommitDiff.data?.short_hash || selectedCommitDiff.hash.slice(0, 7)}</span>
                 {copiedCommitHash ? (
@@ -839,7 +931,7 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                 aria-label="Toggle commit diff line wrap"
                 aria-pressed={commitDiffWrap}
                 title={commitDiffWrap ? '取消自动换行' : '开启自动换行'}
-                className={`flex h-6 w-6 items-center justify-center rounded-md ${
+                className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md ${
                   commitDiffWrap
                     ? 'bg-[var(--bg-surface-active)] text-[var(--ink-primary)]'
                     : 'text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)]'
@@ -847,11 +939,12 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
               >
                 <WrapText className="h-3.5 w-3.5" />
               </button>
-              <div className="flex items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5">
+              <div className="flex shrink-0 items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5">
                 <button
                   type="button"
                   onClick={() => setCommitDiffMode('unified')}
                   aria-label="Unified commit diff"
+                  title="Unified diff"
                   className={`rounded p-0.5 ${
                     commitDiffMode === 'unified'
                       ? 'bg-[var(--bg-surface-active)] text-[var(--ink-primary)]'
@@ -864,6 +957,11 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                   type="button"
                   onClick={() => setCommitDiffMode('split')}
                   aria-label="Split commit diff"
+                  title={
+                    commitViewportWidth !== null && commitViewportWidth < SPLIT_DIFF_MIN_WIDTH_PX
+                      ? `加宽右侧栏（≥${SPLIT_DIFF_MIN_WIDTH_PX}px）以启用分栏对比`
+                      : 'Side-by-side split diff'
+                  }
                   className={`rounded p-0.5 ${
                     commitDiffMode === 'split'
                       ? 'bg-[var(--bg-surface-active)] text-[var(--ink-primary)]'
@@ -877,7 +975,7 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
           </div>
 
           <div
-            ref={commitScrollRef}
+            ref={setCommitScrollRoot}
             className="min-h-0 flex-1 space-y-2.5 overflow-y-auto bg-[var(--bg-shell)]/45 p-2.5"
           >
             {selectedCommitDiff.loading ? (
@@ -915,8 +1013,11 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                       {selectedCommitDiff.data.author}
                       {selectedCommitDiff.data.email ? ` <${selectedCommitDiff.data.email}>` : ''}
                     </span>
-                    <span className="font-mono text-[10.5px] text-[var(--ink-faint)]">
-                      {selectedCommitDiff.data.date}
+                    <span
+                      title={selectedCommitDiff.data.date}
+                      className="shrink-0 whitespace-nowrap font-mono text-[10.5px] tabular-nums text-[var(--ink-faint)]"
+                    >
+                      {formatCommitTimestamp(selectedCommitDiff.data.date)}
                     </span>
                   </div>
                   {selectedCommitDiff.data.stat && (
@@ -964,8 +1065,9 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                       fileIndex={idx}
                       mode={commitDiffMode}
                       wrap={commitDiffWrap}
+                      containerWidth={commitViewportWidth}
                       lazy={commitDiffFiles.length > 8}
-                      observerRoot={commitScrollRef.current}
+                      observerRoot={commitScrollRoot}
                       onInsertLineRef={(ref) => handleInsertRef(ref)}
                       onOpenFile={(path) => {
                         setSubTab('files');
@@ -1011,13 +1113,16 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                 </span>
               </div>
 
-              {activeWorktreePath && (
-                <div
-                  title={activeWorktreePath}
-                  className="mt-1 flex items-center gap-1 truncate rounded-md bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--accent-ink)]"
-                >
-                  <GitFork className="h-3 w-3 shrink-0" />
-                  <span className="truncate">Worktree: {activeWorktreePath}</span>
+              {effectiveWorktreePath && (
+                <div className="mt-1.5">
+                  <span
+                    data-testid="active-worktree-pill"
+                    title={effectiveWorktreePath}
+                    className="inline-flex max-w-full items-center gap-1 rounded-md bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[10.5px] font-medium text-[var(--accent-ink)]"
+                  >
+                    <GitFork className="h-3 w-3 shrink-0" />
+                    <span className="truncate">wt:{worktreeSlug || effectiveWorktreePath}</span>
+                  </span>
                 </div>
               )}
 
@@ -1189,7 +1294,7 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                             type="button"
                             disabled={demoMode || busyKey !== null}
                             onClick={section.onBulk}
-                            className="rounded px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--accent-ink)] transition hover:bg-[var(--accent-soft)] disabled:opacity-40"
+                            className="shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--accent-ink)] transition hover:bg-[var(--accent-soft)] disabled:opacity-40"
                           >
                             {section.actionLabel}
                           </button>
@@ -1223,13 +1328,21 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                     <GitCommitHorizontal className="h-3.5 w-3.5" />
                     {c.short_hash || c.hash.slice(0, 7)}
                   </span>
-                  <span className="flex items-center gap-1 text-[var(--ink-faint)]">
-                    <span>{c.date}</span>
+                  <span className="flex shrink-0 items-center gap-1 whitespace-nowrap text-[var(--ink-faint)]">
+                    <span title={c.date} className="tabular-nums">
+                      {formatCommitTimestamp(c.date)}
+                    </span>
                     <ChevronRight className="h-3 w-3 opacity-0 transition group-hover:opacity-100" />
                   </span>
                 </div>
-                <div className="mt-0.5 text-[12px] font-medium text-[var(--ink-primary)]">
-                  {c.message}
+                <div
+                  className={`mt-0.5 text-[12px] ${
+                    c.message?.trim()
+                      ? 'font-medium text-[var(--ink-primary)]'
+                      : 'italic text-[var(--ink-faint)]'
+                  }`}
+                >
+                  {c.message?.trim() || '(no message)'}
                 </div>
                 <div className="mt-0.5 text-[11px] text-[var(--ink-muted)]">{c.author}</div>
               </button>

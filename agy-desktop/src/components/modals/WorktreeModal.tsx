@@ -11,7 +11,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import { isImeComposing, useImeComposition } from '../../lib/ime';
-import { projectKey, useAppStore } from '../../state/useAppStore';
+import { formatWorktreeSlug, normalizePathSlashes } from '../../lib/worktreePath';
+import { gitBranchCacheKey, projectKey, useAppStore } from '../../state/useAppStore';
 import type { ProjectSummary, WorktreeInfo } from '../../types/models';
 import { isForbiddenGeminiPath } from '../../utils/pairing';
 import { ModalShell } from './EcosystemModal';
@@ -61,8 +62,9 @@ export function WorktreeModal({ open, projectId, onClose }: WorktreeModalProps) 
   const demoMode = useAppStore((s) => s.demoMode);
   const projects = useAppStore((s) => s.projectsByServer[s.activeServerId]) ?? EMPTY_PROJECTS;
   const pk = projectId ? projectKey(activeServerId, projectId) : '';
+  const branchKey = projectId ? gitBranchCacheKey(activeServerId, projectId) : '';
   const worktrees = useAppStore((s) => (pk ? s.worktreesByProject[pk] : undefined)) ?? EMPTY_WORKTREES;
-  const branches = useAppStore((s) => (pk ? s.gitBranchesByProject[pk]?.branches : undefined));
+  const branches = useAppStore((s) => (branchKey ? s.gitBranchesByProject[branchKey]?.branches : undefined));
   const unsupported = useAppStore(
     (s) => Boolean(s.unsupportedCapabilitiesByServer[s.activeServerId]?.worktrees)
   );
@@ -207,6 +209,7 @@ export function WorktreeModal({ open, projectId, onClose }: WorktreeModalProps) 
   };
 
   const handleNewThread = (wt: WorktreeInfo) => {
+    const label = formatWorktreeSlug(wt.path) || wt.slug || wt.branch;
     startNewDraft({
       projectId,
       worktreePath: wt.is_main ? null : wt.path,
@@ -216,7 +219,7 @@ export function WorktreeModal({ open, projectId, onClose }: WorktreeModalProps) 
       kind: 'info',
       title: wt.is_main
         ? `已切换到主工作区：${project?.name ?? projectId}`
-        : `新对话将运行在 Worktree：${wt.slug || wt.branch}`,
+        : `新对话将运行在 Worktree：${label}`,
     });
     onClose();
   };
@@ -236,7 +239,7 @@ export function WorktreeModal({ open, projectId, onClose }: WorktreeModalProps) 
       title="Git Worktrees"
       subtitle={
         project
-          ? `${project.name} · 在独立目录 .worktrees/<slug> 中并行隔离对话与改动`
+          ? `${project.name} · .worktrees/<slug> 隔离工作区`
           : '在独立 Git worktree 中并行隔离对话与改动'
       }
       onClose={onClose}
@@ -247,9 +250,9 @@ export function WorktreeModal({ open, projectId, onClose }: WorktreeModalProps) 
           disabled={loading}
           onClick={() => void refresh()}
           aria-label="Refresh worktrees"
-          className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-50"
+          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-50"
         >
-          <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
+          <RefreshCw className={`h-3 w-3 shrink-0 ${loading ? 'animate-spin' : ''}`} />
           <span>刷新</span>
         </button>
       }
@@ -303,62 +306,68 @@ export function WorktreeModal({ open, projectId, onClose }: WorktreeModalProps) 
                           ? 'Demo 模式仅只读'
                           : undefined;
 
+                  const derivedSlug = formatWorktreeSlug(wt.path);
+                  const rowTitle = wt.is_main
+                    ? project?.name || wt.slug || derivedSlug || 'main'
+                    : derivedSlug || wt.slug || wt.path;
+                  const pathSubtitle =
+                    !wt.is_main && wt.managed && derivedSlug
+                      ? `.worktrees/${derivedSlug}`
+                      : normalizePathSlashes(wt.path) || wt.path;
+
                   return (
                     <div
                       key={wt.path}
                       data-testid={`worktree-row-${wt.slug || (wt.is_main ? 'main' : wt.path)}`}
                       className="rounded-xl border border-[var(--border-card)] bg-[var(--bg-surface-subtle)]/45 p-3"
                     >
-                      <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="flex items-start justify-between gap-2.5">
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <GitFork className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
-                            <span className="font-mono text-[12.5px] font-semibold text-[var(--ink-primary)]">
-                              {wt.slug || (wt.is_main ? project?.name || 'main' : wt.path)}
+                            <span
+                              title={rowTitle}
+                              className="truncate font-mono text-[12.5px] font-semibold text-[var(--ink-primary)]"
+                            >
+                              {rowTitle}
                             </span>
                             {wt.is_main && (
-                              <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-semibold text-[var(--accent-ink)]">
+                              <span className="shrink-0 whitespace-nowrap rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-semibold text-[var(--accent-ink)]">
                                 Main
                               </span>
                             )}
                             {!wt.is_main && !wt.managed && (
-                              <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--ink-faint)]">
+                              <span className="shrink-0 whitespace-nowrap rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--ink-faint)]">
                                 External
                               </span>
                             )}
                             {wt.locked && (
-                              <span className="inline-flex items-center gap-0.5 rounded-full bg-[var(--warn-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--warn)]">
-                                <Lock className="h-2.5 w-2.5" />
+                              <span className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded-full bg-[var(--warn-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--warn)]">
+                                <Lock className="h-2.5 w-2.5 shrink-0" />
                                 Locked
                               </span>
                             )}
                             {wt.dirty ? (
-                              <span className="rounded-full bg-[var(--warn-soft)] px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-[var(--warn)]">
+                              <span className="shrink-0 whitespace-nowrap rounded-full bg-[var(--warn-soft)] px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-[var(--warn)]">
                                 Dirty{wt.dirty_count > 0 ? ` (${wt.dirty_count})` : ''}
                               </span>
                             ) : (
-                              <span className="rounded-full bg-[var(--ok-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ok)]">
+                              <span className="shrink-0 whitespace-nowrap rounded-full bg-[var(--ok-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ok)]">
                                 Clean
                               </span>
                             )}
                           </div>
 
                           <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[var(--ink-secondary)]">
-                            <span className="inline-flex items-center gap-1 font-mono">
-                              <GitBranch className="h-3 w-3 text-[var(--ink-faint)]" />
-                              {wt.branch || 'detached HEAD'}
+                            <span className="inline-flex min-w-0 items-center gap-1 font-mono">
+                              <GitBranch className="h-3 w-3 shrink-0 text-[var(--ink-faint)]" />
+                              <span className="truncate">{wt.branch || 'detached HEAD'}</span>
                             </span>
                             {wt.head && (
-                              <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--ink-muted)] ring-1 ring-[var(--border-subtle)]">
+                              <span className="shrink-0 whitespace-nowrap rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--ink-muted)] ring-1 ring-[var(--border-subtle)]">
                                 {wt.head.slice(0, 7)}
                               </span>
                             )}
-                          </div>
-                          <div
-                            title={wt.path}
-                            className="mt-1 truncate font-mono text-[10.5px] text-[var(--ink-faint)]"
-                          >
-                            {wt.path}
                           </div>
                         </div>
 
@@ -372,10 +381,10 @@ export function WorktreeModal({ open, projectId, onClose }: WorktreeModalProps) 
                                 ? '在此工作树新建草稿对话'
                                 : '仅主工作区或 .worktrees/ 托管工作树可直接启动会话'
                             }
-                            className="inline-flex items-center gap-1 rounded-lg bg-[var(--ink-primary)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--bg-surface)] transition hover:opacity-90 disabled:opacity-40"
+                            className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--ink-primary)] transition hover:border-[var(--accent)]/50 hover:bg-[var(--accent-soft)] hover:text-[var(--accent-ink)] disabled:cursor-not-allowed disabled:opacity-45"
                           >
-                            <MessageSquarePlus className="h-3.5 w-3.5" />
-                            <span>New thread here</span>
+                            <MessageSquarePlus className="h-3.5 w-3.5 shrink-0" />
+                            <span>在此新建会话</span>
                           </button>
                           <button
                             type="button"
@@ -387,11 +396,18 @@ export function WorktreeModal({ open, projectId, onClose }: WorktreeModalProps) 
                             }}
                             title={removeDisabledReason ?? '移除此 worktree'}
                             aria-label={`Remove worktree ${wt.slug || wt.path}`}
-                            className="flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--ink-muted)] transition hover:border-[var(--danger)]/40 hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] disabled:cursor-not-allowed disabled:opacity-35"
+                            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--ink-muted)] transition hover:border-[var(--danger)]/40 hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] disabled:cursor-not-allowed disabled:opacity-35"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
                         </div>
+                      </div>
+
+                      <div
+                        title={wt.path}
+                        className="mt-1.5 w-full truncate font-mono text-[10.5px] text-[var(--ink-muted)]"
+                      >
+                        {pathSubtitle}
                       </div>
 
                       {confirming && (
@@ -428,7 +444,7 @@ export function WorktreeModal({ open, projectId, onClose }: WorktreeModalProps) 
                               type="button"
                               disabled={removing}
                               onClick={() => setConfirmRemovePath(null)}
-                              className="rounded-md bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-secondary)] ring-1 ring-[var(--border-subtle)] hover:bg-[var(--bg-surface-hover)]"
+                              className="shrink-0 whitespace-nowrap rounded-md bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-secondary)] ring-1 ring-[var(--border-subtle)] hover:bg-[var(--bg-surface-hover)]"
                             >
                               取消
                             </button>
@@ -436,7 +452,7 @@ export function WorktreeModal({ open, projectId, onClose }: WorktreeModalProps) 
                               type="button"
                               disabled={removing || (wt.dirty && !forceRemove)}
                               onClick={() => void handleRemove(wt)}
-                              className="inline-flex items-center gap-1 rounded-md bg-[var(--danger)] px-2.5 py-1 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-45"
+                              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md bg-[var(--danger)] px-2.5 py-1 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-45"
                             >
                               {removing && <Loader2 className="h-3 w-3 animate-spin" />}
                               <span>确认移除</span>
@@ -534,12 +550,12 @@ export function WorktreeModal({ open, projectId, onClose }: WorktreeModalProps) 
                   type="button"
                   disabled={demoMode || creating || !slugPreview}
                   onClick={() => void handleCreate()}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--ink-primary)] px-3.5 text-[12px] font-medium text-[var(--bg-surface)] transition hover:opacity-90 disabled:opacity-45"
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[var(--ink-primary)] px-3.5 text-[12px] font-medium text-[var(--bg-surface)] transition hover:opacity-90 disabled:cursor-not-allowed disabled:bg-[var(--bg-surface-active)] disabled:text-[var(--ink-secondary)] disabled:opacity-100 disabled:ring-1 disabled:ring-[var(--border-strong)]"
                 >
                   {creating ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
                   ) : (
-                    <Plus className="h-3.5 w-3.5" />
+                    <Plus className="h-3.5 w-3.5 shrink-0" />
                   )}
                   <span>创建 Worktree</span>
                 </button>

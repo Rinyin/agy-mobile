@@ -13,8 +13,11 @@ import {
 import { normalizeChangeStatus, type FileChangeStatus } from '../lib/fileTreeBuilder';
 import { computeHunkWordDiffs, type DiffSpan } from '../lib/wordDiff';
 import type { DiffHunk, DiffLine, GitDiffFile } from '../types/models';
-import { buildSplitDiffRows } from '../utils/diffParser';
+import { buildSplitDiffRows, type SplitDiffRow } from '../utils/diffParser';
 import { detectLanguageFromPath, tokenizeCode } from '../utils/syntax';
+
+export const SPLIT_DIFF_MIN_WIDTH_PX = 580;
+const NARROW_HEADER_WIDTH_PX = 400;
 
 export type DiffViewMode = 'unified' | 'split';
 
@@ -45,6 +48,8 @@ export interface DiffFileViewerProps {
   showHeader?: boolean;
   /** Optional inline Unified/Split switch in the card header for standalone use. */
   onModeChange?: (mode: DiffViewMode) => void;
+  /** Externally observed viewport width in px (falls back to internal ResizeObserver when omitted). */
+  containerWidth?: number | null;
   /** Lazy-mount patch body via IntersectionObserver (`rootMargin: 600px`). */
   lazy?: boolean;
   observerRoot?: Element | null;
@@ -85,6 +90,49 @@ export function formatLineReference(path: string, startLine: number, endLine: nu
   const low = Math.min(startLine, endLine);
   const high = Math.max(startLine, endLine);
   return low === high ? `@${path}:L${low}` : `@${path}:L${low}-L${high}`;
+}
+
+export function splitFilePath(filePath: string): { dir: string; base: string } {
+  const slashIdx = Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\'));
+  if (slashIdx < 0) {
+    return { dir: '', base: filePath };
+  }
+  return {
+    dir: filePath.slice(0, slashIdx + 1),
+    base: filePath.slice(slashIdx + 1),
+  };
+}
+
+type SplitSegment =
+  | { kind: 'header'; text: string; isPrimary: boolean; key: number }
+  | { kind: 'rows'; items: SplitDiffRow[]; key: number };
+
+function groupSplitRows(rows: readonly SplitDiffRow[]): SplitSegment[] {
+  const segments: SplitSegment[] = [];
+  let sawPrimary = false;
+  let buf: SplitDiffRow[] = [];
+  let bufKey = 0;
+
+  const flush = () => {
+    if (buf.length === 0) return;
+    segments.push({ kind: 'rows', items: buf, key: bufKey });
+    buf = [];
+  };
+
+  rows.forEach((row, idx) => {
+    if (row.isHeader) {
+      flush();
+      const text = row.headerText ?? '';
+      const isPrimary = !sawPrimary && text.startsWith('@@ ');
+      if (isPrimary) sawPrimary = true;
+      segments.push({ kind: 'header', text, isPrimary, key: idx });
+    } else {
+      if (buf.length === 0) bufKey = idx;
+      buf.push(row);
+    }
+  });
+  flush();
+  return segments;
 }
 
 export const SyntaxLine = memo(function SyntaxLine({
@@ -191,6 +239,7 @@ export const DiffFileViewer = memo(function DiffFileViewer({
   onToggleCollapse,
   showHeader = true,
   onModeChange,
+  containerWidth,
   lazy = false,
   observerRoot = null,
   maxInitialLines = DEFAULT_MAX_INITIAL_LINES,
@@ -213,6 +262,7 @@ export const DiffFileViewer = memo(function DiffFileViewer({
 
   const cardRef = useRef<HTMLElement>(null);
   const canObserve = typeof IntersectionObserver !== 'undefined';
+  const [observedWidth, setObservedWidth] = useState<number | null>(null);
   const [hasEnteredViewport, setHasEnteredViewport] = useState(() => !lazy || !canObserve || isSelected);
   const [showAllLines, setShowAllLines] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
@@ -239,6 +289,24 @@ export const DiffFileViewer = memo(function DiffFileViewer({
       setShowAllLines(true);
     }
   }, [activeHunkId, fileIndex]);
+
+  useEffect(() => {
+    if (containerWidth !== undefined) return;
+    const node = cardRef.current;
+    if (!node) return;
+    const updateWidth = (raw: number) => {
+      if (raw > 0) setObservedWidth((prev) => (prev === Math.round(raw) ? prev : Math.round(raw)));
+    };
+    updateWidth(node.getBoundingClientRect().width);
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        updateWidth(entry.contentRect.width);
+      }
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [containerWidth]);
 
   useEffect(() => {
     if (!lazy || hasEnteredViewport || collapsed || !canObserve) return;
@@ -297,6 +365,23 @@ export const DiffFileViewer = memo(function DiffFileViewer({
     },
     [file.path, onInsertLineRef]
   );
+
+  const effectiveWidth =
+    containerWidth !== undefined
+      ? typeof containerWidth === 'number' && containerWidth > 0
+        ? containerWidth
+        : null
+      : observedWidth;
+  const autoUnified =
+    mode === 'split' && effectiveWidth !== null && effectiveWidth < SPLIT_DIFF_MIN_WIDTH_PX;
+  const effectiveMode: DiffViewMode = autoUnified ? 'unified' : mode;
+  const isNarrowHeader = effectiveWidth !== null && effectiveWidth < NARROW_HEADER_WIDTH_PX;
+  const { dir: fileDir, base: fileBase } = useMemo(() => splitFilePath(file.path), [file.path]);
+  const oldBase = useMemo(
+    () => (file.oldPath ? splitFilePath(file.oldPath).base : null),
+    [file.oldPath]
+  );
+  const fullPathTitle = file.oldPath ? `${file.oldPath} → ${file.path}` : file.path;
 
   const untracked = isUntracked || normalizeChangeStatus(file.status) === '?';
   const badge = normalizeChangeStatus(file.status, untracked ? 'untracked' : undefined);
@@ -367,7 +452,9 @@ export const DiffFileViewer = memo(function DiffFileViewer({
       id={cardId}
       data-testid="diff-file-card"
       data-file-path={file.path}
-      data-diff-mode={mode}
+      data-diff-mode={effectiveMode}
+      data-requested-diff-mode={mode}
+      data-auto-unified={autoUnified ? 'true' : undefined}
       className={`overflow-hidden rounded-xl border bg-[var(--bg-canvas)] transition ${
         isSelected
           ? 'border-[var(--accent)]/55 shadow-[var(--shadow-card)]'
@@ -375,13 +462,14 @@ export const DiffFileViewer = memo(function DiffFileViewer({
       }`}
     >
       {showHeader && (
-        <div className="sticky top-0 z-10 flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1.5">
+        <div className="group/card-header sticky top-0 z-10 flex items-center justify-between gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1.5">
           <div className="flex min-w-0 flex-1 items-center gap-1.5">
             <button
               type="button"
               onClick={toggleCollapse}
               aria-expanded={!collapsed}
               aria-label={`Toggle diff for ${file.path}`}
+              title={fullPathTitle}
               className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
             >
               {collapsed ? (
@@ -394,17 +482,26 @@ export const DiffFileViewer = memo(function DiffFileViewer({
               >
                 {badge}
               </span>
-              <span
-                title={file.oldPath ? `${file.oldPath} → ${file.path}` : file.path}
-                className="truncate font-mono text-[11.5px] font-medium text-[var(--ink-primary)]"
-              >
-                {file.oldPath ? `${file.oldPath} → ${file.path}` : file.path}
+              <span className="flex min-w-0 flex-1 items-baseline overflow-hidden font-mono text-[11.5px]">
+                {!isNarrowHeader && oldBase && oldBase !== fileBase && (
+                  <span className="mr-1 min-w-0 shrink truncate text-[10.5px] font-normal text-[var(--ink-faint)]">
+                    {oldBase} →
+                  </span>
+                )}
+                {!isNarrowHeader && fileDir && (
+                  <span className="min-w-0 shrink truncate text-[10.5px] font-normal text-[var(--ink-muted)]">
+                    {fileDir}
+                  </span>
+                )}
+                <span className="max-w-full shrink-0 truncate font-medium text-[var(--ink-primary)]">
+                  {fileBase}
+                </span>
               </span>
             </button>
             {untracked && (
               <span
                 data-testid="untracked-badge"
-                className="shrink-0 rounded-full border border-[var(--ok)]/30 bg-[var(--ok-soft)] px-1.5 py-0.5 text-[9.5px] font-semibold leading-none text-[var(--ok)]"
+                className="shrink-0 whitespace-nowrap rounded-full border border-[var(--ok)]/30 bg-[var(--ok-soft)] px-1.5 py-0.5 text-[9.5px] font-semibold leading-none text-[var(--ok)]"
               >
                 Untracked
               </span>
@@ -413,13 +510,22 @@ export const DiffFileViewer = memo(function DiffFileViewer({
 
           <div className="flex shrink-0 items-center gap-1">
             {(file.additions > 0 || file.deletions > 0) && (
-              <span className="mr-0.5 font-mono text-[10.5px] tabular-nums">
+              <span className="mr-0.5 shrink-0 whitespace-nowrap font-mono text-[10.5px] tabular-nums">
                 <span className="text-[var(--ok)]">+{file.additions}</span>{' '}
                 <span className="text-[var(--danger)]">-{file.deletions}</span>
               </span>
             )}
+            {autoUnified && containerWidth === undefined && (
+              <span
+                data-testid="auto-unified-badge"
+                title={`当前宽度小于 ${SPLIT_DIFF_MIN_WIDTH_PX}px，已自动切换为单栏；加宽后恢复分栏对比`}
+                className="shrink-0 whitespace-nowrap rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--ink-muted)]"
+              >
+                窄栏单栏
+              </span>
+            )}
             {onModeChange && (
-              <div className="flex items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5">
+              <div className="flex shrink-0 items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5">
                 <button
                   type="button"
                   onClick={() => onModeChange('unified')}
@@ -439,7 +545,7 @@ export const DiffFileViewer = memo(function DiffFileViewer({
                   onClick={() => onModeChange('split')}
                   aria-label="Split diff"
                   aria-pressed={mode === 'split'}
-                  title="Split"
+                  title={autoUnified ? `加宽右侧栏（≥${SPLIT_DIFF_MIN_WIDTH_PX}px）以启用分栏对比` : 'Split'}
                   className={`rounded p-0.5 transition ${
                     mode === 'split'
                       ? 'bg-[var(--bg-surface-active)] text-[var(--ink-primary)]'
@@ -456,7 +562,11 @@ export const DiffFileViewer = memo(function DiffFileViewer({
               onClick={() => void handleCopyPath()}
               aria-label={`Copy path ${file.path}`}
               title={copiedPath ? '已复制路径' : '复制路径'}
-              className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
+              className={`h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)] ${
+                isNarrowHeader
+                  ? 'hidden group-hover/card-header:flex group-focus-within/card-header:flex'
+                  : 'flex'
+              }`}
             >
               {copiedPath ? (
                 <Check className="h-3 w-3 text-[var(--ok)]" />
@@ -470,7 +580,11 @@ export const DiffFileViewer = memo(function DiffFileViewer({
                 onClick={() => onOpenFile(file.path)}
                 aria-label={`Open ${file.path}`}
                 title="在 Files 中打开预览"
-                className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
+                className={`h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)] ${
+                  isNarrowHeader
+                    ? 'hidden group-hover/card-header:flex group-focus-within/card-header:flex'
+                    : 'flex'
+                }`}
               >
                 <ExternalLink className="h-3 w-3" />
               </button>
@@ -516,119 +630,207 @@ export const DiffFileViewer = memo(function DiffFileViewer({
                   ? `文件已重命名（${file.oldPath ?? ''} → ${file.path}），无文本内容改动。`
                   : '无文本行差异（可能是权限变更或空文件）。'}
             </div>
-          ) : mode === 'split' ? (
-            <div className="overflow-x-auto font-mono text-[11.5px] leading-[1.52]">
-              <div className={wrap ? 'w-full' : 'min-w-[680px]'}>
-                {visibleHunks.map((hunk, hIdx) => {
-                  const rows = buildSplitDiffRows(hunk);
-                  const wordMap = wordDiffMaps[hIdx];
-                  const hunkId = `${fileIndex}:${hIdx}`;
-                  const isHunkActive = activeHunkId === hunkId;
-                  let sawHunkAnchor = false;
-                  return (
-                    <div key={hIdx}>
-                      {rows.map((row, rIdx) => {
-                        if (row.isHeader) {
-                          const isPrimaryHeader = !sawHunkAnchor && (row.headerText ?? '').startsWith('@@ ');
-                          if (isPrimaryHeader) sawHunkAnchor = true;
-                          return (
-                            <div
-                              key={rIdx}
-                              data-hunk-anchor={isPrimaryHeader ? hunkId : undefined}
-                              className={`border-y border-[var(--border-subtle)] px-2.5 py-1 text-[10.5px] ${
-                                isPrimaryHeader && isHunkActive
-                                  ? 'border-l-2 border-l-[var(--accent)] bg-[var(--accent-soft)] font-semibold text-[var(--accent-ink)]'
-                                  : 'bg-[var(--bg-surface-subtle)]/85 text-[var(--accent-ink)]'
-                              }`}
-                            >
-                              {row.headerText}
-                            </div>
-                          );
-                        }
-                        const leftNum = row.left?.oldLineNumber ?? null;
-                        const rightNum = row.right?.newLineNumber ?? null;
-                        const leftSelected = row.left?.type === 'delete' && isLineInRange(leftNum, activeRange);
-                        const rightSelected = isLineInRange(rightNum, activeRange);
-                        const leftAria =
-                          leftNum === null
-                            ? ''
-                            : row.left?.type === 'delete'
-                              ? `Reference ${file.path} line ${leftNum}`
-                              : `Reference ${file.path} old line ${leftNum}`;
+          ) : effectiveMode === 'split' ? (
+            <div className="w-full min-w-0 font-mono text-[11.5px] leading-[21px]">
+              {visibleHunks.map((hunk, hIdx) => {
+                const segments = groupSplitRows(buildSplitDiffRows(hunk));
+                const wordMap = wordDiffMaps[hIdx];
+                const hunkId = `${fileIndex}:${hIdx}`;
+                const isHunkActive = activeHunkId === hunkId;
+                return (
+                  <div key={hIdx}>
+                    {segments.map((seg) => {
+                      if (seg.kind === 'header') {
                         return (
                           <div
-                            key={rIdx}
-                            data-testid="split-diff-row"
-                            className="grid grid-cols-2 border-b border-[var(--border-subtle)]/35 last:border-b-0"
+                            key={seg.key}
+                            data-hunk-anchor={seg.isPrimary ? hunkId : undefined}
+                            className={`overflow-x-auto whitespace-pre border-y border-[var(--border-subtle)] px-2.5 py-1 text-[10.5px] leading-[1.45] ${
+                              seg.isPrimary && isHunkActive
+                                ? 'border-l-2 border-l-[var(--accent)] bg-[var(--accent-soft)] font-semibold text-[var(--accent-ink)]'
+                                : 'bg-[var(--bg-surface-subtle)]/85 text-[var(--accent-ink)]'
+                            }`}
                           >
-                            <div
-                              className={`group/line flex min-w-0 border-r border-[var(--border-subtle)] pr-2 ${
-                                leftSelected
-                                  ? 'bg-[var(--accent-soft)] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--accent)]/35'
-                                  : row.left?.type === 'delete'
-                                    ? 'bg-[var(--diff-del-bg)] text-[var(--diff-del-ink)]'
-                                    : row.left
-                                      ? 'text-[var(--ink-secondary)]'
-                                      : 'bg-[var(--bg-surface-subtle)]/35'
-                              }`}
-                            >
-                              {renderLineGutterButton(leftNum, leftAria)}
-                              <span
-                                className={`min-w-0 flex-1 py-0.5 ${
-                                  wrap ? 'whitespace-pre-wrap break-all' : 'whitespace-pre'
-                                }`}
-                              >
-                                {row.left ? (
-                                  <DiffCodeContent
-                                    code={row.left.content}
-                                    language={lang}
-                                    spans={wordMap?.get(row.left)}
-                                    tone={row.left.type === 'delete' ? 'delete' : 'context'}
-                                  />
-                                ) : (
-                                  ''
-                                )}
-                              </span>
-                            </div>
-                            <div
-                              className={`group/line flex min-w-0 pr-2 ${
-                                rightSelected
-                                  ? 'bg-[var(--accent-soft)] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--accent)]/35'
-                                  : row.right?.type === 'add'
-                                    ? 'bg-[var(--diff-add-bg)] text-[var(--diff-add-ink)]'
-                                    : row.right
-                                      ? 'text-[var(--ink-secondary)]'
-                                      : 'bg-[var(--bg-surface-subtle)]/35'
-                              }`}
-                            >
-                              {renderLineGutterButton(
-                                rightNum,
-                                rightNum !== null ? `Reference ${file.path} line ${rightNum}` : ''
-                              )}
-                              <span
-                                className={`min-w-0 flex-1 py-0.5 ${
-                                  wrap ? 'whitespace-pre-wrap break-all' : 'whitespace-pre'
-                                }`}
-                              >
-                                {row.right ? (
-                                  <DiffCodeContent
-                                    code={row.right.content}
-                                    language={lang}
-                                    spans={wordMap?.get(row.right)}
-                                    tone={row.right.type === 'add' ? 'add' : 'context'}
-                                  />
-                                ) : (
-                                  ''
-                                )}
-                              </span>
-                            </div>
+                            {seg.text}
                           </div>
                         );
-                      })}
-                    </div>
-                  );
-                })}
-              </div>
+                      }
+
+                      if (wrap) {
+                        return (
+                          <div key={seg.key}>
+                            {seg.items.map((row, rIdx) => {
+                              const leftNum = row.left?.oldLineNumber ?? null;
+                              const rightNum = row.right?.newLineNumber ?? null;
+                              const leftSelected =
+                                row.left?.type === 'delete' && isLineInRange(leftNum, activeRange);
+                              const rightSelected = isLineInRange(rightNum, activeRange);
+                              const leftAria =
+                                leftNum === null
+                                  ? ''
+                                  : row.left?.type === 'delete'
+                                    ? `Reference ${file.path} line ${leftNum}`
+                                    : `Reference ${file.path} old line ${leftNum}`;
+                              return (
+                                <div
+                                  key={rIdx}
+                                  data-testid="split-diff-row"
+                                  className="grid w-full min-w-0 grid-cols-2 border-b border-[var(--border-subtle)]/35 last:border-b-0"
+                                >
+                                  <div
+                                    className={`group/line flex min-w-0 border-r border-[var(--border-subtle)] pr-2 ${
+                                      leftSelected
+                                        ? 'bg-[var(--accent-soft)] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--accent)]/35'
+                                        : row.left?.type === 'delete'
+                                          ? 'bg-[var(--diff-del-bg)] text-[var(--diff-del-ink)]'
+                                          : row.left
+                                            ? 'text-[var(--ink-secondary)]'
+                                            : 'bg-[var(--bg-surface-subtle)]/35'
+                                    }`}
+                                  >
+                                    {renderLineGutterButton(leftNum, leftAria)}
+                                    <span className="min-w-0 flex-1 whitespace-pre-wrap break-all py-0.5 leading-[1.52]">
+                                      {row.left ? (
+                                        <DiffCodeContent
+                                          code={row.left.content}
+                                          language={lang}
+                                          spans={wordMap?.get(row.left)}
+                                          tone={row.left.type === 'delete' ? 'delete' : 'context'}
+                                        />
+                                      ) : (
+                                        ''
+                                      )}
+                                    </span>
+                                  </div>
+                                  <div
+                                    className={`group/line flex min-w-0 pr-2 ${
+                                      rightSelected
+                                        ? 'bg-[var(--accent-soft)] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--accent)]/35'
+                                        : row.right?.type === 'add'
+                                          ? 'bg-[var(--diff-add-bg)] text-[var(--diff-add-ink)]'
+                                          : row.right
+                                            ? 'text-[var(--ink-secondary)]'
+                                            : 'bg-[var(--bg-surface-subtle)]/35'
+                                    }`}
+                                  >
+                                    {renderLineGutterButton(
+                                      rightNum,
+                                      rightNum !== null ? `Reference ${file.path} line ${rightNum}` : ''
+                                    )}
+                                    <span className="min-w-0 flex-1 whitespace-pre-wrap break-all py-0.5 leading-[1.52]">
+                                      {row.right ? (
+                                        <DiffCodeContent
+                                          code={row.right.content}
+                                          language={lang}
+                                          spans={wordMap?.get(row.right)}
+                                          tone={row.right.type === 'add' ? 'add' : 'context'}
+                                        />
+                                      ) : (
+                                        ''
+                                      )}
+                                    </span>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <div
+                          key={seg.key}
+                          className="grid w-full min-w-0 grid-cols-2 border-b border-[var(--border-subtle)]/35 last:border-b-0"
+                        >
+                          <div className="min-w-0 overflow-x-auto border-r border-[var(--border-subtle)]">
+                            <div className="min-w-max">
+                              {seg.items.map((row, rIdx) => {
+                                const leftNum = row.left?.oldLineNumber ?? null;
+                                const leftSelected =
+                                  row.left?.type === 'delete' && isLineInRange(leftNum, activeRange);
+                                const leftAria =
+                                  leftNum === null
+                                    ? ''
+                                    : row.left?.type === 'delete'
+                                      ? `Reference ${file.path} line ${leftNum}`
+                                      : `Reference ${file.path} old line ${leftNum}`;
+                                return (
+                                  <div
+                                    key={rIdx}
+                                    className={`group/line flex h-[21px] items-center border-b border-[var(--border-subtle)]/25 pr-2 last:border-b-0 ${
+                                      leftSelected
+                                        ? 'bg-[var(--accent-soft)] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--accent)]/35'
+                                        : row.left?.type === 'delete'
+                                          ? 'bg-[var(--diff-del-bg)] text-[var(--diff-del-ink)]'
+                                          : row.left
+                                            ? 'text-[var(--ink-secondary)]'
+                                            : 'bg-[var(--bg-surface-subtle)]/35'
+                                    }`}
+                                  >
+                                    {renderLineGutterButton(leftNum, leftAria)}
+                                    <span className="whitespace-pre">
+                                      {row.left ? (
+                                        <DiffCodeContent
+                                          code={row.left.content}
+                                          language={lang}
+                                          spans={wordMap?.get(row.left)}
+                                          tone={row.left.type === 'delete' ? 'delete' : 'context'}
+                                        />
+                                      ) : (
+                                        ''
+                                      )}
+                                    </span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                          <div className="min-w-0 overflow-x-auto">
+                            <div className="min-w-max">
+                              {seg.items.map((row, rIdx) => {
+                                const rightNum = row.right?.newLineNumber ?? null;
+                                const rightSelected = isLineInRange(rightNum, activeRange);
+                                return (
+                                  <div
+                                    key={rIdx}
+                                    data-testid="split-diff-row"
+                                    className={`group/line flex h-[21px] items-center border-b border-[var(--border-subtle)]/25 pr-2 last:border-b-0 ${
+                                      rightSelected
+                                        ? 'bg-[var(--accent-soft)] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--accent)]/35'
+                                        : row.right?.type === 'add'
+                                          ? 'bg-[var(--diff-add-bg)] text-[var(--diff-add-ink)]'
+                                          : row.right
+                                            ? 'text-[var(--ink-secondary)]'
+                                            : 'bg-[var(--bg-surface-subtle)]/35'
+                                    }`}
+                                  >
+                                    {renderLineGutterButton(
+                                      rightNum,
+                                      rightNum !== null ? `Reference ${file.path} line ${rightNum}` : ''
+                                    )}
+                                    <span className="whitespace-pre">
+                                      {row.right ? (
+                                        <DiffCodeContent
+                                          code={row.right.content}
+                                          language={lang}
+                                          spans={wordMap?.get(row.right)}
+                                          tone={row.right.type === 'add' ? 'add' : 'context'}
+                                        />
+                                      ) : (
+                                        ''
+                                      )}
+                                    </span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })}
             </div>
           ) : (
             <div className="overflow-x-auto font-mono text-[11.5px] leading-[1.52]">

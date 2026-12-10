@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Bot,
@@ -15,8 +15,11 @@ import type { ChatItem, RightPaneTab } from '../types/models';
 import { buildChatTimelineEntries } from '../state/chatAccumulator';
 import { DiffInspector } from './DiffInspector';
 import { FilesGitInspector } from './FilesGitInspector';
-import { WorktreeModal } from './modals/WorktreeModal';
 import { TimelineEntryView } from './TimelineItems';
+
+const WorktreeModal = lazy(() =>
+  import('./modals/WorktreeModal').then((m) => ({ default: m.WorktreeModal }))
+);
 
 export function RightPane() {
   const rightPaneOpen = useAppStore((s) => s.rightPaneOpen);
@@ -48,7 +51,7 @@ export function RightPane() {
     >
       {/* Tab Header */}
       <div className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-2.5">
-        <div className="flex items-center gap-1">
+        <div className="flex min-w-0 items-center gap-1">
           {tabs.map((tab) => {
             const Icon = tab.icon;
             const active = rightPaneTab === tab.id;
@@ -57,7 +60,7 @@ export function RightPane() {
                 key={tab.id}
                 type="button"
                 onClick={() => setRightPaneTab(tab.id)}
-                className={`flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[12px] font-medium transition ${
+                className={`flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[12px] font-medium transition ${
                   active
                     ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-[var(--shadow-card)] ring-1 ring-[var(--border-subtle)]'
                     : 'text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]'
@@ -98,11 +101,15 @@ export function RightPane() {
         {rightPaneTab === 'swarm' && <SwarmTabView />}
       </div>
 
-      <WorktreeModal
-        open={worktreeProjectId !== null}
-        projectId={worktreeProjectId ?? ''}
-        onClose={() => setWorktreeProjectId(null)}
-      />
+      {worktreeProjectId !== null && (
+        <Suspense fallback={null}>
+          <WorktreeModal
+            open
+            projectId={worktreeProjectId}
+            onClose={() => setWorktreeProjectId(null)}
+          />
+        </Suspense>
+      )}
     </aside>
   );
 }
