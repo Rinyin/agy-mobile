@@ -37,13 +37,34 @@ data class EventsListResponse(
     val latestSeq: Long = 0L
 )
 
+@Immutable
+@Serializable
+data class SyncTruncatedPayload(
+    @SerialName("requested_after_seq")
+    @JsonNames("requestedAfterSeq")
+    val requestedAfterSeq: Long = 0L,
+    @SerialName("replayed_count")
+    @JsonNames("replayedCount")
+    val replayedCount: Int = 0,
+    @SerialName("last_replayed_seq")
+    @JsonNames("lastReplayedSeq")
+    val lastReplayedSeq: Long = 0L,
+    @SerialName("latest_seq")
+    @JsonNames("latestSeq")
+    val latestSeq: Long = 0L,
+    @SerialName("reason")
+    val reason: String = ""
+)
+
 object EventType {
     const val SYNC_SNAPSHOT = "sync.snapshot"
+    const val SYNC_TRUNCATED = "sync.truncated"
     const val TURN_STARTED = "turn.started"
     const val TURN_QUEUED = "turn.queued"
     const val TURN_DEQUEUED = "turn.dequeued"
     const val TURN_QUEUE_CANCELLED = "turn.queue_cancelled"
     const val SESSION_UPDATE = "session.update"
+    const val SESSION_UPDATED = "session.updated"
     const val SESSION_CREATED = "session.created"
     const val SESSION_DELETED = "session.deleted"
     const val PERMISSION_REQUESTED = "permission.requested"

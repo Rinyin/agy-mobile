@@ -21,6 +21,7 @@ import com.agymobile.model.McpListResponse
 import com.agymobile.model.PendingAttachment
 import com.agymobile.model.PendingPermission
 import com.agymobile.model.PluginListResponse
+import com.agymobile.model.ProjectFileSearchResult
 import com.agymobile.model.ProjectSummary
 import com.agymobile.model.PromptMode
 import com.agymobile.model.PromptResponse
@@ -42,6 +43,12 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emptyFlow
+
+data class SyncTruncatedSignal(
+    val serverId: String,
+    val latestSeq: Long = 0L
+)
 
 /** Shared empty registry used by the default [AgyRepositoryContract.childSessionRegistry] getter. */
 private val EMPTY_CHILD_SESSION_REGISTRY: StateFlow<Map<String, Map<String, String>>> =
@@ -61,6 +68,10 @@ interface AgyRepositoryContract {
     val serverPlatforms: StateFlow<Map<String, String>>
     val lastConnectedServerId: StateFlow<String?>
     val recentSessionConfigs: StateFlow<Map<String, RecentSessionConfig>>
+
+    /** Emits when WebSocket replay is truncated (`sync.truncated`) and requires an authoritative refresh. */
+    val syncTruncatedSignals: Flow<SyncTruncatedSignal>
+        get() = emptyFlow()
 
     /**
      * Locally persisted registry of inspected child Subagent / Swarm worker sessions, keyed by
@@ -121,6 +132,14 @@ interface AgyRepositoryContract {
     suspend fun syncSessionEvents(serverId: String, sessionId: String): Result<Unit>
     suspend fun refreshSessionActivity(serverId: String, sessionId: String): Result<SessionActivityResponse>
     suspend fun deleteSession(serverId: String, sessionId: String): Result<Unit>
+
+    suspend fun patchSessionMeta(
+        serverId: String,
+        sessionId: String,
+        title: String? = null,
+        pinned: Boolean? = null,
+        archived: Boolean? = null
+    ): Result<SessionSummary> = Result.failure(UnsupportedOperationException("patchSessionMeta unsupported"))
 
     suspend fun updateSessionConfig(
         serverId: String,
@@ -215,6 +234,12 @@ interface AgyRepositoryContract {
     ): Result<RespondPermissionResponse>
 
     suspend fun fetchProjectTree(serverId: String, projectId: String, path: String): Result<FileTreeResponse>
+    suspend fun searchProjectFiles(
+        serverId: String,
+        projectId: String,
+        query: String = "",
+        limit: Int = 200
+    ): Result<ProjectFileSearchResult> = Result.success(ProjectFileSearchResult(emptyList()))
     suspend fun fetchProjectFile(serverId: String, projectId: String, path: String): Result<FileContentResponse>
     suspend fun fetchGitStatus(serverId: String, projectId: String): Result<GitStatusResponse>
     suspend fun fetchGitDiff(

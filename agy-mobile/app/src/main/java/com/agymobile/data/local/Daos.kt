@@ -88,10 +88,44 @@ interface ProjectDao {
 
 @Dao
 interface SessionDao {
-    @Query("SELECT * FROM sessions WHERE server_id = :serverId ORDER BY updated_at DESC")
+    @Query(
+        """
+        SELECT * FROM sessions
+        WHERE server_id = :serverId
+        ORDER BY archived ASC,
+            CASE status
+                WHEN 'waiting_permission' THEN 0
+                WHEN 'waiting-permission' THEN 0
+                WHEN 'error' THEN 1
+                WHEN 'failed' THEN 1
+                WHEN 'running' THEN 2
+                ELSE 3
+            END ASC,
+            pinned DESC,
+            pinned_at DESC,
+            updated_at DESC
+        """
+    )
     fun observeByServer(serverId: String): Flow<List<SessionEntity>>
 
-    @Query("SELECT * FROM sessions WHERE server_id = :serverId ORDER BY updated_at DESC")
+    @Query(
+        """
+        SELECT * FROM sessions
+        WHERE server_id = :serverId
+        ORDER BY archived ASC,
+            CASE status
+                WHEN 'waiting_permission' THEN 0
+                WHEN 'waiting-permission' THEN 0
+                WHEN 'error' THEN 1
+                WHEN 'failed' THEN 1
+                WHEN 'running' THEN 2
+                ELSE 3
+            END ASC,
+            pinned DESC,
+            pinned_at DESC,
+            updated_at DESC
+        """
+    )
     suspend fun getByServer(serverId: String): List<SessionEntity>
 
     @Query("SELECT * FROM sessions WHERE server_id = :serverId AND session_id = :sessionId LIMIT 1")
@@ -105,6 +139,29 @@ interface SessionDao {
 
     @Query("UPDATE sessions SET status = :status, updated_at = :updatedAt WHERE server_id = :serverId AND session_id = :sessionId")
     suspend fun updateStatus(serverId: String, sessionId: String, status: String, updatedAt: String)
+
+    @Query(
+        """
+        UPDATE sessions
+        SET title = :title,
+            pinned = :pinned,
+            pinned_at = :pinnedAt,
+            archived = :archived,
+            archived_at = :archivedAt,
+            updated_at = CASE WHEN :updatedAt != '' THEN :updatedAt ELSE updated_at END
+        WHERE server_id = :serverId AND session_id = :sessionId
+        """
+    )
+    suspend fun updateSessionMeta(
+        serverId: String,
+        sessionId: String,
+        title: String,
+        pinned: Boolean,
+        pinnedAt: String,
+        archived: Boolean,
+        archivedAt: String,
+        updatedAt: String = ""
+    )
 
     @Query(
         """

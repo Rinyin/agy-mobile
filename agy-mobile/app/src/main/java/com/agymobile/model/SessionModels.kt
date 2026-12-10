@@ -808,6 +808,16 @@ data class SessionSummary(
     @SerialName("branch_label")
     @JsonNames("branchLabel")
     val branchLabel: String = "",
+    @SerialName("pinned")
+    val pinned: Boolean = false,
+    @SerialName("pinned_at")
+    @JsonNames("pinnedAt")
+    val pinnedAt: String = "",
+    @SerialName("archived")
+    val archived: Boolean = false,
+    @SerialName("archived_at")
+    @JsonNames("archivedAt")
+    val archivedAt: String = "",
     @SerialName("created_at")
     @JsonNames("createdAt")
     val createdAt: String = "",
@@ -1132,6 +1142,22 @@ data class PatchSessionConfigRequest(
     val mode: String? = null,
     @SerialName("auto_approve_all")
     val autoApproveAll: Boolean? = null
+)
+
+@Serializable
+data class PatchSessionMetaRequest(
+    @SerialName("title")
+    val title: String? = null,
+    @SerialName("pinned")
+    val pinned: Boolean? = null,
+    @SerialName("archived")
+    val archived: Boolean? = null
+)
+
+@Serializable
+data class PatchSessionMetaResponse(
+    @SerialName("session")
+    val session: SessionSummary? = null
 )
 
 @Serializable

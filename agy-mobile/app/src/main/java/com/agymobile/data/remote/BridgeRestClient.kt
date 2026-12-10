@@ -28,11 +28,14 @@ import com.agymobile.model.GitStatusResponse
 import com.agymobile.model.InstallPluginRequest
 import com.agymobile.model.McpListResponse
 import com.agymobile.model.PatchSessionConfigRequest
+import com.agymobile.model.PatchSessionMetaRequest
+import com.agymobile.model.PatchSessionMetaResponse
 import com.agymobile.model.PendingPermission
 import com.agymobile.model.PendingPermissionWire
 import com.agymobile.model.PendingPermissionsResponse
 import com.agymobile.model.PluginListResponse
 import com.agymobile.model.PrewarmSessionRequest
+import com.agymobile.model.ProjectFilesResponse
 import com.agymobile.model.ProjectSummary
 import com.agymobile.model.ProjectsListResponse
 import com.agymobile.model.PromptMode
@@ -78,6 +81,11 @@ data class DownloadedAttachment(
     val mimeType: String,
     val sizeBytes: Long
 )
+
+sealed interface ProjectFilesFetchResult {
+    data class Success(val response: ProjectFilesResponse) : ProjectFilesFetchResult
+    data class Unsupported(val httpStatus: Int) : ProjectFilesFetchResult
+}
 
 /**
  * OkHttp 4 + Kotlinx Serialization REST client covering every endpoint in DESIGN_SPEC Section 4.2.
@@ -281,6 +289,31 @@ class BridgeRestClient(
                 .bearer(token)
                 .build()
         )
+    }
+
+    suspend fun patchSessionMeta(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+        request: PatchSessionMetaRequest
+    ): SessionSummary {
+        require(request.title != null || request.pinned != null || request.archived != null) {
+            "至少需要修改一项会话属性"
+        }
+        val url = buildUrl(baseUrl, "api", "v1", "sessions", sessionId)
+        val payload = AgyJson.encodeToString(PatchSessionMetaRequest.serializer(), request)
+        val body = executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .patch(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build()
+        )
+        val trimmed = body.trim()
+        val envelopeSession = runCatching {
+            AgyJson.decodeFromString(PatchSessionMetaResponse.serializer(), trimmed).session
+        }.getOrNull()
+        return envelopeSession ?: AgyJson.decodeFromString(SessionSummary.serializer(), trimmed)
     }
 
     suspend fun getSessionEvents(
@@ -698,6 +731,38 @@ class BridgeRestClient(
         } else {
             AgyJson.decodeFromString(FileTreeResponse.serializer(), trimmed)
         }
+    }
+
+    suspend fun listProjectFiles(
+        baseUrl: String,
+        token: String,
+        projectId: String,
+        path: String = "",
+        query: String = "",
+        limit: Int = 200
+    ): ProjectFilesFetchResult {
+        val url = buildUrl(baseUrl, "api", "v1", "projects", projectId, "files") {
+            addQueryParameter("path", path)
+            addQueryParameter("q", query)
+            addQueryParameter("limit", limit.coerceIn(1, 2000).toString())
+        }
+        val body = try {
+            executeJsonRequest(
+                Request.Builder().url(url).get().bearer(token).build()
+            )
+        } catch (e: BridgeApiException) {
+            if (e.httpStatus == 404 || e.httpStatus == 405) {
+                return ProjectFilesFetchResult.Unsupported(e.httpStatus)
+            }
+            throw e
+        }
+        val trimmed = body.trim()
+        val parsed = if (trimmed.isEmpty()) {
+            ProjectFilesResponse(projectId = projectId, path = path)
+        } else {
+            AgyJson.decodeFromString(ProjectFilesResponse.serializer(), trimmed)
+        }
+        return ProjectFilesFetchResult.Success(parsed)
     }
 
     suspend fun getProjectFile(

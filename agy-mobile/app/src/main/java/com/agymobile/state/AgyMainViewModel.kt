@@ -15,6 +15,7 @@ import com.agymobile.model.AttachmentUploadState
 import com.agymobile.model.BridgeApiException
 import com.agymobile.model.ChatItem
 import com.agymobile.model.ConnectionState
+import com.agymobile.model.FileMentionMatcher
 import com.agymobile.model.PendingAttachment
 import com.agymobile.model.PendingPermission
 import com.agymobile.model.PromptMode
@@ -71,11 +72,20 @@ class AgyMainViewModel(
     private var branchesJob: Job? = null
     private var btwJob: Job? = null
     private var draftPrewarmJob: Job? = null
+    private var mentionSearchJob: Job? = null
+    private var mentionRequestAttempt = 0L
     private val inFlightThumbnailIds = mutableSetOf<String>()
     private val failedThumbnailIds = mutableSetOf<String>()
     private var inExplicitDraftMode = false
     private var inFlightCreateCount = 0
     private var pendingDraftPromptToken = 0L
+
+    private data class SessionDraft(
+        val composerText: String = "",
+        val stagedAttachments: List<PendingAttachment> = emptyList()
+    )
+
+    private val draftsBySessionKey = mutableMapOf<String, SessionDraft>()
 
     init {
         observeGlobalState()
@@ -109,6 +119,10 @@ class AgyMainViewModel(
                     )
                 }
                 if (nextActive != null && nextActive != currentActive) {
+                    switchDraftScope(
+                        fromKey = sessionDraftKey(currentActive, _uiState.value.activeSessionId),
+                        toKey = sessionDraftKey(nextActive, null)
+                    )
                     bindActiveServer(nextActive)
                     if (nextConnState == ConnectionState.CONNECTED) {
                         repository.markServerConnected(nextActive)
@@ -207,10 +221,25 @@ class AgyMainViewModel(
                 }
             }
         }
+
+        viewModelScope.launch {
+            repository.syncTruncatedSignals.collect { signal ->
+                val current = _uiState.value
+                if (current.activeServerId == signal.serverId) {
+                    val sid = current.activeSessionId
+                    if (!sid.isNullOrBlank()) {
+                        repository.syncSessionEvents(signal.serverId, sid)
+                        repository.refreshSessionActivity(signal.serverId, sid)
+                        loadSessionBranchesInternal(signal.serverId, sid)
+                    }
+                }
+            }
+        }
     }
 
     private fun bindActiveServer(serverId: String) {
         cancelDraftPrewarm()
+        clearFileMention()
         projectsJob?.cancel()
         sessionsJob?.cancel()
         chatJob?.cancel()
@@ -231,6 +260,7 @@ class AgyMainViewModel(
         cancelChildInspectorJobs()
         _uiState.update {
             it.copy(
+                drawerSearchQuery = "",
                 activeSessionConfig = repository.observeServerDraftConfig(serverId).value,
                 recentSessionConfig = repository.recentSessionConfigs.value[serverId],
                 childInspector = null,
@@ -336,8 +366,18 @@ class AgyMainViewModel(
                     )
                 }
                 if (nextSession != null && nextSession != currentSession) {
+                    switchDraftScope(
+                        fromKey = sessionDraftKey(serverId, currentSession),
+                        toKey = sessionDraftKey(serverId, nextSession)
+                    )
                     bindActiveSession(serverId, nextSession)
                 } else if (nextSession == null) {
+                    if (currentSession != null) {
+                        switchDraftScope(
+                            fromKey = sessionDraftKey(serverId, currentSession),
+                            toKey = sessionDraftKey(serverId, null)
+                        )
+                    }
                     chatJob?.cancel()
                     commandsJob?.cancel()
                     activityJob?.cancel()
@@ -385,9 +425,12 @@ class AgyMainViewModel(
     }
 
     private fun clearServerBindings() {
+        val prevKey = currentDraftKey()
         cancelDraftPrewarm()
         clearPendingDraftPrompt()
+        clearFileMention()
         closeChildInspector()
+        switchDraftScope(fromKey = prevKey, toKey = null)
         projectsJob?.cancel()
         sessionsJob?.cancel()
         chatJob?.cancel()
@@ -424,6 +467,8 @@ class AgyMainViewModel(
                 projects = emptyList(),
                 selectedProjectId = null,
                 sessions = emptyList(),
+                drawerSearchQuery = "",
+                showArchivedSessions = false,
                 activeSessionId = null,
                 activeSessionConfig = SessionConfigOptions(),
                 recentSessionConfig = null,
@@ -484,6 +529,7 @@ class AgyMainViewModel(
         skipActivate: Boolean = false
     ) {
         cancelDraftPrewarm()
+        clearFileMention()
         closeChildInspector()
         chatJob?.cancel()
         configJob?.cancel()
@@ -580,11 +626,16 @@ class AgyMainViewModel(
     // -------------------------------------------------------------------------
 
     fun selectServer(serverId: String) {
-        if (_uiState.value.activeServerId == serverId) return
+        val currentServerId = _uiState.value.activeServerId
+        if (currentServerId == serverId) return
+        val fromKey = sessionDraftKey(currentServerId, _uiState.value.activeSessionId)
+        val toKey = sessionDraftKey(serverId, null)
         inExplicitDraftMode = false
         cancelDraftPrewarm()
         clearPendingDraftPrompt()
+        clearFileMention()
         closeChildInspector()
+        switchDraftScope(fromKey = fromKey, toKey = toKey)
         previewJob?.cancel()
         previewJob = null
         fileLinkPreviewJob?.cancel()
@@ -613,6 +664,7 @@ class AgyMainViewModel(
                 activeServerId = serverId,
                 connectionState = repository.connectionStates.value[serverId] ?: ConnectionState.DISCONNECTED,
                 selectedProjectId = null,
+                drawerSearchQuery = "",
                 activeSessionId = null,
                 activeSessionConfig = repository.observeServerDraftConfig(serverId).value,
                 recentSessionConfig = repository.recentSessionConfigs.value[serverId],
@@ -739,6 +791,12 @@ class AgyMainViewModel(
     }
 
     fun removeServer(serverId: String) {
+        val fromKey = currentDraftKey()
+        if (_uiState.value.activeServerId == serverId) {
+            switchDraftScope(fromKey = fromKey, toKey = null, clearFrom = true)
+        }
+        val prefix = "$serverId::"
+        draftsBySessionKey.keys.removeAll { it.startsWith(prefix) }
         viewModelScope.launch {
             repository.removeServer(serverId)
             _uiState.update { it.copy(snackbarMessage = "已移除服务器") }
@@ -799,6 +857,7 @@ class AgyMainViewModel(
 
     fun selectDraftProject(projectId: String?) {
         val normalized = projectId?.trim()?.ifBlank { PROJECT_FILTER_NONE } ?: PROJECT_FILTER_NONE
+        clearFileMention()
         _uiState.update { it.copy(draftProjectId = normalized) }
         val updated = _uiState.value
         if (updated.activeSessionId == null && !updated.isSendingPrompt) {
@@ -843,10 +902,15 @@ class AgyMainViewModel(
     }
 
     fun startNewDraft() {
+        val serverId = _uiState.value.activeServerId
+        val fromKey = currentDraftKey()
+        val toKey = sessionDraftKey(serverId, null)
         inExplicitDraftMode = true
         cancelDraftPrewarm()
         clearPendingDraftPrompt()
+        clearFileMention()
         closeChildInspector()
+        switchDraftScope(fromKey = fromKey, toKey = toKey)
         chatJob?.cancel()
         configJob?.cancel()
         commandsJob?.cancel()
@@ -877,7 +941,6 @@ class AgyMainViewModel(
                 availableCommands = emptyList(),
                 activeAgentActivity = null,
                 queuedPrompts = emptyList(),
-                stagedAttachments = emptyList(),
                 fileLinkPreview = null,
                 openedFile = null
             )
@@ -895,6 +958,9 @@ class AgyMainViewModel(
         cancelDraftPrewarm()
         clearPendingDraftPrompt()
         if (_uiState.value.activeSessionId == sessionId) return
+        val fromKey = currentDraftKey()
+        val toKey = sessionDraftKey(serverId, sessionId)
+        switchDraftScope(fromKey = fromKey, toKey = toKey)
         val selectedSession = _uiState.value.sessions.firstOrNull { it.sessionId == sessionId }
         _uiState.update {
             it.copy(
@@ -944,6 +1010,10 @@ class AgyMainViewModel(
             if (!isActive) return@launch
             result.onSuccess {
                 clearPendingDraftPrompt()
+                switchDraftScope(
+                    fromKey = currentDraftKey(),
+                    toKey = sessionDraftKey(serverId, cleanChildId)
+                )
                 _uiState.update { current ->
                     current.copy(
                         activeSessionId = cleanChildId,
@@ -969,11 +1039,14 @@ class AgyMainViewModel(
      */
     fun returnToParentSession() {
         val breadcrumb = _uiState.value.parentSessionBreadcrumb ?: return
+        val fromKey = currentDraftKey()
+        val toKey = sessionDraftKey(breadcrumb.serverId, breadcrumb.sessionId)
         cancelDraftPrewarm()
         clearPendingDraftPrompt()
         subagentOpenJob?.cancel()
         subagentOpenJob = null
         val serverChanged = _uiState.value.activeServerId != breadcrumb.serverId
+        switchDraftScope(fromKey = fromKey, toKey = toKey)
         _uiState.update {
             it.copy(
                 activeServerId = breadcrumb.serverId,
@@ -1148,7 +1221,10 @@ class AgyMainViewModel(
         subagentOpenJob?.cancel()
         subagentOpenJob = null
         val targetServerId = serverId?.ifBlank { null } ?: _uiState.value.activeServerId ?: return
+        val fromKey = currentDraftKey()
+        val toKey = sessionDraftKey(targetServerId, sessionId)
         val serverChanged = _uiState.value.activeServerId != targetServerId
+        switchDraftScope(fromKey = fromKey, toKey = toKey)
         _uiState.update {
             it.copy(
                 activeServerId = targetServerId,
@@ -1190,6 +1266,10 @@ class AgyMainViewModel(
                 ).onSuccess { session ->
                     inExplicitDraftMode = false
                     clearPendingDraftPrompt()
+                    switchDraftScope(
+                        fromKey = currentDraftKey(),
+                        toKey = sessionDraftKey(serverId, session.sessionId)
+                    )
                     val label = when {
                         sandbox && session.isProjectless -> "已创建无项目沙箱会话"
                         sandbox -> "已创建沙箱会话"
@@ -1231,14 +1311,125 @@ class AgyMainViewModel(
 
     fun deleteSession(sessionId: String) {
         val serverId = _uiState.value.activeServerId ?: return
+        val deletedKey = sessionDraftKey(serverId, sessionId)
         viewModelScope.launch {
             repository.deleteSession(serverId, sessionId)
                 .onSuccess {
-                    _uiState.update { it.copy(snackbarMessage = "会话已关闭") }
+                    if (deletedKey != null) {
+                        draftsBySessionKey.remove(deletedKey)
+                    }
+                    _uiState.update { state ->
+                        if (state.activeServerId == serverId && state.activeSessionId == sessionId) {
+                            state.copy(
+                                composerText = "",
+                                stagedAttachments = emptyList(),
+                                snackbarMessage = "会话已关闭"
+                            )
+                        } else {
+                            state.copy(snackbarMessage = "会话已关闭")
+                        }
+                    }
                 }
                 .onFailure { err ->
                     _uiState.update { it.copy(snackbarMessage = "关闭会话失败：${err.message}") }
                 }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Drawer Search, Archive Filter & Persisted Session Metadata
+    // -------------------------------------------------------------------------
+
+    fun updateDrawerSearchQuery(query: String) {
+        _uiState.update { it.copy(drawerSearchQuery = query) }
+    }
+
+    fun setShowArchivedSessions(show: Boolean) {
+        _uiState.update { it.copy(showArchivedSessions = show) }
+    }
+
+    fun toggleShowArchivedSessions() {
+        _uiState.update { it.copy(showArchivedSessions = !it.showArchivedSessions) }
+    }
+
+    fun renameSession(sessionId: String, newTitle: String) {
+        val serverId = _uiState.value.activeServerId ?: return
+        val cleanTitle = newTitle.trim()
+        if (cleanTitle.isEmpty()) {
+            _uiState.update { it.copy(snackbarMessage = "会话标题不能为空") }
+            return
+        }
+        viewModelScope.launch {
+            repository.patchSessionMeta(
+                serverId = serverId,
+                sessionId = sessionId,
+                title = cleanTitle
+            ).onSuccess {
+                _uiState.update { it.copy(snackbarMessage = "已重命名会话") }
+            }.onFailure { err ->
+                val isUnsupported = err is BridgeApiException && (err.httpStatus == 404 || err.httpStatus == 405)
+                _uiState.update {
+                    it.copy(
+                        snackbarMessage = if (isUnsupported) {
+                            "当前 Bridge 版本暂不支持会话重命名，请升级 agy-bridge"
+                        } else {
+                            "重命名会话失败：${err.message}"
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    fun setSessionPinned(sessionId: String, pinned: Boolean) {
+        val serverId = _uiState.value.activeServerId ?: return
+        viewModelScope.launch {
+            repository.patchSessionMeta(
+                serverId = serverId,
+                sessionId = sessionId,
+                pinned = pinned
+            ).onSuccess {
+                _uiState.update {
+                    it.copy(snackbarMessage = if (pinned) "已置顶会话" else "已取消置顶")
+                }
+            }.onFailure { err ->
+                val isUnsupported = err is BridgeApiException && (err.httpStatus == 404 || err.httpStatus == 405)
+                _uiState.update {
+                    it.copy(
+                        snackbarMessage = if (isUnsupported) {
+                            "当前 Bridge 版本暂不支持会话置顶，请升级 agy-bridge"
+                        } else {
+                            "更新置顶状态失败：${err.message}"
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    fun setSessionArchived(sessionId: String, archived: Boolean) {
+        val serverId = _uiState.value.activeServerId ?: return
+        viewModelScope.launch {
+            repository.patchSessionMeta(
+                serverId = serverId,
+                sessionId = sessionId,
+                archived = archived
+            ).onSuccess {
+                _uiState.update {
+                    it.copy(snackbarMessage = if (archived) "已归档会话" else "已取消归档")
+                }
+            }.onFailure { err ->
+                val isUnsupported = err is BridgeApiException && (err.httpStatus == 404 || err.httpStatus == 405)
+                _uiState.update {
+                    it.copy(
+                        snackbarMessage = if (isUnsupported) {
+                            "当前 Bridge 版本暂不支持会话归档，请升级 agy-bridge"
+                        } else {
+                            "更新归档状态失败：${err.message}"
+                        }
+                    )
+                }
+            }
         }
     }
 
@@ -1422,6 +1613,138 @@ class AgyMainViewModel(
         _uiState.update { it.copy(composerText = text) }
     }
 
+    fun saveComposerDraft(sessionKey: String, text: String) {
+        val cleanKey = sessionKey.trim()
+        if (cleanKey.isEmpty() || cleanKey.startsWith("::")) return
+        if (cleanKey == currentDraftKey()) {
+            val currentAttachments = _uiState.value.stagedAttachments
+            persistDraftForKey(cleanKey, SessionDraft(composerText = text, stagedAttachments = currentAttachments))
+            _uiState.update { it.copy(composerText = text) }
+        } else {
+            val existing = draftsBySessionKey[cleanKey] ?: SessionDraft()
+            persistDraftForKey(cleanKey, existing.copy(composerText = text))
+        }
+    }
+
+    /**
+     * Drives `@` file mention autocomplete with a 150ms debounce, holding prior rows while
+     * loading to avoid popover height flicker, and tracking `settledQuery` for stale guards.
+     */
+    fun updateFileMentionQuery(projectId: String?, query: String?) {
+        val serverId = _uiState.value.activeServerId
+        val cleanProjectId = projectId?.trim()?.takeUnless {
+            it.isEmpty() || it == PROJECT_FILTER_NONE
+        }
+        if (serverId.isNullOrBlank() || cleanProjectId == null || query == null) {
+            clearFileMention()
+            return
+        }
+        val cleanQuery = query.trim()
+        val prev = _uiState.value.fileMentionState
+        if (prev.isOpen &&
+            prev.projectId == cleanProjectId &&
+            prev.activeQuery == cleanQuery &&
+            prev.status != MentionSearchStatus.ERROR
+        ) {
+            return
+        }
+
+        val attempt = ++mentionRequestAttempt
+        mentionSearchJob?.cancel()
+        val keepPrior = prev.isOpen && prev.projectId == cleanProjectId
+        _uiState.update {
+            it.copy(
+                fileMentionState = FileMentionState(
+                    isOpen = true,
+                    projectId = cleanProjectId,
+                    activeQuery = cleanQuery,
+                    settledQuery = if (keepPrior) prev.settledQuery else null,
+                    status = MentionSearchStatus.DEBOUNCING,
+                    items = if (keepPrior) prev.items else emptyList(),
+                    isFallbackRootTree = if (keepPrior) prev.isFallbackRootTree else false,
+                    isTruncated = if (keepPrior) prev.isTruncated else false,
+                    error = null
+                )
+            )
+        }
+
+        mentionSearchJob = viewModelScope.launch {
+            delay(FILE_MENTION_DEBOUNCE_MS)
+            if (!isActive || attempt != mentionRequestAttempt || _uiState.value.activeServerId != serverId) {
+                return@launch
+            }
+            _uiState.update { state ->
+                val cur = state.fileMentionState
+                if (!cur.isOpen || cur.projectId != cleanProjectId || cur.activeQuery != cleanQuery) {
+                    state
+                } else {
+                    state.copy(fileMentionState = cur.copy(status = MentionSearchStatus.LOADING))
+                }
+            }
+            val result = repository.searchProjectFiles(
+                serverId = serverId,
+                projectId = cleanProjectId,
+                query = cleanQuery,
+                limit = 200
+            )
+            if (!isActive || attempt != mentionRequestAttempt || _uiState.value.activeServerId != serverId) {
+                return@launch
+            }
+            result.onSuccess { res ->
+                val ranked = FileMentionMatcher.rankFiles(
+                    files = res.files,
+                    rawQuery = cleanQuery,
+                    limit = 80
+                )
+                _uiState.update { state ->
+                    val cur = state.fileMentionState
+                    if (!cur.isOpen || cur.projectId != cleanProjectId || cur.activeQuery != cleanQuery) {
+                        state
+                    } else {
+                        state.copy(
+                            fileMentionState = FileMentionState(
+                                isOpen = true,
+                                projectId = cleanProjectId,
+                                activeQuery = cleanQuery,
+                                settledQuery = cleanQuery,
+                                status = MentionSearchStatus.SETTLED,
+                                items = ranked,
+                                isFallbackRootTree = res.isFallbackRootTree,
+                                isTruncated = res.truncated,
+                                error = null
+                            )
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                _uiState.update { state ->
+                    val cur = state.fileMentionState
+                    if (!cur.isOpen || cur.projectId != cleanProjectId || cur.activeQuery != cleanQuery) {
+                        state
+                    } else {
+                        state.copy(
+                            fileMentionState = cur.copy(
+                                settledQuery = cleanQuery,
+                                status = MentionSearchStatus.ERROR,
+                                items = emptyList(),
+                                error = err.message ?: "检索工作区文件失败"
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun clearFileMention() {
+        mentionRequestAttempt++
+        mentionSearchJob?.cancel()
+        mentionSearchJob = null
+        if (_uiState.value.fileMentionState != FileMentionState()) {
+            _uiState.update { it.copy(fileMentionState = FileMentionState()) }
+        }
+    }
+
     fun addStagedAttachment(
         uriString: String,
         filename: String,
@@ -1439,10 +1762,19 @@ class AgyMainViewModel(
     }
 
     fun stageAttachmentUri(uriString: String) {
+        val originKey = currentDraftKey()
         viewModelScope.launch {
             repository.resolveAttachmentMetadata(uriString)
                 .onSuccess { resolved ->
-                    _uiState.update { it.copy(stagedAttachments = it.stagedAttachments + resolved) }
+                    if (originKey == null || currentDraftKey() == originKey) {
+                        _uiState.update { it.copy(stagedAttachments = it.stagedAttachments + resolved) }
+                    } else {
+                        val existing = draftsBySessionKey[originKey] ?: SessionDraft()
+                        persistDraftForKey(
+                            originKey,
+                            existing.copy(stagedAttachments = existing.stagedAttachments + resolved)
+                        )
+                    }
                 }
                 .onFailure { err ->
                     _uiState.update { it.copy(snackbarMessage = "读取附件失败：${err.message}") }
@@ -1762,8 +2094,10 @@ class AgyMainViewModel(
         // preserving active-session steering/queuing behavior.
         if (isDraftSend && state.isSendingPrompt) return
 
+        clearFileMention()
         cancelDraftPrewarm()
         val prevExplicitDraftMode = inExplicitDraftMode
+        val originDraftKey = sessionDraftKey(serverId, state.activeSessionId)
         val draftPromptToken = if (isDraftSend) {
             inExplicitDraftMode = true
             ++pendingDraftPromptToken
@@ -1782,6 +2116,7 @@ class AgyMainViewModel(
         }
 
         viewModelScope.launch {
+            var targetDraftKey = originDraftKey
             try {
                 val sessionId = state.activeSessionId ?: run {
                     val targetProjectId = state.effectiveDraftProjectId.takeUnless {
@@ -1798,35 +2133,38 @@ class AgyMainViewModel(
                             inExplicitDraftMode = prevExplicitDraftMode
                         }
                         val errMsg = createRes.exceptionOrNull()?.message ?: "请稍后重试"
-                        _uiState.update {
-                            it.copy(
-                                isSendingPrompt = false,
-                                composerText = it.composerText.ifBlank { cleanText },
-                                snackbarMessage = "自动创建会话失败：$errMsg"
-                            )
-                        }
+                        restoreDraftFailure(
+                            targetKey = originDraftKey,
+                            text = cleanText,
+                            attachments = attachments,
+                            snackbarMessage = "自动创建会话失败：$errMsg"
+                        )
                         return@launch
                     }
                     val created = createRes.getOrThrow()
                     inExplicitDraftMode = false
-                    _uiState.update {
-                        it.copy(
-                            activeSessionId = created.sessionId,
-                            parentSessionBreadcrumb = null,
-                            selectedTab = WorkspaceTab.CHAT,
-                            draftProjectId = null,
-                            lastProjectByServer = it.lastProjectByServer + (
-                                serverId to created.projectId.ifBlank { PROJECT_FILTER_NONE }
-                                ),
-                            diffFiles = emptyList(),
-                            rawUnifiedDiff = "",
-                            treeEntries = emptyList(),
-                            openedFile = null,
-                            gitStatus = null,
-                            gitLog = emptyList()
-                        )
+                    originDraftKey?.let { draftsBySessionKey.remove(it) }
+                    targetDraftKey = sessionDraftKey(serverId, created.sessionId)
+                    if (currentDraftKey() == originDraftKey) {
+                        _uiState.update {
+                            it.copy(
+                                activeSessionId = created.sessionId,
+                                parentSessionBreadcrumb = null,
+                                selectedTab = WorkspaceTab.CHAT,
+                                draftProjectId = null,
+                                lastProjectByServer = it.lastProjectByServer + (
+                                    serverId to created.projectId.ifBlank { PROJECT_FILTER_NONE }
+                                    ),
+                                diffFiles = emptyList(),
+                                rawUnifiedDiff = "",
+                                treeEntries = emptyList(),
+                                openedFile = null,
+                                gitStatus = null,
+                                gitLog = emptyList()
+                            )
+                        }
+                        bindActiveSession(serverId, created.sessionId, skipActivate = true)
                     }
-                    bindActiveSession(serverId, created.sessionId, skipActivate = true)
                     created.sessionId
                 }
 
@@ -1859,18 +2197,17 @@ class AgyMainViewModel(
                         )
                         continue
                     }
-                    updateAttachmentState(att.localId, AttachmentUploadState.UPLOADING)
+                    updateAttachmentState(att.localId, AttachmentUploadState.UPLOADING, targetKey = targetDraftKey)
                     val uploadRes = repository.uploadAttachment(serverId, sessionId, att)
                     if (uploadRes.isFailure) {
                         val msg = uploadRes.exceptionOrNull()?.message ?: "上传失败"
-                        updateAttachmentState(att.localId, AttachmentUploadState.FAILED, error = msg)
-                        _uiState.update {
-                            it.copy(
-                                isSendingPrompt = false,
-                                composerText = it.composerText.ifBlank { cleanText },
-                                snackbarMessage = "附件 ${att.filename} 上传失败：$msg"
-                            )
-                        }
+                        updateAttachmentState(att.localId, AttachmentUploadState.FAILED, error = msg, targetKey = targetDraftKey)
+                        restoreDraftFailure(
+                            targetKey = targetDraftKey,
+                            text = cleanText,
+                            attachments = attachments,
+                            snackbarMessage = "附件 ${att.filename} 上传失败：$msg"
+                        )
                         return@launch
                     }
                     val result = uploadRes.getOrThrow()
@@ -1885,28 +2222,33 @@ class AgyMainViewModel(
                             localPreviewUri = att.uriString
                         )
                     )
-                    _uiState.update { s ->
-                        s.copy(
-                            stagedAttachments = s.stagedAttachments.map {
-                                if (it.localId == att.localId) {
-                                    it.copy(
-                                        uploadState = AttachmentUploadState.UPLOADED,
-                                        uploadedResult = result,
-                                        errorMessage = null
-                                    )
-                                } else {
-                                    it
+                    if (targetDraftKey == null || currentDraftKey() == targetDraftKey) {
+                        _uiState.update { s ->
+                            s.copy(
+                                stagedAttachments = s.stagedAttachments.map {
+                                    if (it.localId == att.localId) {
+                                        it.copy(
+                                            uploadState = AttachmentUploadState.UPLOADED,
+                                            uploadedResult = result,
+                                            errorMessage = null
+                                        )
+                                    } else {
+                                        it
+                                    }
                                 }
-                            }
-                        )
+                            )
+                        }
                     }
                 }
 
-                _uiState.update {
-                    it.copy(
-                        composerText = "",
-                        stagedAttachments = emptyList()
-                    )
+                targetDraftKey?.let { draftsBySessionKey.remove(it) }
+                if (targetDraftKey == null || currentDraftKey() == targetDraftKey) {
+                    _uiState.update {
+                        it.copy(
+                            composerText = "",
+                            stagedAttachments = emptyList()
+                        )
+                    }
                 }
 
                 repository.sendPrompt(
@@ -1924,19 +2266,21 @@ class AgyMainViewModel(
                     }
                     _uiState.update {
                         it.copy(
-                            isSendingPrompt = false,
+                            isSendingPrompt = if (targetDraftKey == null || currentDraftKey() == targetDraftKey) {
+                                false
+                            } else {
+                                it.isSendingPrompt
+                            },
                             snackbarMessage = hint ?: it.snackbarMessage
                         )
                     }
                 }.onFailure { err ->
-                    _uiState.update {
-                        it.copy(
-                            isSendingPrompt = false,
-                            composerText = it.composerText.ifBlank { cleanText },
-                            stagedAttachments = it.stagedAttachments.ifEmpty { attachments },
-                            snackbarMessage = "发送失败：${err.message}"
-                        )
-                    }
+                    restoreDraftFailure(
+                        targetKey = targetDraftKey,
+                        text = cleanText,
+                        attachments = attachments,
+                        snackbarMessage = "发送失败：${err.message}"
+                    )
                 }
             } finally {
                 if (draftPromptToken != null) {
@@ -2032,20 +2376,109 @@ class AgyMainViewModel(
         }
     }
 
+    private fun sessionDraftKey(serverId: String?, sessionId: String?): String? {
+        val cleanServer = serverId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val cleanSession = sessionId?.trim()?.takeIf { it.isNotEmpty() } ?: "__draft__"
+        return "$cleanServer::$cleanSession"
+    }
+
+    private fun currentDraftKey(): String? =
+        sessionDraftKey(_uiState.value.activeServerId, _uiState.value.activeSessionId)
+
+    private fun persistDraftForKey(key: String, draft: SessionDraft) {
+        if (draft.composerText.isEmpty() && draft.stagedAttachments.isEmpty()) {
+            draftsBySessionKey.remove(key)
+        } else {
+            draftsBySessionKey[key] = draft
+        }
+    }
+
+    private fun switchDraftScope(fromKey: String?, toKey: String?, clearFrom: Boolean = false) {
+        if (fromKey != null) {
+            if (clearFrom) {
+                draftsBySessionKey.remove(fromKey)
+            } else if (fromKey != toKey) {
+                val cur = _uiState.value
+                persistDraftForKey(
+                    fromKey,
+                    SessionDraft(
+                        composerText = cur.composerText,
+                        stagedAttachments = cur.stagedAttachments
+                    )
+                )
+            }
+        }
+        if (fromKey != toKey) {
+            val restored = toKey?.let { draftsBySessionKey[it] } ?: SessionDraft()
+            _uiState.update {
+                it.copy(
+                    composerText = restored.composerText,
+                    stagedAttachments = restored.stagedAttachments,
+                    isSendingPrompt = false
+                )
+            }
+        }
+    }
+
+    private fun restoreDraftFailure(
+        targetKey: String?,
+        text: String,
+        attachments: List<PendingAttachment>,
+        snackbarMessage: String
+    ) {
+        if (targetKey == null || currentDraftKey() == targetKey) {
+            _uiState.update {
+                it.copy(
+                    isSendingPrompt = false,
+                    composerText = it.composerText.ifBlank { text },
+                    stagedAttachments = it.stagedAttachments.ifEmpty { attachments },
+                    snackbarMessage = snackbarMessage
+                )
+            }
+        } else {
+            val existing = draftsBySessionKey[targetKey] ?: SessionDraft()
+            persistDraftForKey(
+                targetKey,
+                SessionDraft(
+                    composerText = existing.composerText.ifBlank { text },
+                    stagedAttachments = existing.stagedAttachments.ifEmpty { attachments }
+                )
+            )
+            _uiState.update { it.copy(snackbarMessage = snackbarMessage) }
+        }
+    }
+
     private fun updateAttachmentState(
         localId: String,
         newState: AttachmentUploadState,
-        error: String? = null
+        error: String? = null,
+        targetKey: String? = currentDraftKey()
     ) {
-        _uiState.update { s ->
-            s.copy(
-                stagedAttachments = s.stagedAttachments.map {
-                    if (it.localId == localId) {
-                        it.copy(uploadState = newState, errorMessage = error)
-                    } else {
-                        it
+        if (targetKey == null || currentDraftKey() == targetKey) {
+            _uiState.update { s ->
+                s.copy(
+                    stagedAttachments = s.stagedAttachments.map {
+                        if (it.localId == localId) {
+                            it.copy(uploadState = newState, errorMessage = error)
+                        } else {
+                            it
+                        }
                     }
-                }
+                )
+            }
+        } else {
+            val existing = draftsBySessionKey[targetKey] ?: return
+            persistDraftForKey(
+                targetKey,
+                existing.copy(
+                    stagedAttachments = existing.stagedAttachments.map {
+                        if (it.localId == localId) {
+                            it.copy(uploadState = newState, errorMessage = error)
+                        } else {
+                            it
+                        }
+                    }
+                )
             )
         }
     }
@@ -2053,14 +2486,23 @@ class AgyMainViewModel(
     fun cancelActiveTurn(restoreDraftIfEmpty: Boolean = false) {
         val serverId = _uiState.value.activeServerId ?: return
         val sessionId = _uiState.value.activeSessionId ?: return
+        val originKey = sessionDraftKey(serverId, sessionId)
         viewModelScope.launch {
             repository.cancelTurn(serverId, sessionId)
                 .onSuccess { resp ->
                     if (restoreDraftIfEmpty && resp.lastUserMessage.isNotBlank()) {
-                        _uiState.update { state ->
-                            state.copy(
-                                composerText = state.composerText.ifBlank { resp.lastUserMessage },
-                                snackbarMessage = "已停止并撤回上一条输入"
+                        if (originKey == null || currentDraftKey() == originKey) {
+                            _uiState.update { state ->
+                                state.copy(
+                                    composerText = state.composerText.ifBlank { resp.lastUserMessage },
+                                    snackbarMessage = "已停止并撤回上一条输入"
+                                )
+                            }
+                        } else {
+                            val existing = draftsBySessionKey[originKey] ?: SessionDraft()
+                            persistDraftForKey(
+                                originKey,
+                                existing.copy(composerText = existing.composerText.ifBlank { resp.lastUserMessage })
                             )
                         }
                     }
@@ -2085,6 +2527,7 @@ class AgyMainViewModel(
         val sessionId = _uiState.value.activeSessionId ?: return
         if (targetSeq <= 0L) return
         val cleanEdit = editText?.trim()?.ifBlank { null }
+        val originKey = sessionDraftKey(serverId, sessionId)
         viewModelScope.launch {
             _uiState.update { it.copy(isMutatingSessionBranch = true) }
             repository.rewindSession(
@@ -2093,21 +2536,24 @@ class AgyMainViewModel(
                 targetSeq = targetSeq,
                 editText = cleanEdit
             ).onSuccess { resp ->
-                _uiState.update { state ->
-                    val restored = if (cleanEdit == null && resp.restoredText.isNotBlank()) {
-                        resp.restoredText
-                    } else {
-                        state.composerText
-                    }
-                    state.copy(
-                        isMutatingSessionBranch = false,
-                        composerText = restored,
-                        snackbarMessage = if (cleanEdit != null) {
-                            "已修改并重新发送"
+                val msg = if (cleanEdit != null) "已修改并重新发送" else "已回退到该消息并恢复到输入框"
+                if (cleanEdit == null && resp.restoredText.isNotBlank() && originKey != null && currentDraftKey() != originKey) {
+                    val existing = draftsBySessionKey[originKey] ?: SessionDraft()
+                    persistDraftForKey(originKey, existing.copy(composerText = resp.restoredText))
+                    _uiState.update { it.copy(isMutatingSessionBranch = false, snackbarMessage = msg) }
+                } else {
+                    _uiState.update { state ->
+                        val restored = if (cleanEdit == null && resp.restoredText.isNotBlank()) {
+                            resp.restoredText
                         } else {
-                            "已回退到该消息并恢复到输入框"
+                            state.composerText
                         }
-                    )
+                        state.copy(
+                            isMutatingSessionBranch = false,
+                            composerText = restored,
+                            snackbarMessage = msg
+                        )
+                    }
                 }
             }.onFailure { err ->
                 val isNotFound = err is BridgeApiException && err.httpStatus == 404
@@ -2147,6 +2593,10 @@ class AgyMainViewModel(
             ).onSuccess { resp ->
                 inExplicitDraftMode = false
                 val forked = resp.session
+                switchDraftScope(
+                    fromKey = currentDraftKey(),
+                    toKey = sessionDraftKey(serverId, forked.sessionId)
+                )
                 _uiState.update { state ->
                     state.copy(
                         isMutatingSessionBranch = false,
@@ -3032,6 +3482,9 @@ class AgyMainViewModel(
 
         /** Debounce window before emitting a silent warm-pool prewarm hint for draft changes. */
         internal const val DRAFT_PREWARM_DEBOUNCE_MS = 300L
+
+        /** Debounce window before searching workspace files for `@` mentions (OpenCode pattern). */
+        internal const val FILE_MENTION_DEBOUNCE_MS = 150L
 
         fun provideFactory(repository: AgyRepositoryContract): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {

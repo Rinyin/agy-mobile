@@ -39,6 +39,52 @@ data class FileTreeResponse(
 
 @Immutable
 @Serializable
+data class IndexedFile(
+    @SerialName("path")
+    val path: String = "",
+    @SerialName("name")
+    val name: String = "",
+    @SerialName("dir")
+    val dir: String = "",
+    @SerialName("is_dir")
+    @JsonNames("isDir")
+    val isDir: Boolean = false
+) {
+    val effectiveName: String
+        get() = name.ifBlank { path.substringAfterLast('/').ifBlank { path } }
+
+    val effectiveDir: String
+        get() = dir.ifBlank {
+            if (path.contains('/')) path.substringBeforeLast('/') else ""
+        }
+}
+
+@Immutable
+@Serializable
+data class ProjectFilesResponse(
+    @SerialName("project_id")
+    @JsonNames("projectId")
+    val projectId: String = "",
+    @SerialName("path")
+    val path: String = "",
+    @SerialName("files")
+    val files: List<IndexedFile> = emptyList(),
+    @SerialName("total")
+    val total: Int = files.size,
+    @SerialName("truncated")
+    val truncated: Boolean = false
+)
+
+@Immutable
+data class ProjectFileSearchResult(
+    val files: List<IndexedFile>,
+    val total: Int = files.size,
+    val truncated: Boolean = false,
+    val isFallbackRootTree: Boolean = false
+)
+
+@Immutable
+@Serializable
 data class FileContentResponse(
     @SerialName("project_id")
     @JsonNames("projectId")

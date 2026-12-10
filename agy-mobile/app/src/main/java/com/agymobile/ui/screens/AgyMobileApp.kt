@@ -19,10 +19,13 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -52,6 +55,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
@@ -59,14 +63,19 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Unarchive
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
@@ -104,13 +113,16 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -202,6 +214,8 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
         var showSettingsSheet by rememberSaveable { mutableStateOf(false) }
         var serverPendingRemoval by remember { mutableStateOf<ServerProfile?>(null) }
         var sessionPendingDeletion by remember { mutableStateOf<SessionSummary?>(null) }
+        var sessionPendingRename by remember { mutableStateOf<SessionSummary?>(null) }
+        val tabSaveableStateHolder = rememberSaveableStateHolder()
 
         val openQuotaSheet: () -> Unit = {
             showQuotaSheet = true
@@ -319,6 +333,15 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                         scope.launch { drawerState.close() }
                         showNewSessionDialog = true
                     },
+                    onSearchQueryChange = viewModel::updateDrawerSearchQuery,
+                    onToggleShowArchived = viewModel::toggleShowArchivedSessions,
+                    onRequestRenameSession = { sessionPendingRename = it },
+                    onTogglePinSession = { session ->
+                        viewModel.setSessionPinned(session.sessionId, !session.pinned)
+                    },
+                    onToggleArchiveSession = { session ->
+                        viewModel.setSessionArchived(session.sessionId, !session.archived)
+                    },
                     onRequestDeleteSession = { sessionPendingDeletion = it },
                     onOpenQuota = {
                         scope.launch { drawerState.close() }
@@ -363,85 +386,89 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                                 .padding(top = 56.dp)
                         )
                     } else {
-                        when (uiState.selectedTab) {
-                            WorkspaceTab.CHAT -> ChatScreen(
-                                uiState = uiState,
-                                onUpdateSessionConfig = { model, thinking, mode ->
-                                    viewModel.updateSessionConfig(
-                                        model = model,
-                                        thinkingLevel = thinking,
-                                        mode = mode
-                                    )
-                                },
-                                onRefreshSessionConfig = viewModel::refreshServerData,
-                                onSelectTab = viewModel::selectTab,
-                                onOpenContextUsageSheet = { showContextUsageSheet = true },
-                                onOpenAgentActivitySheet = {
-                                    showAgentActivitySheet = true
-                                    viewModel.refreshSessionActivity()
-                                },
-                                onOpenQuotaSheet = openQuotaSheet,
-                                onAttachmentClick = viewModel::openAttachmentPreview,
-                                onPendingAttachmentClick = viewModel::openPendingAttachmentPreview,
-                                onConsumeRollbackText = { viewModel.updateComposerText("") },
-                                onStageAttachmentUri = viewModel::stageAttachmentUri,
-                                onShowMessage = viewModel::showSnackbarMessage,
-                                onRemoveStagedAttachment = viewModel::removeStagedAttachment,
-                                onSendPrompt = { text, mode ->
-                                    viewModel.sendPrompt(text = text, mode = mode)
-                                },
-                                onInterruptAndSend = viewModel::interruptAndSend,
-                                onCancelQueuedPrompt = viewModel::cancelQueuedPrompt,
-                                onSendQueuedPromptNow = viewModel::sendQueuedPromptNow,
-                                onInterruptQueuedPrompt = viewModel::interruptAndSendQueuedPrompt,
-                                onCancelTurn = { viewModel.cancelActiveTurn() },
-                                onRewindToInput = { seq -> viewModel.rewindSession(targetSeq = seq, editText = null) },
-                                onRewindAndEdit = { seq, newText -> viewModel.rewindSession(targetSeq = seq, editText = newText) },
-                                onForkFromSeq = { seq -> viewModel.forkSession(upToSeq = seq) },
-                                onOpenBranchesSheet = {
-                                    showBranchesSheet = true
-                                    viewModel.refreshSessionBranches()
-                                },
-                                onDismissBtwCard = viewModel::dismissBtwCard,
-                                onPromoteBtwToMain = viewModel::promoteBtwToMainChat,
-                                onOpenPermissionSheet = viewModel::openPermissionSheet,
-                                onQuickRespondPermission = viewModel::respondPermission,
-                                onAllowAllInSession = { viewModel.enableSessionAutoApproveAll() },
-                                onInspectDiffPath = { path ->
-                                    viewModel.selectTab(WorkspaceTab.DIFF)
-                                    viewModel.loadDiff(path = path, staged = false)
-                                },
-                                onLinkClick = { rawLink ->
-                                    onHandleMarkdownLink(rawLink, null)
-                                },
-                                onSelectDraftProject = viewModel::selectDraftProject,
-                                onSwitchProjectForNewDraft = { projectId ->
-                                    viewModel.startNewDraft()
-                                    viewModel.selectDraftProject(projectId)
-                                },
-                                onOpenNewSessionDialog = { showNewSessionDialog = true },
-                                onOpenDrawer = { scope.launch { drawerState.open() } },
-                                modifier = Modifier.fillMaxSize()
-                            )
-                            WorkspaceTab.DIFF -> DiffScreen(
-                                uiState = uiState,
-                                onToggleStaged = viewModel::toggleDiffStaged,
-                                onSelectDiffFile = viewModel::selectDiffFile,
-                                onRefresh = { viewModel.loadDiff(staged = uiState.diffStaged) },
-                                modifier = Modifier.fillMaxSize()
-                            )
-                            WorkspaceTab.FILES -> FilesGitScreen(
-                                uiState = uiState,
-                                onLoadTree = viewModel::loadTree,
-                                onOpenFile = viewModel::openFile,
-                                onCloseFile = viewModel::closeOpenedFile,
-                                onRefreshGit = viewModel::loadGitOverview,
-                                onInspectDiffEntry = { path, staged ->
-                                    viewModel.selectTab(WorkspaceTab.DIFF)
-                                    viewModel.loadDiff(path = path, staged = staged)
-                                },
-                                modifier = Modifier.fillMaxSize()
-                            )
+                        tabSaveableStateHolder.SaveableStateProvider(key = uiState.selectedTab) {
+                            when (uiState.selectedTab) {
+                                WorkspaceTab.CHAT -> ChatScreen(
+                                    uiState = uiState,
+                                    onUpdateSessionConfig = { model, thinking, mode ->
+                                        viewModel.updateSessionConfig(
+                                            model = model,
+                                            thinkingLevel = thinking,
+                                            mode = mode
+                                        )
+                                    },
+                                    onRefreshSessionConfig = viewModel::refreshServerData,
+                                    onSelectTab = viewModel::selectTab,
+                                    onOpenContextUsageSheet = { showContextUsageSheet = true },
+                                    onOpenAgentActivitySheet = {
+                                        showAgentActivitySheet = true
+                                        viewModel.refreshSessionActivity()
+                                    },
+                                    onOpenQuotaSheet = openQuotaSheet,
+                                    onAttachmentClick = viewModel::openAttachmentPreview,
+                                    onPendingAttachmentClick = viewModel::openPendingAttachmentPreview,
+                                    onConsumeRollbackText = { viewModel.updateComposerText("") },
+                                    onStageAttachmentUri = viewModel::stageAttachmentUri,
+                                    onShowMessage = viewModel::showSnackbarMessage,
+                                    onRemoveStagedAttachment = viewModel::removeStagedAttachment,
+                                    onSendPrompt = { text, mode ->
+                                        viewModel.sendPrompt(text = text, mode = mode)
+                                    },
+                                    onInterruptAndSend = viewModel::interruptAndSend,
+                                    onCancelQueuedPrompt = viewModel::cancelQueuedPrompt,
+                                    onSendQueuedPromptNow = viewModel::sendQueuedPromptNow,
+                                    onInterruptQueuedPrompt = viewModel::interruptAndSendQueuedPrompt,
+                                    onCancelTurn = { viewModel.cancelActiveTurn() },
+                                    onRewindToInput = { seq -> viewModel.rewindSession(targetSeq = seq, editText = null) },
+                                    onRewindAndEdit = { seq, newText -> viewModel.rewindSession(targetSeq = seq, editText = newText) },
+                                    onForkFromSeq = { seq -> viewModel.forkSession(upToSeq = seq) },
+                                    onOpenBranchesSheet = {
+                                        showBranchesSheet = true
+                                        viewModel.refreshSessionBranches()
+                                    },
+                                    onDismissBtwCard = viewModel::dismissBtwCard,
+                                    onPromoteBtwToMain = viewModel::promoteBtwToMainChat,
+                                    onOpenPermissionSheet = viewModel::openPermissionSheet,
+                                    onQuickRespondPermission = viewModel::respondPermission,
+                                    onAllowAllInSession = { viewModel.enableSessionAutoApproveAll() },
+                                    onInspectDiffPath = { path ->
+                                        viewModel.selectTab(WorkspaceTab.DIFF)
+                                        viewModel.loadDiff(path = path, staged = false)
+                                    },
+                                    onLinkClick = { rawLink ->
+                                        onHandleMarkdownLink(rawLink, null)
+                                    },
+                                    onSelectDraftProject = viewModel::selectDraftProject,
+                                    onSwitchProjectForNewDraft = { projectId ->
+                                        viewModel.startNewDraft()
+                                        viewModel.selectDraftProject(projectId)
+                                    },
+                                    onFileMentionQueryChange = viewModel::updateFileMentionQuery,
+                                    onSaveDraftText = viewModel::saveComposerDraft,
+                                    onOpenNewSessionDialog = { showNewSessionDialog = true },
+                                    onOpenDrawer = { scope.launch { drawerState.open() } },
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                                WorkspaceTab.DIFF -> DiffScreen(
+                                    uiState = uiState,
+                                    onToggleStaged = viewModel::toggleDiffStaged,
+                                    onSelectDiffFile = viewModel::selectDiffFile,
+                                    onRefresh = { viewModel.loadDiff(staged = uiState.diffStaged) },
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                                WorkspaceTab.FILES -> FilesGitScreen(
+                                    uiState = uiState,
+                                    onLoadTree = viewModel::loadTree,
+                                    onOpenFile = viewModel::openFile,
+                                    onCloseFile = viewModel::closeOpenedFile,
+                                    onRefreshGit = viewModel::loadGitOverview,
+                                    onInspectDiffEntry = { path, staged ->
+                                        viewModel.selectTab(WorkspaceTab.DIFF)
+                                        viewModel.loadDiff(path = path, staged = staged)
+                                    },
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
                         }
                     }
 
@@ -779,6 +806,48 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                 }
             )
         }
+
+        // Rename Session Dialog
+        val renamingSession = sessionPendingRename
+        if (renamingSession != null) {
+            var titleDraft by remember(renamingSession.sessionId) {
+                mutableStateOf(renamingSession.title)
+            }
+            val cleanDraft = titleDraft.trim()
+            AlertDialog(
+                onDismissRequest = { sessionPendingRename = null },
+                containerColor = MaterialTheme.colorScheme.surface,
+                title = { Text("重命名会话") },
+                text = {
+                    OutlinedTextField(
+                        value = titleDraft,
+                        onValueChange = { if (it.length <= 200) titleDraft = it },
+                        label = { Text("会话标题") },
+                        placeholder = { Text(renamingSession.displayTitle) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            sessionPendingRename = null
+                            viewModel.renameSession(renamingSession.sessionId, cleanDraft)
+                        },
+                        enabled = cleanDraft.isNotEmpty(),
+                        shape = RoundedCornerShape(999.dp)
+                    ) {
+                        Text("保存")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { sessionPendingRename = null }) {
+                        Text("取消")
+                    }
+                }
+            )
+        }
     }
 }
 
@@ -1061,6 +1130,11 @@ private fun AgyDrawerContent(
     onSelectSession: (String) -> Unit,
     onNewChat: () -> Unit,
     onCreateSessionClick: () -> Unit,
+    onSearchQueryChange: (String) -> Unit,
+    onToggleShowArchived: () -> Unit,
+    onRequestRenameSession: (SessionSummary) -> Unit,
+    onTogglePinSession: (SessionSummary) -> Unit,
+    onToggleArchiveSession: (SessionSummary) -> Unit,
     onRequestDeleteSession: (SessionSummary) -> Unit,
     onOpenQuota: () -> Unit,
     onOpenEcosystem: () -> Unit,
@@ -1431,12 +1505,81 @@ private fun AgyDrawerContent(
                 }
             }
 
-            // 6. Sessions section label
-            Box(modifier = Modifier.padding(top = 10.dp, bottom = 4.dp)) {
-                DrawerSectionLabel(text = "会话 · ${uiState.filteredSessions.size}")
+            // 6. Inline drawer search bar + Sessions section header with "Show archived" toggle
+            if (uiState.activeServer != null) {
+                DrawerSessionSearchBar(
+                    query = uiState.drawerSearchQuery,
+                    onQueryChange = onSearchQueryChange,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 2.dp)
+                )
             }
 
-            // 7. Session list (active / waiting_permission already pinned at top via uiState.filteredSessions)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 18.dp, end = 14.dp, top = 8.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "会话 · ${uiState.filteredSessions.size}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (uiState.activeServer != null && (uiState.archivedCountInScope > 0 || uiState.showArchivedSessions)) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (uiState.showArchivedSessions) {
+                            MaterialTheme.colorScheme.onSurface
+                        } else {
+                            MaterialTheme.colorScheme.surface
+                        },
+                        border = BorderStroke(
+                            0.5.dp,
+                            if (uiState.showArchivedSessions) {
+                                MaterialTheme.colorScheme.onSurface
+                            } else {
+                                MaterialTheme.colorScheme.outlineVariant
+                            }
+                        ),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable(onClick = onToggleShowArchived)
+                    ) {
+                        Text(
+                            text = if (uiState.showArchivedSessions) {
+                                "隐藏已归档"
+                            } else {
+                                "显示已归档 (${uiState.archivedCountInScope})"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (uiState.showArchivedSessions) {
+                                MaterialTheme.colorScheme.surface
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+
+            val pinnedSessions = remember(uiState.filteredSessions) {
+                uiState.filteredSessions.filter { !it.archived && it.pinned }
+            }
+            val regularSessions = remember(uiState.filteredSessions) {
+                uiState.filteredSessions.filter { !it.archived && !it.pinned }
+            }
+            val archivedSessions = remember(uiState.filteredSessions) {
+                uiState.filteredSessions.filter { it.archived }
+            }
+            val projectsById = remember(uiState.projects) {
+                uiState.projects.associateBy { it.id }
+            }
+
+            // 7. Session list (pinned grouped cleanly, approval > failed > running priority, archived optional)
             LazyColumn(
                 modifier = Modifier
                     .weight(1f)
@@ -1446,33 +1589,111 @@ private fun AgyDrawerContent(
             ) {
                 if (uiState.filteredSessions.isEmpty()) {
                     item(key = "empty_sessions", contentType = "empty_sessions") {
-                        Text(
-                            text = if (uiState.activeServer != null) {
-                                "暂无会话，点击上方「新对话」开始。"
-                            } else {
-                                "尚未连接服务器。"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 16.dp)
-                        )
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = when {
+                                    uiState.activeServer == null -> "尚未连接服务器。"
+                                    uiState.drawerSearchQuery.isNotBlank() ->
+                                        "未找到匹配「${uiState.drawerSearchQuery.trim()}」的会话。"
+                                    uiState.archivedCountInScope > 0 && !uiState.showArchivedSessions ->
+                                        "当前分类会话已归档，可点击上方「显示已归档」查看。"
+                                    else -> "暂无会话，点击上方「新对话」开始。"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (uiState.drawerSearchQuery.isNotBlank()) {
+                                TextButton(
+                                    onClick = { onSearchQueryChange("") },
+                                    modifier = Modifier.padding(0.dp)
+                                ) {
+                                    Text("清除筛选", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
                     }
                 } else {
-                    items(
-                        items = uiState.filteredSessions,
-                        key = { it.sessionId },
-                        contentType = { "drawer_session_row" }
-                    ) { session ->
-                        val pendingForSession = uiState.allPendingPermissions.count {
-                            it.serverId == uiState.activeServerId && it.sessionId == session.sessionId
+                    if (pinnedSessions.isNotEmpty()) {
+                        item(key = "group_pinned", contentType = "group_header") {
+                            DrawerGroupSubheader(text = "置顶 · ${pinnedSessions.size}")
                         }
-                        DrawerSessionRow(
-                            session = session,
-                            selected = session.sessionId == uiState.activeSessionId,
-                            pendingCount = pendingForSession,
-                            onClick = { onSelectSession(session.sessionId) },
-                            onDelete = { onRequestDeleteSession(session) }
-                        )
+                        items(
+                            items = pinnedSessions,
+                            key = { "pin_${it.sessionId}" },
+                            contentType = { "drawer_session_row" }
+                        ) { session ->
+                            val pendingForSession = uiState.allPendingPermissions.count {
+                                it.serverId == uiState.activeServerId && it.sessionId == session.sessionId
+                            }
+                            DrawerSessionRow(
+                                session = session,
+                                project = projectsById[session.projectId],
+                                selected = session.sessionId == uiState.activeSessionId,
+                                pendingCount = pendingForSession,
+                                onClick = { onSelectSession(session.sessionId) },
+                                onRename = { onRequestRenameSession(session) },
+                                onTogglePin = { onTogglePinSession(session) },
+                                onToggleArchive = { onToggleArchiveSession(session) },
+                                onDelete = { onRequestDeleteSession(session) }
+                            )
+                        }
+                    }
+
+                    if (regularSessions.isNotEmpty()) {
+                        if (pinnedSessions.isNotEmpty() || archivedSessions.isNotEmpty()) {
+                            item(key = "group_recent", contentType = "group_header") {
+                                DrawerGroupSubheader(text = "近期 · ${regularSessions.size}")
+                            }
+                        }
+                        items(
+                            items = regularSessions,
+                            key = { it.sessionId },
+                            contentType = { "drawer_session_row" }
+                        ) { session ->
+                            val pendingForSession = uiState.allPendingPermissions.count {
+                                it.serverId == uiState.activeServerId && it.sessionId == session.sessionId
+                            }
+                            DrawerSessionRow(
+                                session = session,
+                                project = projectsById[session.projectId],
+                                selected = session.sessionId == uiState.activeSessionId,
+                                pendingCount = pendingForSession,
+                                onClick = { onSelectSession(session.sessionId) },
+                                onRename = { onRequestRenameSession(session) },
+                                onTogglePin = { onTogglePinSession(session) },
+                                onToggleArchive = { onToggleArchiveSession(session) },
+                                onDelete = { onRequestDeleteSession(session) }
+                            )
+                        }
+                    }
+
+                    if (archivedSessions.isNotEmpty()) {
+                        item(key = "group_archived", contentType = "group_header") {
+                            DrawerGroupSubheader(text = "已归档 · ${archivedSessions.size}")
+                        }
+                        items(
+                            items = archivedSessions,
+                            key = { "arch_${it.sessionId}" },
+                            contentType = { "drawer_session_row" }
+                        ) { session ->
+                            val pendingForSession = uiState.allPendingPermissions.count {
+                                it.serverId == uiState.activeServerId && it.sessionId == session.sessionId
+                            }
+                            DrawerSessionRow(
+                                session = session,
+                                project = projectsById[session.projectId],
+                                selected = session.sessionId == uiState.activeSessionId,
+                                pendingCount = pendingForSession,
+                                onClick = { onSelectSession(session.sessionId) },
+                                onRename = { onRequestRenameSession(session) },
+                                onTogglePin = { onTogglePinSession(session) },
+                                onToggleArchive = { onToggleArchiveSession(session) },
+                                onDelete = { onRequestDeleteSession(session) }
+                            )
+                        }
                     }
                 }
             }
@@ -1499,6 +1720,77 @@ private fun DrawerSectionLabel(text: String) {
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.padding(horizontal = 18.dp)
     )
+}
+
+@Composable
+private fun DrawerGroupSubheader(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+        modifier = Modifier.padding(start = 10.dp, end = 10.dp, top = 6.dp, bottom = 2.dp)
+    )
+}
+
+@Composable
+private fun DrawerSessionSearchBar(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = modifier
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Search,
+                contentDescription = null,
+                modifier = Modifier.size(15.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Box(modifier = Modifier.weight(1f)) {
+                if (query.isEmpty()) {
+                    Text(
+                        text = "搜索会话标题、项目或分支…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                BasicTextField(
+                    value = query,
+                    onValueChange = onQueryChange,
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodySmall.copy(
+                        color = MaterialTheme.colorScheme.onSurface
+                    ),
+                    cursorBrush = SolidColor(MaterialTheme.colorScheme.onSurface),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            if (query.isNotEmpty()) {
+                Icon(
+                    imageVector = Icons.Filled.Close,
+                    contentDescription = "清除搜索",
+                    modifier = Modifier
+                        .size(15.dp)
+                        .clip(CircleShape)
+                        .clickable { onQueryChange("") },
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
 }
 
 /**
@@ -1794,58 +2086,97 @@ private fun ProjectFilterChip(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DrawerSessionRow(
     session: SessionSummary,
+    project: ProjectSummary?,
     selected: Boolean,
     pendingCount: Int,
     onClick: () -> Unit,
+    onRename: () -> Unit,
+    onTogglePin: () -> Unit,
+    onToggleArchive: () -> Unit,
     onDelete: () -> Unit
 ) {
     val agyColors = AgyTheme.colors
+    var menuExpanded by remember { mutableStateOf(false) }
     val status = session.parsedStatus
     val hasPending = pendingCount > 0 || status == SessionStatus.WAITING_PERMISSION
+    val isFailed = !hasPending && status == SessionStatus.ERROR
+    val isRunning = !hasPending && status == SessionStatus.RUNNING
 
-    val dotColor = when {
-        hasPending -> MaterialTheme.colorScheme.error
-        status == SessionStatus.RUNNING -> agyColors.running
-        status == SessionStatus.ERROR -> MaterialTheme.colorScheme.error
+    val containerColor = when {
+        selected -> MaterialTheme.colorScheme.surfaceContainerHigh
+        hasPending -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)
+        isFailed -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.18f)
         else -> Color.Transparent
+    }
+    val borderStroke = when {
+        hasPending -> BorderStroke(0.75.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f))
+        isFailed -> BorderStroke(0.5.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.28f))
+        isRunning -> BorderStroke(0.5.dp, agyColors.running.copy(alpha = 0.32f))
+        else -> null
     }
 
     Surface(
         shape = RoundedCornerShape(10.dp),
-        color = if (selected) MaterialTheme.colorScheme.surfaceContainerHigh else Color.Transparent,
+        color = containerColor,
+        border = borderStroke,
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick)
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = { menuExpanded = true }
+            )
+            .alpha(if (session.archived && !selected) 0.78f else 1f)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 10.dp, end = 4.dp, top = 9.dp, bottom = 9.dp),
+                .padding(start = 10.dp, end = 2.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            if (dotColor != Color.Transparent) {
-                Box(
+            when {
+                hasPending -> Box(
                     modifier = Modifier
                         .size(7.dp)
                         .clip(CircleShape)
-                        .background(dotColor)
+                        .background(MaterialTheme.colorScheme.error)
+                )
+                isFailed -> Icon(
+                    imageVector = Icons.Filled.ErrorOutline,
+                    contentDescription = "执行异常",
+                    modifier = Modifier.size(13.dp),
+                    tint = MaterialTheme.colorScheme.error
+                )
+                isRunning -> Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(agyColors.running)
                 )
             }
 
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
+                    if (session.pinned) {
+                        Icon(
+                            imageVector = Icons.Filled.PushPin,
+                            contentDescription = "已置顶",
+                            modifier = Modifier.size(11.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     Text(
                         text = session.displayTitle,
                         style = MaterialTheme.typography.bodyMedium.copy(
-                            fontWeight = if (selected || status.isActiveTask) {
+                            fontWeight = if (selected || hasPending || isFailed || isRunning) {
                                 FontWeight.Medium
                             } else {
                                 FontWeight.Normal
@@ -1856,6 +2187,19 @@ private fun DrawerSessionRow(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
+                    if (session.archived) {
+                        Surface(
+                            shape = RoundedCornerShape(4.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer
+                        ) {
+                            Text(
+                                text = "已归档",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
                     if (session.isProjectless) {
                         Surface(
                             shape = RoundedCornerShape(4.dp),
@@ -1879,12 +2223,25 @@ private fun DrawerSessionRow(
                     }
                 }
                 val isSessionActive = session.isActive
+                val projectTag = buildString {
+                    if (project != null) {
+                        append(project.name)
+                        if (project.gitBranch.isNotBlank()) {
+                            append(" (")
+                            append(project.gitBranch)
+                            append(")")
+                        }
+                    } else if (session.branchLabel.isNotBlank()) {
+                        append(session.branchLabel)
+                    }
+                }
                 val meta = buildList {
                     when {
                         hasPending -> add("待审批")
-                        status == SessionStatus.RUNNING -> add("运行中")
-                        status == SessionStatus.ERROR -> add("异常")
+                        isFailed -> add("异常")
+                        isRunning -> add("运行中")
                     }
+                    if (projectTag.isNotBlank()) add(projectTag)
                     if (session.hasSwarm) {
                         if (isSessionActive && session.effectiveSwarmWorkingCount > 0) {
                             add("Swarm ${session.effectiveSwarmWorkingCount}工作中")
@@ -1902,10 +2259,10 @@ private fun DrawerSessionRow(
                     Text(
                         text = meta,
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (hasPending) {
-                            MaterialTheme.colorScheme.error
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
+                        color = when {
+                            hasPending || isFailed -> MaterialTheme.colorScheme.error
+                            isRunning -> agyColors.running
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
                         },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -1928,16 +2285,89 @@ private fun DrawerSessionRow(
                 }
             }
 
-            IconButton(
-                onClick = onDelete,
-                modifier = Modifier.size(28.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Close,
-                    contentDescription = "关闭会话",
-                    modifier = Modifier.size(15.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            Box {
+                IconButton(
+                    onClick = { menuExpanded = true },
+                    modifier = Modifier.size(28.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.MoreVert,
+                        contentDescription = "会话操作",
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                    shape = RoundedCornerShape(14.dp),
+                    containerColor = agyColors.popoverBackground,
+                    border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("重命名") },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Filled.DriveFileRenameOutline,
+                                contentDescription = null,
+                                modifier = Modifier.size(17.dp)
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onRename()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text(if (session.pinned) "取消置顶" else "置顶会话") },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Filled.PushPin,
+                                contentDescription = null,
+                                modifier = Modifier.size(17.dp)
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onTogglePin()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text(if (session.archived) "取消归档" else "归档会话") },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (session.archived) Icons.Filled.Unarchive else Icons.Filled.Archive,
+                                contentDescription = null,
+                                modifier = Modifier.size(17.dp)
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onToggleArchive()
+                        }
+                    )
+                    HorizontalDivider(
+                        thickness = 0.5.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant,
+                        modifier = Modifier.padding(vertical = 2.dp)
+                    )
+                    DropdownMenuItem(
+                        text = { Text("关闭会话", color = MaterialTheme.colorScheme.error) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Filled.DeleteOutline,
+                                contentDescription = null,
+                                modifier = Modifier.size(17.dp),
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onDelete()
+                        }
+                    )
+                }
             }
         }
     }

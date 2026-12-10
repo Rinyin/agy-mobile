@@ -168,6 +168,14 @@ data class SessionEntity(
     val branchFromSeq: Long = 0L,
     @ColumnInfo(name = "branch_label", defaultValue = "''")
     val branchLabel: String = "",
+    @ColumnInfo(name = "pinned", defaultValue = "0")
+    val pinned: Boolean = false,
+    @ColumnInfo(name = "pinned_at", defaultValue = "''")
+    val pinnedAt: String = "",
+    @ColumnInfo(name = "archived", defaultValue = "0")
+    val archived: Boolean = false,
+    @ColumnInfo(name = "archived_at", defaultValue = "''")
+    val archivedAt: String = "",
     @ColumnInfo(name = "created_at")
     val createdAt: String = "",
     @ColumnInfo(name = "updated_at")
@@ -207,6 +215,10 @@ data class SessionEntity(
             parentSessionId = parentSessionId,
             branchFromSeq = branchFromSeq,
             branchLabel = branchLabel,
+            pinned = pinned,
+            pinnedAt = pinnedAt,
+            archived = archived,
+            archivedAt = archivedAt,
             createdAt = createdAt,
             updatedAt = updatedAt
         )
@@ -283,6 +295,10 @@ data class SessionEntity(
                 parentSessionId = session.parentSessionId,
                 branchFromSeq = session.branchFromSeq,
                 branchLabel = session.branchLabel,
+                pinned = session.pinned,
+                pinnedAt = session.pinnedAt,
+                archived = session.archived,
+                archivedAt = session.archivedAt,
                 createdAt = session.createdAt,
                 updatedAt = session.updatedAt
             )

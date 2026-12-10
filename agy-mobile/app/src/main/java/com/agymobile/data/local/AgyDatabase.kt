@@ -14,7 +14,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         SessionEntity::class,
         CachedEventEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = true
 )
 abstract class AgyDatabase : RoomDatabase() {
@@ -83,6 +83,53 @@ abstract class AgyDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                val existingColumns = HashSet<String>()
+                db.query("PRAGMA table_info(sessions)").use { cursor ->
+                    val nameIdx = cursor.getColumnIndex("name")
+                    while (cursor.moveToNext()) {
+                        val colName = when {
+                            nameIdx >= 0 -> cursor.getString(nameIdx)
+                            cursor.columnCount > 1 -> cursor.getString(1)
+                            else -> null
+                        }
+                        if (!colName.isNullOrBlank()) {
+                            existingColumns.add(colName.lowercase())
+                        }
+                    }
+                }
+                if ("pinned" !in existingColumns) {
+                    db.execSQL(
+                        "ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0"
+                    )
+                }
+                if ("pinned_at" !in existingColumns) {
+                    db.execSQL(
+                        "ALTER TABLE sessions ADD COLUMN pinned_at TEXT NOT NULL DEFAULT ''"
+                    )
+                }
+                if ("archived" !in existingColumns) {
+                    db.execSQL(
+                        "ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0"
+                    )
+                }
+                if ("archived_at" !in existingColumns) {
+                    db.execSQL(
+                        "ALTER TABLE sessions ADD COLUMN archived_at TEXT NOT NULL DEFAULT ''"
+                    )
+                }
+            }
+        }
+
+        val ALL_MIGRATIONS: Array<Migration> = arrayOf(
+            MIGRATION_1_2,
+            MIGRATION_2_3,
+            MIGRATION_3_4,
+            MIGRATION_4_5,
+            MIGRATION_5_6
+        )
+
         @Volatile
         private var instance: AgyDatabase? = null
 
@@ -93,8 +140,7 @@ abstract class AgyDatabase : RoomDatabase() {
                     AgyDatabase::class.java,
                     "agy_mobile.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
-                    .fallbackToDestructiveMigration()
+                    .addMigrations(*ALL_MIGRATIONS)
                     .build()
                     .also { instance = it }
             }

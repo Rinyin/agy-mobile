@@ -17,6 +17,7 @@ import com.agymobile.data.remote.BridgeRestClient
 import com.agymobile.data.remote.BridgeWebSocketClient
 import com.agymobile.data.remote.NetworkMonitor
 import com.agymobile.data.remote.PairingUriParser
+import com.agymobile.data.remote.ProjectFilesFetchResult
 import com.agymobile.data.security.AndroidKeystoreTokenVault
 import com.agymobile.data.security.TokenVault
 import com.agymobile.model.AddMcpServerRequest
@@ -44,13 +45,16 @@ import com.agymobile.model.ForkSessionResponse
 import com.agymobile.model.GitDiffResponse
 import com.agymobile.model.GitLogResponse
 import com.agymobile.model.GitStatusResponse
+import com.agymobile.model.IndexedFile
 import com.agymobile.model.InstallPluginRequest
 import com.agymobile.model.McpListResponse
 import com.agymobile.model.PatchSessionConfigRequest
+import com.agymobile.model.PatchSessionMetaRequest
 import com.agymobile.model.PendingAttachment
 import com.agymobile.model.PendingPermission
 import com.agymobile.model.PendingPermissionWire
 import com.agymobile.model.PluginListResponse
+import com.agymobile.model.ProjectFileSearchResult
 import com.agymobile.model.ProjectSummary
 import com.agymobile.model.PromptMode
 import com.agymobile.model.PromptRequest
@@ -72,6 +76,7 @@ import com.agymobile.model.SessionStatus
 import com.agymobile.model.SessionSummary
 import com.agymobile.model.SessionUpdateKind
 import com.agymobile.model.SlashCommandItem
+import com.agymobile.model.SyncTruncatedPayload
 import com.agymobile.model.SystemPermissionsStatus
 import com.agymobile.model.ToolCallStatus
 import com.agymobile.model.TurnMetrics
@@ -86,8 +91,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
@@ -150,6 +157,16 @@ class AgyRepository(
     private val notifiedPermissionIds = ConcurrentHashMap.newKeySet<String>()
     private val parkedIdleSessions = ConcurrentHashMap.newKeySet<String>()
     private val prewarmUnsupportedServers: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val filesEndpointUnsupportedServers: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val projectFileIndexCache = ConcurrentHashMap<String, CachedProjectFileIndex>()
+
+    private data class CachedProjectFileIndex(
+        val fetchedAtMs: Long,
+        val files: List<IndexedFile>,
+        val total: Int,
+        val truncated: Boolean,
+        val isFallbackRootTree: Boolean
+    )
 
     private val _connectionStates = MutableStateFlow<Map<String, ConnectionState>>(emptyMap())
     override val connectionStates: StateFlow<Map<String, ConnectionState>> = _connectionStates.asStateFlow()
@@ -182,6 +199,9 @@ class AgyRepository(
     private val _recentSessionConfigs = MutableStateFlow(loadAllRecentSessionConfigsFromPrefs())
     override val recentSessionConfigs: StateFlow<Map<String, RecentSessionConfig>> =
         _recentSessionConfigs.asStateFlow()
+
+    private val _syncTruncatedSignals = MutableSharedFlow<SyncTruncatedSignal>(extraBufferCapacity = 16)
+    override val syncTruncatedSignals: Flow<SyncTruncatedSignal> = _syncTruncatedSignals.asSharedFlow()
 
     private val childRegistryLock = Any()
     private val _childSessionRegistry = MutableStateFlow(loadChildSessionRegistryFromPrefs())
@@ -694,6 +714,8 @@ class AgyRepository(
     }
 
     override suspend fun reconnectServerNow(serverId: String) {
+        filesEndpointUnsupportedServers.remove(serverId)
+        clearProjectFileIndexCache(serverId)
         val existing = wsClients[serverId]
         if (existing != null) {
             existing.reconnectNow()
@@ -831,6 +853,8 @@ class AgyRepository(
 
         // Restart WS and clear cached prewarm capability if credentials/endpoint changed
         prewarmUnsupportedServers.remove(serverId)
+        filesEndpointUnsupportedServers.remove(serverId)
+        clearProjectFileIndexCache(serverId)
         disconnectServer(serverId)
         connectServer(serverId)
         refreshServer(serverId)
@@ -865,6 +889,15 @@ class AgyRepository(
         }
         clearRecentSessionConfig(serverId)
         prewarmUnsupportedServers.remove(serverId)
+        filesEndpointUnsupportedServers.remove(serverId)
+        clearProjectFileIndexCache(serverId)
+    }
+
+    private fun clearProjectFileIndexCache(serverId: String) {
+        val prefix = "$serverId::"
+        projectFileIndexCache.keys.filter { it.startsWith(prefix) }.forEach {
+            projectFileIndexCache.remove(it)
+        }
     }
 
     private suspend fun disconnectServer(serverId: String) {
@@ -1146,6 +1179,51 @@ class AgyRepository(
         } else {
             removeCachedSession(serverId, sessionId)
         }
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun patchSessionMeta(
+        serverId: String,
+        sessionId: String,
+        title: String?,
+        pinned: Boolean?,
+        archived: Boolean?
+    ): Result<SessionSummary> = runCatching {
+        val cleanTitle = title?.trim()
+        if (title != null) {
+            require(!cleanTitle.isNullOrEmpty()) { "会话标题不能为空" }
+        }
+        require(cleanTitle != null || pinned != null || archived != null) {
+            "至少需要修改一项会话属性"
+        }
+        val (server, token) = requireServerCredentials(serverId)
+        val updated = restClient.patchSessionMeta(
+            baseUrl = server.baseUrl,
+            token = token,
+            sessionId = sessionId,
+            request = PatchSessionMetaRequest(
+                title = cleanTitle,
+                pinned = pinned,
+                archived = archived
+            )
+        )
+        sessionIndexMutex.withLock {
+            val existing = sessionDao.getById(serverId, updated.sessionId)
+            if (existing != null) {
+                sessionDao.updateSessionMeta(
+                    serverId = serverId,
+                    sessionId = updated.sessionId,
+                    title = updated.title,
+                    pinned = updated.pinned,
+                    pinnedAt = updated.pinnedAt,
+                    archived = updated.archived,
+                    archivedAt = updated.archivedAt,
+                    updatedAt = updated.updatedAt
+                )
+            } else {
+                sessionDao.upsert(SessionEntity.fromDomain(serverId, updated))
+            }
+        }
+        updated
     }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
 
     private suspend fun removeCachedSession(serverId: String, sessionId: String) {
@@ -1737,6 +1815,134 @@ class AgyRepository(
         restClient.getProjectTree(server.baseUrl, token, projectId, path)
     }
 
+    override suspend fun searchProjectFiles(
+        serverId: String,
+        projectId: String,
+        query: String,
+        limit: Int
+    ): Result<ProjectFileSearchResult> = runCatching {
+        val cleanProjectId = projectId.trim()
+        require(cleanProjectId.isNotEmpty() && cleanProjectId != PROJECT_FILTER_NONE) {
+            "未绑定工作区项目"
+        }
+        val cleanQuery = query.trim()
+        val (server, token) = requireServerCredentials(serverId)
+        val cacheKey = sessionKey(serverId, cleanProjectId)
+        val now = System.currentTimeMillis()
+        val cached = projectFileIndexCache[cacheKey]?.takeIf {
+            now - it.fetchedAtMs <= FILE_INDEX_CACHE_TTL_MS
+        }
+
+        if (cached != null && !cached.truncated) {
+            return@runCatching ProjectFileSearchResult(
+                files = cached.files,
+                total = cached.total,
+                truncated = false,
+                isFallbackRootTree = cached.isFallbackRootTree
+            )
+        }
+
+        if (serverId !in filesEndpointUnsupportedServers) {
+            val requestedLimit = if (cleanQuery.isEmpty()) maxOf(limit, 500) else limit
+            when (
+                val res = restClient.listProjectFiles(
+                    baseUrl = server.baseUrl,
+                    token = token,
+                    projectId = cleanProjectId,
+                    path = "",
+                    query = cleanQuery,
+                    limit = requestedLimit
+                )
+            ) {
+                is ProjectFilesFetchResult.Success -> {
+                    val resp = res.response
+                    if (cleanQuery.isEmpty()) {
+                        projectFileIndexCache[cacheKey] = CachedProjectFileIndex(
+                            fetchedAtMs = now,
+                            files = resp.files,
+                            total = resp.total,
+                            truncated = resp.truncated,
+                            isFallbackRootTree = false
+                        )
+                        return@runCatching ProjectFileSearchResult(
+                            files = resp.files,
+                            total = resp.total,
+                            truncated = resp.truncated,
+                            isFallbackRootTree = false
+                        )
+                    }
+                    if (resp.files.isEmpty() && cached == null) {
+                        // Server-side `q` does substring filtering; if user typed a subsequence
+                        // like `amvm`, fetch the un-filtered index once when it fits under 1000 rows.
+                        val fullRes = restClient.listProjectFiles(
+                            baseUrl = server.baseUrl,
+                            token = token,
+                            projectId = cleanProjectId,
+                            path = "",
+                            query = "",
+                            limit = 1000
+                        )
+                        if (fullRes is ProjectFilesFetchResult.Success) {
+                            val full = fullRes.response
+                            projectFileIndexCache[cacheKey] = CachedProjectFileIndex(
+                                fetchedAtMs = System.currentTimeMillis(),
+                                files = full.files,
+                                total = full.total,
+                                truncated = full.truncated,
+                                isFallbackRootTree = false
+                            )
+                            return@runCatching ProjectFileSearchResult(
+                                files = full.files,
+                                total = full.total,
+                                truncated = full.truncated,
+                                isFallbackRootTree = false
+                            )
+                        }
+                    }
+                    val merged = if (resp.files.isEmpty() && cached != null) {
+                        cached.files
+                    } else {
+                        resp.files
+                    }
+                    return@runCatching ProjectFileSearchResult(
+                        files = merged,
+                        total = resp.total,
+                        truncated = resp.truncated,
+                        isFallbackRootTree = false
+                    )
+                }
+                is ProjectFilesFetchResult.Unsupported -> {
+                    filesEndpointUnsupportedServers.add(serverId)
+                }
+            }
+        }
+
+        // Legacy fallback ONLY on HTTP 404/405: use single-level root listing cached per project
+        val tree = restClient.getProjectTree(server.baseUrl, token, cleanProjectId, path = "")
+        val mapped = tree.entries.map { entry ->
+            val cleanPath = entry.path.ifBlank { entry.name }
+            IndexedFile(
+                path = cleanPath,
+                name = entry.name,
+                dir = if (cleanPath.contains('/')) cleanPath.substringBeforeLast('/') else "",
+                isDir = entry.isDir
+            )
+        }
+        projectFileIndexCache[cacheKey] = CachedProjectFileIndex(
+            fetchedAtMs = System.currentTimeMillis(),
+            files = mapped,
+            total = mapped.size,
+            truncated = false,
+            isFallbackRootTree = true
+        )
+        ProjectFileSearchResult(
+            files = mapped,
+            total = mapped.size,
+            truncated = false,
+            isFallbackRootTree = true
+        )
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
     override suspend fun fetchProjectFile(
         serverId: String,
         projectId: String,
@@ -1943,6 +2149,8 @@ class AgyRepository(
         when (envelope.type) {
             EventType.SYNC_SNAPSHOT -> handleSyncSnapshot(serverId, envelope)
 
+            EventType.SYNC_TRUNCATED -> handleSyncTruncated(serverId, envelope)
+
             EventType.SESSION_CREATED -> {
                 val session = envelope.payload["session"]?.let {
                     AgyJson.decodeFromJsonElement<SessionSummary>(it)
@@ -1953,6 +2161,23 @@ class AgyRepository(
                             sessionDao.upsert(SessionEntity.fromDomain(serverId, session))
                         }
                         sessionIndexRevisions[serverId] = envelope.seq
+                    }
+                }
+            }
+
+            EventType.SESSION_UPDATED -> {
+                val session = (envelope.payload["session"]?.let {
+                    runCatching { AgyJson.decodeFromJsonElement<SessionSummary>(it) }.getOrNull()
+                } ?: runCatching {
+                    AgyJson.decodeFromJsonElement<SessionSummary>(envelope.payload)
+                }.getOrNull())?.takeIf { it.sessionId.isNotBlank() }
+                if (session != null) {
+                    sessionIndexMutex.withLock {
+                        val merged = mergeSessionsWithCachedMetadata(serverId, listOf(session)).first()
+                        sessionDao.upsert(merged)
+                        if (envelope.seq > 0L) {
+                            sessionIndexRevisions[serverId] = envelope.seq
+                        }
                     }
                 }
             }
@@ -2249,6 +2474,31 @@ class AgyRepository(
         }
         for ((sid, items) in grouped) {
             streamFor(serverId, sid).replaceQueuedPrompts(items)
+        }
+    }
+
+    private suspend fun handleSyncTruncated(serverId: String, envelope: EventEnvelope) {
+        val payload = runCatching {
+            AgyJson.decodeFromJsonElement<SyncTruncatedPayload>(envelope.payload)
+        }.getOrNull()
+        val latestSeq = payload?.latestSeq ?: 0L
+        if (latestSeq > 0L) {
+            serverDao.advanceLastAckedSeq(serverId, latestSeq)
+        }
+        val prefix = "$serverId::"
+        val loadedSessionIds = mutableListOf<String>()
+        for ((key, controller) in sessionStreams.entries) {
+            if (!key.startsWith(prefix)) continue
+            controller.hasSyncedHistory = false
+            loadedSessionIds.add(key.removePrefix(prefix))
+        }
+        _syncTruncatedSignals.tryEmit(SyncTruncatedSignal(serverId = serverId, latestSeq = latestSeq))
+        repoScope.launch {
+            refreshServer(serverId)
+            for (sid in loadedSessionIds) {
+                syncSessionEvents(serverId, sid)
+                refreshSessionActivity(serverId, sid)
+            }
         }
     }
 
@@ -2576,6 +2826,7 @@ class AgyRepository(
         private const val CHILD_REGISTRY_SEPARATOR = "\u001F"
         private const val ATTACHMENT_PREVIEW_CACHE_DIR = "attachment_previews"
         private const val MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+        private const val FILE_INDEX_CACHE_TTL_MS = 30_000L
         internal const val STREAM_UI_THROTTLE_MS = 40L
         private val cachedTranscriptEventTypes = setOf(
             EventType.TURN_STARTED, EventType.SESSION_UPDATE, EventType.TURN_COMPLETED, EventType.TURN_FAILED
@@ -2610,7 +2861,9 @@ class AgyRepository(
          * `sync.snapshot` MUST NOT advance the watermark because missed replay events follow it.
          */
         fun shouldAdvanceAckedSeq(envelope: EventEnvelope): Boolean =
-            envelope.type != EventType.SYNC_SNAPSHOT && envelope.seq > 0L
+            envelope.type != EventType.SYNC_SNAPSHOT &&
+                envelope.type != EventType.SYNC_TRUNCATED &&
+                envelope.seq > 0L
 
         /**
          * Parses the payload of a WebSocket `proxy.updated` event (supports both flat fields

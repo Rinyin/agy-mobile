@@ -15,6 +15,7 @@ import kotlinx.serialization.json.decodeFromJsonElement
  */
 object ProxyMode {
     const val SYSTEM = "system"
+    const val ENV = "env"
     const val MANUAL = "manual"
     const val DIRECT = "direct"
 }
@@ -106,7 +107,8 @@ data class ProxyStatus(
 ) {
     val normalizedMode: String
         get() = when (mode.trim().lowercase()) {
-            ProxyMode.SYSTEM, "env", "auto" -> ProxyMode.SYSTEM
+            ProxyMode.SYSTEM, "auto" -> ProxyMode.SYSTEM
+            ProxyMode.ENV, "environment" -> ProxyMode.ENV
             ProxyMode.MANUAL -> ProxyMode.MANUAL
             ProxyMode.DIRECT, "none", "off" -> ProxyMode.DIRECT
             else -> mode.trim().lowercase().ifBlank { ProxyMode.SYSTEM }

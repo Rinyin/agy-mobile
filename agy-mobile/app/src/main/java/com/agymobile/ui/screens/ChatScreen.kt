@@ -105,6 +105,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -121,6 +122,7 @@ import com.agymobile.model.AttachmentSummary
 import com.agymobile.model.AttachmentUploadState
 import com.agymobile.model.ChatItem
 import com.agymobile.model.ContextUsage
+import com.agymobile.model.FileMentionMatcher
 import com.agymobile.model.PendingAttachment
 import com.agymobile.model.PendingPermission
 import com.agymobile.model.ProjectSummary
@@ -133,6 +135,7 @@ import com.agymobile.model.SlashCommandMatcher
 import com.agymobile.model.TurnMetrics
 import com.agymobile.state.AgyUiState
 import com.agymobile.state.BtwCardState
+import com.agymobile.state.FileMentionState
 import com.agymobile.state.PROJECT_FILTER_NONE
 import com.agymobile.state.WorkspaceTab
 import com.agymobile.ui.components.AgentActivityChip
@@ -141,6 +144,7 @@ import com.agymobile.ui.components.ComposerPlusMenuPage
 import com.agymobile.ui.components.ComposerPlusMenuPopup
 import com.agymobile.ui.components.ComposerProjectSelectorPill
 import com.agymobile.ui.components.ContextUsageChip
+import com.agymobile.ui.components.FileMentionPopover
 import com.agymobile.ui.components.resolveComposerModelSummary
 import com.agymobile.ui.components.MarkdownRenderer
 import com.agymobile.ui.components.OperationGroupCard
@@ -198,12 +202,14 @@ fun ChatScreen(
     onLinkClick: (String) -> Unit = {},
     onSelectDraftProject: (String?) -> Unit = {},
     onSwitchProjectForNewDraft: (String?) -> Unit = {},
+    onFileMentionQueryChange: (projectId: String?, query: String?) -> Unit = { _, _ -> },
+    onSaveDraftText: (sessionKey: String, text: String) -> Unit = { _, _ -> },
     onOpenNewSessionDialog: () -> Unit,
     onOpenDrawer: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val activeSession = uiState.activeSession
-    val sessionKey = "${uiState.activeServerId.orEmpty()}::${uiState.activeSessionId.orEmpty()}"
+    val sessionKey = "${uiState.activeServerId.orEmpty()}::${uiState.activeSessionId ?: "__draft__"}"
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
 
@@ -478,10 +484,14 @@ fun ChatScreen(
 
         // Signature ChatGPT-style floating pill composer (isolated TextField state + floating `+` popover + `/` slash autocomplete + mid-run interjection)
         ChatComposerBar(
-            sessionKey = activeSession?.sessionId.orEmpty(),
+            sessionKey = sessionKey,
             activeSession = activeSession,
             sessionConfig = uiState.activeSessionConfig,
             availableCommands = uiState.availableCommands,
+            mentionContextProjectId = uiState.mentionContextProjectId,
+            fileMentionState = uiState.fileMentionState,
+            onFileMentionQueryChange = onFileMentionQueryChange,
+            onSaveDraftText = onSaveDraftText,
             plusMenuPage = plusMenuPage,
             onPlusMenuPageChange = { plusMenuPage = it },
             onSelectModel = { onUpdateSessionConfig(it, null, null) },
@@ -1556,6 +1566,10 @@ private fun ChatComposerBar(
     activeSession: SessionSummary?,
     sessionConfig: SessionConfigOptions,
     availableCommands: List<SlashCommandItem>,
+    mentionContextProjectId: String?,
+    fileMentionState: FileMentionState,
+    onFileMentionQueryChange: (projectId: String?, query: String?) -> Unit,
+    onSaveDraftText: (sessionKey: String, text: String) -> Unit,
     plusMenuPage: ComposerPlusMenuPage?,
     onPlusMenuPageChange: (ComposerPlusMenuPage?) -> Unit,
     onSelectModel: (String) -> Unit,
@@ -1604,7 +1618,14 @@ private fun ChatComposerBar(
         TextFieldState()
     }
     var slashPopoverDismissedForText by remember(sessionKey) { mutableStateOf<String?>(null) }
+    var mentionPopoverDismissedForToken by remember(sessionKey) { mutableStateOf<String?>(null) }
     var preferInterrupt by rememberSaveable(sessionKey) { mutableStateOf(false) }
+
+    DisposableEffect(sessionKey) {
+        onDispose {
+            onSaveDraftText(sessionKey, draftState.text.toString())
+        }
+    }
 
     var clipboardImageSignature by remember { mutableStateOf<String?>(null) }
     var dismissedClipSignature by rememberSaveable { mutableStateOf<String?>(null) }
@@ -1645,6 +1666,7 @@ private fun ChatComposerBar(
     }
 
     val draftText = draftState.text.toString()
+    val cursorIndex = draftState.selection.end.coerceIn(0, draftText.length)
     LaunchedEffect(draftText) {
         if (slashPopoverDismissedForText != null && slashPopoverDismissedForText != draftText) {
             slashPopoverDismissedForText = null
@@ -1660,6 +1682,46 @@ private fun ChatComposerBar(
             emptyList()
         } else {
             SlashCommandMatcher.filter(mergedSlashCommands, draftText)
+        }
+    }
+
+    val mentionTrigger = remember(
+        draftText,
+        cursorIndex,
+        mentionContextProjectId,
+        matchedSlashCommands
+    ) {
+        if (mentionContextProjectId.isNullOrBlank() || matchedSlashCommands.isNotEmpty()) {
+            null
+        } else {
+            FileMentionMatcher.detectMentionTrigger(draftText, cursorIndex)
+        }
+    }
+
+    LaunchedEffect(mentionTrigger?.rawToken) {
+        if (mentionPopoverDismissedForToken != null &&
+            mentionPopoverDismissedForToken != mentionTrigger?.rawToken
+        ) {
+            mentionPopoverDismissedForToken = null
+        }
+    }
+
+    val canCompose = hasSession || hasServer
+
+    LaunchedEffect(
+        mentionContextProjectId,
+        mentionTrigger?.rawToken,
+        mentionPopoverDismissedForToken,
+        canCompose
+    ) {
+        if (!canCompose ||
+            mentionContextProjectId.isNullOrBlank() ||
+            mentionTrigger == null ||
+            mentionPopoverDismissedForToken == mentionTrigger.rawToken
+        ) {
+            onFileMentionQueryChange(null, null)
+        } else {
+            onFileMentionQueryChange(mentionContextProjectId, mentionTrigger.query)
         }
     }
 
@@ -1685,7 +1747,6 @@ private fun ChatComposerBar(
         }
     }
 
-    val canCompose = hasSession || hasServer
     val hasInput = draftText.isNotBlank() || stagedAttachments.isNotEmpty()
     val canSend = canCompose && !isSending && hasInput
 
@@ -1758,6 +1819,38 @@ private fun ChatComposerBar(
                     slashPopoverDismissedForText = null
                 },
                 onDismiss = { slashPopoverDismissedForText = draftText }
+            )
+        }
+
+        val activeMentionTrigger = mentionTrigger
+        if (activeMentionTrigger != null &&
+            fileMentionState.isOpen &&
+            mentionPopoverDismissedForToken != activeMentionTrigger.rawToken
+        ) {
+            FileMentionPopover(
+                state = fileMentionState,
+                onSelect = { file ->
+                    if (fileMentionState.isStale) return@FileMentionPopover
+                    val currentText = draftState.text.toString()
+                    val currentCursor = draftState.selection.end.coerceIn(0, currentText.length)
+                    val liveTrigger = FileMentionMatcher.detectMentionTrigger(currentText, currentCursor)
+                        ?: activeMentionTrigger
+                    val (updatedText, nextCursor) = FileMentionMatcher.applyMentionSelection(
+                        text = currentText,
+                        trigger = liveTrigger,
+                        file = file
+                    )
+                    draftState.edit {
+                        replace(0, length, updatedText)
+                        selection = TextRange(nextCursor.coerceIn(0, length))
+                    }
+                    mentionPopoverDismissedForToken = null
+                    onFileMentionQueryChange(null, null)
+                },
+                onDismiss = {
+                    mentionPopoverDismissedForToken = activeMentionTrigger.rawToken
+                    onFileMentionQueryChange(null, null)
+                }
             )
         }
 
@@ -2048,6 +2141,8 @@ private fun ChatComposerBar(
                                     val textToSend = draftState.text.toString()
                                     draftState.clearText()
                                     slashPopoverDismissedForText = null
+                                    mentionPopoverDismissedForToken = null
+                                    onFileMentionQueryChange(null, null)
                                     if (isRunning && preferInterrupt) {
                                         onInterruptAndSend(textToSend)
                                     } else {

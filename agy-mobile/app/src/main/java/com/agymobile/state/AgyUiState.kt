@@ -13,6 +13,7 @@ import com.agymobile.model.FileTreeEntry
 import com.agymobile.model.GitDiffFile
 import com.agymobile.model.GitLogEntry
 import com.agymobile.model.GitStatusResponse
+import com.agymobile.model.IndexedFileMatch
 import com.agymobile.model.McpListResponse
 import com.agymobile.model.McpServerItem
 import com.agymobile.model.PendingAttachment
@@ -120,6 +121,34 @@ data class FileLinkPreviewState(
         }
 }
 
+enum class MentionSearchStatus {
+    IDLE,
+    DEBOUNCING,
+    LOADING,
+    SETTLED,
+    ERROR
+}
+
+/**
+ * Stale-guarded `@` workspace file mention search state (OpenCode `mention-search-machine.ts` pattern).
+ * Holds prior settled [items] while debouncing/loading so popover height never collapses or jumps.
+ */
+@Immutable
+data class FileMentionState(
+    val isOpen: Boolean = false,
+    val projectId: String = "",
+    val activeQuery: String = "",
+    val settledQuery: String? = null,
+    val status: MentionSearchStatus = MentionSearchStatus.IDLE,
+    val items: List<IndexedFileMatch> = emptyList(),
+    val isFallbackRootTree: Boolean = false,
+    val isTruncated: Boolean = false,
+    val error: String? = null
+) {
+    val isStale: Boolean
+        get() = !isOpen || status == MentionSearchStatus.IDLE || settledQuery != activeQuery
+}
+
 /**
  * Navigation & deep-link extras shared between MainActivity, NotificationHelper, and UI.
  */
@@ -151,6 +180,8 @@ data class AgyUiState(
     val draftProjectId: String? = null,
     val lastProjectByServer: Map<String, String> = emptyMap(),
     val sessions: List<SessionSummary> = emptyList(),
+    val drawerSearchQuery: String = "",
+    val showArchivedSessions: Boolean = false,
     val activeSessionId: String? = null,
     val activeSessionConfig: SessionConfigOptions = SessionConfigOptions(),
     val recentSessionConfig: RecentSessionConfig? = null,
@@ -173,6 +204,7 @@ data class AgyUiState(
     val queuedPrompts: List<QueuedPromptItem> = emptyList(),
     val attachmentPreview: AttachmentPreviewState? = null,
     val fileLinkPreview: FileLinkPreviewState? = null,
+    val fileMentionState: FileMentionState = FileMentionState(),
     val cachedAttachmentFiles: Map<String, String> = emptyMap(),
 
     // Subagent tracker & Swarm panel
@@ -325,6 +357,15 @@ data class AgyUiState(
             .takeUnless { it == PROJECT_FILTER_NONE }
             ?.let { pid -> projects.firstOrNull { it.id == pid } }
 
+    val mentionContextProjectId: String?
+        get() {
+            val active = activeSession
+            if (active != null) {
+                return active.projectId.trim().ifBlank { null }
+            }
+            return effectiveDraftProjectId.takeUnless { it == PROJECT_FILTER_NONE }
+        }
+
     /** Subagent / Swarm worker session ids that must not appear as top-level drawer entries. */
     val childSessionIds: Set<String>
         get() = ChildSessionDetector.detectChildSessionIds(
@@ -343,27 +384,63 @@ data class AgyUiState(
             )
         }
 
-    val filteredSessions: List<SessionSummary>
+    private val projectScopedTopLevelSessions: List<SessionSummary>
         get() {
             val topLevel = ChildSessionDetector.visibleTopLevelSessions(
                 sessions = sessions,
                 childIds = childSessionIds,
                 activeSessionId = activeSessionId
             )
-            val base = when (selectedProjectId) {
+            return when (selectedProjectId) {
                 null -> topLevel
                 PROJECT_FILTER_NONE -> topLevel.filter { it.isProjectless }
                 else -> topLevel.filter { it.projectId == selectedProjectId }
             }
-            return base.sortedWith(
-                compareBy<SessionSummary> {
-                    when (it.parsedStatus) {
-                        com.agymobile.model.SessionStatus.WAITING_PERMISSION -> 0
-                        com.agymobile.model.SessionStatus.RUNNING -> 1
-                        com.agymobile.model.SessionStatus.ERROR -> 2
-                        com.agymobile.model.SessionStatus.IDLE -> 3
+        }
+
+    val archivedCountInScope: Int
+        get() = projectScopedTopLevelSessions.count { it.archived }
+
+    val filteredSessions: List<SessionSummary>
+        get() {
+            val base = projectScopedTopLevelSessions
+            val afterArchive = if (showArchivedSessions) {
+                base
+            } else {
+                base.filterNot { it.archived }
+            }
+            val q = drawerSearchQuery.trim().lowercase()
+            val afterSearch = if (q.isEmpty()) {
+                afterArchive
+            } else {
+                val projectsById = projects.associateBy { it.id }
+                afterArchive.filter { session ->
+                    val proj = projectsById[session.projectId]
+                    session.title.contains(q, ignoreCase = true) ||
+                        session.displayTitle.contains(q, ignoreCase = true) ||
+                        session.sessionId.contains(q, ignoreCase = true) ||
+                        session.branchLabel.contains(q, ignoreCase = true) ||
+                        session.cwd.contains(q, ignoreCase = true) ||
+                        (proj != null && (
+                            proj.name.contains(q, ignoreCase = true) ||
+                                proj.gitBranch.contains(q, ignoreCase = true) ||
+                                proj.path.contains(q, ignoreCase = true)
+                            ))
+                }
+            }
+            return afterSearch.sortedWith(
+                compareBy<SessionSummary> { it.archived }
+                    .thenBy {
+                        when (it.parsedStatus) {
+                            SessionStatus.WAITING_PERMISSION -> 0
+                            SessionStatus.ERROR -> 1
+                            SessionStatus.RUNNING -> 2
+                            SessionStatus.IDLE -> 3
+                        }
                     }
-                }.thenByDescending { it.safeUpdatedAt }
+                    .thenByDescending { it.pinned }
+                    .thenByDescending { it.pinnedAt }
+                    .thenByDescending { it.safeUpdatedAt }
             )
         }
 

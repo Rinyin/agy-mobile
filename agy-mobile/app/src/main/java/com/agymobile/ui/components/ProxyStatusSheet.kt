@@ -77,7 +77,8 @@ fun buildProxyDrawerSummary(status: ProxyStatus?): String? {
 }
 
 fun formatProxyModeLabel(mode: String): String = when (mode.trim().lowercase()) {
-    ProxyMode.SYSTEM, "env", "auto" -> "系统代理"
+    ProxyMode.SYSTEM, "auto" -> "系统代理"
+    ProxyMode.ENV, "environment" -> "环境变量"
     ProxyMode.MANUAL -> "手动代理"
     ProxyMode.DIRECT, "none", "off" -> "直连"
     else -> mode.ifBlank { "系统代理" }
@@ -529,7 +530,7 @@ fun ProxyStatusSheet(
                         }
                     }
 
-                    // Mode toggle pills
+                    // Mode toggle pills (2x2 clean grid supporting system / env / manual / direct)
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
                             text = "代理模式切换",
@@ -552,6 +553,23 @@ fun ProxyStatusSheet(
                                 },
                                 modifier = Modifier.weight(1f)
                             )
+                            ProxyModePill(
+                                label = "环境变量",
+                                selected = !editingManual && status.normalizedMode == ProxyMode.ENV,
+                                enabled = !isUpdating,
+                                onClick = {
+                                    editingManual = false
+                                    if (status.normalizedMode != ProxyMode.ENV) {
+                                        onUpdateProxy(ProxyMode.ENV, null, null)
+                                    }
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
                             ProxyModePill(
                                 label = "手动配置",
                                 selected = editingManual || status.normalizedMode == ProxyMode.MANUAL,
