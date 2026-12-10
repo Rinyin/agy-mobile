@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 
 	"agy-bridge/internal/config"
 	"agy-bridge/internal/fsgit"
+	"agy-bridge/internal/store"
 )
 
 func (s *Server) resolveProjectGitDir(ctx context.Context, w http.ResponseWriter, pid, worktreePath string) (string, bool) {
@@ -258,4 +260,123 @@ func (s *Server) handleProjectGitCommit(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusCreated, res)
+}
+
+func (s *Server) resolveSessionCheckpointCwd(ctx context.Context, w http.ResponseWriter, sessionID string) (*store.Session, string, bool) {
+	sess, err := s.store.GetSession(ctx, sessionID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("session %q not found", sessionID))
+		return nil, "", false
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
+		return nil, "", false
+	}
+	cwd, err := config.ResolveSafeWorkspacePath(sess.Cwd)
+	if err != nil {
+		writeError(w, http.StatusForbidden, CodeForbiddenPath, "unsafe session workspace")
+		return nil, "", false
+	}
+	var roots []string
+	for _, project := range s.snapshotProjects() {
+		if sess.ProjectID != "" && project.ID != sess.ProjectID {
+			continue
+		}
+		root, err := config.ResolveSafeWorkspacePath(project.Path)
+		if err != nil {
+			s.writeFSGitError(w, err)
+			return nil, "", false
+		}
+		if config.PathsEqual(root, cwd) {
+			return sess, cwd, true
+		}
+		roots = append(roots, root)
+	}
+	for _, root := range roots {
+		verified, err := fsgit.ResolveVerifiedWorktree(ctx, root, cwd)
+		if err == nil {
+			return sess, verified, true
+		}
+		if !errors.Is(err, fsgit.ErrInvalidWorktree) && !errors.Is(err, fsgit.ErrWorktreeNotFound) && !errors.Is(err, fsgit.ErrNotGitRepo) {
+			s.writeFSGitError(w, err)
+			return nil, "", false
+		}
+	}
+	writeError(w, http.StatusForbidden, CodeForbiddenPath, "session workspace is not a configured project or verified worktree")
+	return nil, "", false
+}
+
+func (s *Server) handleListSessionCheckpoints(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	sessionID := r.PathValue("id")
+	_, cwd, ok := s.resolveSessionCheckpointCwd(ctx, w, sessionID)
+	if !ok {
+		return
+	}
+	checkpoints, err := fsgit.ListCheckpoints(ctx, cwd, sessionID)
+	if errors.Is(err, fsgit.ErrNotGitRepo) {
+		checkpoints = []fsgit.CheckpointInfo{}
+	} else if err != nil {
+		s.writeFSGitError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"session_id": sessionID, "checkpoints": checkpoints})
+}
+
+func (s *Server) handleGetSessionCheckpointDiff(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	sessionID := r.PathValue("id")
+	_, cwd, ok := s.resolveSessionCheckpointCwd(ctx, w, sessionID)
+	if !ok {
+		return
+	}
+	res, err := fsgit.GetCheckpointDiff(ctx, cwd, sessionID, r.PathValue("turn"), r.URL.Query().Get("path"))
+	if err != nil {
+		s.writeFSGitError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleRestoreSessionCheckpoint(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	sessionID := r.PathValue("id")
+	release, ok := s.beginSessionOperation(w, sessionID, true)
+	if !ok {
+		return
+	}
+	defer release()
+	_, cwd, ok := s.resolveSessionCheckpointCwd(ctx, w, sessionID)
+	if !ok {
+		return
+	}
+	if s.hasActiveTurn(sessionID) {
+		writeError(w, http.StatusConflict, CodeSessionBusy, "session has an active turn")
+		return
+	}
+	pending, err := s.store.ListPendingPermissions(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
+		return
+	}
+	for _, permission := range pending {
+		if permission.SessionID == sessionID {
+			writeError(w, http.StatusConflict, CodeSessionBusy, "session has a pending permission")
+			return
+		}
+	}
+	res, err := fsgit.RestoreCheckpoint(ctx, cwd, sessionID, r.PathValue("turn"))
+	if err != nil {
+		s.writeFSGitError(w, err)
+		return
+	}
+	s.emitEvent(sessionID, "turn.checkpoint", map[string]any{
+		"turn_id": res.RestoredTurnID, "ref": "refs/tern/checkpoints/" + sessionID + "/" + res.RestoredTurnID,
+		"commit": res.Commit, "base_commit": "", "files_changed": 0, "additions": 0, "deletions": 0,
+		"created_at": time.Now().UTC().Format(time.RFC3339), "phase": "restore",
+	})
+	writeJSON(w, http.StatusOK, res)
 }

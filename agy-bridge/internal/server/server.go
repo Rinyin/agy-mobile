@@ -44,6 +44,7 @@ type sessionTurnState struct {
 	skipAutoDequeue        bool
 	parkedWaitingSubagents bool
 	lastUserMessage        string
+	baseCheckpointRef      string
 	startedAt              time.Time
 	timing                 store.GenerationTiming
 	swarmWaitToolIDs       map[string]bool
@@ -550,6 +551,9 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/v1/sessions/{id}/activate", authed(s.handleActivateSession))
 	s.mux.Handle("GET /api/v1/sessions/{id}/commands", authed(s.handleGetSessionCommands))
 	s.mux.Handle("DELETE /api/v1/sessions/{id}", authed(s.handleDeleteSession))
+	s.mux.Handle("GET /api/v1/sessions/{id}/checkpoints", authed(s.handleListSessionCheckpoints))
+	s.mux.Handle("GET /api/v1/sessions/{id}/checkpoints/{turn}/diff", authed(s.handleGetSessionCheckpointDiff))
+	s.mux.Handle("POST /api/v1/sessions/{id}/checkpoints/{turn}/restore", authed(s.handleRestoreSessionCheckpoint))
 
 	// Events, prompt, interjection queue, activity, cancel, config, attachments, Stage 2 (rewind/fork/branches/btw)
 	s.mux.Handle("GET /api/v1/sessions/{id}/events", authed(s.handleGetSessionEvents))
@@ -2389,6 +2393,11 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
 		return
 	}
+	cpCtx, cpCancel := context.WithTimeout(context.Background(), fsgit.DefaultCheckpointHookTimeout)
+	if err := fsgit.CleanupSessionCheckpointIndex(cpCtx, sess.Cwd, sessionID); err != nil && !errors.Is(err, fsgit.ErrNotGitRepo) {
+		s.logger.Warn("checkpoint index cleanup failed", "session_id", sessionID, "err", err)
+	}
+	cpCancel()
 	s.promptQueue.ClearSession(sessionID)
 	s.activityMu.Lock()
 	delete(s.activityTrackers, sessionID)
@@ -2982,6 +2991,19 @@ func (s *Server) runTurn(turnCtx context.Context, turnCancel context.CancelFunc,
 		effectiveBlocks = prependContextSeed(blocks, seed)
 	}
 
+	if myGen == 1 && turnID != "" {
+		cpCtx, cpCancel := context.WithTimeout(context.Background(), fsgit.DefaultCheckpointHookTimeout)
+		info, _, cpErr := fsgit.CaptureCheckpoint(cpCtx, sess.Cwd, sess.SessionID, turnID+"_pre", "", "pre")
+		cpCancel()
+		if cpErr != nil && !errors.Is(cpErr, fsgit.ErrNotGitRepo) {
+			s.logger.Warn("pre-turn checkpoint failed", "session_id", sess.SessionID, "turn_id", turnID, "err", cpErr)
+		}
+		if cpErr == nil && info != nil {
+			s.turnsMu.Lock()
+			st.baseCheckpointRef = info.Ref
+			s.turnsMu.Unlock()
+		}
+	}
 	res, err := s.acpMgr.PromptSession(turnCtx, acpID, safeCwd, sess.Pool, effectiveBlocks)
 
 	// Step 1: Decrement inFlight under turnsMu. If another steered prompt is still running,
@@ -3003,6 +3025,7 @@ func (s *Server) runTurn(turnCtx context.Context, turnCancel context.CancelFunc,
 	st.finishing = true
 	turnStartedAt := st.startedAt
 	generationMs := st.timing.GenerationMillis()
+	baseCheckpointRef := st.baseCheckpointRef
 	s.turnsMu.Unlock()
 
 	if seed != "" && (err == nil || hasFirstChunk) {
@@ -3079,6 +3102,18 @@ func (s *Server) runTurn(turnCtx context.Context, turnCancel context.CancelFunc,
 		}
 		if mergedUsage != nil {
 			completedPayload["usage"] = mergedUsage
+		}
+		if turnID != "" {
+			cpCtx, cpCancel := context.WithTimeout(context.Background(), fsgit.DefaultCheckpointHookTimeout)
+			info, created, cpErr := fsgit.CaptureCheckpoint(cpCtx, sess.Cwd, sess.SessionID, turnID, baseCheckpointRef, "post")
+			cpCancel()
+			if cpErr != nil && !errors.Is(cpErr, fsgit.ErrNotGitRepo) {
+				s.logger.Warn("post-turn checkpoint failed", "session_id", sess.SessionID, "turn_id", turnID, "err", cpErr)
+			}
+			if cpErr == nil && info != nil && (created || info.FilesChanged > 0) {
+				s.emitEvent(sess.SessionID, "turn.checkpoint", info)
+				completedPayload["checkpoint"] = info
+			}
 		}
 		s.publishCompletedTurn(sess.SessionID, turnMetrics, completedPayload)
 	}
@@ -4070,10 +4105,12 @@ func (s *Server) writeFSGitError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, fsgit.ErrWorktreeDirty), errors.Is(err, fsgit.ErrWorktreeLocked), errors.Is(err, fsgit.ErrWorktreeExists), errors.Is(err, fsgit.ErrGitConflict), errors.Is(err, fsgit.ErrNothingToCommit):
 		writeError(w, http.StatusConflict, CodeConflict, err.Error())
-	case errors.Is(err, fsgit.ErrWorktreeNotFound):
+	case errors.Is(err, fsgit.ErrWorktreeNotFound), errors.Is(err, fsgit.ErrCheckpointNotFound):
 		writeError(w, http.StatusNotFound, CodeNotFound, err.Error())
-	case errors.Is(err, fsgit.ErrInvalidWorktree), errors.Is(err, fsgit.ErrInvalidPath):
+	case errors.Is(err, fsgit.ErrInvalidWorktree), errors.Is(err, fsgit.ErrInvalidPath), errors.Is(err, fsgit.ErrInvalidCheckpoint):
 		writeError(w, http.StatusBadRequest, CodeBadRequest, err.Error())
+	case errors.Is(err, fsgit.ErrForbiddenPath):
+		writeError(w, http.StatusForbidden, CodeForbiddenPath, err.Error())
 	case errors.Is(err, fsgit.ErrPathOutOfBounds):
 		writeError(w, http.StatusForbidden, CodePathOutOfBounds, err.Error())
 	case errors.Is(err, fsgit.ErrFileTooLarge):

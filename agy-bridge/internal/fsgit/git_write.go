@@ -138,7 +138,7 @@ func literalGitPaths(paths []string) []string {
 
 func hasWorktreesSegment(path string) bool {
 	for _, segment := range strings.Split(strings.ReplaceAll(path, `\`, "/"), "/") {
-		if strings.EqualFold(segment, ".worktrees") {
+		if strings.EqualFold(strings.TrimRight(segment, ". "), ".worktrees") {
 			return true
 		}
 	}
