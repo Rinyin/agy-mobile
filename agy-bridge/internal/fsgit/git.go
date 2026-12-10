@@ -9,9 +9,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -20,7 +23,11 @@ const (
 	// DefaultGitLogLimit is the default commit count for GitLog.
 	DefaultGitLogLimit = 30
 	// MaxGitLogLimit caps the maximum commit count returned by GitLog.
-	MaxGitLogLimit = 200
+	MaxGitLogLimit                   = 200
+	MaxUntrackedDiffFiles            = 50
+	MaxUntrackedFileBytes      int64 = 256 << 10
+	MaxTotalUntrackedDiffBytes       = 2 << 20
+	MaxGitShowDiffBytes              = 2 << 20
 )
 
 // GitFileChange describes a single file entry from GitStatus.
@@ -51,9 +58,24 @@ type GitStatusResult struct {
 
 // GitDiffResult wraps the Unified Diff output returned by GitDiff.
 type GitDiffResult struct {
-	Path   string `json:"path,omitempty"`
-	Staged bool   `json:"staged"`
-	Diff   string `json:"diff"`
+	Path      string `json:"path,omitempty"`
+	Staged    bool   `json:"staged"`
+	Diff      string `json:"diff"`
+	Truncated bool   `json:"truncated,omitempty"`
+}
+
+type GitShowResult struct {
+	Hash      string `json:"hash"`
+	ShortHash string `json:"short_hash"`
+	Author    string `json:"author"`
+	Email     string `json:"email"`
+	Date      string `json:"date"`
+	Subject   string `json:"subject"`
+	Message   string `json:"message"`
+	Body      string `json:"body"`
+	Stat      string `json:"stat"`
+	Diff      string `json:"diff"`
+	Truncated bool   `json:"truncated"`
 }
 
 // GitCommit represents a commit entry returned by GitLog.
@@ -248,6 +270,8 @@ func GitStatus(ctx context.Context, projectRoot string) (*GitStatusResult, error
 // GitDiff returns standard Unified Diff for either the whole workspace or a specific relPath.
 // When relPath is non-empty, it is strictly validated via SafeResolvePath before invoking git.
 func GitDiff(ctx context.Context, projectRoot, relPath string, staged bool) (*GitDiffResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, DefaultGitTimeout)
+	defer cancel()
 	realRoot, err := ensureGitRepo(ctx, projectRoot)
 	if err != nil {
 		return nil, err
@@ -278,27 +302,200 @@ func GitDiff(ctx context.Context, projectRoot, relPath string, staged bool) (*Gi
 
 	out, stderr, _, err := runGit(ctx, realRoot, args...)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("git diff failed: %w (%s)", err, strings.TrimSpace(stderr))
 	}
 
-	// If requesting an unstaged diff for a single untracked file, generate a unified diff
-	// against /dev/null so UI diff viewers can inspect new untracked files seamlessly.
+	res := &GitDiffResult{Path: cleanRel, Staged: staged, Diff: out}
 	if out == "" && !staged && cleanRel != "" {
-		untrackedOut, _, _, uErr := runGit(ctx, realRoot, "ls-files", "--others", "--exclude-standard", "--", cleanRel)
-		if uErr == nil && strings.TrimSpace(untrackedOut) != "" {
-			// git diff --no-index exits with status 1 when differences are found.
-			niOut, _, exitCode, niErr := runGit(ctx, realRoot, "diff", "--no-index", "--no-color", "--unified=3", "--", "/dev/null", cleanRel)
-			if niErr == nil || exitCode == 1 {
-				out = niOut
+		original := filepath.Join(realRoot, filepath.FromSlash(strings.ReplaceAll(strings.TrimSpace(relPath), `\`, "/")))
+		info, err := os.Lstat(original)
+		if err != nil || isLinkOrJunction(info.Mode()) || !info.Mode().IsRegular() {
+			return res, ctx.Err()
+		}
+		untracked, stderr, _, err := runGit(ctx, realRoot, "ls-files", "--others", "--exclude-standard", "-z", "--", cleanRel)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
+			return nil, fmt.Errorf("git ls-files failed: %w (%s)", err, strings.TrimSpace(stderr))
+		}
+		if len(splitNullTerminated(untracked)) != 0 {
+			patch, truncated, err := untrackedPatch(ctx, realRoot, cleanRel)
+			if err != nil {
+				return nil, err
+			}
+			res.Diff, res.Truncated = patch, truncated
+		}
+	}
+	if !staged && cleanRel == "" {
+		untracked, stderr, _, err := runGit(ctx, realRoot, "ls-files", "--others", "--exclude-standard", "-z")
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("git ls-files failed: %w (%s)", err, strings.TrimSpace(stderr))
+		}
+		paths := splitNullTerminated(untracked)
+		sort.Strings(paths)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		appended, totalBytes := 0, 0
+		for _, p := range paths {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if appended >= MaxUntrackedDiffFiles || totalBytes >= MaxTotalUntrackedDiffBytes {
+				res.Truncated = true
+				break
+			}
+			p = filepath.ToSlash(p)
+			patch, truncated, err := untrackedPatch(ctx, realRoot, p)
+			if err != nil {
+				return nil, err
+			}
+			if patch == "" {
+				continue
+			}
+			if totalBytes+len(patch) > MaxTotalUntrackedDiffBytes && (len(res.Diff) > 0 || appended > 0) {
+				res.Truncated = true
+				break
+			}
+			if res.Diff != "" && !strings.HasSuffix(res.Diff, "\n") {
+				res.Diff += "\n"
+			}
+			res.Diff += patch
+			res.Truncated = res.Truncated || truncated
+			appended++
+			totalBytes += len(patch)
 		}
 	}
 
-	return &GitDiffResult{
-		Path:   cleanRel,
-		Staged: staged,
-		Diff:   out,
-	}, nil
+	return res, ctx.Err()
+}
+
+func untrackedPatch(ctx context.Context, realRoot, p string) (string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	if hasCredentialSegment(p) {
+		return "", false, nil
+	}
+	resolved, err := SafeResolvePath(realRoot, p)
+	if err != nil {
+		return "", false, nil
+	}
+	info, err := os.Lstat(filepath.Join(realRoot, filepath.FromSlash(p)))
+	if err != nil || isLinkOrJunction(info.Mode()) || !info.Mode().IsRegular() {
+		return "", false, nil
+	}
+	f, err := os.Open(resolved)
+	if err != nil {
+		return "", false, fmt.Errorf("open untracked file %q: %w", p, err)
+	}
+	readLimit := MaxUntrackedFileBytes + 1
+	if info.Size() > MaxUntrackedFileBytes {
+		readLimit = 8192
+	}
+	data, readErr := io.ReadAll(io.LimitReader(f, readLimit))
+	f.Close()
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	if readErr != nil {
+		return "", false, readErr
+	}
+	var patch strings.Builder
+	fmt.Fprintf(&patch, "diff --git a/%s b/%s\nnew file mode 100644\n", p, p)
+	if info.Size() > MaxUntrackedFileBytes || int64(len(data)) > MaxUntrackedFileBytes {
+		sample := data
+		if len(sample) > 8192 {
+			sample = sample[:8192]
+		}
+		if isBinaryContent(sample) {
+			fmt.Fprintf(&patch, "Binary files /dev/null and b/%s differ\n", p)
+			return patch.String(), false, nil
+		}
+		fmt.Fprintf(&patch, "--- /dev/null\n+++ b/%s\n@@ -0,0 +1,1 @@\n+[untracked file truncated: exceeds 256 KiB preview limit]\n", p)
+		return patch.String(), true, nil
+	}
+	if isBinaryContent(data) {
+		fmt.Fprintf(&patch, "Binary files /dev/null and b/%s differ\n", p)
+		return patch.String(), false, nil
+	}
+	if len(data) == 0 {
+		return patch.String(), false, nil
+	}
+	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	fmt.Fprintf(&patch, "--- /dev/null\n+++ b/%s\n@@ -0,0 +1,%d @@\n", p, len(lines))
+	for _, line := range lines {
+		patch.WriteByte('+')
+		patch.WriteString(line)
+		patch.WriteByte('\n')
+	}
+	if data[len(data)-1] != '\n' {
+		patch.WriteString("\\ No newline at end of file\n")
+	}
+	return patch.String(), false, nil
+}
+
+var commitHashPattern = regexp.MustCompile(`^[0-9a-fA-F]{4,64}$`)
+
+// GitShow returns metadata, statistics, and a bounded patch for a commit hash.
+func GitShow(ctx context.Context, projectRoot, hash string) (*GitShowResult, error) {
+	hash = strings.TrimSpace(hash)
+	if !commitHashPattern.MatchString(hash) {
+		return nil, ErrInvalidRevision
+	}
+	ctx, cancel := context.WithTimeout(ctx, DefaultGitTimeout)
+	defer cancel()
+	realRoot, err := resolveRealRoot(projectRoot)
+	if err != nil {
+		return nil, err
+	}
+	format := "%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%s%x1f%b%x1e"
+	out, stderr, _, err := runGit(ctx, realRoot, "show", "--no-color", "--stat", "--patch", "--unified=3", "--format="+format, hash, "--")
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		message := strings.ToLower(stderr)
+		for _, text := range []string{"unknown revision", "bad object", "ambiguous argument"} {
+			if strings.Contains(message, text) {
+				return nil, fmt.Errorf("%w: %s", ErrCommitNotFound, strings.TrimSpace(stderr))
+			}
+		}
+		return nil, fmt.Errorf("git show failed: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	metadata, rest, ok := strings.Cut(out, "\x1e")
+	fields := strings.SplitN(metadata, "\x1f", 7)
+	if !ok || len(fields) != 7 {
+		return nil, fmt.Errorf("git show returned invalid metadata")
+	}
+	res := &GitShowResult{
+		Hash: fields[0], ShortHash: fields[1], Author: fields[2], Email: fields[3],
+		Date: fields[4], Subject: fields[5], Message: fields[5], Body: strings.TrimRight(fields[6], "\r\n"),
+	}
+	stat, diff := rest, ""
+	if strings.HasPrefix(rest, "diff --git ") {
+		stat, diff = "", rest
+	} else if i := strings.Index(rest, "\ndiff --git "); i >= 0 {
+		stat, diff = rest[:i], rest[i+1:]
+	}
+	res.Stat = strings.Trim(stat, "\r\n")
+	if len(diff) > MaxGitShowDiffBytes {
+		end := MaxGitShowDiffBytes
+		for end > 0 && !utf8.RuneStart(diff[end]) {
+			end--
+		}
+		diff = diff[:end]
+		res.Truncated = true
+	}
+	res.Diff = diff
+	return res, ctx.Err()
 }
 
 // GitLog returns recent commits (newest first) in projectRoot.
@@ -354,9 +551,11 @@ func splitNullTerminated(s string) []string {
 	if s == "" {
 		return nil
 	}
-	parts := strings.Split(s, "\x00")
-	if len(parts) > 0 && parts[len(parts)-1] == "" {
-		parts = parts[:len(parts)-1]
+	parts := make([]string, 0)
+	for _, part := range strings.Split(s, "\x00") {
+		if part != "" {
+			parts = append(parts, part)
+		}
 	}
 	return parts
 }

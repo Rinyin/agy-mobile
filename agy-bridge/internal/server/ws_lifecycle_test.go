@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -180,5 +181,169 @@ func TestConcurrentEmitsReachPeerExactlyOnceInSequenceOrder(t *testing.T) {
 	}
 	if len(seen) != count {
 		t.Fatalf("peer received %d of %d concurrent events before the sentinel", len(seen), count)
+	}
+}
+
+func TestWSReplayLimitAndLiveResume(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		count int
+	}{
+		{name: "at_limit", count: wsMaxReplayEvents},
+		{name: "beyond_limit", count: wsMaxReplayEvents + 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := store.Open(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			hub := NewHub(st, nil, nil)
+			ts := httptest.NewServer(http.HandlerFunc(hub.ServeWS))
+			t.Cleanup(ts.Close)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			before, err := st.AppendEvent(ctx, "", "test.before_replay", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			events := make([]store.Event, tc.count)
+			for i := range events {
+				events[i], err = st.AppendEvent(ctx, "", "test.replay", map[string]int{"id": i})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			latestSeq := events[len(events)-1].Seq
+			hub.snapshotProvider = func(ctx context.Context) (SyncSnapshotPayload, error) {
+				seq, err := st.LatestSeq(ctx)
+				if err != nil {
+					return SyncSnapshotPayload{}, err
+				}
+				// Queue the skipped history before replay starts to exercise live deduplication.
+				for _, ev := range events[wsMaxReplayEvents:] {
+					hub.Broadcast(ev)
+				}
+				return SyncSnapshotPayload{LatestSeq: seq}, nil
+			}
+			peer := dialLifecyclePeer(t, ctx, ts.URL, "", fmt.Sprintf("?after_seq=%d", before.Seq))
+			snapshot := readLifecyclePeerSnapshot(t, ctx, peer)
+			if snapshot.LatestSeq != latestSeq {
+				t.Fatalf("snapshot latest_seq = %d, want %d", snapshot.LatestSeq, latestSeq)
+			}
+			for i := range wsMaxReplayEvents {
+				ev := readLifecyclePeerEvent(t, ctx, peer)
+				if ev.Seq != events[i].Seq || ev.Type != events[i].Type {
+					t.Fatalf("replay[%d] = seq %d type %s, want seq %d type %s", i, ev.Seq, ev.Type, events[i].Seq, events[i].Type)
+				}
+			}
+			if tc.count > wsMaxReplayEvents {
+				ev := readLifecyclePeerEvent(t, ctx, peer)
+				if ev.Type != "sync.truncated" || ev.Seq != 0 || ev.SessionID != "" {
+					t.Fatalf("expected seq-zero global sync.truncated, got %+v", ev)
+				}
+				if _, err := time.Parse(time.RFC3339Nano, ev.Ts); err != nil || !strings.HasSuffix(ev.Ts, "Z") {
+					t.Fatalf("truncation timestamp must be UTC RFC3339Nano: %q (%v)", ev.Ts, err)
+				}
+				var payload struct {
+					RequestedAfterSeq int64  `json:"requested_after_seq"`
+					ReplayedCount     int    `json:"replayed_count"`
+					LastReplayedSeq   int64  `json:"last_replayed_seq"`
+					LatestSeq         int64  `json:"latest_seq"`
+					Reason            string `json:"reason"`
+				}
+				if err := json.Unmarshal(ev.Payload, &payload); err != nil {
+					t.Fatal(err)
+				}
+				if payload.RequestedAfterSeq != before.Seq || payload.ReplayedCount != wsMaxReplayEvents || payload.LastReplayedSeq != events[wsMaxReplayEvents-1].Seq || payload.LatestSeq != latestSeq || payload.Reason != "replay_limit_exceeded" {
+					t.Fatalf("unexpected truncation payload: %s", ev.Payload)
+				}
+			}
+			live, err := st.AppendEvent(ctx, "", "test.live_resume", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hub.Broadcast(live)
+			ev := readLifecyclePeerEvent(t, ctx, peer)
+			if ev.Seq != live.Seq || ev.Type != live.Type {
+				t.Fatalf("expected clean live resume at seq %d, got %+v", live.Seq, ev)
+			}
+		})
+	}
+}
+
+func TestWSClientCloseSlowIsIdempotent(t *testing.T) {
+	ts, srv, token, _ := setupStage2TestServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	peer := dialLifecyclePeer(t, ctx, ts.URL, token, "")
+	readLifecyclePeerSnapshot(t, ctx, peer)
+
+	var serverClient *wsClient
+	srv.hub.mu.RLock()
+	for cl := range srv.hub.clients {
+		serverClient = cl
+		break
+	}
+	srv.hub.mu.RUnlock()
+	if serverClient == nil {
+		t.Fatal("connected peer is not registered")
+	}
+
+	// An undrained client queue makes every broadcast take the slow-consumer path.
+	hub := NewHub(nil, nil, nil)
+	cl := &wsClient{conn: serverClient.conn, send: make(chan []byte, 1), done: make(chan struct{})}
+	cl.send <- nil
+	hub.addClient(cl)
+	defer hub.removeClient(cl)
+	var callers sync.WaitGroup
+	start := make(chan struct{})
+	for range 64 {
+		callers.Add(1)
+		go func() {
+			defer callers.Done()
+			<-start
+			hub.Broadcast(store.Event{Seq: 1, Type: "test.slow_consumer"})
+			cl.closeSlow()
+		}()
+	}
+	close(start)
+	callers.Wait()
+	cl.closeOnce.Do(func() { t.Error("slow-consumer close did not use closeOnce") })
+	_, _, err := peer.Read(ctx)
+	if websocket.CloseStatus(err) != websocket.StatusTryAgainLater {
+		t.Fatalf("slow consumer close status = %v, want %v (%v)", websocket.CloseStatus(err), websocket.StatusTryAgainLater, err)
+	}
+	select {
+	case <-serverClient.done:
+	case <-ctx.Done():
+		t.Fatal("slow consumer was not removed")
+	}
+}
+
+func TestHubRemoveClientIsIdempotent(t *testing.T) {
+	hub := NewHub(nil, nil, nil)
+	cl := &wsClient{done: make(chan struct{})}
+	hub.addClient(cl)
+	var callers sync.WaitGroup
+	for range 64 {
+		callers.Add(1)
+		go func() {
+			defer callers.Done()
+			hub.removeClient(cl)
+		}()
+	}
+	callers.Wait()
+	hub.removeClient(cl)
+	select {
+	case <-cl.done:
+	default:
+		t.Fatal("removed client done channel is open")
+	}
+	hub.mu.RLock()
+	_, registered := hub.clients[cl]
+	hub.mu.RUnlock()
+	if registered {
+		t.Fatal("removed client is still registered")
 	}
 }

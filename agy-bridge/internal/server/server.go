@@ -545,6 +545,7 @@ func (s *Server) registerRoutes() {
 	// Sessions
 	s.mux.Handle("GET /api/v1/sessions", authed(s.handleListSessions))
 	s.mux.Handle("POST /api/v1/sessions", authed(s.handleCreateSession))
+	s.mux.Handle("PATCH /api/v1/sessions/{id}", authed(s.handlePatchSessionMeta))
 	s.mux.Handle("POST /api/v1/sessions/prewarm", authed(s.handlePrewarmSession))
 	s.mux.Handle("POST /api/v1/sessions/{id}/activate", authed(s.handleActivateSession))
 	s.mux.Handle("GET /api/v1/sessions/{id}/commands", authed(s.handleGetSessionCommands))
@@ -572,10 +573,12 @@ func (s *Server) registerRoutes() {
 
 	// Read-only Files & Git
 	s.mux.Handle("GET /api/v1/projects/{pid}/tree", authed(s.handleProjectTree))
+	s.mux.Handle("GET /api/v1/projects/{pid}/files", authed(s.handleProjectFiles))
 	s.mux.Handle("GET /api/v1/projects/{pid}/file", authed(s.handleProjectFile))
 	s.mux.Handle("GET /api/v1/projects/{pid}/git/status", authed(s.handleProjectGitStatus))
 	s.mux.Handle("GET /api/v1/projects/{pid}/git/diff", authed(s.handleProjectGitDiff))
 	s.mux.Handle("GET /api/v1/projects/{pid}/git/log", authed(s.handleProjectGitLog))
+	s.mux.Handle("GET /api/v1/projects/{pid}/git/show", authed(s.handleProjectGitShow))
 
 	// WebSocket Event Bus
 	s.mux.Handle("GET /api/v1/ws", authed(s.hub.ServeWS))
@@ -1314,6 +1317,15 @@ func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	includeArchived := true
+	if r.URL.Query().Has("include_archived") {
+		var err error
+		includeArchived, err = strconv.ParseBool(r.URL.Query().Get("include_archived"))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, CodeBadRequest, "invalid include_archived")
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 
@@ -1321,13 +1333,53 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	_ = s.syncSessionsFromACP(ctx, forceSync)
 
 	projectID := strings.TrimSpace(r.URL.Query().Get("project_id"))
-	sessions, err := s.store.ListSessions(ctx, projectID)
+	sessions, err := s.store.ListSessionsFiltered(ctx, projectID, includeArchived)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
 		return
 	}
 	s.healStaleSessionStatuses(ctx, sessions)
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
+}
+
+func (s *Server) handlePatchSessionMeta(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Title    *string `json:"title"`
+		Pinned   *bool   `json:"pinned"`
+		Archived *bool   `json:"archived"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, CodeBadRequest, "invalid JSON request body")
+		return
+	}
+	if req.Title == nil && req.Pinned == nil && req.Archived == nil {
+		writeError(w, http.StatusBadRequest, CodeBadRequest, "empty session metadata patch")
+		return
+	}
+	if req.Title != nil {
+		*req.Title = strings.TrimSpace(*req.Title)
+		if *req.Title == "" || utf8.RuneCountInString(*req.Title) > 200 {
+			writeError(w, http.StatusBadRequest, CodeBadRequest, "title must contain 1 to 200 characters")
+			return
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	sessionID := r.PathValue("id")
+	updated, err := s.store.UpdateSessionMeta(ctx, sessionID, store.SessionMetaPatch{
+		Title: req.Title, Pinned: req.Pinned, Archived: req.Archived,
+	})
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, CodeNotFound, err.Error())
+		} else {
+			writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
+		}
+		return
+	}
+	s.emitEvent(sessionID, "session.updated", map[string]any{"session": updated})
+	writeJSON(w, http.StatusOK, map[string]any{"session": updated})
 }
 
 func (s *Server) syncSessionsFromACP(ctx context.Context, force bool) error {
@@ -3734,6 +3786,48 @@ func (s *Server) handleProjectTree(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleProjectFiles(w http.ResponseWriter, r *http.Request) {
+	pid := r.PathValue("pid")
+	proj, ok := s.projectByID(pid)
+	if !ok {
+		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("project %q not found", pid))
+		return
+	}
+	limit := fsgit.DefaultFileIndexLimit
+	if r.URL.Query().Has("limit") {
+		var err error
+		limit, err = strconv.Atoi(r.URL.Query().Get("limit"))
+		if err != nil || limit <= 0 {
+			writeError(w, http.StatusBadRequest, CodeBadRequest, "invalid limit")
+			return
+		}
+	}
+	limit = min(limit, fsgit.MaxFileIndexLimit)
+	relPath := r.URL.Query().Get("path")
+	ctx, cancel := context.WithTimeout(r.Context(), fsgit.DefaultFileIndexTimeout)
+	defer cancel()
+	res, err := fsgit.ListFiles(ctx, proj.Path, relPath, r.URL.Query().Get("q"), limit)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			writeError(w, http.StatusGatewayTimeout, CodeInternalError, "file index timed out")
+		} else {
+			s.writeFSGitError(w, err)
+		}
+		return
+	}
+	cleanRel := filepath.ToSlash(filepath.Clean(strings.ReplaceAll(strings.TrimSpace(relPath), `\`, "/")))
+	if cleanRel == "." {
+		cleanRel = ""
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"project_id": pid,
+		"path":       cleanRel,
+		"files":      res.Files,
+		"total":      res.Total,
+		"truncated":  res.Truncated,
+	})
+}
+
 func (s *Server) handleProjectFile(w http.ResponseWriter, r *http.Request) {
 	pid := r.PathValue("pid")
 	proj, ok := s.projectByID(pid)
@@ -3920,6 +4014,23 @@ func (s *Server) handleProjectGitLog(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
 }
 
+func (s *Server) handleProjectGitShow(w http.ResponseWriter, r *http.Request) {
+	pid := r.PathValue("pid")
+	proj, ok := s.projectByID(pid)
+	if !ok {
+		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("project %q not found", pid))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), fsgit.DefaultGitTimeout)
+	defer cancel()
+	res, err := fsgit.GitShow(ctx, proj.Path, r.URL.Query().Get("hash"))
+	if err != nil {
+		s.writeFSGitError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (s *Server) writeACPError(w http.ResponseWriter, err error) {
 	if acp.IsAuthRequiredError(err) {
 		writeError(w, http.StatusUnauthorized, CodeAgyAuthRequired, "Antigravity CLI is not authenticated. Run `agy acp --login` on the host machine.")
@@ -3936,6 +4047,10 @@ func (s *Server) writeFSGitError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusRequestEntityTooLarge, CodeFileTooLarge, err.Error())
 	case errors.Is(err, fsgit.ErrBinaryFile):
 		writeError(w, http.StatusUnprocessableEntity, CodeBinaryFile, err.Error())
+	case errors.Is(err, fsgit.ErrInvalidRevision):
+		writeError(w, http.StatusBadRequest, CodeBadRequest, err.Error())
+	case errors.Is(err, fsgit.ErrCommitNotFound):
+		writeError(w, http.StatusNotFound, CodeNotFound, err.Error())
 	case errors.Is(err, fsgit.ErrNotDirectory), errors.Is(err, fsgit.ErrIsDirectory), errors.Is(err, fsgit.ErrNotGitRepo):
 		writeError(w, http.StatusBadRequest, CodeBadRequest, err.Error())
 	case os.IsNotExist(err):

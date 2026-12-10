@@ -118,6 +118,10 @@ type Session struct {
 	Cwd                  string          `json:"cwd"`
 	Pool                 string          `json:"pool"` // standard | sandbox
 	Title                string          `json:"title"`
+	Pinned               bool            `json:"pinned,omitempty"`
+	PinnedAt             string          `json:"pinned_at,omitempty"`
+	Archived             bool            `json:"archived,omitempty"`
+	ArchivedAt           string          `json:"archived_at,omitempty"`
 	Status               string          `json:"status"` // idle | running | waiting_permission | error
 	Model                string          `json:"model"`
 	ThinkingLevel        string          `json:"thinking_level"`
@@ -138,6 +142,13 @@ type Session struct {
 	SwarmMemberCount     int             `json:"swarm_member_count,omitempty"`
 	CreatedAt            time.Time       `json:"created_at"`
 	UpdatedAt            time.Time       `json:"updated_at"`
+}
+
+// SessionMetaPatch updates only explicitly supplied session metadata.
+type SessionMetaPatch struct {
+	Title    *string
+	Pinned   *bool
+	Archived *bool
 }
 
 // Event matches the Section 4.3 WebSocket / REST event envelope.
@@ -239,6 +250,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     cwd                 TEXT NOT NULL,
     pool                TEXT NOT NULL DEFAULT 'standard',
     title               TEXT NOT NULL DEFAULT '',
+    pinned              INTEGER NOT NULL DEFAULT 0,
+    pinned_at           TEXT NOT NULL DEFAULT '',
+    archived            INTEGER NOT NULL DEFAULT 0,
+    archived_at         TEXT NOT NULL DEFAULT '',
     status              TEXT NOT NULL DEFAULT 'idle',
     model               TEXT DEFAULT '',
     thinking_level      TEXT DEFAULT '',
@@ -312,8 +327,8 @@ CREATE TABLE IF NOT EXISTS retired_acp_sessions (
 	return nil
 }
 
-// migrateSessionsContextUsage idempotently adds context_usage_json and agent_activity_json
-// to legacy sessions tables.
+// migrateSessionsContextUsage idempotently adds session metadata and context
+// columns to legacy sessions tables.
 func (s *Store) migrateSessionsContextUsage(ctx context.Context) error {
 	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(sessions);`)
 	if err != nil {
@@ -386,10 +401,31 @@ func (s *Store) migrateSessionsContextUsage(ctx context.Context) error {
 			return fmt.Errorf("migrate sessions add context_seed: %w", err)
 		}
 	}
+	if !cols["pinned"] {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;`); err != nil {
+			return fmt.Errorf("migrate sessions add pinned: %w", err)
+		}
+	}
+	if !cols["pinned_at"] {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN pinned_at TEXT NOT NULL DEFAULT '';`); err != nil {
+			return fmt.Errorf("migrate sessions add pinned_at: %w", err)
+		}
+	}
+	if !cols["archived"] {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;`); err != nil {
+			return fmt.Errorf("migrate sessions add archived: %w", err)
+		}
+	}
+	if !cols["archived_at"] {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN archived_at TEXT NOT NULL DEFAULT '';`); err != nil {
+			return fmt.Errorf("migrate sessions add archived_at: %w", err)
+		}
+	}
 	return nil
 }
 
-// UpsertSession inserts or updates a session record.
+// UpsertSession inserts or updates a session record, preserving pin/archive
+// metadata on existing rows.
 func (s *Store) UpsertSession(ctx context.Context, sess Session) error {
 	return upsertSession(ctx, s.db, sess)
 }
@@ -432,8 +468,9 @@ func upsertSession(ctx context.Context, qer contextExecer, sess Session) error {
 INSERT INTO sessions (
     session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, auto_approve_all,
     parent_session_id, branch_from_seq, branch_label, acp_session_id, context_seed,
-    context_usage_json, metrics_json, agent_activity_json, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    context_usage_json, metrics_json, agent_activity_json, created_at, updated_at,
+    pinned, pinned_at, archived, archived_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(session_id) DO UPDATE SET
     project_id          = excluded.project_id,
     cwd                 = excluded.cwd,
@@ -475,6 +512,10 @@ ON CONFLICT(session_id) DO UPDATE SET
 		sess.AgentActivityJSON,
 		sess.CreatedAt.UTC().Format(time.RFC3339Nano),
 		sess.UpdatedAt.UTC().Format(time.RFC3339Nano),
+		sess.Pinned,
+		sess.PinnedAt,
+		sess.Archived,
+		sess.ArchivedAt,
 	)
 	if err != nil {
 		return fmt.Errorf("upsert session %s: %w", sess.SessionID, err)
@@ -482,7 +523,7 @@ ON CONFLICT(session_id) DO UPDATE SET
 	return nil
 }
 
-const sessionSelectColumns = `session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, auto_approve_all, parent_session_id, branch_from_seq, branch_label, acp_session_id, context_seed, context_usage_json, metrics_json, agent_activity_json, created_at, updated_at`
+const sessionSelectColumns = `session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, auto_approve_all, parent_session_id, branch_from_seq, branch_label, acp_session_id, context_seed, context_usage_json, metrics_json, agent_activity_json, created_at, updated_at, pinned, pinned_at, archived, archived_at`
 
 // GetSession fetches a single session by ID.
 func (s *Store) GetSession(ctx context.Context, sessionID string) (*Session, error) {
@@ -501,52 +542,36 @@ func (s *Store) GetSession(ctx context.Context, sessionID string) (*Session, err
 // ListSessions lists sessions, optionally filtered by projectID.
 // When projectID is "", returns all sessions (including projectless CLI sessions).
 // When projectID is "_none" or "__none__", returns only projectless CLI sessions (project_id = ”).
-// Active sessions (waiting_permission, running) are ordered first, then by updated_at descending.
+// Includes archived sessions; active sessions are ordered first, then pinned sessions.
 func (s *Store) ListSessions(ctx context.Context, projectID string) ([]Session, error) {
-	var (
-		rows *sql.Rows
-		err  error
-	)
+	return s.ListSessionsFiltered(ctx, projectID, true)
+}
+
+// ListSessionsFiltered lists sessions with optional project and archive filters.
+// Project filters follow the same conventions as ListSessions.
+func (s *Store) ListSessionsFiltered(ctx context.Context, projectID string, includeArchived bool) ([]Session, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var filters []string
+	var args []any
 	switch projectID {
 	case "":
-		const q = `
-SELECT ` + sessionSelectColumns + `
-FROM sessions
-ORDER BY
-    CASE status
-        WHEN 'waiting_permission' THEN 0
-        WHEN 'running' THEN 1
-        ELSE 2
-    END ASC,
-    updated_at DESC;`
-		rows, err = s.db.QueryContext(ctx, q)
 	case "_none", "__none__":
-		const q = `
-SELECT ` + sessionSelectColumns + `
-FROM sessions
-WHERE project_id = ''
-ORDER BY
-    CASE status
-        WHEN 'waiting_permission' THEN 0
-        WHEN 'running' THEN 1
-        ELSE 2
-    END ASC,
-    updated_at DESC;`
-		rows, err = s.db.QueryContext(ctx, q)
+		filters = append(filters, "project_id = ''")
 	default:
-		const q = `
-SELECT ` + sessionSelectColumns + `
-FROM sessions
-WHERE project_id = ?
-ORDER BY
-    CASE status
-        WHEN 'waiting_permission' THEN 0
-        WHEN 'running' THEN 1
-        ELSE 2
-    END ASC,
-    updated_at DESC;`
-		rows, err = s.db.QueryContext(ctx, q, projectID)
+		filters = append(filters, "project_id = ?")
+		args = append(args, projectID)
 	}
+	if !includeArchived {
+		filters = append(filters, "archived = 0")
+	}
+	q := `SELECT ` + sessionSelectColumns + ` FROM sessions`
+	if len(filters) > 0 {
+		q += " WHERE " + strings.Join(filters, " AND ")
+	}
+	q += ` ORDER BY CASE status WHEN 'waiting_permission' THEN 0 WHEN 'running' THEN 1 ELSE 2 END ASC,
+    pinned DESC, pinned_at DESC, updated_at DESC;`
+	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list sessions: %w", err)
 	}
@@ -609,8 +634,74 @@ func (s *Store) UpdateSessionTitle(ctx context.Context, sessionID, title string)
 	return nil
 }
 
+// UpdateSessionMeta updates display metadata without treating pin/archive changes
+// as session activity. Repeated pin/archive requests preserve their timestamps.
+func (s *Store) UpdateSessionMeta(ctx context.Context, sessionID string, patch SessionMetaPatch) (*Session, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin session meta tx: %w", err)
+	}
+	defer tx.Rollback()
+	const selectQuery = `SELECT ` + sessionSelectColumns + ` FROM sessions WHERE session_id = ?;`
+	sess, err := scanSession(tx.QueryRowContext(ctx, selectQuery, sessionID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read session meta %s: %w", sessionID, err)
+	}
+
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	titleChanged := false
+	if patch.Title != nil {
+		title := strings.TrimSpace(*patch.Title)
+		if title != sess.Title {
+			sess.Title = title
+			titleChanged = true
+		}
+	}
+	if patch.Pinned != nil {
+		if *patch.Pinned {
+			if !sess.Pinned || sess.PinnedAt == "" {
+				sess.PinnedAt = nowStr
+			}
+		} else {
+			sess.PinnedAt = ""
+		}
+		sess.Pinned = *patch.Pinned
+	}
+	if patch.Archived != nil {
+		if *patch.Archived {
+			if !sess.Archived || sess.ArchivedAt == "" {
+				sess.ArchivedAt = nowStr
+			}
+		} else {
+			sess.ArchivedAt = ""
+		}
+		sess.Archived = *patch.Archived
+	}
+	if _, err := tx.ExecContext(ctx, `
+UPDATE sessions SET title = ?, pinned = ?, pinned_at = ?, archived = ?, archived_at = ?,
+    updated_at = CASE WHEN ? THEN ? ELSE updated_at END
+WHERE session_id = ?;`, sess.Title, sess.Pinned, sess.PinnedAt, sess.Archived, sess.ArchivedAt,
+		titleChanged, nowStr, sessionID); err != nil {
+		return nil, fmt.Errorf("update session meta %s: %w", sessionID, err)
+	}
+	sess, err = scanSession(tx.QueryRowContext(ctx, selectQuery, sessionID))
+	if err != nil {
+		return nil, fmt.Errorf("get updated session meta %s: %w", sessionID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit session meta tx: %w", err)
+	}
+	return &sess, nil
+}
+
 // UpdateSessionDiscoveryMeta updates discovery-managed metadata (project_id, cwd, pool, and
-// empty title) without modifying active turn status, model config, usage, or agent activity.
+// empty title) without modifying user titles, pin/archive metadata, active turn status,
+// model config, usage, or agent activity.
 func (s *Store) UpdateSessionDiscoveryMeta(ctx context.Context, sessionID, projectID, cwd, pool, title string) error {
 	if pool == "" {
 		pool = PoolStandard
@@ -1423,6 +1514,7 @@ func scanSession(r rowScanner) (Session, error) {
 		&sess.Status, &sess.Model, &sess.ThinkingLevel, &sess.Mode, &autoApproveInt,
 		&sess.ParentSessionID, &sess.BranchFromSeq, &sess.BranchLabel, &sess.ACPSessionID, &sess.ContextSeed,
 		&usageJSON, &metricsJSON, &activityJSON, &createdStr, &updatedStr,
+		&sess.Pinned, &sess.PinnedAt, &sess.Archived, &sess.ArchivedAt,
 	); err != nil {
 		return Session{}, err
 	}

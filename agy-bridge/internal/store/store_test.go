@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -243,6 +245,16 @@ VALUES ('legacy-1', 'p1', '/tmp/p1', 'standard', 'Legacy Session', 'idle', '2026
 	if legacySess.Title != "Legacy Session" || legacySess.ContextUsage != nil {
 		t.Fatalf("unexpected migrated session: %+v", legacySess)
 	}
+	if legacySess.Pinned || legacySess.PinnedAt != "" || legacySess.Archived || legacySess.ArchivedAt != "" {
+		t.Fatalf("unexpected migrated metadata: %+v", legacySess)
+	}
+	if err := st.migrateSessionsContextUsage(ctx); err != nil {
+		t.Fatalf("repeat migration: %v", err)
+	}
+	repeated, err := st.GetSession(ctx, "legacy-1")
+	if err != nil || repeated.Title != legacySess.Title || !repeated.UpdatedAt.Equal(legacySess.UpdatedAt) {
+		t.Fatalf("repeat migration changed legacy row: %+v err=%v", repeated, err)
+	}
 
 	// 1. Apply usage_update (used_tokens + context_window_size).
 	u1, err := st.UpdateSessionContextUsage(ctx, "legacy-1", ContextUsage{
@@ -284,9 +296,9 @@ VALUES ('legacy-1', 'p1', '/tmp/p1', 'standard', 'Legacy Session', 'idle', '2026
 	// 4. Verify breakdown-first fallback sets used_tokens from total_tokens when used_tokens == 0.
 	_ = st.UpsertSession(ctx, Session{SessionID: "fresh-2", ProjectID: "p1", Cwd: "/tmp/p1"})
 	u3, err := st.UpdateSessionContextUsage(ctx, "fresh-2", ContextUsage{
-		InputTokens: 900,
+		InputTokens:  900,
 		OutputTokens: 100,
-		TotalTokens: 1000,
+		TotalTokens:  1000,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -302,6 +314,9 @@ VALUES ('legacy-1', 'p1', '/tmp/p1', 'standard', 'Legacy Session', 'idle', '2026
 		t.Fatalf("re-open migrated db failed: %v", err)
 	}
 	defer st2.Close()
+	if reopened, err := st2.GetSession(ctx, "legacy-1"); err != nil || reopened.Title != "Legacy Session" {
+		t.Fatalf("reopen lost legacy row: %+v err=%v", reopened, err)
+	}
 }
 
 func TestListSessionsProjectlessFilterAndUserChunkCompaction(t *testing.T) {
@@ -588,5 +603,225 @@ VALUES ('legacy-1', 'p1', '/tmp/p1', 'Existing', '2026-12-01T00:00:00Z', '2026-1
 	got3, err := st2.GetRecentModelConfig(ctx)
 	if err != nil || got3.Model != "gemini-4-neon" || got3.ThinkingLevel != "low" {
 		t.Fatalf("expected gemini-4-neon / low, got %+v err=%v", got3, err)
+	}
+}
+
+func TestUpdateSessionMeta(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	originalTime := time.Now().UTC().Add(-time.Hour)
+	if err := st.UpsertSession(ctx, Session{SessionID: "s1", Title: "Original", CreatedAt: originalTime, UpdatedAt: originalTime}); err != nil {
+		t.Fatal(err)
+	}
+	update := func(patch SessionMetaPatch) *Session {
+		t.Helper()
+		sess, err := st.UpdateSessionMeta(ctx, "s1", patch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sess
+	}
+	enabled, disabled := true, false
+
+	pinned := update(SessionMetaPatch{Pinned: &enabled})
+	if !pinned.Pinned || pinned.PinnedAt == "" || !pinned.UpdatedAt.Equal(originalTime) || !pinned.CreatedAt.Equal(originalTime) {
+		t.Fatalf("pin changed activity timestamp or was not saved: %+v", pinned)
+	}
+	archived := update(SessionMetaPatch{Archived: &enabled})
+	if !archived.Archived || archived.ArchivedAt == "" || archived.PinnedAt != pinned.PinnedAt || !archived.UpdatedAt.Equal(originalTime) {
+		t.Fatalf("archive changed existing metadata or activity timestamp: %+v", archived)
+	}
+	for _, value := range []string{archived.PinnedAt, archived.ArchivedAt} {
+		stamp, err := time.Parse(time.RFC3339Nano, value)
+		if err != nil || stamp.Location() != time.UTC {
+			t.Fatalf("metadata timestamp must be UTC RFC3339Nano: %q err=%v", value, err)
+		}
+	}
+	unchangedTitle := "  Original \n"
+	repeated := update(SessionMetaPatch{Title: &unchangedTitle, Pinned: &enabled, Archived: &enabled})
+	if repeated.Title != "Original" || repeated.PinnedAt != archived.PinnedAt || repeated.ArchivedAt != archived.ArchivedAt || !repeated.UpdatedAt.Equal(originalTime) {
+		t.Fatalf("repeated metadata update changed timestamps: %+v", repeated)
+	}
+	renamedTitle := "  User title \n"
+	renamed := update(SessionMetaPatch{Title: &renamedTitle})
+	if renamed.Title != "User title" || !renamed.UpdatedAt.After(originalTime) || renamed.PinnedAt != archived.PinnedAt || renamed.ArchivedAt != archived.ArchivedAt {
+		t.Fatalf("rename did not preserve pin/archive metadata: %+v", renamed)
+	}
+	cleared := update(SessionMetaPatch{Pinned: &disabled, Archived: &disabled})
+	if cleared.Pinned || cleared.PinnedAt != "" || cleared.Archived || cleared.ArchivedAt != "" || !cleared.UpdatedAt.Equal(renamed.UpdatedAt) {
+		t.Fatalf("unpin/unarchive did not clear metadata cleanly: %+v", cleared)
+	}
+	reset := update(SessionMetaPatch{Pinned: &enabled, Archived: &enabled})
+	if !reset.Pinned || !reset.Archived || reset.PinnedAt == archived.PinnedAt || reset.ArchivedAt == archived.ArchivedAt || !reset.UpdatedAt.Equal(renamed.UpdatedAt) {
+		t.Fatalf("re-enabled metadata did not receive fresh timestamps: %+v", reset)
+	}
+	noop := update(SessionMetaPatch{})
+	if noop.PinnedAt != reset.PinnedAt || noop.ArchivedAt != reset.ArchivedAt || !noop.UpdatedAt.Equal(reset.UpdatedAt) {
+		t.Fatalf("empty patch changed metadata: %+v", noop)
+	}
+	emptyTitle := " \n\t "
+	if empty := update(SessionMetaPatch{Title: &emptyTitle}); empty.Title != "" || !empty.UpdatedAt.After(renamed.UpdatedAt) {
+		t.Fatalf("empty title was not trimmed and saved: %+v", empty)
+	}
+	if _, err := st.UpdateSessionMeta(ctx, "missing", SessionMetaPatch{Pinned: &enabled}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing session: got %v, want ErrNotFound", err)
+	}
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := st.UpdateSessionMeta(canceledCtx, "s1", SessionMetaPatch{Pinned: &disabled}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled context: got %v, want context.Canceled", err)
+	}
+}
+
+func TestUpdateSessionMetaRepairsMissingTimestamps(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.UpsertSession(ctx, Session{SessionID: "s1", Pinned: true, Archived: true}); err != nil {
+		t.Fatal(err)
+	}
+	// Keep a legacy timestamp's exact stored representation on pin/archive-only updates.
+	const legacyTimestamp = "2026-12-01 00:00:00"
+	if _, err := st.db.ExecContext(ctx, `UPDATE sessions SET updated_at = ? WHERE session_id = 's1';`, legacyTimestamp); err != nil {
+		t.Fatal(err)
+	}
+	enabled := true
+	got, err := st.UpdateSessionMeta(ctx, "s1", SessionMetaPatch{Pinned: &enabled, Archived: &enabled})
+	if err != nil || got.PinnedAt == "" || got.ArchivedAt == "" {
+		t.Fatalf("enabled metadata did not repair missing timestamps: %+v err=%v", got, err)
+	}
+	var storedTimestamp string
+	if err := st.db.QueryRowContext(ctx, `SELECT CAST(updated_at AS TEXT) FROM sessions WHERE session_id = 's1';`).Scan(&storedTimestamp); err != nil {
+		t.Fatal(err)
+	}
+	if storedTimestamp != legacyTimestamp {
+		t.Fatalf("pin/archive changed stored activity timestamp: %q", storedTimestamp)
+	}
+}
+
+func TestSessionUpsertAndDiscoveryPreserveMetadata(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	const stamp = "2026-12-01T00:00:00Z"
+	if err := st.UpsertSession(ctx, Session{
+		SessionID: "s1", ProjectID: "old", Cwd: "/old", Pool: PoolSandbox,
+		Title: "User title", Pinned: true, PinnedAt: stamp, Archived: true, ArchivedAt: stamp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertSession(ctx, Session{SessionID: "s1", ProjectID: "old", Cwd: "/old", PinnedAt: "replacement", ArchivedAt: "replacement"}); err != nil {
+		t.Fatal(err)
+	}
+	afterUpsert, err := st.GetSession(ctx, "s1")
+	if err != nil || afterUpsert.Title != "User title" || !afterUpsert.Pinned || afterUpsert.PinnedAt != stamp || !afterUpsert.Archived || afterUpsert.ArchivedAt != stamp {
+		t.Fatalf("upsert replaced metadata: %+v err=%v", afterUpsert, err)
+	}
+	if err := st.UpdateSessionDiscoveryMeta(ctx, "s1", "new", "/new", PoolSandbox, "Discovered title"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.GetSession(ctx, "s1")
+	if err != nil || got.Title != "User title" || !got.Pinned || got.PinnedAt != stamp || !got.Archived || got.ArchivedAt != stamp || !got.UpdatedAt.Equal(afterUpsert.UpdatedAt) {
+		t.Fatalf("discovery replaced user metadata: %+v err=%v", got, err)
+	}
+	if got.ProjectID != "new" || got.Cwd != "/new" || got.Pool != PoolSandbox {
+		t.Fatalf("discovery metadata was not updated: %+v", got)
+	}
+	if err := st.UpsertSession(ctx, Session{SessionID: "untitled"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateSessionDiscoveryMeta(ctx, "untitled", "", "/new", "", "Discovered title"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.GetSession(ctx, "untitled"); err != nil || got.Title != "Discovered title" {
+		t.Fatalf("discovery did not fill empty title: %+v err=%v", got, err)
+	}
+	if err := st.UpdateSessionDiscoveryMeta(ctx, "missing", "", "", "", ""); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing discovery session: got %v, want ErrNotFound", err)
+	}
+}
+
+func TestListSessionsFilteredOrdering(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	baseTime := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	rows := []struct {
+		id, project, status string
+		pinHour             int
+		archived            bool
+		updateHour          int
+	}{
+		{"wait-pin-old", "p1", StatusWaitingPermission, 1, false, 99},
+		{"wait-pin-new", "p1", StatusWaitingPermission, 2, false, 1},
+		{"wait-unpinned", "p1", StatusWaitingPermission, 0, false, 100},
+		{"running", "p1", StatusRunning, 0, false, 100},
+		{"idle-pin-new", "p1", StatusIdle, 3, false, 1},
+		{"idle-pin-tie-new", "p1", StatusIdle, 2, false, 10},
+		{"idle-pin-tie-old", "p1", StatusIdle, 2, false, 5},
+		{"idle-pin-old", "p1", StatusIdle, 1, true, 99},
+		{"cli-new", "", StatusIdle, 0, true, 100},
+		{"cli-old", "", StatusIdle, 0, false, 99},
+		{"other-project", "p2", StatusIdle, 0, false, 98},
+	}
+	for _, row := range rows {
+		sess := Session{SessionID: row.id, ProjectID: row.project, Status: row.status, Pinned: row.pinHour > 0, Archived: row.archived, UpdatedAt: baseTime.Add(time.Duration(row.updateHour) * time.Hour)}
+		if sess.Pinned {
+			sess.PinnedAt = baseTime.Add(time.Duration(row.pinHour) * time.Hour).Format(time.RFC3339Nano)
+		}
+		if err := st.UpsertSession(ctx, sess); err != nil {
+			t.Fatal(err)
+		}
+	}
+	allIDs := []string{"wait-pin-new", "wait-pin-old", "wait-unpinned", "running", "idle-pin-new", "idle-pin-tie-new", "idle-pin-tie-old", "idle-pin-old", "cli-new", "cli-old", "other-project"}
+	assertIDs := func(got []Session, want []string) {
+		t.Helper()
+		ids := make([]string, len(got))
+		for i := range got {
+			ids[i] = got[i].SessionID
+		}
+		if !slices.Equal(ids, want) {
+			t.Fatalf("session order: got %v, want %v", ids, want)
+		}
+	}
+	all, err := st.ListSessions(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIDs(all, allIDs)
+	for _, tc := range []struct {
+		project         string
+		includeArchived bool
+		want            []string
+	}{
+		{"", true, allIDs},
+		{"", false, append(slices.Clone(allIDs[:7]), "cli-old", "other-project")},
+		{"p1", true, allIDs[:8]},
+		{"p1", false, allIDs[:7]},
+		{"_none", true, []string{"cli-new", "cli-old"}},
+		{"_none", false, []string{"cli-old"}},
+		{"__none__", true, []string{"cli-new", "cli-old"}},
+		{"__none__", false, []string{"cli-old"}},
+		{"p2", false, []string{"other-project"}},
+		{"missing", false, nil},
+	} {
+		got, err := st.ListSessionsFiltered(ctx, tc.project, tc.includeArchived)
+		if err != nil {
+			t.Fatalf("filter %q includeArchived=%t: %v", tc.project, tc.includeArchived, err)
+		}
+		assertIDs(got, tc.want)
 	}
 }

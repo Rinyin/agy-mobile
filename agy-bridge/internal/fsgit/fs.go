@@ -2,6 +2,7 @@ package fsgit
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +19,13 @@ import (
 // DefaultMaxFileBytes is the default 1 MiB read limit for ReadFile.
 const DefaultMaxFileBytes int64 = 1 << 20
 
+const (
+	DefaultFileIndexTimeout = 10 * time.Second
+	DefaultFileIndexLimit   = 500
+	MaxFileIndexLimit       = 2000
+	MaxFileIndexVisited     = 20000
+)
+
 const maxSymlinkHops = 40
 
 // Typed sentinel errors for filesystem and Git boundary enforcement.
@@ -28,7 +36,22 @@ var (
 	ErrNotDirectory    = errors.New("path is not a directory")
 	ErrIsDirectory     = errors.New("path is a directory, not a regular file")
 	ErrNotGitRepo      = errors.New("project root is not a git repository")
+	ErrInvalidRevision = errors.New("invalid git commit hash")
+	ErrCommitNotFound  = errors.New("git commit not found")
 )
+
+type IndexedFile struct {
+	Path  string `json:"path"`
+	Name  string `json:"name"`
+	Dir   string `json:"dir"`
+	IsDir bool   `json:"is_dir,omitempty"`
+}
+
+type FileIndexResult struct {
+	Files     []IndexedFile `json:"files"`
+	Total     int           `json:"total"`
+	Truncated bool          `json:"truncated"`
+}
 
 // TreeEntry represents a single file or directory entry returned by ListTree.
 type TreeEntry struct {
@@ -87,9 +110,16 @@ func SafeResolvePath(projectRoot, relPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	hops := 0
+	return safeResolvePath(realRoot, relPath, &hops)
+}
 
+func safeResolvePath(realRoot, relPath string, hops *int) (string, error) {
 	if strings.ContainsRune(relPath, 0) {
 		return "", fmt.Errorf("%w: path contains NUL byte", ErrPathOutOfBounds)
+	}
+	if hasCredentialSegment(relPath) {
+		return "", fmt.Errorf("%w: credential directory is forbidden", ErrPathOutOfBounds)
 	}
 
 	trimmed := strings.TrimSpace(relPath)
@@ -111,7 +141,6 @@ func SafeResolvePath(projectRoot, relPath string) (string, error) {
 	// by '..' cannot bypass containment checks.
 	rawSegs := strings.Split(strings.ReplaceAll(trimmed, `\`, "/"), "/")
 	cur := realRoot
-	hops := 0
 
 	for _, seg := range rawSegs {
 		if seg == "" || seg == "." {
@@ -143,16 +172,21 @@ func SafeResolvePath(projectRoot, relPath string) (string, error) {
 		}
 
 		if isLinkOrJunction(fi.Mode()) {
-			hops++
-			if hops > maxSymlinkHops {
+			(*hops)++
+			if *hops > maxSymlinkHops {
 				return "", fmt.Errorf("%w: symlink loop detected", ErrPathOutOfBounds)
 			}
-			resolvedTarget, err := resolveSymlinkTarget(next, maxSymlinkHops-hops)
+			target, err := os.Readlink(next)
 			if err != nil {
 				return "", fmt.Errorf("%w: %v", ErrPathOutOfBounds, err)
 			}
-			if !isWithinRoot(realRoot, resolvedTarget) {
-				return "", fmt.Errorf("%w: symlink %q escapes project root", ErrPathOutOfBounds, relPath)
+			targetRel, err := relativeLinkTarget(realRoot, filepath.Dir(next), target)
+			if err != nil {
+				return "", fmt.Errorf("%w: %v", ErrPathOutOfBounds, err)
+			}
+			resolvedTarget, err := safeResolvePath(realRoot, targetRel, hops)
+			if err != nil {
+				return "", err
 			}
 			cur = resolvedTarget
 			continue
@@ -172,6 +206,10 @@ func SafeResolvePath(projectRoot, relPath string) (string, error) {
 		if !isWithinRoot(realRoot, finalReal) {
 			return "", fmt.Errorf("%w: resolved path escapes project root", ErrPathOutOfBounds)
 		}
+		finalRel, err := filepath.Rel(realRoot, finalReal)
+		if err != nil || hasCredentialSegment(finalRel) {
+			return "", fmt.Errorf("%w: resolved credential directory is forbidden", ErrPathOutOfBounds)
+		}
 		return finalReal, nil
 	}
 
@@ -182,59 +220,47 @@ func isLinkOrJunction(m os.FileMode) bool {
 	return m&os.ModeSymlink != 0 || (runtime.GOOS == "windows" && m&os.ModeIrregular != 0)
 }
 
-// resolveSymlinkTarget resolves a symlink or Windows NTFS directory junction (including nested
-// or dangling chains) to a canonical absolute path so containment checks catch all escapes.
-func resolveSymlinkTarget(absPath string, remainingHops int) (string, error) {
-	cur := filepath.Clean(absPath)
-
-	var tail []string
-	hops := 0
-	for {
-		fi, err := os.Lstat(cur)
-		if err == nil {
-			if isLinkOrJunction(fi.Mode()) {
-				hops++
-				if hops > remainingHops {
-					return "", fmt.Errorf("too many symlink hops")
-				}
-				target, rerr := os.Readlink(cur)
-				if rerr != nil {
-					return "", rerr
-				}
-				if !filepath.IsAbs(target) {
-					target = filepath.Join(filepath.Dir(cur), target)
-				}
-				rebuilt := target
-				for i := len(tail) - 1; i >= 0; i-- {
-					rebuilt = filepath.Join(rebuilt, tail[i])
-				}
-				cur = filepath.Clean(rebuilt)
-				tail = nil
-				continue
-			}
-
-			resolvedAncestor, eerr := filepath.EvalSymlinks(cur)
-			if eerr != nil {
-				return "", eerr
-			}
-			rebuilt := resolvedAncestor
-			for i := len(tail) - 1; i >= 0; i-- {
-				rebuilt = filepath.Join(rebuilt, tail[i])
-			}
-			return filepath.Clean(rebuilt), nil
+// Preserve traversal segments so links followed by '..' cannot hide an escape.
+func relativeLinkTarget(realRoot, parent, target string) (string, error) {
+	if runtime.GOOS == "windows" {
+		target = strings.ReplaceAll(target, "/", `\`)
+		if strings.HasPrefix(strings.ToUpper(target), `\\?\UNC\`) {
+			target = `\\` + target[8:]
+		} else {
+			target = strings.TrimPrefix(target, `\\?\`)
 		}
-
-		if !os.IsNotExist(err) {
-			return "", err
-		}
-
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", err
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
 	}
+	if !filepath.IsAbs(target) {
+		rel, err := filepath.Rel(realRoot, parent)
+		if err != nil {
+			return "", err
+		}
+		if rel == "." {
+			return target, nil
+		}
+		return rel + string(filepath.Separator) + target, nil
+	}
+	if fsPathsEqual(realRoot, target) && target == filepath.Clean(target) {
+		return ".", nil
+	}
+	prefix := strings.TrimRight(realRoot, string(filepath.Separator)) + string(filepath.Separator)
+	rootPrefix, targetPrefix := prefix, target
+	if runtime.GOOS == "windows" {
+		rootPrefix, targetPrefix = strings.ToLower(prefix), strings.ToLower(target)
+	}
+	if !strings.HasPrefix(targetPrefix, rootPrefix) {
+		return "", ErrPathOutOfBounds
+	}
+	return target[len(prefix):], nil
+}
+
+func hasCredentialSegment(p string) bool {
+	for _, part := range strings.Split(strings.ReplaceAll(p, `\`, "/"), "/") {
+		if strings.EqualFold(strings.TrimRight(part, ". "), ".gemini") {
+			return true
+		}
+	}
+	return false
 }
 
 func isWithinRoot(realRoot, candidate string) bool {
@@ -282,6 +308,132 @@ func hasWindowsDrivePrefix(p string) bool {
 	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
 }
 
+// ListFiles indexes regular files without following directory links or generated trees.
+func ListFiles(ctx context.Context, projectRoot, relPath, query string, limit int) (*FileIndexResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, DefaultFileIndexTimeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	realRoot, err := resolveRealRoot(projectRoot)
+	if err != nil {
+		return nil, err
+	}
+	dir, err := SafeResolvePath(realRoot, relPath)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("%w: %s", ErrNotDirectory, relPath)
+	}
+	if limit <= 0 {
+		limit = DefaultFileIndexLimit
+	}
+	if limit > MaxFileIndexLimit {
+		limit = MaxFileIndexLimit
+	}
+	query = strings.ToLower(strings.TrimSpace(query))
+	res := &FileIndexResult{Files: []IndexedFile{}}
+	start := filepath.Join(realRoot, filepath.FromSlash(strings.ReplaceAll(strings.TrimSpace(relPath), `\`, "/")))
+	if info, err := os.Lstat(start); err == nil && isLinkOrJunction(info.Mode()) {
+		return res, ctx.Err()
+	}
+	visited := 0
+	stop := errors.New("file index visit limit reached")
+	err = filepath.WalkDir(dir, func(p string, entry os.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		visited++
+		if visited > MaxFileIndexVisited {
+			res.Truncated = true
+			return stop
+		}
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			if p != realRoot && skipIndexDirectory(entry.Name()) {
+				return filepath.SkipDir
+			}
+			if isLinkOrJunction(entry.Type()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(realRoot, p)
+		if err != nil {
+			return err
+		}
+		if hasCredentialSegment(rel) {
+			return nil
+		}
+		var fi os.FileInfo
+		if isLinkOrJunction(entry.Type()) {
+			resolved, err := SafeResolvePath(realRoot, rel)
+			if err != nil {
+				return nil
+			}
+			fi, err = os.Stat(resolved)
+			if err != nil {
+				return nil
+			}
+		} else {
+			fi, err = entry.Info()
+			if err != nil {
+				return err
+			}
+		}
+		if !fi.Mode().IsRegular() {
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
+		if !strings.Contains(strings.ToLower(rel), query) {
+			return nil
+		}
+		parent := filepath.ToSlash(filepath.Dir(rel))
+		if parent == "." {
+			parent = ""
+		}
+		res.Files = append(res.Files, IndexedFile{Path: rel, Name: filepath.Base(rel), Dir: parent})
+		return nil
+	})
+	if err != nil && !errors.Is(err, stop) {
+		return nil, err
+	}
+	sort.Slice(res.Files, func(i, j int) bool {
+		a, b := strings.ToLower(res.Files[i].Path), strings.ToLower(res.Files[j].Path)
+		if a != b {
+			return a < b
+		}
+		return res.Files[i].Path < res.Files[j].Path
+	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	res.Total = len(res.Files)
+	if res.Total > limit {
+		res.Files = res.Files[:limit]
+		res.Truncated = true
+	}
+	return res, nil
+}
+
+func skipIndexDirectory(name string) bool {
+	if hasCredentialSegment(name) {
+		return true
+	}
+	switch strings.ToLower(name) {
+	case ".git", "node_modules", "dist", "target", "build", ".gradle", ".next", ".turbo", "__pycache__", ".venv":
+		return true
+	}
+	return false
+}
+
 // ListTree returns sorted read-only directory entries under relPath within projectRoot.
 // Symlinks pointing outside projectRoot are omitted rather than leaking external metadata.
 func ListTree(projectRoot, relPath string) ([]TreeEntry, error) {
@@ -318,6 +470,9 @@ func ListTree(projectRoot, relPath string) ([]TreeEntry, error) {
 	entries := make([]TreeEntry, 0, len(dirEntries))
 	for _, de := range dirEntries {
 		name := de.Name()
+		if hasCredentialSegment(name) {
+			continue
+		}
 		entryRel := name
 		if relDir != "" {
 			entryRel = filepath.Join(relDir, name)

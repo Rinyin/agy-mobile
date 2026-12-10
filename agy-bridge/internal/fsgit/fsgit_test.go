@@ -2,7 +2,9 @@ package fsgit
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func setupFSWorkspace(t *testing.T) (root string, outside string, symlinksSupported bool) {
@@ -119,10 +122,18 @@ func TestSafeResolvePath_TraversalAndNestedSymlinkEscape(t *testing.T) {
 		"escape_dir/../project/README.md",
 	}
 	if symlinksSupported {
+		if err := os.Symlink("escape_dir/../README.md", filepath.Join(root, "indirect-traversal")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(root, "escape_dir")+"/../README.md", filepath.Join(root, "absolute-indirect-traversal")); err != nil {
+			t.Fatal(err)
+		}
 		badPaths = append(badPaths,
 			"escape_file.txt",
 			"a/b/nested_escape.txt",
 			"dangling_out.txt",
+			"indirect-traversal",
+			"absolute-indirect-traversal",
 		)
 	}
 	for _, bad := range badPaths {
@@ -403,5 +414,327 @@ func TestGitInspection_RealTempRepo(t *testing.T) {
 	}
 	if !foundRename {
 		t.Errorf("expected renamed_keep.txt (from keep.txt) in staged entries, got %+v", stRename.Staged)
+	}
+}
+
+func writeWorkspaceFile(t *testing.T, root, rel string, data []byte) {
+	t.Helper()
+	p := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func setupGitWorkspace(t *testing.T) string {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not installed")
+	}
+	root := t.TempDir()
+	runTestGit(t, root, "init", "-b", "main")
+	runTestGit(t, root, "config", "user.name", "Test Author")
+	runTestGit(t, root, "config", "user.email", "test@example.com")
+	writeWorkspaceFile(t, root, "tracked.txt", []byte("initial\n"))
+	runTestGit(t, root, "add", "tracked.txt")
+	runTestGit(t, root, "commit", "-m", "initial commit", "-m", "First paragraph.\n\nSecond paragraph.")
+	return root
+}
+
+func TestSafeResolvePath_CredentialSegmentsAndAuthorizedRoot(t *testing.T) {
+	root := filepath.Join(t.TempDir(), ".gemini", "authorized-project")
+	writeWorkspaceFile(t, root, "safe.txt", []byte("safe\n"))
+	if _, err := SafeResolvePath(root, "safe.txt"); err != nil {
+		t.Fatalf("authorized project below credential-named ancestor: %v", err)
+	}
+	for _, p := range []string{".gemini/token", ".GEMINI/token", "a/.GeMiNi. /token", `a\.gemini..\token`, ".gemini/../safe.txt"} {
+		if _, err := SafeResolvePath(root, p); !errors.Is(err, ErrPathOutOfBounds) {
+			t.Errorf("SafeResolvePath(%q) = %v", p, err)
+		}
+	}
+	writeWorkspaceFile(t, root, ".GeMiNi./token", []byte("private\n"))
+	if err := os.Symlink(".GeMiNi.", filepath.Join(root, "alias")); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink creation unavailable")
+		}
+		t.Fatal(err)
+	}
+	if err := os.Symlink("alias/token", filepath.Join(root, "nested-alias")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, ".GeMiNi.", "token"), filepath.Join(root, "absolute-alias")); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"alias/token", "nested-alias", "absolute-alias"} {
+		if _, err := SafeResolvePath(root, p); !errors.Is(err, ErrPathOutOfBounds) {
+			t.Errorf("credential link %q = %v", p, err)
+		}
+	}
+	entries, err := ListTree(root, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.Name != "safe.txt" {
+			t.Errorf("credential entry exposed: %+v", entry)
+		}
+	}
+}
+
+func TestListFiles_FiltersSortsAndSkips(t *testing.T) {
+	root, _, symlinksSupported := setupFSWorkspace(t)
+	for _, name := range []string{".GIT", "NODE_MODULES", "DIST", "TARGET", "BUILD", ".GRADLE", ".NEXT", ".TURBO", "__PYCACHE__", ".VENV", ".gemini", ".GeMiNi.", ".GEMINI. "} {
+		writeWorkspaceFile(t, root, name+"/hidden.txt", []byte("hidden\n"))
+	}
+	writeWorkspaceFile(t, root, "a/A.txt", []byte("A\n"))
+	writeWorkspaceFile(t, root, "a/z.txt", []byte("z\n"))
+	if symlinksSupported {
+		if err := os.Symlink("a", filepath.Join(root, "directory-link")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(".gemini/hidden.txt", filepath.Join(root, "credential-link.txt")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("missing.txt", filepath.Join(root, "dangling.txt")); err != nil {
+			t.Fatal(err)
+		}
+		res, err := ListFiles(context.Background(), root, "directory-link", "", 0)
+		if err != nil || res.Total != 0 || res.Files == nil {
+			t.Fatalf("directory link target indexed: %+v, %v", res, err)
+		}
+	}
+	res, err := ListFiles(context.Background(), root, "", "  A/  ", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTotal := 3
+	if symlinksSupported {
+		wantTotal++
+	}
+	if res.Total != wantTotal || !res.Truncated || len(res.Files) != 2 {
+		t.Fatalf("unexpected index: %+v", res)
+	}
+	if res.Files[0].Path != "a/A.txt" || res.Files[1].Path != "a/inside.txt" || res.Files[0].Name != "A.txt" || res.Files[0].Dir != "a" || res.Files[0].IsDir {
+		t.Fatalf("unexpected ordering or metadata: %+v", res.Files)
+	}
+	all, err := ListFiles(context.Background(), root, "", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range all.Files {
+		if strings.Contains(f.Path, "hidden") || strings.Contains(f.Path, "escape") || strings.Contains(f.Path, "dangling") || strings.Contains(f.Path, "directory-link/") || strings.Contains(f.Path, "credential-link") {
+			t.Errorf("unsafe/generated file indexed: %+v", f)
+		}
+		if f.Path == "README.md" && f.Dir != "" {
+			t.Errorf("root file parent should be empty: %+v", f)
+		}
+	}
+	if _, err := ListFiles(context.Background(), root, "README.md", "", 0); !errors.Is(err, ErrNotDirectory) {
+		t.Fatalf("file target error = %v", err)
+	}
+	if _, err := ListFiles(context.Background(), root, "../outside", "", 0); !errors.Is(err, ErrPathOutOfBounds) {
+		t.Fatalf("escape target error = %v", err)
+	}
+	sub, err := ListFiles(context.Background(), root, "a", "Z.TXT", 10)
+	if err != nil || len(sub.Files) != 1 || sub.Files[0].Path != "a/z.txt" {
+		t.Fatalf("subdirectory query = %+v, %v", sub, err)
+	}
+	empty, err := ListFiles(context.Background(), root, "", "no matches", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(empty)
+	if err != nil || string(encoded) != `{"files":[],"total":0,"truncated":false}` {
+		t.Fatalf("empty JSON = %s, %v", encoded, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := ListFiles(ctx, root, "", "", 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled index error = %v", err)
+	}
+	ctx, cancel = context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	if _, err := ListFiles(ctx, root, "", "", 0); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expired index error = %v", err)
+	}
+}
+
+func TestListFiles_LimitsAndVisitCap(t *testing.T) {
+	root := t.TempDir()
+	for i := 0; i <= MaxFileIndexLimit; i++ {
+		writeWorkspaceFile(t, root, fmt.Sprintf("file-%05d.txt", i), nil)
+	}
+	for _, tc := range []struct{ limit, want int }{{0, DefaultFileIndexLimit}, {-1, DefaultFileIndexLimit}, {MaxFileIndexLimit + 1, MaxFileIndexLimit}} {
+		res, err := ListFiles(context.Background(), root, "", "", tc.limit)
+		if err != nil || res.Total != MaxFileIndexLimit+1 || len(res.Files) != tc.want || !res.Truncated {
+			t.Fatalf("limit %d = %+v, %v", tc.limit, res, err)
+		}
+	}
+	for i := MaxFileIndexLimit + 1; i < MaxFileIndexVisited; i++ {
+		writeWorkspaceFile(t, root, fmt.Sprintf("file-%05d.txt", i), nil)
+	}
+	res, err := ListFiles(context.Background(), root, "", "no matches", 0)
+	if err != nil || res.Total != 0 || !res.Truncated || res.Files == nil {
+		t.Fatalf("visit cap = %+v, %v", res, err)
+	}
+}
+
+func TestGitDiff_UntrackedPreviews(t *testing.T) {
+	root := setupGitWorkspace(t)
+	files := map[string][]byte{
+		"lf.txt": []byte("one\ntwo\n"), "no-lf.txt": []byte("last line"), "empty.txt": {},
+		"crlf.txt": []byte("one\r\ntwo\r\n"), "binary.dat": {'a', 0, 'b'}, "invalid.dat": {0xff},
+		"oversized.txt":    []byte(strings.Repeat("x", int(MaxUntrackedFileBytes)+1)),
+		"large-binary.dat": append([]byte{0}, []byte(strings.Repeat("x", int(MaxUntrackedFileBytes)))...),
+	}
+	for p, data := range files {
+		writeWorkspaceFile(t, root, p, data)
+	}
+	res, err := GitDiff(context.Background(), root, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"+++ b/lf.txt\n@@ -0,0 +1,2 @@\n+one\n+two\n",
+		"+++ b/no-lf.txt\n@@ -0,0 +1,1 @@\n+last line\n\\ No newline at end of file\n",
+		"diff --git a/empty.txt b/empty.txt\nnew file mode 100644\n",
+		"+++ b/crlf.txt\n@@ -0,0 +1,2 @@\n+one\r\n+two\r\n",
+		"Binary files /dev/null and b/binary.dat differ\n",
+		"Binary files /dev/null and b/invalid.dat differ\n",
+		"Binary files /dev/null and b/large-binary.dat differ\n",
+		"+++ b/oversized.txt\n@@ -0,0 +1,1 @@\n+[untracked file truncated: exceeds 256 KiB preview limit]\n",
+	} {
+		if !strings.Contains(res.Diff, want) {
+			t.Errorf("missing preview %q in %q", want, res.Diff)
+		}
+	}
+	if !res.Truncated || strings.Contains(res.Diff, "+++ b/empty.txt") {
+		t.Fatalf("unexpected truncation or empty hunk: %+v", res)
+	}
+	for _, p := range []string{"lf.txt", "no-lf.txt", "empty.txt", "binary.dat", "oversized.txt"} {
+		single, err := GitDiff(context.Background(), root, p, false)
+		if err != nil || !strings.Contains(single.Diff, "diff --git a/"+p+" b/"+p+"\n") {
+			t.Errorf("single %q = %+v, %v", p, single, err)
+		}
+	}
+	writeWorkspaceFile(t, root, "tracked.txt", []byte("changed\n"))
+	res, err = GitDiff(context.Background(), root, "", false)
+	if err != nil || !strings.Contains(res.Diff, "+changed\n") || !strings.Contains(res.Diff, "+last line\n") {
+		t.Fatalf("tracked and untracked combined = %+v, %v", res, err)
+	}
+	staged, err := GitDiff(context.Background(), root, "", true)
+	if err != nil || staged.Diff != "" || staged.Truncated {
+		t.Fatalf("staged includes untracked = %+v, %v", staged, err)
+	}
+}
+
+func TestGitDiff_UntrackedCredentialsAndLinks(t *testing.T) {
+	root := setupGitWorkspace(t)
+	for _, dir := range []string{".gemini", ".GEMINI.", ".GeMiNi. "} {
+		writeWorkspaceFile(t, root, dir+"/token.txt", []byte("private credential\n"))
+		if _, err := GitDiff(context.Background(), root, dir+"/token.txt", false); !errors.Is(err, ErrPathOutOfBounds) {
+			t.Errorf("credential path %q = %v", dir, err)
+		}
+	}
+	writeWorkspaceFile(t, root, "safe.txt", []byte("safe\n"))
+	outside := t.TempDir()
+	writeWorkspaceFile(t, outside, "secret.txt", []byte("outside secret\n"))
+	for name, target := range map[string]string{
+		"safe-link.txt": "safe.txt", "credential-link.txt": ".gemini/token.txt",
+		"escape-link.txt": filepath.Join(outside, "secret.txt"), "dangling-link.txt": "missing.txt", "dir-link": ".gemini",
+	} {
+		if err := os.Symlink(target, filepath.Join(root, name)); err != nil {
+			if runtime.GOOS == "windows" {
+				continue
+			}
+			t.Fatal(err)
+		}
+	}
+	res, err := GitDiff(context.Background(), root, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Truncated || !strings.Contains(res.Diff, "+safe\n") || strings.Contains(res.Diff, "credential") || strings.Contains(res.Diff, "secret") || strings.Contains(res.Diff, "link") || strings.Contains(strings.ToLower(res.Diff), ".gemini") {
+		t.Fatalf("unsafe untracked output: %+v", res)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "safe-link.txt")); err == nil {
+		res, err := GitDiff(context.Background(), root, "safe-link.txt", false)
+		if err != nil || res.Diff != "" {
+			t.Fatalf("single link = %+v, %v", res, err)
+		}
+	}
+}
+
+func TestGitDiff_UntrackedCaps(t *testing.T) {
+	t.Run("files", func(t *testing.T) {
+		root := setupGitWorkspace(t)
+		for i := 0; i <= MaxUntrackedDiffFiles; i++ {
+			writeWorkspaceFile(t, root, fmt.Sprintf("file-%02d.txt", i), []byte("text\n"))
+		}
+		res, err := GitDiff(context.Background(), root, "", false)
+		if err != nil || !res.Truncated || strings.Count(res.Diff, "diff --git ") != MaxUntrackedDiffFiles || strings.Contains(res.Diff, "file-50.txt") {
+			t.Fatalf("file cap = %+v, %v", res, err)
+		}
+		if strings.Index(res.Diff, "file-00.txt") > strings.Index(res.Diff, "file-01.txt") {
+			t.Fatal("untracked patches are not lexically sorted")
+		}
+	})
+	t.Run("bytes", func(t *testing.T) {
+		root := setupGitWorkspace(t)
+		for i := 0; i < 20; i++ {
+			writeWorkspaceFile(t, root, fmt.Sprintf("file-%02d.txt", i), []byte(strings.Repeat("x\n", int(MaxUntrackedFileBytes)/2)))
+		}
+		res, err := GitDiff(context.Background(), root, "", false)
+		if err != nil || !res.Truncated || len(res.Diff) > MaxTotalUntrackedDiffBytes || strings.Count(res.Diff, "diff --git ") >= 20 {
+			t.Fatalf("byte cap length=%d, truncated=%v, err=%v", len(res.Diff), res.Truncated, err)
+		}
+	})
+}
+
+func TestGitShow_MetadataValidationAndUnknownCommit(t *testing.T) {
+	root := setupGitWorkspace(t)
+	commits, err := GitLog(context.Background(), root, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := GitShow(context.Background(), root, " "+commits[0].Hash+" ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Hash != commits[0].Hash || res.ShortHash != commits[0].ShortHash || res.Author != "Test Author" || res.Email != "test@example.com" || res.Date == "" || res.Subject != "initial commit" || res.Message != res.Subject || res.Body != "First paragraph.\n\nSecond paragraph." || res.Truncated {
+		t.Fatalf("commit metadata = %+v", res)
+	}
+	if !strings.Contains(res.Stat, "tracked.txt") || !strings.Contains(res.Stat, "1 file changed") || !strings.HasPrefix(res.Diff, "diff --git a/tracked.txt b/tracked.txt\n") || !strings.Contains(res.Diff, "+initial\n") || strings.Contains(res.Stat, "diff --git") {
+		t.Fatalf("commit stat or diff = %+v", res)
+	}
+	for _, hash := range []string{"--stat", "-n1", "HEAD:../.gemini", "..", "", "abc", strings.Repeat("a", 65)} {
+		if _, err := GitShow(context.Background(), "missing project", hash); !errors.Is(err, ErrInvalidRevision) {
+			t.Errorf("invalid revision %q = %v", hash, err)
+		}
+	}
+	if _, err := GitShow(context.Background(), root, strings.Repeat("f", 40)); !errors.Is(err, ErrCommitNotFound) {
+		t.Fatalf("unknown commit = %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := GitShow(ctx, root, commits[0].Hash); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled show = %v", err)
+	}
+}
+
+func TestGitShow_TruncatesAtRuneBoundary(t *testing.T) {
+	root := setupGitWorkspace(t)
+	writeWorkspaceFile(t, root, "large.txt", []byte(strings.Repeat("世界\n", MaxGitShowDiffBytes/6)))
+	runTestGit(t, root, "add", "large.txt")
+	runTestGit(t, root, "commit", "-m", "large text")
+	commits, err := GitLog(context.Background(), root, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := GitShow(context.Background(), root, commits[0].Hash)
+	if err != nil || !res.Truncated || len(res.Diff) > MaxGitShowDiffBytes || !utf8.ValidString(res.Diff) {
+		t.Fatalf("show cap: len=%d, truncated=%v, err=%v", len(res.Diff), res.Truncated, err)
 	}
 }

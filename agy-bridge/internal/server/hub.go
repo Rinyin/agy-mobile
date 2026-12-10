@@ -15,10 +15,11 @@ import (
 )
 
 const (
-	wsWriteTimeout = 10 * time.Second
-	wsPingInterval = 25 * time.Second
-	wsPingTimeout  = 10 * time.Second
-	wsClientBuf    = 1024
+	wsWriteTimeout    = 10 * time.Second
+	wsPingInterval    = 25 * time.Second
+	wsPingTimeout     = 10 * time.Second
+	wsClientBuf       = 1024
+	wsMaxReplayEvents = 2000
 )
 
 // SnapshotProvider supplies initial sync.snapshot data for newly connected WebSocket clients.
@@ -44,9 +45,19 @@ type Hub struct {
 }
 
 type wsClient struct {
-	conn *websocket.Conn
-	send chan []byte
-	done chan struct{}
+	conn      *websocket.Conn
+	send      chan []byte
+	done      chan struct{}
+	closeOnce sync.Once
+	doneOnce  sync.Once
+}
+
+func (c *wsClient) closeSlow() {
+	c.closeOnce.Do(func() {
+		go func() {
+			_ = c.conn.Close(websocket.StatusTryAgainLater, "slow consumer")
+		}()
+	})
 }
 
 // NewHub creates a WebSocket event broadcast hub backed by SQLite store for after_seq replay.
@@ -77,9 +88,7 @@ func (h *Hub) Broadcast(ev store.Event) {
 		case cl.send <- data:
 		default:
 			// Slow consumer: drop connection so it reconnects cleanly with after_seq.
-			go func(c *wsClient) {
-				_ = c.conn.Close(websocket.StatusTryAgainLater, "slow consumer")
-			}(cl)
+			cl.closeSlow()
 		}
 	}
 }
@@ -164,9 +173,15 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	// 2. Replay missed events with seq > afterSeq from SQLite.
 	var lastSentSeq int64 = afterSeq
 	if r.URL.Query().Has("after_seq") && h.store != nil {
+		replayed := 0
 		for {
+			remaining := wsMaxReplayEvents - replayed
+			batchSize := 500
+			if remaining <= 500 {
+				batchSize = remaining + 1
+			}
 			repCtx, repCancel := context.WithTimeout(ctx, 10*time.Second)
-			events, err := h.store.ListEventsAfter(repCtx, lastSentSeq, 500)
+			events, err := h.store.ListEventsAfter(repCtx, lastSentSeq, batchSize)
 			repCancel()
 			if err != nil {
 				h.logger.Warn("ws after_seq replay failed", "after_seq", lastSentSeq, "err", err)
@@ -176,6 +191,10 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 			if len(events) == 0 {
 				break
 			}
+			truncated := len(events) > remaining
+			if truncated {
+				events = events[:remaining]
+			}
 			for _, ev := range events {
 				raw, err := json.Marshal(ev)
 				if err != nil {
@@ -184,11 +203,33 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 				if err := writeWSMessage(ctx, conn, raw); err != nil {
 					return
 				}
+				replayed++
 				if ev.Seq > lastSentSeq {
 					lastSentSeq = ev.Seq
 				}
 			}
-			if len(events) < 500 {
+			if truncated {
+				payload, _ := json.Marshal(map[string]any{
+					"requested_after_seq": afterSeq,
+					"replayed_count":      replayed,
+					"last_replayed_seq":   lastSentSeq,
+					"latest_seq":          snap.LatestSeq,
+					"reason":              "replay_limit_exceeded",
+				})
+				raw, _ := json.Marshal(store.Event{
+					Seq:       0,
+					Ts:        time.Now().UTC().Format(time.RFC3339Nano),
+					SessionID: "",
+					Type:      "sync.truncated",
+					Payload:   payload,
+				})
+				if err := writeWSMessage(ctx, conn, raw); err != nil {
+					return
+				}
+				lastSentSeq = max(lastSentSeq, snap.LatestSeq)
+				break
+			}
+			if len(events) < batchSize {
 				break
 			}
 		}
@@ -256,7 +297,7 @@ func (h *Hub) removeClient(cl *wsClient) {
 	h.mu.Lock()
 	delete(h.clients, cl)
 	h.mu.Unlock()
-	close(cl.done)
+	cl.doneOnce.Do(func() { close(cl.done) })
 }
 
 func writeWSMessage(parent context.Context, conn *websocket.Conn, payload []byte) error {

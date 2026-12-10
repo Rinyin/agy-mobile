@@ -10,9 +10,11 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -22,6 +24,7 @@ import (
 
 	"agy-bridge/internal/acp"
 	"agy-bridge/internal/config"
+	"agy-bridge/internal/fsgit"
 	"agy-bridge/internal/store"
 )
 
@@ -647,56 +650,56 @@ func TestHelperServerMockACP(t *testing.T) {
 
 			default:
 				go func() {
-				// 0. Emit context window usage_update.
-				send(map[string]any{
-					"jsonrpc": "2.0",
-					"method":  "session/update",
-					"params": map[string]any{
-						"sessionId": p.SessionID,
-						"update": map[string]any{
-							"sessionUpdate": "usage_update",
-							"used":          11283,
-							"size":          1048576,
+					// 0. Emit context window usage_update.
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": p.SessionID,
+							"update": map[string]any{
+								"sessionUpdate": "usage_update",
+								"used":          11283,
+								"size":          1048576,
+							},
 						},
-					},
-				})
-				// 1. Stream a message chunk.
-				send(map[string]any{
-					"jsonrpc": "2.0",
-					"method":  "session/update",
-					"params": map[string]any{
-						"sessionId": p.SessionID,
-						"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "part1-"}},
-					},
-				})
-				// 2. Request high-risk shell permission.
-				send(map[string]any{
-					"jsonrpc": "2.0",
-					"id":      77,
-					"method":  "session/request_permission",
-					"params": map[string]any{
-						"sessionId": p.SessionID,
-						"toolCall": map[string]any{
-							"title":    "Run command",
-							"toolName": "run_command",
-							"rawInput": map[string]any{"command": "rm -rf build/"},
+					})
+					// 1. Stream a message chunk.
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": p.SessionID,
+							"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "part1-"}},
 						},
-						"options": []map[string]any{
-							{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
-							{"optionId": "reject_once", "name": "Reject", "kind": "reject_once"},
+					})
+					// 2. Request high-risk shell permission.
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      77,
+						"method":  "session/request_permission",
+						"params": map[string]any{
+							"sessionId": p.SessionID,
+							"toolCall": map[string]any{
+								"title":    "Run command",
+								"toolName": "run_command",
+								"rawInput": map[string]any{"command": "rm -rf build/"},
+							},
+							"options": []map[string]any{
+								{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+								{"optionId": "reject_once", "name": "Reject", "kind": "reject_once"},
+							},
 						},
-					},
-				})
-				// Wait indefinitely for human decision.
-				resRaw := <-permResultCh
-				send(map[string]any{
-					"jsonrpc": "2.0",
-					"method":  "session/update",
-					"params": map[string]any{
-						"sessionId": p.SessionID,
-						"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "resolved:" + string(resRaw)}},
-					},
-				})
+					})
+					// Wait indefinitely for human decision.
+					resRaw := <-permResultCh
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": p.SessionID,
+							"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "resolved:" + string(resRaw)}},
+						},
+					})
 					send(map[string]any{
 						"jsonrpc": "2.0",
 						"id":      reqID,
@@ -834,6 +837,269 @@ func doReq(t *testing.T, method, url, token string, body io.Reader, contentType 
 		t.Fatalf("%s %s failed: %v", method, url, err)
 	}
 	return resp
+}
+
+func TestProjectFilesContract(t *testing.T) {
+	ts, srv, token, root := setupTestServer(t)
+	if err := os.Mkdir(filepath.Join(root, "src"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"src/A.go", "src/z.txt"} {
+		if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(name)), []byte("text\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name, project, query, path string
+		status, total              int
+		files                      []string
+		truncated                  bool
+	}{
+		{name: "default", project: "demo", status: 200, total: 4, files: []string{"bin.dat", "hello.go", "src/A.go", "src/z.txt"}},
+		{name: "query", project: "demo", query: "q=.GO", status: 200, total: 2, files: []string{"hello.go", "src/A.go"}},
+		{name: "limit", project: "demo", query: "limit=1", status: 200, total: 4, files: []string{"bin.dat"}, truncated: true},
+		{name: "clamped limit", project: "demo", query: "limit=3000", status: 200, total: 4, files: []string{"bin.dat", "hello.go", "src/A.go", "src/z.txt"}},
+		{name: "subdirectory", project: "demo", query: "path=src/../src", path: "src", status: 200, total: 2, files: []string{"src/A.go", "src/z.txt"}},
+		{name: "empty result", project: "demo", query: "q=absent", status: 200, files: []string{}},
+		{name: "invalid limit", project: "demo", query: "limit=x", status: 400},
+		{name: "zero limit", project: "demo", query: "limit=0", status: 400},
+		{name: "negative limit", project: "demo", query: "limit=-1", status: 400},
+		{name: "empty limit", project: "demo", query: "limit=", status: 400},
+		{name: "missing path", project: "demo", query: "path=absent", status: 404},
+		{name: "not directory", project: "demo", query: "path=hello.go", status: 400},
+		{name: "escape", project: "demo", query: "path=..", status: 403},
+		{name: "credentials", project: "demo", query: "path=.gemini.", status: 403},
+		{name: "missing project", project: "absent", status: 404},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := doReq(t, "GET", ts.URL+"/api/v1/projects/"+tc.project+"/files?"+tc.query, token, nil, "")
+			defer resp.Body.Close()
+			if resp.StatusCode != tc.status {
+				body, _ := io.ReadAll(resp.Body)
+				t.Fatalf("status %d, want %d: %s", resp.StatusCode, tc.status, body)
+			}
+			if tc.status != http.StatusOK {
+				return
+			}
+			var got struct {
+				ProjectID string              `json:"project_id"`
+				Path      string              `json:"path"`
+				Files     []fsgit.IndexedFile `json:"files"`
+				Total     int                 `json:"total"`
+				Truncated bool                `json:"truncated"`
+			}
+			if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+				t.Fatal(err)
+			}
+			paths := make([]string, 0, len(got.Files))
+			for _, file := range got.Files {
+				paths = append(paths, file.Path)
+			}
+			if got.ProjectID != "demo" || got.Path != tc.path || got.Total != tc.total || got.Truncated != tc.truncated || got.Files == nil || !reflect.DeepEqual(paths, tc.files) {
+				t.Fatalf("unexpected index: %+v, paths %v", got, paths)
+			}
+		})
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	req := httptest.NewRequest("GET", "/api/v1/projects/demo/files", nil).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	var timedOut apiErrorEnvelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &timedOut); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusGatewayTimeout || timedOut.Error.Code != CodeInternalError || timedOut.Error.Message != "file index timed out" {
+		t.Fatalf("timeout response: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestProjectGitShowContract(t *testing.T) {
+	ts, _, token, root := setupTestServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), fsgit.DefaultGitTimeout)
+	defer cancel()
+	commits, err := fsgit.GitLog(ctx, root, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, hash string
+		status     int
+	}{
+		{"commit", commits[0].Hash, 200},
+		{"flag", "--stat", 400},
+		{"path injection", "HEAD:../.gemini", 400},
+		{"empty", "", 400},
+		{"unknown commit", strings.Repeat("f", 40), 404},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := doReq(t, "GET", ts.URL+"/api/v1/projects/demo/git/show?hash="+url.QueryEscape(tc.hash), token, nil, "")
+			defer resp.Body.Close()
+			if resp.StatusCode != tc.status {
+				body, _ := io.ReadAll(resp.Body)
+				t.Fatalf("status %d, want %d: %s", resp.StatusCode, tc.status, body)
+			}
+			if tc.status == http.StatusOK {
+				var got fsgit.GitShowResult
+				if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+					t.Fatal(err)
+				}
+				if got.Hash != commits[0].Hash || got.ShortHash == "" || got.Author != "Tester" || got.Email != "t@example.com" || got.Date == "" || got.Subject != "initial commit" || got.Message != got.Subject || !strings.Contains(got.Stat, "hello.go") || !strings.Contains(got.Diff, "diff --git a/hello.go b/hello.go") || got.Truncated {
+					t.Fatalf("unexpected show: %+v", got)
+				}
+			} else {
+				var got apiErrorEnvelope
+				if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+					t.Fatal(err)
+				}
+				want := CodeBadRequest
+				if tc.status == 404 {
+					want = CodeNotFound
+				}
+				if got.Error.Code != want {
+					t.Fatalf("error code %s, want %s", got.Error.Code, want)
+				}
+			}
+		})
+	}
+}
+
+func TestPatchSessionMetadataContract(t *testing.T) {
+	ts, srv, token, root := setupTestServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	const id = "metadata-session"
+	if err := srv.store.UpsertSession(ctx, store.Session{SessionID: id, ProjectID: "demo", Cwd: root, Title: "Original"}); err != nil {
+		t.Fatal(err)
+	}
+	peer := dialLifecyclePeer(t, ctx, ts.URL, token, "")
+	readLifecyclePeerSnapshot(t, ctx, peer)
+	for _, tc := range []struct {
+		name, sessionID, body string
+		status                int
+	}{
+		{"empty patch", id, `{}`, 400},
+		{"null patch", id, `{"title":null,"pinned":null}`, 400},
+		{"blank title", id, `{"title":"  "}`, 400},
+		{"long title", id, `{"title":"` + strings.Repeat("界", 201) + `"}`, 400},
+		{"invalid type", id, `{"pinned":"true"}`, 400},
+		{"invalid json", id, `{`, 400},
+		{"oversized body", id, `{"title":"` + strings.Repeat("x", 64<<10) + `"}`, 400},
+		{"missing session", "absent", `{"pinned":true}`, 404},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := doReq(t, "PATCH", ts.URL+"/api/v1/sessions/"+tc.sessionID, token, strings.NewReader(tc.body), "application/json")
+			defer resp.Body.Close()
+			var got apiErrorEnvelope
+			if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+				t.Fatal(err)
+			}
+			want := CodeBadRequest
+			if tc.status == 404 {
+				want = CodeNotFound
+			}
+			if resp.StatusCode != tc.status || got.Error.Code != want {
+				t.Fatalf("status %d, error %+v", resp.StatusCode, got)
+			}
+		})
+	}
+	var first store.Session
+	for i, body := range []string{`{"title":"  Renamed  ","pinned":true,"archived":true}`, `{"pinned":true,"archived":true}`, `{"pinned":false,"archived":false}`} {
+		resp := doReq(t, "PATCH", ts.URL+"/api/v1/sessions/"+id, token, strings.NewReader(body), "application/json")
+		var got struct {
+			Session store.Session `json:"session"`
+		}
+		err := json.NewDecoder(resp.Body).Decode(&got)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("patch %d: status %d, error %v", i, resp.StatusCode, err)
+		}
+		pinned := i < 2
+		if got.Session.Title != "Renamed" || got.Session.Pinned != pinned || got.Session.Archived != pinned {
+			t.Fatalf("patch %d: %+v", i, got.Session)
+		}
+		if i == 0 {
+			first = got.Session
+			if first.PinnedAt == "" || first.ArchivedAt == "" {
+				t.Fatalf("missing metadata timestamps: %+v", first)
+			}
+		} else if got.Session.UpdatedAt != first.UpdatedAt || (i == 1 && (got.Session.PinnedAt != first.PinnedAt || got.Session.ArchivedAt != first.ArchivedAt)) || (i == 2 && (got.Session.PinnedAt != "" || got.Session.ArchivedAt != "")) {
+			t.Fatalf("patch %d changed timestamps unexpectedly: %+v", i, got.Session)
+		}
+		persisted, err := srv.store.GetSession(ctx, id)
+		if err != nil || !reflect.DeepEqual(*persisted, got.Session) {
+			t.Fatalf("patch not persisted: %+v (%v)", persisted, err)
+		}
+		ev := waitForLifecyclePeerEvent(t, ctx, peer, "session.updated", id)
+		var payload struct {
+			Session store.Session `json:"session"`
+		}
+		if err := json.Unmarshal(ev.Payload, &payload); err != nil || ev.Type != "session.updated" || ev.SessionID != id || ev.Seq <= 0 || !reflect.DeepEqual(payload.Session, got.Session) {
+			t.Fatalf("unexpected broadcast: %+v (%v)", ev, err)
+		}
+		if i == 0 {
+			for _, query := range []string{"", "?include_archived=true", "?include_archived=false", "?include_archived=invalid"} {
+				resp := doReq(t, "GET", ts.URL+"/api/v1/sessions"+query, token, nil, "")
+				if query == "?include_archived=invalid" {
+					resp.Body.Close()
+					if resp.StatusCode != http.StatusBadRequest {
+						t.Fatalf("invalid archive filter: %d", resp.StatusCode)
+					}
+					continue
+				}
+				var list struct {
+					Sessions []store.Session `json:"sessions"`
+				}
+				err := json.NewDecoder(resp.Body).Decode(&list)
+				resp.Body.Close()
+				if err != nil || resp.StatusCode != http.StatusOK {
+					t.Fatalf("list sessions: status %d (%v)", resp.StatusCode, err)
+				}
+				found := false
+				for _, session := range list.Sessions {
+					if session.SessionID == id {
+						found = true
+					}
+				}
+				if found != (query != "?include_archived=false") {
+					t.Fatalf("filter %q returned session: %v", query, found)
+				}
+			}
+		}
+	}
+	events, err := srv.store.ListSessionEvents(ctx, id, 0, 10)
+	if err != nil || len(events) != 3 {
+		t.Fatalf("metadata event persistence: %v (%v)", events, err)
+	}
+}
+
+func TestWave1RoutesRequireAuthentication(t *testing.T) {
+	ts, _, _, _ := setupTestServer(t)
+	for _, tc := range []struct{ method, path string }{
+		{"GET", "/api/v1/projects/demo/files"},
+		{"GET", "/api/v1/projects/demo/git/show?hash=1234"},
+		{"PATCH", "/api/v1/sessions/absent"},
+	} {
+		resp := doReq(t, tc.method, ts.URL+tc.path, "", strings.NewReader(`{"pinned":true}`), "application/json")
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("%s %s: status %d", tc.method, tc.path, resp.StatusCode)
+		}
+	}
+}
+
+func TestPutSystemProxyAcceptsEnv(t *testing.T) {
+	ts, srv, token, _ := setupTestServer(t)
+	resp := doReq(t, "PUT", ts.URL+"/api/v1/system/proxy", token, strings.NewReader(`{"mode":"env","apply_now":false}`), "application/json")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("env mode: status %d: %s", resp.StatusCode, body)
+	}
+	if srv.cfg.Proxy.Mode != "env" {
+		t.Fatalf("proxy mode %q", srv.cfg.Proxy.Mode)
+	}
 }
 
 func TestEndToEndRESTAuthFilesGitPermissionsAndWSReplay(t *testing.T) {
