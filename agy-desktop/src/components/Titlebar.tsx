@@ -4,6 +4,7 @@ import {
   ChevronDown,
   Command,
   Copy,
+  Flame,
   Minus,
   Monitor,
   PanelLeft,
@@ -18,10 +19,12 @@ import {
 import * as tauri from '../api/tauri';
 import { collectChildSessionIds } from '../state/childSessions';
 import { useAppStore } from '../state/useAppStore';
+import { GitBranchSwitcher } from './BranchSwitcher';
 import { APP_NAME, BrandMark } from './BrandMark';
 
 export function Titlebar() {
   const servers = useAppStore((s) => s.servers);
+  const activeServerId = useAppStore((s) => s.activeServerId);
   const sessionsByServer = useAppStore((s) => s.sessionsByServer);
   const parkedBySession = useAppStore((s) => s.parkedBySession);
   const pendingPermissions = useAppStore((s) => s.pendingPermissions);
@@ -58,6 +61,40 @@ export function Titlebar() {
     return () => document.removeEventListener('mousedown', onDocClick);
   }, [missionControlOpen, setMissionControlOpen]);
 
+  const activeServer = useMemo(
+    () => servers.find((s) => s.id === activeServerId) ?? servers[0] ?? null,
+    [servers, activeServerId]
+  );
+
+  const warmPool = activeServer?.info?.warm_pool;
+
+  const warmPoolSummary = useMemo(() => {
+    if (!warmPool?.enabled) return null;
+    const paused = Boolean(warmPool.paused_reason?.trim());
+    const warming = warmPool.warming_count > 0;
+    const ready = warmPool.ready_count;
+    const dotClass = paused
+      ? 'bg-[var(--warn)]'
+      : warming
+        ? 'agy-pulse bg-[var(--accent)]'
+        : ready > 0
+          ? 'bg-[var(--ok)]'
+          : 'bg-[var(--ink-faint)]';
+    const parts = [
+      `预热池 (Warm Pool): 就绪 ${ready}`,
+      warming ? `预热中 ${warmPool.warming_count}` : null,
+      `命中 ${warmPool.hits} / 未命中 ${warmPool.misses}`,
+      paused ? `已暂停 (${warmPool.paused_reason})` : null,
+    ].filter(Boolean);
+    return {
+      ready,
+      warming,
+      paused,
+      dotClass,
+      tooltip: parts.join(' · '),
+    };
+  }, [warmPool]);
+
   const aggregate = useMemo(() => {
     let runningCount = 0;
     const activeItems: {
@@ -81,7 +118,7 @@ export function Titlebar() {
             serverId: srv.id,
             serverName: srv.isLocal ? '此计算机' : srv.name,
             sessionId: sess.session_id,
-            title: sess.title || `Session ${sess.session_id.slice(0, 8)}`,
+            title: sess.title || `对话 ${sess.session_id.slice(0, 8)}`,
             status: sess.status,
           });
         }
@@ -98,15 +135,15 @@ export function Titlebar() {
       data-tauri-drag-region
       className="relative z-30 flex h-[38px] shrink-0 select-none items-center justify-between bg-[var(--bg-shell)] px-2.5"
     >
-      {/* Left: Sidebar toggle + quiet brand mark */}
-      <div className="flex items-center gap-2" data-tauri-drag-region>
+      {/* Left: Sidebar toggle + quiet brand mark + active Git branch switcher */}
+      <div className="flex min-w-0 items-center gap-2" data-tauri-drag-region>
         <button
           type="button"
           data-no-drag
           onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
-          title={sidebarCollapsed ? '展开侧边栏' : '收起侧边栏'}
+          title={sidebarCollapsed ? '展开侧边栏 (Ctrl+B)' : '收起侧边栏 (Ctrl+B)'}
           aria-label="Toggle sidebar"
-          className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
+          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
         >
           <PanelLeft className="h-[15px] w-[15px]" strokeWidth={1.65} />
         </button>
@@ -118,18 +155,20 @@ export function Titlebar() {
             onClick={() => startNewDraft()}
             title="新聊天 (Ctrl+N)"
             aria-label="New chat"
-            className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
           >
             <SquarePen className="h-[15px] w-[15px]" strokeWidth={1.65} />
           </button>
         )}
 
-        <div className="flex items-center gap-1.5 pl-0.5" data-tauri-drag-region>
+        <div className="flex shrink-0 items-center gap-1.5 pl-0.5" data-tauri-drag-region>
           <BrandMark size={16} />
           <span className="text-[12.5px] font-semibold tracking-[-0.01em] text-[var(--ink-secondary)]">
             {APP_NAME}
           </span>
         </div>
+
+        <GitBranchSwitcher />
       </div>
 
       {/* Center: Quiet search trigger + live activity pill ONLY when genuinely running/pending approval */}
@@ -177,7 +216,7 @@ export function Titlebar() {
               <div className="absolute left-1/2 top-9 z-50 w-[360px] -translate-x-1/2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 shadow-[var(--shadow-popover)]">
                 <div className="mb-2 flex items-center justify-between px-1">
                   <span className="text-[11.5px] font-medium text-[var(--ink-muted)]">
-                    任务总览 · 全部机器
+                    任务总览 · 全部设备
                   </span>
                   <span className="text-[11px] text-[var(--ink-faint)]">
                     {servers.length} 台设备
@@ -286,8 +325,23 @@ export function Titlebar() {
         </button>
       </div>
 
-      {/* Right: Quiet toggles & crisp window controls */}
+      {/* Right: Warm-pool indicator, panel toggles & crisp window controls */}
       <div className="flex items-center gap-0.5" data-no-drag>
+        {warmPoolSummary && (
+          <button
+            type="button"
+            data-testid="warm-pool-pill"
+            onClick={() => setActiveModal('settings')}
+            title={warmPoolSummary.tooltip}
+            aria-label={warmPoolSummary.tooltip}
+            className="mr-1 hidden h-6 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 px-2 text-[10.5px] font-medium text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] md:inline-flex"
+          >
+            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${warmPoolSummary.dotClass}`} />
+            <Flame className="h-3 w-3 text-[var(--ink-faint)]" strokeWidth={1.75} />
+            <span className="font-mono tabular-nums">{warmPoolSummary.ready}</span>
+          </button>
+        )}
+
         <button
           type="button"
           onClick={() => setTerminalOpen(!terminalOpen)}
@@ -305,7 +359,7 @@ export function Titlebar() {
         <button
           type="button"
           onClick={() => setRightPaneOpen(!rightPaneOpen)}
-          title="切换右侧检查器 (Diff / 文件 / Swarm)"
+          title="切换右侧检查器 (Diff / 文件与 Git / Swarm)"
           aria-label="Toggle inspector pane"
           className={`flex h-7 w-7 items-center justify-center rounded-lg transition ${
             rightPaneOpen

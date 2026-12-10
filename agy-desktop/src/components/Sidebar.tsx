@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Archive,
+  ArchiveRestore,
+  ArrowUpDown,
   Blocks,
   Check,
   ChevronDown,
+  ChevronRight,
   Code2,
   Command,
   Download,
@@ -13,11 +17,14 @@ import {
   Gauge,
   GitBranch,
   Globe,
+  Keyboard,
   MessageSquare,
   Monitor,
   Moon,
   MoreHorizontal,
   Pencil,
+  Pin,
+  PinOff,
   Plus,
   QrCode,
   Search,
@@ -32,16 +39,28 @@ import {
   X,
 } from 'lucide-react';
 import * as tauri from '../api/tauri';
+import { useImeComposition } from '../lib/ime';
+import {
+  extractWorktreeLabel,
+  getThreadActivityStyle,
+  loadSidebarSortMode,
+  matchesThreadSearch,
+  orderSessionsWithBranches,
+  resolveThreadActivity,
+  saveSidebarSortMode,
+  type SidebarSortMode,
+  type ThreadActivityContext,
+} from '../lib/threadStatus';
+import { collectChildSessionIds } from '../state/childSessions';
 import {
   PROJECT_FILTER_NONE,
   sessionKey,
   useAppStore,
 } from '../state/useAppStore';
-import { collectChildSessionIds } from '../state/childSessions';
 import type { ManagedServer, ProjectSummary, SessionSummary, ThemeMode } from '../types/models';
 import { downloadTextFile, exportSessionAsMarkdown } from '../utils/format';
-import { useImeComposition } from '../lib/ime';
 import { AnchoredMenu, MenuItem, MenuLabel, MenuSeparator } from './Menu';
+import { ConfirmDialog } from './modals/ConfirmDialog';
 
 const MAX_COLLAPSED_THREADS = 5;
 
@@ -77,6 +96,8 @@ export function Sidebar() {
   const sessionSearchQuery = useAppStore((s) => s.sessionSearchQuery);
   const chatItemsBySession = useAppStore((s) => s.chatItemsBySession);
   const parkedBySession = useAppStore((s) => s.parkedBySession);
+  const unreadBySession = useAppStore((s) => s.unreadBySession);
+  const pendingPermissions = useAppStore((s) => s.pendingPermissions);
   const draftProjectId = useAppStore((s) => s.draftProjectId);
   const themeMode = useAppStore((s) => s.preferences.theme);
   const activityBySession = useAppStore((s) => s.activityBySession);
@@ -85,12 +106,15 @@ export function Sidebar() {
   const selectServer = useAppStore((s) => s.selectServer);
   const setProjectFilter = useAppStore((s) => s.setProjectFilter);
   const openLocalFolder = useAppStore((s) => s.openLocalFolder);
+  const addProjectPath = useAppStore((s) => s.addProjectPath);
   const removeProject = useAppStore((s) => s.removeProject);
   const setSessionSearchQuery = useAppStore((s) => s.setSessionSearchQuery);
   const selectSession = useAppStore((s) => s.selectSession);
   const startNewDraft = useAppStore((s) => s.startNewDraft);
   const patchSessionMeta = useAppStore((s) => s.patchSessionMeta);
   const deleteSession = useAppStore((s) => s.deleteSession);
+  const fetchSessionItemsForExport = useAppStore((s) => s.fetchSessionItemsForExport);
+  const pushToast = useAppStore((s) => s.pushToast);
   const setActiveModal = useAppStore((s) => s.setActiveModal);
   const setTheme = useAppStore((s) => s.setTheme);
 
@@ -98,14 +122,26 @@ export function Sidebar() {
   const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
   const [rowMenu, setRowMenu] = useState<RowMenu>(null);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [sortMode, setSortMode] = useState<SidebarSortMode>(() => loadSidebarSortMode());
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const [archivedOpen, setArchivedOpen] = useState(false);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
+  const [pendingDelete, setPendingDelete] = useState<SessionSummary | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [remoteProjOpen, setRemoteProjOpen] = useState(false);
+  const [remoteProjPath, setRemoteProjPath] = useState('');
+  const [remoteProjName, setRemoteProjName] = useState('');
+  const [addingRemoteProj, setAddingRemoteProj] = useState(false);
+
   const renameIme = useImeComposition();
+  const searchIme = useImeComposition();
+  const remoteProjIme = useImeComposition();
 
   const machineRef = useRef<HTMLButtonElement>(null);
   const settingsRef = useRef<HTMLButtonElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const remoteProjInputRef = useRef<HTMLInputElement>(null);
 
   const closeRowMenu = useCallback(() => setRowMenu(null), []);
   const closeMachineMenu = useCallback(() => setMachineMenuOpen(false), []);
@@ -119,12 +155,18 @@ export function Sidebar() {
   const projects = projectsByServer[activeServerId] ?? [];
   const allSessions = sessionsByServer[activeServerId] ?? [];
 
+  const projectById = useMemo(() => {
+    const map = new Map<string, ProjectSummary>();
+    for (const p of projects) map.set(p.id, p);
+    return map;
+  }, [projects]);
+
   const activeSession = useMemo(
     () => allSessions.find((s) => s.session_id === activeSessionId) ?? null,
     [allSessions, activeSessionId]
   );
 
-  const searchQuery = sessionSearchQuery.trim().toLowerCase();
+  const searchQuery = sessionSearchQuery.trim();
 
   // Subagent / Swarm-worker sessions live in the right Swarm panel, never as top-level threads.
   const childSessionIds = useMemo(
@@ -132,64 +174,80 @@ export function Sidebar() {
     [activeServerId, allSessions, activityBySession, childSessionRegistry]
   );
 
+  const activityContext = useMemo<ThreadActivityContext>(() => {
+    const pendingPermissionSessionIds = new Set<string>();
+    for (const perm of pendingPermissions) {
+      if (perm.server_id === activeServerId) {
+        pendingPermissionSessionIds.add(perm.session_id);
+      }
+    }
+    const parkedSessionIds = new Set<string>();
+    const unreadSessionIds = new Set<string>();
+    const prefix = `${activeServerId}::`;
+    for (const [k, v] of Object.entries(parkedBySession)) {
+      if (v && k.startsWith(prefix)) {
+        parkedSessionIds.add(k.slice(prefix.length));
+      }
+    }
+    for (const [k, v] of Object.entries(unreadBySession)) {
+      if (v && k.startsWith(prefix)) {
+        unreadSessionIds.add(k.slice(prefix.length));
+      }
+    }
+    return {
+      pendingPermissionSessionIds,
+      parkedSessionIds,
+      unreadSessionIds,
+    };
+  }, [activeServerId, pendingPermissions, parkedBySession, unreadBySession]);
+
   useEffect(() => {
     if (searchOpen) requestAnimationFrame(() => searchInputRef.current?.focus());
   }, [searchOpen]);
 
-  // Group sessions by project_id + a dedicated No Project group, keeping forked child branches indented beneath parents
-  const { sessionsByProject, projectlessSessions } = useMemo(() => {
-    const matchesSearch = (sess: SessionSummary) => {
-      if (!searchQuery) return true;
-      return (
-        sess.title.toLowerCase().includes(searchQuery) ||
-        sess.session_id.toLowerCase().includes(searchQuery) ||
-        sess.cwd.toLowerCase().includes(searchQuery) ||
-        (sess.branch_label ?? '').toLowerCase().includes(searchQuery)
-      );
-    };
+  useEffect(() => {
+    if (remoteProjOpen) requestAnimationFrame(() => remoteProjInputRef.current?.focus());
+  }, [remoteProjOpen]);
+
+  useEffect(() => {
+    setRemoteProjOpen(false);
+    setRemoteProjPath('');
+    setRemoteProjName('');
+  }, [activeServerId]);
+
+  const toggleSortMode = () => {
+    setSortMode((prev) => {
+      const next: SidebarSortMode = prev === 'recent' ? 'activity' : 'recent';
+      saveSidebarSortMode(next);
+      return next;
+    });
+  };
+
+  // Partition non-child sessions into Pinned, Project-grouped, No-Project, and Archived.
+  const { pinnedSessions, sessionsByProject, projectlessSessions, archivedSessions } = useMemo(() => {
     const projectIds = new Set(projects.map((p) => p.id));
     const byProject: Record<string, SessionSummary[]> = {};
     const projectless: SessionSummary[] = [];
+    const pinned: SessionSummary[] = [];
+    const archived: SessionSummary[] = [];
 
     for (const p of projects) {
       byProject[p.id] = [];
     }
 
-    const sortSessions = (list: SessionSummary[]) => {
-      const sorted = [...list].sort((a, b) =>
-        (b.updated_at || b.created_at || '').localeCompare(a.updated_at || a.created_at || '')
-      );
-      const byId = new Map(sorted.map((s) => [s.session_id, s]));
-      const childrenByParent = new Map<string, SessionSummary[]>();
-      const roots: SessionSummary[] = [];
-      for (const s of sorted) {
-        if (s.parent_session_id && byId.has(s.parent_session_id)) {
-          const arr = childrenByParent.get(s.parent_session_id) ?? [];
-          arr.push(s);
-          childrenByParent.set(s.parent_session_id, arr);
-        } else {
-          roots.push(s);
-        }
-      }
-      const ordered: SessionSummary[] = [];
-      const visited = new Set<string>();
-      const visit = (s: SessionSummary) => {
-        if (visited.has(s.session_id)) return;
-        visited.add(s.session_id);
-        ordered.push(s);
-        const kids = childrenByParent.get(s.session_id);
-        if (kids) {
-          for (const k of kids) visit(k);
-        }
-      };
-      for (const r of roots) visit(r);
-      for (const s of sorted) visit(s);
-      return ordered;
-    };
-
     for (const sess of allSessions) {
       if (childSessionIds.has(sess.session_id) && sess.session_id !== activeSessionId) continue;
-      if (!matchesSearch(sess)) continue;
+      const proj = sess.project_id ? projectById.get(sess.project_id) : undefined;
+      if (!matchesThreadSearch(sess, searchQuery, proj)) continue;
+
+      if (sess.archived) {
+        archived.push(sess);
+        continue;
+      }
+      if (sess.pinned) {
+        pinned.push(sess);
+        continue;
+      }
       if (sess.project_id && projectIds.has(sess.project_id)) {
         byProject[sess.project_id].push(sess);
       } else {
@@ -198,23 +256,36 @@ export function Sidebar() {
     }
 
     for (const pid of Object.keys(byProject)) {
-      byProject[pid] = sortSessions(byProject[pid]);
+      byProject[pid] = orderSessionsWithBranches(byProject[pid], sortMode, activityContext);
     }
+
     return {
+      pinnedSessions: orderSessionsWithBranches(pinned, sortMode, activityContext),
       sessionsByProject: byProject,
-      projectlessSessions: sortSessions(projectless),
+      projectlessSessions: orderSessionsWithBranches(projectless, sortMode, activityContext),
+      archivedSessions: orderSessionsWithBranches(archived, 'recent', activityContext),
     };
-  }, [projects, allSessions, searchQuery, childSessionIds, activeSessionId]);
+  }, [
+    projects,
+    projectById,
+    allSessions,
+    searchQuery,
+    childSessionIds,
+    activeSessionId,
+    sortMode,
+    activityContext,
+  ]);
 
   const proxyBadge = useMemo(() => {
     const p = activeServer?.proxyStatus;
     if (!p) return { label: '未知', tone: 'muted' as const };
     if (p.reload_pending) return { label: '待重载', tone: 'warn' as const };
     if (p.mode === 'direct' || !p.enabled) return { label: '直连', tone: 'muted' as const };
-    const host = (p.https_proxy || p.http_proxy || p.all_proxy || '系统代理')
+    const fallback = p.mode === 'env' ? '环境变量' : '系统代理';
+    const host = (p.https_proxy || p.http_proxy || p.all_proxy || fallback)
       .replace(/^https?:\/\//i, '')
       .replace(/\/$/, '');
-    return { label: host || '系统代理', tone: 'ok' as const };
+    return { label: host || fallback, tone: 'ok' as const };
   }, [activeServer]);
 
   const proxyDotClass =
@@ -224,8 +295,13 @@ export function Sidebar() {
         ? 'agy-pulse bg-[var(--warn)]'
         : 'bg-[var(--ink-faint)]';
 
-  const handleExportSession = (sess: SessionSummary, format: 'md' | 'json') => {
-    const items = chatItemsBySession[sessionKey(activeServerId, sess.session_id)] ?? [];
+  const handleExportSession = async (sess: SessionSummary, format: 'md' | 'json') => {
+    const sk = sessionKey(activeServerId, sess.session_id);
+    let items = chatItemsBySession[sk] ?? [];
+    if (items.length === 0) {
+      pushToast({ kind: 'info', title: '正在加载完整对话记录…' });
+      items = await fetchSessionItemsForExport(activeServerId, sess.session_id);
+    }
     const safeName = (sess.title || sess.session_id).replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 40);
     if (format === 'md') {
       downloadTextFile(`${safeName}.md`, exportSessionAsMarkdown(sess, items), 'text/markdown;charset=utf-8');
@@ -251,43 +327,75 @@ export function Sidebar() {
     }
   };
 
+  const handleAddRemoteProject = async () => {
+    const cleanPath = remoteProjPath.trim();
+    if (!cleanPath) return;
+    setAddingRemoteProj(true);
+    try {
+      await addProjectPath(cleanPath, remoteProjName.trim() || undefined);
+      setRemoteProjPath('');
+      setRemoteProjName('');
+      setRemoteProjOpen(false);
+    } finally {
+      setAddingRemoteProj(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!pendingDelete) return;
+    setDeleting(true);
+    try {
+      await deleteSession(activeServerId, pendingDelete.session_id);
+      setPendingDelete(null);
+    } finally {
+      setDeleting(false);
+    }
+  };
+
   const menuThread =
     rowMenu?.kind === 'thread' ? allSessions.find((s) => s.session_id === rowMenu.id) ?? null : null;
   const menuProject: ProjectSummary | null =
     rowMenu?.kind === 'project' ? projects.find((p) => p.id === rowMenu.id) ?? null : null;
 
-  const renderThreadRow = (sess: SessionSummary, isBranchChild: boolean) => {
+  const renderThreadRow = (
+    sess: SessionSummary,
+    isBranchChild: boolean,
+    opts?: { showProjectHint?: boolean; compactIndent?: boolean }
+  ) => {
     const isSelected = sess.session_id === activeSessionId;
     const isRenaming = renamingId === sess.session_id;
-    const sk = sessionKey(activeServerId, sess.session_id);
-    const isParked = Boolean(sess.parked_waiting_subagents || parkedBySession[sk]);
-    const showLiveDot =
-      !isParked &&
-      (sess.status === 'running' || sess.status === 'waiting_permission' || sess.status === 'error');
+    const activity = resolveThreadActivity(sess, activityContext);
+    const activityStyle = getThreadActivityStyle(activity);
     const menuOpenHere = rowMenu?.kind === 'thread' && rowMenu.id === sess.session_id;
     const age = compactAge(sess.updated_at || sess.created_at);
+    const worktreeLabel = extractWorktreeLabel(sess.worktree_path);
+    const projHint = opts?.showProjectHint && sess.project_id ? projectById.get(sess.project_id)?.name : '';
 
     return (
       <div
         key={sess.session_id}
+        data-testid={`thread-row-${sess.session_id}`}
         className={`group relative flex h-[30px] items-center gap-1.5 rounded-[9px] pr-1 transition ${
-          isBranchChild ? 'pl-[40px]' : 'pl-[28px]'
+          isBranchChild ? 'pl-[40px]' : opts?.compactIndent ? 'pl-[12px]' : 'pl-[28px]'
         } ${
           isSelected || menuOpenHere
             ? 'bg-[var(--bg-surface-active)] font-medium text-[var(--ink-primary)]'
             : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]'
         }`}
       >
-        {showLiveDot && (
+        {activityStyle.show && (
           <span
-            aria-label={sess.status}
-            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-              sess.status === 'waiting_permission'
-                ? 'agy-pulse bg-[var(--warn)]'
-                : sess.status === 'running'
-                  ? 'agy-pulse bg-[var(--accent)]'
-                  : 'bg-[var(--danger)]'
-            }`}
+            aria-label={activityStyle.label}
+            title={activityStyle.labelZh}
+            data-testid={`thread-status-dot-${activity}`}
+            className={`h-1.5 w-1.5 shrink-0 rounded-full ${activityStyle.dotClass}`}
+          />
+        )}
+        {sess.pinned && !activityStyle.show && (
+          <Pin
+            className="h-2.5 w-2.5 shrink-0 text-[var(--ink-faint)]"
+            strokeWidth={1.8}
+            aria-label="Pinned thread"
           />
         )}
         {(isBranchChild || sess.parent_session_id) && (
@@ -301,6 +409,7 @@ export function Sidebar() {
         {isRenaming ? (
           <input
             autoFocus
+            aria-label="Rename thread"
             value={renameDraft}
             onChange={(e) => setRenameDraft(e.target.value)}
             onBlur={() => commitRename(sess.session_id)}
@@ -320,12 +429,29 @@ export function Sidebar() {
               setRenamingId(sess.session_id);
               setRenameDraft(sess.title || '');
             }}
-            title={sess.title || `Thread ${sess.session_id.slice(0, 8)}`}
+            title={
+              [
+                sess.title || `对话 ${sess.session_id.slice(0, 8)}`,
+                projHint ? `项目: ${projHint}` : null,
+                sess.worktree_path ? `Worktree: ${sess.worktree_path}` : null,
+              ]
+                .filter(Boolean)
+                .join(' · ')
+            }
             className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
           >
             <span className="codex-fade-mask block min-w-0 flex-1 overflow-hidden whitespace-nowrap text-[13px] leading-[18px]">
               {sess.title || `对话 ${sess.session_id.slice(0, 8)}`}
             </span>
+            {worktreeLabel && (
+              <span
+                data-testid={`thread-worktree-${sess.session_id}`}
+                title={`Worktree: ${sess.worktree_path}`}
+                className="max-w-[64px] shrink-0 truncate rounded bg-[var(--bg-surface-subtle)] px-1 py-0.2 font-mono text-[9.5px] text-[var(--ink-muted)] ring-1 ring-[var(--border-subtle)]"
+              >
+                {worktreeLabel}
+              </span>
+            )}
             {sess.pool === 'sandbox' && (
               <Shield className="h-3 w-3 shrink-0 text-[var(--ok)]" aria-label="Sandbox thread" />
             )}
@@ -414,6 +540,8 @@ export function Sidebar() {
     { id: 'light', label: '浅色', aria: 'Light theme', icon: Sun },
     { id: 'dark', label: '深色', aria: 'Dark theme', icon: Moon },
   ];
+
+  const showArchivedList = archivedOpen || (Boolean(searchQuery) && archivedSessions.length > 0);
 
   return (
     <aside
@@ -529,14 +657,20 @@ export function Sidebar() {
 
         {searchOpen || searchQuery.length > 0 ? (
           <div className="relative flex h-8 items-center">
-            <Search className="pointer-events-none absolute left-2.5 h-[15px] w-[15px] text-[var(--ink-faint)]" strokeWidth={1.65} />
+            <Search
+              className="pointer-events-none absolute left-2.5 h-[15px] w-[15px] text-[var(--ink-faint)]"
+              strokeWidth={1.65}
+            />
             <input
               ref={searchInputRef}
               type="text"
+              data-sidebar-filter="true"
               aria-label="Search threads input"
               value={sessionSearchQuery}
               onChange={(e) => setSessionSearchQuery(e.target.value)}
+              {...searchIme.compositionProps}
               onKeyDown={(e) => {
+                if (searchIme.isComposing(e)) return;
                 if (e.key === 'Escape') {
                   setSessionSearchQuery('');
                   setSearchOpen(false);
@@ -545,7 +679,7 @@ export function Sidebar() {
               onBlur={() => {
                 if (!sessionSearchQuery) setSearchOpen(false);
               }}
-              placeholder="搜索对话或路径…"
+              placeholder="筛选标题、项目或分支…"
               className="h-8 w-full rounded-[10px] bg-[var(--bg-surface)] pl-8 pr-7 text-[12.5px] text-[var(--ink-primary)] ring-1 ring-[var(--border-subtle)] placeholder:text-[var(--ink-faint)] focus:ring-[var(--border-focus)] focus:outline-none"
             />
             <button
@@ -566,31 +700,158 @@ export function Sidebar() {
             type="button"
             onClick={() => setSearchOpen(true)}
             aria-label="Search threads"
-            title="筛选对话"
-            className="flex h-8 w-full items-center gap-2.5 rounded-[10px] px-2.5 text-[13.5px] text-[var(--ink-primary)] transition hover:bg-[var(--bg-surface-hover)]"
+            title="筛选对话 (Ctrl+Shift+F)"
+            className="group flex h-8 w-full items-center gap-2.5 rounded-[10px] px-2.5 text-[13.5px] text-[var(--ink-primary)] transition hover:bg-[var(--bg-surface-hover)]"
           >
             <Search className="h-[15px] w-[15px] text-[var(--ink-secondary)]" strokeWidth={1.65} />
-            <span>搜索</span>
+            <span className="flex-1 text-left">搜索</span>
+            <kbd className="hidden rounded-md px-1 text-[10px] font-normal text-[var(--ink-faint)] group-hover:inline">
+              Ctrl ⇧ F
+            </kbd>
           </button>
         )}
       </div>
 
-      {/* Project-grouped thread tree */}
+      {/* Scrollable Thread Tree: Pinned + Projects + No Project + Archived */}
       <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+        {/* Pinned Section */}
+        {pinnedSessions.length > 0 && (
+          <div data-testid="pinned-threads-section" className="mb-3">
+            <div className="mb-1 flex h-6 items-center gap-1.5 pl-2.5 pr-1">
+              <Pin className="h-3 w-3 text-[var(--ink-faint)]" strokeWidth={1.75} />
+              <span className="text-[11.5px] font-medium text-[var(--ink-faint)]">
+                置顶 ({pinnedSessions.length})
+              </span>
+            </div>
+            <div className="space-y-0.5">
+              {pinnedSessions.map((sess) =>
+                renderThreadRow(sess, false, { showProjectHint: true, compactIndent: true })
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Projects Header: Sort toggle + Add Folder / Remote Project */}
         <div className="mb-1 flex h-6 items-center justify-between pl-2.5 pr-1">
           <span className="text-[11.5px] font-medium text-[var(--ink-faint)]">项目</span>
-          {activeServer?.isLocal && (
+          <div className="flex items-center gap-0.5">
             <button
               type="button"
-              onClick={() => void openLocalFolder()}
-              title="打开本地文件夹"
-              aria-label="Open local folder"
-              className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-faint)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
+              data-testid="sidebar-sort-toggle"
+              aria-label="Sort threads"
+              title={
+                sortMode === 'activity'
+                  ? '当前按活跃优先级排序（待审批 > 失败 > 运行 > 未读 > 最近），点击切换为按最近时间'
+                  : '当前按最近时间排序，点击切换为按活跃优先级（待审批 / 失败 / 运行置前）'
+              }
+              onClick={toggleSortMode}
+              className={`inline-flex h-5 items-center gap-1 rounded-md px-1.5 text-[10.5px] font-medium transition ${
+                sortMode === 'activity'
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                  : 'text-[var(--ink-faint)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]'
+              }`}
             >
-              <FolderPlus className="h-3.5 w-3.5" strokeWidth={1.65} />
+              <ArrowUpDown className="h-2.5 w-2.5" strokeWidth={1.85} />
+              <span>{sortMode === 'activity' ? '活跃' : '最近'}</span>
             </button>
-          )}
+
+            {activeServer?.isLocal ? (
+              <button
+                type="button"
+                onClick={() => void openLocalFolder()}
+                title="打开本地文件夹"
+                aria-label="Open local folder"
+                className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-faint)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
+              >
+                <FolderPlus className="h-3.5 w-3.5" strokeWidth={1.65} />
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setRemoteProjOpen((v) => !v)}
+                title="添加远程项目路径"
+                aria-label="Add remote project"
+                aria-expanded={remoteProjOpen}
+                className={`flex h-6 w-6 items-center justify-center rounded-md transition ${
+                  remoteProjOpen
+                    ? 'bg-[var(--bg-surface-active)] text-[var(--ink-primary)]'
+                    : 'text-[var(--ink-faint)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]'
+                }`}
+              >
+                <FolderPlus className="h-3.5 w-3.5" strokeWidth={1.65} />
+              </button>
+            )}
+          </div>
         </div>
+
+        {/* Inline Remote +Project Input Card */}
+        {!activeServer?.isLocal && remoteProjOpen && (
+          <div
+            data-testid="remote-add-project-card"
+            className="mb-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 shadow-[var(--shadow-card)]"
+          >
+            <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-[var(--ink-secondary)]">
+              <span>添加远程项目路径</span>
+              <button
+                type="button"
+                aria-label="Close add remote project"
+                onClick={() => setRemoteProjOpen(false)}
+                className="rounded p-0.5 text-[var(--ink-faint)] hover:text-[var(--ink-primary)]"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+            <div className="space-y-1.5">
+              <input
+                ref={remoteProjInputRef}
+                type="text"
+                aria-label="Remote project path"
+                value={remoteProjPath}
+                onChange={(e) => setRemoteProjPath(e.target.value)}
+                {...remoteProjIme.compositionProps}
+                onKeyDown={(e) => {
+                  if (remoteProjIme.isComposing(e)) return;
+                  if (e.key === 'Enter' && remoteProjPath.trim()) {
+                    e.preventDefault();
+                    void handleAddRemoteProject();
+                  } else if (e.key === 'Escape') {
+                    setRemoteProjOpen(false);
+                  }
+                }}
+                placeholder="/home/user/workspace/app"
+                className="h-7 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2 font-mono text-[11.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-faint)] focus:border-[var(--border-focus)] focus:outline-none"
+              />
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  aria-label="Remote project display name"
+                  value={remoteProjName}
+                  onChange={(e) => setRemoteProjName(e.target.value)}
+                  {...remoteProjIme.compositionProps}
+                  onKeyDown={(e) => {
+                    if (remoteProjIme.isComposing(e)) return;
+                    if (e.key === 'Enter' && remoteProjPath.trim()) {
+                      e.preventDefault();
+                      void handleAddRemoteProject();
+                    } else if (e.key === 'Escape') {
+                      setRemoteProjOpen(false);
+                    }
+                  }}
+                  placeholder="名称（可选）"
+                  className="h-7 min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2 text-[11.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-faint)] focus:border-[var(--border-focus)] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={addingRemoteProj || !remoteProjPath.trim()}
+                  onClick={() => void handleAddRemoteProject()}
+                  className="h-7 shrink-0 rounded-lg bg-[var(--ink-primary)] px-2.5 text-[11.5px] font-medium text-[var(--bg-surface)] transition hover:opacity-90 disabled:opacity-40"
+                >
+                  {addingRemoteProj ? '添加中…' : '添加'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         <div className="space-y-2.5">
           {projects.map((proj) => {
@@ -618,7 +879,7 @@ export function Sidebar() {
                         startNewDraft({ projectId: proj.id, focusComposer: false });
                       }
                     }}
-                    title={proj.path}
+                    title={proj.git_branch ? `${proj.path} (${proj.git_branch})` : proj.path}
                     className="flex min-w-0 flex-1 items-center gap-2 text-left"
                   >
                     {isProjectSelected ? (
@@ -626,7 +887,16 @@ export function Sidebar() {
                     ) : (
                       <Folder className="h-[15px] w-[15px] shrink-0 text-[var(--ink-muted)]" strokeWidth={1.6} />
                     )}
-                    <span className="truncate text-[13.5px] leading-[18px]">{proj.name}</span>
+                    <span className="min-w-0 truncate text-[13.5px] leading-[18px]">{proj.name}</span>
+                    {proj.git_branch && (
+                      <span
+                        data-testid={`project-branch-${proj.id}`}
+                        className="inline-flex max-w-[74px] shrink-0 items-center gap-0.5 rounded-md bg-[var(--bg-surface-subtle)] px-1.5 py-0.2 font-mono text-[10px] font-normal text-[var(--ink-faint)] ring-1 ring-[var(--border-subtle)] group-hover:hidden"
+                      >
+                        <GitBranch className="h-2.5 w-2.5 shrink-0 opacity-75" strokeWidth={1.75} />
+                        <span className="truncate">{proj.git_branch}</span>
+                      </span>
+                    )}
                     {proj.dirty_count > 0 && (
                       <span
                         title={`${proj.dirty_count} 个未提交变更`}
@@ -714,9 +984,38 @@ export function Sidebar() {
             {renderGroupThreads('__none__', projectlessSessions)}
           </div>
 
-          {projects.length === 0 && projectlessSessions.length === 0 && (
+          {projects.length === 0 && projectlessSessions.length === 0 && pinnedSessions.length === 0 && (
             <div className="px-3 py-6 text-center text-[12px] text-[var(--ink-faint)]">
               {searchQuery ? '没有匹配的对话' : '打开一个文件夹，或直接在右侧输入开始对话'}
+            </div>
+          )}
+
+          {/* Collapsible Archived Drawer */}
+          {archivedSessions.length > 0 && (
+            <div data-testid="archived-threads-section" className="border-t border-[var(--border-subtle)] pt-2">
+              <button
+                type="button"
+                data-testid="archived-section-toggle"
+                aria-expanded={showArchivedList}
+                onClick={() => setArchivedOpen((v) => !v)}
+                className="flex h-7 w-full items-center gap-1.5 rounded-lg px-2 text-left text-[11.5px] font-medium text-[var(--ink-faint)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-secondary)]"
+              >
+                {showArchivedList ? (
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+                )}
+                <Archive className="h-3 w-3 shrink-0" />
+                <span>已归档 ({archivedSessions.length})</span>
+              </button>
+
+              {showArchivedList && (
+                <div className="mt-1 space-y-0.5 opacity-80">
+                  {archivedSessions.map((sess) =>
+                    renderThreadRow(sess, false, { showProjectHint: true, compactIndent: true })
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -827,6 +1126,15 @@ export function Sidebar() {
             }}
           />
           <MenuItem
+            icon={Keyboard}
+            label="快捷键速查表"
+            trailing={<kbd className="font-sans">?</kbd>}
+            onSelect={() => {
+              setSettingsMenuOpen(false);
+              setActiveModal('shortcuts');
+            }}
+          />
+          <MenuItem
             icon={Settings}
             label="全部设置…"
             onSelect={() => {
@@ -850,6 +1158,16 @@ export function Sidebar() {
         {menuThread && (
           <>
             <MenuItem
+              icon={menuThread.pinned ? PinOff : Pin}
+              label={menuThread.pinned ? '取消置顶' : '置顶对话'}
+              onSelect={() => {
+                const id = menuThread.session_id;
+                const nextPinned = !menuThread.pinned;
+                setRowMenu(null);
+                void patchSessionMeta(activeServerId, id, { pinned: nextPinned });
+              }}
+            />
+            <MenuItem
               icon={Pencil}
               label="重命名"
               onSelect={() => {
@@ -862,16 +1180,28 @@ export function Sidebar() {
               icon={Download}
               label="导出 Markdown"
               onSelect={() => {
-                handleExportSession(menuThread, 'md');
+                const target = menuThread;
                 setRowMenu(null);
+                void handleExportSession(target, 'md');
               }}
             />
             <MenuItem
               icon={FileJson}
               label="导出 JSON"
               onSelect={() => {
-                handleExportSession(menuThread, 'json');
+                const target = menuThread;
                 setRowMenu(null);
+                void handleExportSession(target, 'json');
+              }}
+            />
+            <MenuItem
+              icon={menuThread.archived ? ArchiveRestore : Archive}
+              label={menuThread.archived ? '取消归档' : '归档对话'}
+              onSelect={() => {
+                const id = menuThread.session_id;
+                const nextArchived = !menuThread.archived;
+                setRowMenu(null);
+                void patchSessionMeta(activeServerId, id, { archived: nextArchived });
               }}
             />
             <MenuSeparator />
@@ -880,9 +1210,8 @@ export function Sidebar() {
               label="删除对话"
               danger
               onSelect={() => {
-                const id = menuThread.session_id;
+                setPendingDelete(menuThread);
                 setRowMenu(null);
-                void deleteSession(activeServerId, id);
               }}
             />
           </>
@@ -952,6 +1281,19 @@ export function Sidebar() {
           </>
         )}
       </AnchoredMenu>
+
+      {/* Confirmed destructive delete dialog */}
+      <ConfirmDialog
+        open={Boolean(pendingDelete)}
+        title="确认删除此对话？"
+        description="删除后该对话的历史记录将从当前节点移除，且无法恢复。工作区磁盘文件不受影响。"
+        detail={pendingDelete?.title || pendingDelete?.session_id}
+        confirmLabel="确认删除"
+        destructive
+        busy={deleting}
+        onCancel={() => setPendingDelete(null)}
+        onConfirm={handleConfirmDelete}
+      />
     </aside>
   );
 }
@@ -996,7 +1338,7 @@ function MachineMenuRow({
             {server.isLocal ? 'This PC (Local)' : server.name}
           </div>
           {!server.isLocal && (
-            <div className="truncate text-[10px] text-[var(--ink-faint)]">Direct · No Proxy</div>
+            <div className="truncate text-[10px] text-[var(--ink-faint)]">直连 · 无代理</div>
           )}
         </div>
       </div>
