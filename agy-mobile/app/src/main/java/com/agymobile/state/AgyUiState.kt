@@ -6,12 +6,16 @@ import com.agymobile.model.AgentItem
 import com.agymobile.model.AgentListResponse
 import com.agymobile.model.AttachmentPreviewState
 import com.agymobile.model.ChatItem
+import com.agymobile.model.CheckpointDiffResponse
+import com.agymobile.model.CheckpointInfo
 import com.agymobile.model.ConnectionState
 import com.agymobile.model.ContextUsage
 import com.agymobile.model.FileContentResponse
 import com.agymobile.model.FileTreeEntry
+import com.agymobile.model.GitBranchesResponse
 import com.agymobile.model.GitDiffFile
 import com.agymobile.model.GitLogEntry
+import com.agymobile.model.GitShowResponse
 import com.agymobile.model.GitStatusResponse
 import com.agymobile.model.IndexedFileMatch
 import com.agymobile.model.McpListResponse
@@ -31,6 +35,8 @@ import com.agymobile.model.SessionMetrics
 import com.agymobile.model.SessionStatus
 import com.agymobile.model.SessionSummary
 import com.agymobile.model.SlashCommandItem
+import com.agymobile.model.WarmPoolStatus
+import com.agymobile.model.WorktreePathHelper
 
 enum class WorkspaceTab {
     CHAT,
@@ -120,6 +126,16 @@ data class FileLinkPreviewState(
             start..end
         }
 }
+
+@Immutable
+data class CommitDiffSheetState(
+    val hash: String,
+    val shortHash: String = hash.take(7),
+    val isLoading: Boolean = true,
+    val data: GitShowResponse? = null,
+    val error: String? = null,
+    val unsupported: Boolean = false
+)
 
 enum class MentionSearchStatus {
     IDLE,
@@ -236,14 +252,30 @@ data class AgyUiState(
     val gitLog: List<GitLogEntry> = emptyList(),
     val isLoadingGit: Boolean = false,
     val filesError: String? = null,
+    val commitDiffSheet: CommitDiffSheetState? = null,
+    val gitBranches: GitBranchesResponse? = null,
+    val isLoadingGitBranches: Boolean = false,
+    val isCheckingOutBranch: Boolean = false,
+    val gitBranchesError: String? = null,
+    val gitBranchesUnsupported: Boolean = false,
+    val checkpoints: List<CheckpointInfo> = emptyList(),
+    val isLoadingCheckpoints: Boolean = false,
+    val checkpointsError: String? = null,
+    val checkpointsUnsupported: Boolean = false,
+    val selectedCheckpointTurnId: String? = null,
+    val checkpointDiff: CheckpointDiffResponse? = null,
+    val isLoadingCheckpointDiff: Boolean = false,
+    val checkpointDiffError: String? = null,
+    val isRestoringCheckpoint: Boolean = false,
 
     // Account quota & AI credits
     val quotaSnapshot: QuotaSnapshot? = null,
     val isLoadingQuota: Boolean = false,
     val quotaError: String? = null,
 
-    // Remote server platform & proxy status
+    // Remote server platform, proxy status & ACP warm pool
     val activeServerPlatform: String = "",
+    val warmPoolStatus: WarmPoolStatus? = null,
     val proxyStatus: ProxyStatus? = null,
     val isLoadingProxy: Boolean = false,
     val isUpdatingProxy: Boolean = false,
@@ -316,6 +348,17 @@ data class AgyUiState(
             val filterId = selectedProjectId?.takeUnless { it == PROJECT_FILTER_NONE }
             return projects.firstOrNull { it.id == filterId }
         }
+
+    val activeSessionWorktreePath: String?
+        get() = WorktreePathHelper.deriveSessionWorktreePath(activeSession, activeProject?.path)
+
+    val activeSessionWorktreeSlug: String?
+        get() = WorktreePathHelper.deriveWorktreeSlug(activeSession, activeProject?.path)
+
+    val activeBranchName: String?
+        get() = gitBranches?.current?.ifBlank { null }
+            ?: gitStatus?.branch?.ifBlank { null }
+            ?: activeProject?.gitBranch?.ifBlank { null }
 
     /**
      * Resolves the target workspace for starting a zero-session draft conversation:

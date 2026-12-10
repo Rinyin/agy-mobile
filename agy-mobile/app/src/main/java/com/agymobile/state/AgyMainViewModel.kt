@@ -13,9 +13,12 @@ import com.agymobile.model.AttachmentPreviewState
 import com.agymobile.model.AttachmentSummary
 import com.agymobile.model.AttachmentUploadState
 import com.agymobile.model.BridgeApiException
+import com.agymobile.model.BridgeOptionalResult
 import com.agymobile.model.ChatItem
 import com.agymobile.model.ConnectionState
 import com.agymobile.model.FileMentionMatcher
+import com.agymobile.model.GitCheckoutRequest
+import com.agymobile.model.WorktreePathHelper
 import com.agymobile.model.PendingAttachment
 import com.agymobile.model.PendingPermission
 import com.agymobile.model.PromptMode
@@ -70,6 +73,12 @@ class AgyMainViewModel(
     private var pluginsJob: Job? = null
     private var agentsJob: Job? = null
     private var branchesJob: Job? = null
+    private var commitDiffJob: Job? = null
+    private var gitBranchesJob: Job? = null
+    private var gitCheckoutJob: Job? = null
+    private var checkpointsJob: Job? = null
+    private var checkpointDiffJob: Job? = null
+    private var restoreCheckpointJob: Job? = null
     private var btwJob: Job? = null
     private var draftPrewarmJob: Job? = null
     private var mentionSearchJob: Job? = null
@@ -114,6 +123,7 @@ class AgyMainViewModel(
                         connectionState = nextConnState,
                         authBannerMessage = nextActive?.let { repository.authBanners.value[it] },
                         activeServerPlatform = nextActive?.let { repository.serverPlatforms.value[it] }.orEmpty(),
+                        warmPoolStatus = nextActive?.let { repository.warmPoolStatuses.value[it] },
                         proxyStatus = nextActive?.let { repository.proxyStatuses.value[it] },
                         recentSessionConfig = nextActive?.let { repository.recentSessionConfigs.value[it] }
                     )
@@ -213,6 +223,27 @@ class AgyMainViewModel(
         }
 
         viewModelScope.launch {
+            repository.warmPoolStatuses.collectLatest { map ->
+                val srvId = _uiState.value.activeServerId ?: return@collectLatest
+                _uiState.update { it.copy(warmPoolStatus = map[srvId]) }
+            }
+        }
+
+        viewModelScope.launch {
+            repository.turnCheckpointSignals.collect { key ->
+                val current = _uiState.value
+                val activeKey = if (current.activeServerId != null && current.activeSessionId != null) {
+                    "${current.activeServerId}::${current.activeSessionId}"
+                } else {
+                    null
+                }
+                if (key == activeKey && current.activeProject != null && !current.checkpointsUnsupported) {
+                    loadCheckpoints()
+                }
+            }
+        }
+
+        viewModelScope.launch {
             repository.childSessionRegistry.collectLatest { registry ->
                 _uiState.update { state ->
                     state.copy(
@@ -257,6 +288,7 @@ class AgyMainViewModel(
         pluginsJob = null
         agentsJob?.cancel()
         agentsJob = null
+        cancelWave3Jobs()
         cancelChildInspectorJobs()
         _uiState.update {
             it.copy(
@@ -270,7 +302,25 @@ class AgyMainViewModel(
                 isLoadingQuota = false,
                 quotaError = null,
                 activeServerPlatform = repository.serverPlatforms.value[serverId].orEmpty(),
+                warmPoolStatus = repository.warmPoolStatuses.value[serverId],
                 proxyStatus = repository.proxyStatuses.value[serverId],
+                gitStatus = null,
+                gitLog = emptyList(),
+                commitDiffSheet = null,
+                gitBranches = null,
+                isLoadingGitBranches = false,
+                isCheckingOutBranch = false,
+                gitBranchesError = null,
+                gitBranchesUnsupported = false,
+                checkpoints = emptyList(),
+                isLoadingCheckpoints = false,
+                checkpointsError = null,
+                checkpointsUnsupported = false,
+                selectedCheckpointTurnId = null,
+                checkpointDiff = null,
+                isLoadingCheckpointDiff = false,
+                checkpointDiffError = null,
+                isRestoringCheckpoint = false,
                 isLoadingProxy = false,
                 isUpdatingProxy = false,
                 proxyError = null,
@@ -458,6 +508,7 @@ class AgyMainViewModel(
         agentsJob = null
         branchesJob?.cancel()
         branchesJob = null
+        cancelWave3Jobs()
         btwJob?.cancel()
         btwJob = null
         inFlightThumbnailIds.clear()
@@ -490,10 +541,26 @@ class AgyMainViewModel(
                 openedFile = null,
                 gitStatus = null,
                 gitLog = emptyList(),
+                commitDiffSheet = null,
+                gitBranches = null,
+                isLoadingGitBranches = false,
+                isCheckingOutBranch = false,
+                gitBranchesError = null,
+                gitBranchesUnsupported = false,
+                checkpoints = emptyList(),
+                isLoadingCheckpoints = false,
+                checkpointsError = null,
+                checkpointsUnsupported = false,
+                selectedCheckpointTurnId = null,
+                checkpointDiff = null,
+                isLoadingCheckpointDiff = false,
+                checkpointDiffError = null,
+                isRestoringCheckpoint = false,
                 quotaSnapshot = null,
                 isLoadingQuota = false,
                 quotaError = null,
                 activeServerPlatform = "",
+                warmPoolStatus = null,
                 proxyStatus = null,
                 isLoadingProxy = false,
                 isUpdatingProxy = false,
@@ -543,6 +610,7 @@ class AgyMainViewModel(
         sessionSyncJob?.cancel()
         branchesJob?.cancel()
         branchesJob = null
+        cancelWave3Jobs()
         btwJob?.cancel()
         btwJob = null
         if (!skipActivate) {
@@ -556,7 +624,22 @@ class AgyMainViewModel(
                 availableCommands = emptyList(),
                 sessionBranches = emptyList(),
                 rootBranchSessionId = "",
-                btwCard = null
+                btwCard = null,
+                gitStatus = null,
+                gitLog = emptyList(),
+                commitDiffSheet = null,
+                gitBranches = null,
+                isLoadingGitBranches = false,
+                isCheckingOutBranch = false,
+                gitBranchesError = null,
+                checkpoints = emptyList(),
+                isLoadingCheckpoints = false,
+                checkpointsError = null,
+                selectedCheckpointTurnId = null,
+                checkpointDiff = null,
+                isLoadingCheckpointDiff = false,
+                checkpointDiffError = null,
+                isRestoringCheckpoint = false
             )
         }
 
@@ -617,6 +700,20 @@ class AgyMainViewModel(
             if (!isActive) return@launch
             loadSessionBranchesInternal(serverId, sessionId)
             if (!isActive) return@launch
+            val stateSnapshot = _uiState.value
+            val sess = stateSnapshot.sessions.firstOrNull { it.sessionId == sessionId }
+            val pid = sess?.projectId?.ifBlank { null }
+            if (pid != null) {
+                val projPath = stateSnapshot.projects.firstOrNull { it.id == pid }?.path
+                val wtPath = WorktreePathHelper.deriveSessionWorktreePath(sess, projPath)
+                if (!stateSnapshot.checkpointsUnsupported) {
+                    loadCheckpointsInternal(serverId, sessionId)
+                }
+                if (!stateSnapshot.gitBranchesUnsupported) {
+                    loadGitBranchesInternal(serverId, pid, wtPath)
+                }
+            }
+            if (!isActive) return@launch
             _uiState.update { it.copy(isLoadingHistory = false) }
         }
     }
@@ -656,6 +753,7 @@ class AgyMainViewModel(
         agentsJob = null
         branchesJob?.cancel()
         branchesJob = null
+        cancelWave3Jobs()
         btwJob?.cancel()
         btwJob = null
         failedThumbnailIds.clear()
@@ -685,10 +783,26 @@ class AgyMainViewModel(
                 currentTreePath = "",
                 gitStatus = null,
                 gitLog = emptyList(),
+                commitDiffSheet = null,
+                gitBranches = null,
+                isLoadingGitBranches = false,
+                isCheckingOutBranch = false,
+                gitBranchesError = null,
+                gitBranchesUnsupported = false,
+                checkpoints = emptyList(),
+                isLoadingCheckpoints = false,
+                checkpointsError = null,
+                checkpointsUnsupported = false,
+                selectedCheckpointTurnId = null,
+                checkpointDiff = null,
+                isLoadingCheckpointDiff = false,
+                checkpointDiffError = null,
+                isRestoringCheckpoint = false,
                 quotaSnapshot = null,
                 isLoadingQuota = false,
                 quotaError = null,
                 activeServerPlatform = repository.serverPlatforms.value[serverId].orEmpty(),
+                warmPoolStatus = repository.warmPoolStatuses.value[serverId],
                 proxyStatus = repository.proxyStatuses.value[serverId],
                 isLoadingProxy = false,
                 isUpdatingProxy = false,
@@ -806,6 +920,12 @@ class AgyMainViewModel(
     fun reconnectActiveServer() {
         val serverId = _uiState.value.activeServerId ?: return
         failedThumbnailIds.clear()
+        _uiState.update {
+            it.copy(
+                gitBranchesUnsupported = false,
+                checkpointsUnsupported = false
+            )
+        }
         viewModelScope.launch {
             repository.reconnectServerNow(serverId)
             repository.refreshServer(serverId)
@@ -926,6 +1046,7 @@ class AgyMainViewModel(
         subagentOpenJob = null
         branchesJob?.cancel()
         branchesJob = null
+        cancelWave3Jobs()
         btwJob?.cancel()
         btwJob = null
         _uiState.update {
@@ -942,7 +1063,17 @@ class AgyMainViewModel(
                 activeAgentActivity = null,
                 queuedPrompts = emptyList(),
                 fileLinkPreview = null,
-                openedFile = null
+                openedFile = null,
+                gitStatus = null,
+                gitLog = emptyList(),
+                commitDiffSheet = null,
+                gitBranches = null,
+                gitBranchesError = null,
+                checkpoints = emptyList(),
+                checkpointsError = null,
+                selectedCheckpointTurnId = null,
+                checkpointDiff = null,
+                checkpointDiffError = null
             )
         }
         val activeServerId = _uiState.value.activeServerId
@@ -2858,6 +2989,7 @@ class AgyMainViewModel(
     fun loadDiff(path: String? = null, staged: Boolean = _uiState.value.diffStaged) {
         val serverId = _uiState.value.activeServerId ?: return
         val projectId = _uiState.value.activeProject?.id
+        val worktreePath = _uiState.value.activeSessionWorktreePath
         if (projectId == null) {
             _uiState.update {
                 it.copy(
@@ -2872,7 +3004,7 @@ class AgyMainViewModel(
         }
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingDiff = true, diffError = null, diffStaged = staged) }
-            repository.fetchGitDiff(serverId, projectId, path, staged)
+            repository.fetchGitDiff(serverId, projectId, path, staged, worktreePath)
                 .onSuccess { resp ->
                     val parsed = resp.parsedFiles()
                     _uiState.update { state ->
@@ -2969,9 +3101,25 @@ class AgyMainViewModel(
         _uiState.update { it.copy(openedFile = null) }
     }
 
+    private fun cancelWave3Jobs() {
+        commitDiffJob?.cancel()
+        commitDiffJob = null
+        gitBranchesJob?.cancel()
+        gitBranchesJob = null
+        gitCheckoutJob?.cancel()
+        gitCheckoutJob = null
+        checkpointsJob?.cancel()
+        checkpointsJob = null
+        checkpointDiffJob?.cancel()
+        checkpointDiffJob = null
+        restoreCheckpointJob?.cancel()
+        restoreCheckpointJob = null
+    }
+
     fun loadGitOverview() {
         val serverId = _uiState.value.activeServerId ?: return
         val projectId = _uiState.value.activeProject?.id
+        val worktreePath = _uiState.value.activeSessionWorktreePath
         if (projectId == null) {
             _uiState.update {
                 it.copy(
@@ -2985,8 +3133,8 @@ class AgyMainViewModel(
         }
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingGit = true, filesError = null) }
-            val statusRes = repository.fetchGitStatus(serverId, projectId)
-            val logRes = repository.fetchGitLog(serverId, projectId, limit = 30)
+            val statusRes = repository.fetchGitStatus(serverId, projectId, worktreePath)
+            val logRes = repository.fetchGitLog(serverId, projectId, limit = 30, worktreePath = worktreePath)
             _uiState.update { state ->
                 state.copy(
                     isLoadingGit = false,
@@ -2995,6 +3143,386 @@ class AgyMainViewModel(
                     filesError = statusRes.exceptionOrNull()?.message ?: logRes.exceptionOrNull()?.message
                 )
             }
+            if (!_uiState.value.gitBranchesUnsupported) {
+                loadGitBranchesInternal(serverId, projectId, worktreePath)
+            }
+        }
+    }
+
+    fun inspectGitCommit(hash: String, shortHash: String = hash.take(7)) {
+        val cleanHash = hash.trim()
+        if (cleanHash.isEmpty()) return
+        val serverId = _uiState.value.activeServerId ?: return
+        val projectId = _uiState.value.activeProject?.id ?: return
+        val worktreePath = _uiState.value.activeSessionWorktreePath
+        commitDiffJob?.cancel()
+        _uiState.update {
+            it.copy(
+                commitDiffSheet = CommitDiffSheetState(
+                    hash = cleanHash,
+                    shortHash = shortHash.ifBlank { cleanHash.take(7) },
+                    isLoading = true
+                )
+            )
+        }
+        commitDiffJob = viewModelScope.launch {
+            repository.fetchGitShow(serverId, projectId, cleanHash, worktreePath)
+                .onSuccess { opt ->
+                    if (!isActive || _uiState.value.activeServerId != serverId) return@onSuccess
+                    when (opt) {
+                        is BridgeOptionalResult.Success -> _uiState.update { state ->
+                            state.copy(
+                                commitDiffSheet = CommitDiffSheetState(
+                                    hash = cleanHash,
+                                    shortHash = opt.data.effectiveShortHash.ifBlank { shortHash },
+                                    isLoading = false,
+                                    data = opt.data
+                                )
+                            )
+                        }
+                        is BridgeOptionalResult.Unsupported -> _uiState.update { state ->
+                            state.copy(
+                                commitDiffSheet = CommitDiffSheetState(
+                                    hash = cleanHash,
+                                    shortHash = shortHash,
+                                    isLoading = false,
+                                    unsupported = true
+                                )
+                            )
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    if (!isActive || _uiState.value.activeServerId != serverId) return@onFailure
+                    _uiState.update { state ->
+                        state.copy(
+                            commitDiffSheet = CommitDiffSheetState(
+                                hash = cleanHash,
+                                shortHash = shortHash,
+                                isLoading = false,
+                                error = err.message ?: "加载提交详情失败"
+                            )
+                        )
+                    }
+                }
+        }
+    }
+
+    fun dismissCommitDiff() {
+        commitDiffJob?.cancel()
+        commitDiffJob = null
+        _uiState.update { it.copy(commitDiffSheet = null) }
+    }
+
+    fun loadGitBranches() {
+        val state = _uiState.value
+        val serverId = state.activeServerId ?: return
+        val projectId = state.activeProject?.id ?: return
+        val worktreePath = state.activeSessionWorktreePath
+        gitBranchesJob?.cancel()
+        gitBranchesJob = viewModelScope.launch {
+            loadGitBranchesInternal(serverId, projectId, worktreePath)
+        }
+    }
+
+    private suspend fun loadGitBranchesInternal(
+        serverId: String,
+        projectId: String,
+        worktreePath: String?
+    ) {
+        _uiState.update { it.copy(isLoadingGitBranches = true, gitBranchesError = null) }
+        repository.listGitBranches(serverId, projectId, worktreePath)
+            .onSuccess { opt ->
+                val current = _uiState.value
+                if (current.activeServerId != serverId ||
+                    current.activeProject?.id != projectId ||
+                    current.activeSessionWorktreePath != worktreePath
+                ) {
+                    return@onSuccess
+                }
+                when (opt) {
+                    is BridgeOptionalResult.Success -> _uiState.update {
+                        it.copy(
+                            gitBranches = opt.data,
+                            isLoadingGitBranches = false,
+                            gitBranchesError = null,
+                            gitBranchesUnsupported = false
+                        )
+                    }
+                    is BridgeOptionalResult.Unsupported -> _uiState.update {
+                        it.copy(
+                            gitBranches = null,
+                            isLoadingGitBranches = false,
+                            gitBranchesError = null,
+                            gitBranchesUnsupported = true
+                        )
+                    }
+                }
+            }
+            .onFailure { err ->
+                val current = _uiState.value
+                if (current.activeServerId != serverId || current.activeProject?.id != projectId) {
+                    return@onFailure
+                }
+                _uiState.update {
+                    it.copy(
+                        isLoadingGitBranches = false,
+                        gitBranchesError = err.message ?: "加载分支列表失败"
+                    )
+                }
+            }
+    }
+
+    fun checkoutGitBranch(branch: String, create: Boolean = false) {
+        val cleanBranch = branch.trim()
+        if (cleanBranch.isEmpty()) return
+        val state = _uiState.value
+        val serverId = state.activeServerId ?: return
+        val projectId = state.activeProject?.id ?: return
+        val worktreePath = state.activeSessionWorktreePath
+        if (state.isCheckingOutBranch) return
+        gitCheckoutJob?.cancel()
+        gitCheckoutJob = viewModelScope.launch {
+            _uiState.update { it.copy(isCheckingOutBranch = true, gitBranchesError = null) }
+            val request = GitCheckoutRequest(
+                branch = cleanBranch,
+                create = create,
+                worktreePath = worktreePath.orEmpty()
+            )
+            repository.checkoutGitBranch(serverId, projectId, request)
+                .onSuccess { opt ->
+                    if (!isActive || _uiState.value.activeServerId != serverId) return@onSuccess
+                    when (opt) {
+                        is BridgeOptionalResult.Success -> {
+                            val switchedBranch = opt.data.branch.ifBlank { cleanBranch }
+                            _uiState.update {
+                                it.copy(
+                                    isCheckingOutBranch = false,
+                                    gitStatus = opt.data.status ?: it.gitStatus,
+                                    gitBranchesError = null,
+                                    snackbarMessage = if (create) {
+                                        "已创建并切换到分支 $switchedBranch"
+                                    } else {
+                                        "已切换到分支 $switchedBranch"
+                                    }
+                                )
+                            }
+                            loadGitBranchesInternal(serverId, projectId, worktreePath)
+                            loadGitOverview()
+                            loadDiff(staged = _uiState.value.diffStaged)
+                            repository.refreshServer(serverId)
+                        }
+                        is BridgeOptionalResult.Unsupported -> _uiState.update {
+                            it.copy(
+                                isCheckingOutBranch = false,
+                                gitBranchesUnsupported = true
+                            )
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    if (!isActive || _uiState.value.activeServerId != serverId) return@onFailure
+                    _uiState.update {
+                        it.copy(
+                            isCheckingOutBranch = false,
+                            gitBranchesError = err.message ?: "切换分支失败"
+                        )
+                    }
+                }
+        }
+    }
+
+    fun loadCheckpoints() {
+        val state = _uiState.value
+        val serverId = state.activeServerId ?: return
+        val sessionId = state.activeSessionId ?: return
+        if (state.activeProject == null) return
+        checkpointsJob?.cancel()
+        checkpointsJob = viewModelScope.launch {
+            loadCheckpointsInternal(serverId, sessionId)
+        }
+    }
+
+    private suspend fun loadCheckpointsInternal(serverId: String, sessionId: String) {
+        _uiState.update { it.copy(isLoadingCheckpoints = true, checkpointsError = null) }
+        repository.listCheckpoints(serverId, sessionId)
+            .onSuccess { opt ->
+                val current = _uiState.value
+                if (current.activeServerId != serverId || current.activeSessionId != sessionId) return@onSuccess
+                when (opt) {
+                    is BridgeOptionalResult.Success -> _uiState.update {
+                        it.copy(
+                            checkpoints = opt.data.checkpoints,
+                            isLoadingCheckpoints = false,
+                            checkpointsError = null,
+                            checkpointsUnsupported = false
+                        )
+                    }
+                    is BridgeOptionalResult.Unsupported -> _uiState.update {
+                        it.copy(
+                            checkpoints = emptyList(),
+                            isLoadingCheckpoints = false,
+                            checkpointsError = null,
+                            checkpointsUnsupported = true
+                        )
+                    }
+                }
+            }
+            .onFailure { err ->
+                val current = _uiState.value
+                if (current.activeServerId != serverId || current.activeSessionId != sessionId) return@onFailure
+                _uiState.update {
+                    it.copy(
+                        isLoadingCheckpoints = false,
+                        checkpointsError = err.message ?: "加载检查点失败"
+                    )
+                }
+            }
+    }
+
+    fun inspectCheckpointDiff(turnId: String) {
+        val cleanTurn = turnId.trim()
+        if (cleanTurn.isEmpty()) return
+        val state = _uiState.value
+        val serverId = state.activeServerId ?: return
+        val sessionId = state.activeSessionId ?: return
+        if (state.selectedCheckpointTurnId == cleanTurn && state.checkpointDiff != null) {
+            clearCheckpointDiff()
+            return
+        }
+        checkpointDiffJob?.cancel()
+        _uiState.update {
+            it.copy(
+                selectedCheckpointTurnId = cleanTurn,
+                checkpointDiff = null,
+                isLoadingCheckpointDiff = true,
+                checkpointDiffError = null
+            )
+        }
+        checkpointDiffJob = viewModelScope.launch {
+            repository.fetchCheckpointDiff(serverId, sessionId, cleanTurn)
+                .onSuccess { opt ->
+                    val current = _uiState.value
+                    if (!isActive ||
+                        current.activeServerId != serverId ||
+                        current.activeSessionId != sessionId ||
+                        current.selectedCheckpointTurnId != cleanTurn
+                    ) {
+                        return@onSuccess
+                    }
+                    when (opt) {
+                        is BridgeOptionalResult.Success -> _uiState.update {
+                            it.copy(
+                                isLoadingCheckpointDiff = false,
+                                checkpointDiff = opt.data,
+                                checkpointDiffError = null
+                            )
+                        }
+                        is BridgeOptionalResult.Unsupported -> _uiState.update {
+                            it.copy(
+                                isLoadingCheckpointDiff = false,
+                                checkpointsUnsupported = true,
+                                checkpointDiffError = "当前服务端暂不支持检查点 Diff"
+                            )
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    val current = _uiState.value
+                    if (!isActive ||
+                        current.activeServerId != serverId ||
+                        current.activeSessionId != sessionId ||
+                        current.selectedCheckpointTurnId != cleanTurn
+                    ) {
+                        return@onFailure
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isLoadingCheckpointDiff = false,
+                            checkpointDiffError = err.message ?: "加载检查点 Diff 失败"
+                        )
+                    }
+                }
+        }
+    }
+
+    fun clearCheckpointDiff() {
+        checkpointDiffJob?.cancel()
+        checkpointDiffJob = null
+        _uiState.update {
+            it.copy(
+                selectedCheckpointTurnId = null,
+                checkpointDiff = null,
+                isLoadingCheckpointDiff = false,
+                checkpointDiffError = null
+            )
+        }
+    }
+
+    fun restoreCheckpoint(turnId: String) {
+        val cleanTurn = turnId.trim()
+        if (cleanTurn.isEmpty()) return
+        val state = _uiState.value
+        val serverId = state.activeServerId ?: return
+        val sessionId = state.activeSessionId ?: return
+        if (state.isActiveSessionRunning) {
+            _uiState.update {
+                it.copy(checkpointsError = "当前会话正在运行中，请先停止当前回合再恢复检查点。")
+            }
+            return
+        }
+        if (state.isRestoringCheckpoint) return
+        restoreCheckpointJob?.cancel()
+        restoreCheckpointJob = viewModelScope.launch {
+            _uiState.update { it.copy(isRestoringCheckpoint = true, checkpointsError = null) }
+            repository.restoreCheckpoint(serverId, sessionId, cleanTurn)
+                .onSuccess { opt ->
+                    if (!isActive ||
+                        _uiState.value.activeServerId != serverId ||
+                        _uiState.value.activeSessionId != sessionId
+                    ) {
+                        return@onSuccess
+                    }
+                    when (opt) {
+                        is BridgeOptionalResult.Success -> {
+                            val undoId = opt.data.undoTurnId
+                            _uiState.update {
+                                it.copy(
+                                    isRestoringCheckpoint = false,
+                                    checkpointsError = null,
+                                    snackbarMessage = if (undoId.isNotBlank()) {
+                                        "已恢复工作区文件（安全备份：$undoId）"
+                                    } else {
+                                        "已恢复工作区文件"
+                                    }
+                                )
+                            }
+                            loadCheckpointsInternal(serverId, sessionId)
+                            loadGitOverview()
+                            loadDiff(staged = _uiState.value.diffStaged)
+                        }
+                        is BridgeOptionalResult.Unsupported -> _uiState.update {
+                            it.copy(
+                                isRestoringCheckpoint = false,
+                                checkpointsUnsupported = true
+                            )
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    if (!isActive ||
+                        _uiState.value.activeServerId != serverId ||
+                        _uiState.value.activeSessionId != sessionId
+                    ) {
+                        return@onFailure
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isRestoringCheckpoint = false,
+                            checkpointsError = err.message ?: "恢复检查点失败"
+                        )
+                    }
+                }
         }
     }
 

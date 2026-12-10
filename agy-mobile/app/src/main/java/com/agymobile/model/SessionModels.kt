@@ -759,6 +759,9 @@ data class SessionSummary(
     val projectId: String = "",
     @SerialName("cwd")
     val cwd: String = "",
+    @SerialName("worktree_path")
+    @JsonNames("worktreePath")
+    val worktreePath: String = "",
     @SerialName("pool")
     val pool: String = "standard",
     @SerialName("title")
@@ -855,6 +858,66 @@ data class SessionSummary(
     /** Normalizes Go zero-time ("0001-01-01T00:00:00Z") to empty string for safe sorting/UI display. */
     val safeUpdatedAt: String
         get() = if (updatedAt.startsWith("0001-")) "" else updatedAt
+}
+
+/**
+ * Resolves linked `.worktrees/<slug>` paths and concise slugs consistently with desktop
+ * (normalizing Windows backslashes and matching `<projectPath>/.worktrees/` case-insensitively).
+ */
+object WorktreePathHelper {
+    private const val WORKTREES_DIR_MARKER = "/.worktrees/"
+
+    fun normalizeSlashPath(raw: String): String {
+        val replaced = raw.trim().replace('\\', '/')
+        if (replaced.isEmpty()) return ""
+        val trimmed = replaced.trimEnd('/')
+        if (trimmed.isEmpty()) return "/"
+        if (trimmed.length == 2 && trimmed[1] == ':') return "$trimmed/"
+        return trimmed
+    }
+
+    fun deriveSessionWorktreePath(
+        session: SessionSummary?,
+        projectPath: String?
+    ): String? {
+        if (session == null) return null
+        val explicit = session.worktreePath.trim()
+        if (explicit.isNotEmpty()) return explicit
+
+        val rawCwd = session.cwd.trim()
+        val rawRoot = projectPath?.trim().orEmpty()
+        if (rawCwd.isEmpty() || rawRoot.isEmpty()) return null
+
+        val normRoot = normalizeSlashPath(rawRoot).trimEnd('/')
+        val normCwd = normalizeSlashPath(rawCwd)
+        if (normRoot.isEmpty() || normCwd.isEmpty()) return null
+
+        val prefix = "$normRoot$WORKTREES_DIR_MARKER"
+        return if (normCwd.length > prefix.length && normCwd.startsWith(prefix, ignoreCase = true)) {
+            rawCwd
+        } else {
+            null
+        }
+    }
+
+    fun deriveWorktreeSlug(
+        session: SessionSummary?,
+        projectPath: String?
+    ): String? {
+        val wtPath = deriveSessionWorktreePath(session, projectPath) ?: return null
+        return slugFromWorktreePath(wtPath)
+    }
+
+    fun slugFromWorktreePath(worktreePath: String?): String? {
+        val norm = normalizeSlashPath(worktreePath.orEmpty())
+        if (norm.isEmpty()) return null
+        val idx = norm.indexOf(WORKTREES_DIR_MARKER, ignoreCase = true)
+        if (idx >= 0) {
+            val after = norm.substring(idx + WORKTREES_DIR_MARKER.length)
+            return after.substringBefore('/').trim().ifBlank { null }
+        }
+        return norm.trimEnd('/').substringAfterLast('/').trim().ifBlank { null }
+    }
 }
 
 @Serializable

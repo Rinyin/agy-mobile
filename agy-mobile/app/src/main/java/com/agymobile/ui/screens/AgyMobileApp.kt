@@ -145,20 +145,25 @@ import com.agymobile.model.ProjectSummary
 import com.agymobile.model.ServerProfile
 import com.agymobile.model.SessionStatus
 import com.agymobile.model.SessionSummary
+import com.agymobile.model.WorktreePathHelper
 import com.agymobile.state.AgyMainViewModel
 import com.agymobile.state.AgyUiState
 import com.agymobile.state.PROJECT_FILTER_NONE
 import com.agymobile.state.WorkspaceTab
 import com.agymobile.ui.components.AgentSwarmPanelSheet
 import com.agymobile.ui.components.AttachmentPreviewDialog
+import com.agymobile.ui.components.CheckpointsSheet
+import com.agymobile.ui.components.CommitDiffSheet
 import com.agymobile.ui.components.ContextUsageSheet
 import com.agymobile.ui.components.EcosystemSheet
 import com.agymobile.ui.components.FileLinkPreviewSheet
+import com.agymobile.ui.components.GitBranchSwitcherSheet
 import com.agymobile.ui.components.PermissionApprovalSheet
 import com.agymobile.ui.components.ProxyStatusInlineCard
 import com.agymobile.ui.components.ProxyStatusSheet
 import com.agymobile.ui.components.QuotaSheet
 import com.agymobile.ui.components.SessionBranchesSheet
+import com.agymobile.ui.components.WarmPoolStatusCard
 import com.agymobile.ui.components.buildEcosystemDrawerSummary
 import com.agymobile.ui.components.buildProxyDrawerSummary
 import com.agymobile.ui.components.buildQuotaDrawerSummary
@@ -207,6 +212,8 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
         var showContextUsageSheet by rememberSaveable { mutableStateOf(false) }
         var showAgentActivitySheet by rememberSaveable { mutableStateOf(false) }
         var showBranchesSheet by rememberSaveable { mutableStateOf(false) }
+        var showGitBranchesSheet by rememberSaveable { mutableStateOf(false) }
+        var showCheckpointsSheet by rememberSaveable { mutableStateOf(false) }
         var showQuotaSheet by rememberSaveable { mutableStateOf(false) }
         var showEcosystemSheet by rememberSaveable { mutableStateOf(false) }
         var showProxySheet by rememberSaveable { mutableStateOf(false) }
@@ -426,6 +433,14 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                                         showBranchesSheet = true
                                         viewModel.refreshSessionBranches()
                                     },
+                                    onOpenGitBranchSwitcher = {
+                                        showGitBranchesSheet = true
+                                        viewModel.loadGitBranches()
+                                    },
+                                    onOpenCheckpointsSheet = {
+                                        showCheckpointsSheet = true
+                                        viewModel.loadCheckpoints()
+                                    },
                                     onDismissBtwCard = viewModel::dismissBtwCard,
                                     onPromoteBtwToMain = viewModel::promoteBtwToMainChat,
                                     onOpenPermissionSheet = viewModel::openPermissionSheet,
@@ -465,6 +480,17 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                                     onInspectDiffEntry = { path, staged ->
                                         viewModel.selectTab(WorkspaceTab.DIFF)
                                         viewModel.loadDiff(path = path, staged = staged)
+                                    },
+                                    onInspectCommit = { commit ->
+                                        viewModel.inspectGitCommit(commit.hash, commit.shortHash)
+                                    },
+                                    onOpenBranchSwitcher = {
+                                        showGitBranchesSheet = true
+                                        viewModel.loadGitBranches()
+                                    },
+                                    onOpenCheckpoints = {
+                                        showCheckpointsSheet = true
+                                        viewModel.loadCheckpoints()
                                     },
                                     modifier = Modifier.fillMaxSize()
                                 )
@@ -612,6 +638,56 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                 onCreateBranchFromCurrent = { viewModel.forkSession() },
                 onRefresh = viewModel::refreshSessionBranches,
                 onDismiss = { showBranchesSheet = false }
+            )
+        }
+
+        // Commit Diff (`git show`) BottomSheet
+        uiState.commitDiffSheet?.let { commitSheet ->
+            CommitDiffSheet(
+                state = commitSheet,
+                onRetry = { viewModel.inspectGitCommit(commitSheet.hash, commitSheet.shortHash) },
+                onDismiss = viewModel::dismissCommitDiff
+            )
+        }
+
+        // Git Branch Switcher BottomSheet
+        if (showGitBranchesSheet && uiState.activeProject != null) {
+            GitBranchSwitcherSheet(
+                branchesResponse = uiState.gitBranches,
+                fallbackBranchName = uiState.activeBranchName,
+                worktreeSlug = uiState.activeSessionWorktreeSlug,
+                isLoading = uiState.isLoadingGitBranches,
+                isCheckingOut = uiState.isCheckingOutBranch,
+                error = uiState.gitBranchesError,
+                unsupported = uiState.gitBranchesUnsupported,
+                onRefresh = viewModel::loadGitBranches,
+                onCheckout = { branch, create ->
+                    viewModel.checkoutGitBranch(branch = branch, create = create)
+                },
+                onDismiss = { showGitBranchesSheet = false }
+            )
+        }
+
+        // Turn Checkpoints BottomSheet
+        if (showCheckpointsSheet && uiState.activeSessionId != null && uiState.activeProject != null) {
+            CheckpointsSheet(
+                checkpoints = uiState.checkpoints,
+                isLoading = uiState.isLoadingCheckpoints,
+                error = uiState.checkpointsError,
+                unsupported = uiState.checkpointsUnsupported,
+                isTurnActive = uiState.isActiveSessionRunning,
+                selectedTurnId = uiState.selectedCheckpointTurnId,
+                checkpointDiff = uiState.checkpointDiff,
+                isLoadingDiff = uiState.isLoadingCheckpointDiff,
+                diffError = uiState.checkpointDiffError,
+                isRestoring = uiState.isRestoringCheckpoint,
+                onRefresh = viewModel::loadCheckpoints,
+                onInspectDiff = viewModel::inspectCheckpointDiff,
+                onRestoreCheckpoint = viewModel::restoreCheckpoint,
+                onDismiss = {
+                    viewModel.clearCheckpointDiff()
+                    showCheckpointsSheet = false
+                }
             )
         }
 
@@ -2221,6 +2297,23 @@ private fun DrawerSessionRow(
                             tint = agyColors.sandbox
                         )
                     }
+                    val worktreeSlug = remember(session.worktreePath, session.cwd, project?.path) {
+                        WorktreePathHelper.deriveWorktreeSlug(session, project?.path)
+                    }
+                    if (worktreeSlug != null) {
+                        Surface(
+                            shape = RoundedCornerShape(4.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer
+                        ) {
+                            Text(
+                                text = "wt:$worktreeSlug",
+                                style = AgyTheme.codeTypography.badgeMono,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
                 }
                 val isSessionActive = session.isActive
                 val projectTag = buildString {
@@ -2914,6 +3007,9 @@ private fun SettingsOnboardingSheet(
                     onOpenSheet = onOpenProxySheet,
                     onReload = onReloadProxy
                 )
+                uiState.warmPoolStatus?.let { warmPool ->
+                    WarmPoolStatusCard(warmPool = warmPool)
+                }
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
                         text = "当前服务器：${srv.name}",

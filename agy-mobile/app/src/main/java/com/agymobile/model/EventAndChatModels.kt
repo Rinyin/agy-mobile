@@ -70,6 +70,7 @@ object EventType {
     const val PERMISSION_REQUESTED = "permission.requested"
     const val PERMISSION_RESOLVED = "permission.resolved"
     const val TURN_COMPLETED = "turn.completed"
+    const val TURN_CHECKPOINT = "turn.checkpoint"
     const val TURN_FAILED = "turn.failed"
     const val SESSION_REWOUND = "session.rewound"
     const val SERVER_STATUS = "server.status"

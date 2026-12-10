@@ -36,6 +36,7 @@ import androidx.compose.material.icons.outlined.DataUsage
 import androidx.compose.material.icons.outlined.Difference
 import androidx.compose.material.icons.outlined.DonutLarge
 import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Tune
@@ -137,10 +138,12 @@ fun ComposerPlusMenuPopup(
     dirtyCount: Int = 0,
     hasBranches: Boolean = false,
     branchCount: Int = 0,
+    checkpointsCount: Int = 0,
     contextLabel: String? = null,
     onOpenDiff: (() -> Unit)? = null,
     onOpenFiles: (() -> Unit)? = null,
     onOpenBranches: (() -> Unit)? = null,
+    onOpenCheckpoints: (() -> Unit)? = null,
     onOpenContextUsage: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
@@ -285,8 +288,9 @@ fun ComposerPlusMenuPopup(
                             val showDiff = hasProject && onOpenDiff != null
                             val showFiles = hasProject && onOpenFiles != null
                             val showBranches = hasBranches && onOpenBranches != null
+                            val showCheckpoints = hasSession && hasProject && onOpenCheckpoints != null
                             val showContext = hasSession && onOpenContextUsage != null
-                            if (showDiff || showFiles || showBranches || showContext) {
+                            if (showDiff || showFiles || showBranches || showCheckpoints || showContext) {
                                 HorizontalDivider(
                                     thickness = 0.5.dp,
                                     color = MaterialTheme.colorScheme.outlineVariant,
@@ -328,6 +332,17 @@ fun ComposerPlusMenuPopup(
                                         onClick = {
                                             onDismiss()
                                             onOpenBranches?.invoke()
+                                        }
+                                    )
+                                }
+                                if (showCheckpoints) {
+                                    PlusMenuCompactRow(
+                                        icon = Icons.Outlined.History,
+                                        label = "检查点",
+                                        trailingValue = if (checkpointsCount > 0) "$checkpointsCount 个" else null,
+                                        onClick = {
+                                            onDismiss()
+                                            onOpenCheckpoints?.invoke()
                                         }
                                     )
                                 }

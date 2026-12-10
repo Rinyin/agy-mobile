@@ -29,10 +29,14 @@ import com.agymobile.model.AttachmentPreviewState
 import com.agymobile.model.AttachmentSummary
 import com.agymobile.model.AttachmentUploadResult
 import com.agymobile.model.BridgeApiException
+import com.agymobile.model.BridgeOptionalResult
 import com.agymobile.model.BtwResponse
 import com.agymobile.model.CancelSessionRequest
 import com.agymobile.model.CancelSessionResponse
 import com.agymobile.model.ChatItem
+import com.agymobile.model.CheckpointDiffResponse
+import com.agymobile.model.CheckpointListResponse
+import com.agymobile.model.CheckpointRestoreResponse
 import com.agymobile.model.ConnectionState
 import com.agymobile.model.ContextUsage
 import com.agymobile.model.CreateSessionRequest
@@ -42,8 +46,12 @@ import com.agymobile.model.FileContentResponse
 import com.agymobile.model.FileTreeResponse
 import com.agymobile.model.ForkSessionRequest
 import com.agymobile.model.ForkSessionResponse
+import com.agymobile.model.GitBranchesResponse
+import com.agymobile.model.GitCheckoutRequest
+import com.agymobile.model.GitCheckoutResponse
 import com.agymobile.model.GitDiffResponse
 import com.agymobile.model.GitLogResponse
+import com.agymobile.model.GitShowResponse
 import com.agymobile.model.GitStatusResponse
 import com.agymobile.model.IndexedFile
 import com.agymobile.model.InstallPluginRequest
@@ -81,6 +89,7 @@ import com.agymobile.model.SystemPermissionsStatus
 import com.agymobile.model.ToolCallStatus
 import com.agymobile.model.TurnMetrics
 import com.agymobile.model.UpdateProxyRequest
+import com.agymobile.model.WarmPoolStatus
 import com.agymobile.service.ActiveTaskMonitorService
 import com.agymobile.service.NotificationHelper
 import com.agymobile.state.PROJECT_FILTER_NONE
@@ -159,6 +168,7 @@ class AgyRepository(
     private val prewarmUnsupportedServers: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val filesEndpointUnsupportedServers: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val projectFileIndexCache = ConcurrentHashMap<String, CachedProjectFileIndex>()
+    private val sessionWorktreePaths = ConcurrentHashMap<String, String>()
 
     private data class CachedProjectFileIndex(
         val fetchedAtMs: Long,
@@ -199,6 +209,13 @@ class AgyRepository(
     private val _recentSessionConfigs = MutableStateFlow(loadAllRecentSessionConfigsFromPrefs())
     override val recentSessionConfigs: StateFlow<Map<String, RecentSessionConfig>> =
         _recentSessionConfigs.asStateFlow()
+
+    private val _warmPoolStatuses = MutableStateFlow<Map<String, WarmPoolStatus?>>(emptyMap())
+    override val warmPoolStatuses: StateFlow<Map<String, WarmPoolStatus?>> =
+        _warmPoolStatuses.asStateFlow()
+
+    private val _turnCheckpointSignals = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    override val turnCheckpointSignals: Flow<String> = _turnCheckpointSignals.asSharedFlow()
 
     private val _syncTruncatedSignals = MutableSharedFlow<SyncTruncatedSignal>(extraBufferCapacity = 16)
     override val syncTruncatedSignals: Flow<SyncTruncatedSignal> = _syncTruncatedSignals.asSharedFlow()
@@ -247,7 +264,13 @@ class AgyRepository(
         projectDao.observeByServer(serverId).map { list -> list.map { it.toDomain() } }
 
     override fun observeSessions(serverId: String): Flow<List<SessionSummary>> =
-        sessionDao.observeByServer(serverId).map { list -> list.map { it.toDomain() } }
+        sessionDao.observeByServer(serverId).map { list ->
+            list.map { entity ->
+                val domain = entity.toDomain()
+                val wt = sessionWorktreePaths[sessionKey(serverId, domain.sessionId)]
+                if (!wt.isNullOrBlank()) domain.copy(worktreePath = wt) else domain
+            }
+        }
 
     override fun observeChatItems(serverId: String, sessionId: String): Flow<List<ChatItem>> {
         val controller = streamFor(serverId, sessionId)
@@ -746,6 +769,7 @@ class AgyRepository(
                 if (info.proxy != null) {
                     _proxyStatuses.update { it + (serverId to info.proxy) }
                 }
+                _warmPoolStatuses.update { it + (serverId to info.warmPool) }
                 info.recentConfig?.takeIf { it.hasAny }?.let { serverRecent ->
                     saveRecentSessionConfig(
                         serverId = serverId,
@@ -842,6 +866,7 @@ class AgyRepository(
         if (info.proxy != null) {
             _proxyStatuses.update { it + (serverId to info.proxy) }
         }
+        _warmPoolStatuses.update { it + (serverId to info.warmPool) }
         info.recentConfig?.takeIf { it.hasAny }?.let { serverRecent ->
             saveRecentSessionConfig(
                 serverId = serverId,
@@ -884,6 +909,10 @@ class AgyRepository(
         _authBanners.update { it - serverId }
         _proxyStatuses.update { it - serverId }
         _serverPlatforms.update { it - serverId }
+        _warmPoolStatuses.update { it - serverId }
+        sessionWorktreePaths.keys.filter { it.startsWith(prefix) }.forEach {
+            sessionWorktreePaths.remove(it)
+        }
         if (_lastConnectedServerId.value == serverId) {
             setLastConnectedServerId(null)
         }
@@ -1235,6 +1264,7 @@ class AgyRepository(
         sessionStreams.remove(key)?.dispose()
         sessionConfigs.remove(key)
         sessionCommands.remove(key)
+        sessionWorktreePaths.remove(key)
         parkedIdleSessions.remove(key)
     }
 
@@ -1955,9 +1985,15 @@ class AgyRepository(
     override suspend fun fetchGitStatus(
         serverId: String,
         projectId: String
+    ): Result<GitStatusResponse> = fetchGitStatus(serverId, projectId, worktreePath = null)
+
+    override suspend fun fetchGitStatus(
+        serverId: String,
+        projectId: String,
+        worktreePath: String?
     ): Result<GitStatusResponse> = runCatching {
         val (server, token) = requireServerCredentials(serverId)
-        restClient.getGitStatus(server.baseUrl, token, projectId)
+        restClient.getGitStatus(server.baseUrl, token, projectId, worktreePath)
     }
 
     override suspend fun fetchGitDiff(
@@ -1965,19 +2001,89 @@ class AgyRepository(
         projectId: String,
         path: String?,
         staged: Boolean
+    ): Result<GitDiffResponse> = fetchGitDiff(serverId, projectId, path, staged, worktreePath = null)
+
+    override suspend fun fetchGitDiff(
+        serverId: String,
+        projectId: String,
+        path: String?,
+        staged: Boolean,
+        worktreePath: String?
     ): Result<GitDiffResponse> = runCatching {
         val (server, token) = requireServerCredentials(serverId)
-        restClient.getGitDiff(server.baseUrl, token, projectId, path, staged)
+        restClient.getGitDiff(server.baseUrl, token, projectId, path, staged, worktreePath)
     }
 
     override suspend fun fetchGitLog(
         serverId: String,
         projectId: String,
         limit: Int
+    ): Result<GitLogResponse> = fetchGitLog(serverId, projectId, limit, worktreePath = null)
+
+    override suspend fun fetchGitLog(
+        serverId: String,
+        projectId: String,
+        limit: Int,
+        worktreePath: String?
     ): Result<GitLogResponse> = runCatching {
         val (server, token) = requireServerCredentials(serverId)
-        restClient.getGitLog(server.baseUrl, token, projectId, limit)
+        restClient.getGitLog(server.baseUrl, token, projectId, limit, worktreePath)
     }
+
+    override suspend fun fetchGitShow(
+        serverId: String,
+        projectId: String,
+        hash: String,
+        worktreePath: String?
+    ): Result<BridgeOptionalResult<GitShowResponse>> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        restClient.getGitShow(server.baseUrl, token, projectId, hash, worktreePath)
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun listGitBranches(
+        serverId: String,
+        projectId: String,
+        worktreePath: String?
+    ): Result<BridgeOptionalResult<GitBranchesResponse>> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        restClient.listGitBranches(server.baseUrl, token, projectId, worktreePath)
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun checkoutGitBranch(
+        serverId: String,
+        projectId: String,
+        request: GitCheckoutRequest
+    ): Result<BridgeOptionalResult<GitCheckoutResponse>> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        restClient.checkoutGitBranch(server.baseUrl, token, projectId, request)
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun listCheckpoints(
+        serverId: String,
+        sessionId: String
+    ): Result<BridgeOptionalResult<CheckpointListResponse>> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        restClient.listCheckpoints(server.baseUrl, token, sessionId)
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun fetchCheckpointDiff(
+        serverId: String,
+        sessionId: String,
+        turnId: String,
+        path: String?
+    ): Result<BridgeOptionalResult<CheckpointDiffResponse>> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        restClient.getCheckpointDiff(server.baseUrl, token, sessionId, turnId, path)
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun restoreCheckpoint(
+        serverId: String,
+        sessionId: String,
+        turnId: String
+    ): Result<BridgeOptionalResult<CheckpointRestoreResponse>> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        restClient.restoreCheckpoint(server.baseUrl, token, sessionId, turnId)
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
 
     override suspend fun getQuota(
         serverId: String,
@@ -2370,6 +2476,12 @@ class AgyRepository(
                 }
             }
 
+            EventType.TURN_CHECKPOINT -> {
+                if (envelope.sessionId.isNotBlank()) {
+                    _turnCheckpointSignals.tryEmit(sessionKey(serverId, envelope.sessionId))
+                }
+            }
+
             EventType.TURN_FAILED -> {
                 if (envelope.sessionId.isNotBlank()) {
                     parkedIdleSessions.remove(sessionKey(serverId, envelope.sessionId))
@@ -2688,6 +2800,12 @@ class AgyRepository(
     ): List<SessionEntity> {
         val existingById = sessionDao.getByServer(serverId).associateBy { it.sessionId }
         return summaries.map { summary ->
+            val wtKey = sessionKey(serverId, summary.sessionId)
+            if (summary.worktreePath.isNotBlank()) {
+                sessionWorktreePaths[wtKey] = summary.worktreePath.trim()
+            } else {
+                sessionWorktreePaths.remove(wtKey)
+            }
             val parsedStatus = summary.parsedStatus
             val existingRow = existingById[summary.sessionId]
             val existingUsage = existingRow?.let { SessionEntity.decodeContextUsage(it.contextUsageJson) }

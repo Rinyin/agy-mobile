@@ -7,15 +7,23 @@ import com.agymobile.model.AgentListResponse
 import com.agymobile.model.AttachmentPreviewState
 import com.agymobile.model.AttachmentSummary
 import com.agymobile.model.AttachmentUploadResult
+import com.agymobile.model.BridgeOptionalResult
 import com.agymobile.model.BtwResponse
 import com.agymobile.model.CancelSessionResponse
 import com.agymobile.model.ChatItem
+import com.agymobile.model.CheckpointDiffResponse
+import com.agymobile.model.CheckpointListResponse
+import com.agymobile.model.CheckpointRestoreResponse
 import com.agymobile.model.ConnectionState
 import com.agymobile.model.FileContentResponse
 import com.agymobile.model.FileTreeResponse
 import com.agymobile.model.ForkSessionResponse
+import com.agymobile.model.GitBranchesResponse
+import com.agymobile.model.GitCheckoutRequest
+import com.agymobile.model.GitCheckoutResponse
 import com.agymobile.model.GitDiffResponse
 import com.agymobile.model.GitLogResponse
+import com.agymobile.model.GitShowResponse
 import com.agymobile.model.GitStatusResponse
 import com.agymobile.model.McpListResponse
 import com.agymobile.model.PendingAttachment
@@ -39,6 +47,7 @@ import com.agymobile.model.SessionSummary
 import com.agymobile.model.SlashCommandItem
 import com.agymobile.model.SystemPermissionsStatus
 import com.agymobile.model.UpdateProxyRequest
+import com.agymobile.model.WarmPoolStatus
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -54,6 +63,9 @@ data class SyncTruncatedSignal(
 private val EMPTY_CHILD_SESSION_REGISTRY: StateFlow<Map<String, Map<String, String>>> =
     MutableStateFlow<Map<String, Map<String, String>>>(emptyMap()).asStateFlow()
 
+private val EMPTY_WARM_POOL_STATUSES: StateFlow<Map<String, WarmPoolStatus?>> =
+    MutableStateFlow<Map<String, WarmPoolStatus?>>(emptyMap()).asStateFlow()
+
 /**
  * Contract between ViewModel/Service layer and the data/network/storage orchestration layer.
  */
@@ -68,6 +80,12 @@ interface AgyRepositoryContract {
     val serverPlatforms: StateFlow<Map<String, String>>
     val lastConnectedServerId: StateFlow<String?>
     val recentSessionConfigs: StateFlow<Map<String, RecentSessionConfig>>
+    val warmPoolStatuses: StateFlow<Map<String, WarmPoolStatus?>>
+        get() = EMPTY_WARM_POOL_STATUSES
+
+    /** Emits `"serverId::sessionId"` when a `turn.checkpoint` WS event is received. */
+    val turnCheckpointSignals: Flow<String>
+        get() = emptyFlow()
 
     /** Emits when WebSocket replay is truncated (`sync.truncated`) and requires an authoritative refresh. */
     val syncTruncatedSignals: Flow<SyncTruncatedSignal>
@@ -242,14 +260,75 @@ interface AgyRepositoryContract {
     ): Result<ProjectFileSearchResult> = Result.success(ProjectFileSearchResult(emptyList()))
     suspend fun fetchProjectFile(serverId: String, projectId: String, path: String): Result<FileContentResponse>
     suspend fun fetchGitStatus(serverId: String, projectId: String): Result<GitStatusResponse>
+    suspend fun fetchGitStatus(
+        serverId: String,
+        projectId: String,
+        worktreePath: String?
+    ): Result<GitStatusResponse> = fetchGitStatus(serverId, projectId)
     suspend fun fetchGitDiff(
         serverId: String,
         projectId: String,
         path: String?,
         staged: Boolean
     ): Result<GitDiffResponse>
+    suspend fun fetchGitDiff(
+        serverId: String,
+        projectId: String,
+        path: String?,
+        staged: Boolean,
+        worktreePath: String?
+    ): Result<GitDiffResponse> = fetchGitDiff(serverId, projectId, path, staged)
 
     suspend fun fetchGitLog(serverId: String, projectId: String, limit: Int = 30): Result<GitLogResponse>
+    suspend fun fetchGitLog(
+        serverId: String,
+        projectId: String,
+        limit: Int = 30,
+        worktreePath: String?
+    ): Result<GitLogResponse> = fetchGitLog(serverId, projectId, limit)
+
+    suspend fun fetchGitShow(
+        serverId: String,
+        projectId: String,
+        hash: String,
+        worktreePath: String? = null
+    ): Result<BridgeOptionalResult<GitShowResponse>> =
+        Result.success(BridgeOptionalResult.Unsupported(404))
+
+    suspend fun listGitBranches(
+        serverId: String,
+        projectId: String,
+        worktreePath: String? = null
+    ): Result<BridgeOptionalResult<GitBranchesResponse>> =
+        Result.success(BridgeOptionalResult.Unsupported(404))
+
+    suspend fun checkoutGitBranch(
+        serverId: String,
+        projectId: String,
+        request: GitCheckoutRequest
+    ): Result<BridgeOptionalResult<GitCheckoutResponse>> =
+        Result.success(BridgeOptionalResult.Unsupported(404))
+
+    suspend fun listCheckpoints(
+        serverId: String,
+        sessionId: String
+    ): Result<BridgeOptionalResult<CheckpointListResponse>> =
+        Result.success(BridgeOptionalResult.Unsupported(404))
+
+    suspend fun fetchCheckpointDiff(
+        serverId: String,
+        sessionId: String,
+        turnId: String,
+        path: String? = null
+    ): Result<BridgeOptionalResult<CheckpointDiffResponse>> =
+        Result.success(BridgeOptionalResult.Unsupported(404))
+
+    suspend fun restoreCheckpoint(
+        serverId: String,
+        sessionId: String,
+        turnId: String
+    ): Result<BridgeOptionalResult<CheckpointRestoreResponse>> =
+        Result.success(BridgeOptionalResult.Unsupported(404))
 
     suspend fun getQuota(serverId: String, refresh: Boolean = false): Result<QuotaSnapshot>
 

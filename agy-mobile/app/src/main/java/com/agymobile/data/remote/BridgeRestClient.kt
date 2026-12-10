@@ -9,10 +9,14 @@ import com.agymobile.model.ApiErrorCode
 import com.agymobile.model.ApiErrorEnvelope
 import com.agymobile.model.AttachmentUploadResult
 import com.agymobile.model.BridgeApiException
+import com.agymobile.model.BridgeOptionalResult
 import com.agymobile.model.BtwRequest
 import com.agymobile.model.BtwResponse
 import com.agymobile.model.CancelSessionRequest
 import com.agymobile.model.CancelSessionResponse
+import com.agymobile.model.CheckpointDiffResponse
+import com.agymobile.model.CheckpointListResponse
+import com.agymobile.model.CheckpointRestoreResponse
 import com.agymobile.model.CreateSessionRequest
 import com.agymobile.model.CreateSessionResponse
 import com.agymobile.model.EventEnvelope
@@ -21,9 +25,13 @@ import com.agymobile.model.FileContentResponse
 import com.agymobile.model.FileTreeResponse
 import com.agymobile.model.ForkSessionRequest
 import com.agymobile.model.ForkSessionResponse
+import com.agymobile.model.GitBranchesResponse
+import com.agymobile.model.GitCheckoutRequest
+import com.agymobile.model.GitCheckoutResponse
 import com.agymobile.model.GitDiffResponse
 import com.agymobile.model.GitLogEntry
 import com.agymobile.model.GitLogResponse
+import com.agymobile.model.GitShowResponse
 import com.agymobile.model.GitStatusResponse
 import com.agymobile.model.InstallPluginRequest
 import com.agymobile.model.McpListResponse
@@ -57,6 +65,7 @@ import com.agymobile.model.SessionsListResponse
 import com.agymobile.model.SlashCommandItem
 import com.agymobile.model.SystemPermissionsStatus
 import com.agymobile.model.UpdateProxyRequest
+import com.agymobile.model.isUnsupportedEndpoint
 import com.agymobile.state.PROJECT_FILTER_NONE
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -783,9 +792,14 @@ class BridgeRestClient(
     suspend fun getGitStatus(
         baseUrl: String,
         token: String,
-        projectId: String
+        projectId: String,
+        worktreePath: String? = null
     ): GitStatusResponse {
-        val url = buildUrl(baseUrl, "api", "v1", "projects", projectId, "git", "status")
+        val url = buildUrl(baseUrl, "api", "v1", "projects", projectId, "git", "status") {
+            worktreePath?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                addQueryParameter("worktree_path", it)
+            }
+        }
         val body = executeJsonRequest(
             Request.Builder().url(url).get().bearer(token).build()
         )
@@ -797,11 +811,15 @@ class BridgeRestClient(
         token: String,
         projectId: String,
         path: String? = null,
-        staged: Boolean = false
+        staged: Boolean = false,
+        worktreePath: String? = null
     ): GitDiffResponse {
         val url = buildUrl(baseUrl, "api", "v1", "projects", projectId, "git", "diff") {
             addQueryParameter("path", path.orEmpty())
             addQueryParameter("staged", staged.toString())
+            worktreePath?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                addQueryParameter("worktree_path", it)
+            }
         }
         val body = executeJsonRequest(
             Request.Builder().url(url).get().bearer(token).build()
@@ -818,10 +836,14 @@ class BridgeRestClient(
         baseUrl: String,
         token: String,
         projectId: String,
-        limit: Int = 30
+        limit: Int = 30,
+        worktreePath: String? = null
     ): GitLogResponse {
         val url = buildUrl(baseUrl, "api", "v1", "projects", projectId, "git", "log") {
             addQueryParameter("limit", limit.toString())
+            worktreePath?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                addQueryParameter("worktree_path", it)
+            }
         }
         val body = executeJsonRequest(
             Request.Builder().url(url).get().bearer(token).build()
@@ -833,6 +855,107 @@ class BridgeRestClient(
         } else {
             AgyJson.decodeFromString(GitLogResponse.serializer(), trimmed)
         }
+    }
+
+    suspend fun getGitShow(
+        baseUrl: String,
+        token: String,
+        projectId: String,
+        hash: String,
+        worktreePath: String? = null
+    ): BridgeOptionalResult<GitShowResponse> = executeOptional {
+        val url = buildUrl(baseUrl, "api", "v1", "projects", projectId, "git", "show") {
+            addQueryParameter("hash", hash.trim())
+            worktreePath?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                addQueryParameter("worktree_path", it)
+            }
+        }
+        val body = executeJsonRequest(
+            Request.Builder().url(url).get().bearer(token).build()
+        )
+        AgyJson.decodeFromString(GitShowResponse.serializer(), body)
+    }
+
+    suspend fun listGitBranches(
+        baseUrl: String,
+        token: String,
+        projectId: String,
+        worktreePath: String? = null
+    ): BridgeOptionalResult<GitBranchesResponse> = executeOptional {
+        val url = buildUrl(baseUrl, "api", "v1", "projects", projectId, "git", "branches") {
+            worktreePath?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                addQueryParameter("worktree_path", it)
+            }
+        }
+        val body = executeJsonRequest(
+            Request.Builder().url(url).get().bearer(token).build()
+        )
+        if (body.isBlank()) GitBranchesResponse() else AgyJson.decodeFromString(GitBranchesResponse.serializer(), body)
+    }
+
+    suspend fun checkoutGitBranch(
+        baseUrl: String,
+        token: String,
+        projectId: String,
+        request: GitCheckoutRequest
+    ): BridgeOptionalResult<GitCheckoutResponse> = executeOptional {
+        val url = buildUrl(baseUrl, "api", "v1", "projects", projectId, "git", "checkout")
+        val payload = AgyJson.encodeToString(GitCheckoutRequest.serializer(), request)
+        val body = executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build()
+        )
+        if (body.isBlank()) GitCheckoutResponse(branch = request.branch) else AgyJson.decodeFromString(GitCheckoutResponse.serializer(), body)
+    }
+
+    suspend fun listCheckpoints(
+        baseUrl: String,
+        token: String,
+        sessionId: String
+    ): BridgeOptionalResult<CheckpointListResponse> = executeOptional {
+        val url = buildUrl(baseUrl, "api", "v1", "sessions", sessionId, "checkpoints")
+        val body = executeJsonRequest(
+            Request.Builder().url(url).get().bearer(token).build()
+        )
+        if (body.isBlank()) CheckpointListResponse(sessionId = sessionId) else AgyJson.decodeFromString(CheckpointListResponse.serializer(), body)
+    }
+
+    suspend fun getCheckpointDiff(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+        turnId: String,
+        path: String? = null
+    ): BridgeOptionalResult<CheckpointDiffResponse> = executeOptional {
+        val url = buildUrl(baseUrl, "api", "v1", "sessions", sessionId, "checkpoints", turnId, "diff") {
+            path?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                addQueryParameter("path", it)
+            }
+        }
+        val body = executeJsonRequest(
+            Request.Builder().url(url).get().bearer(token).build()
+        )
+        AgyJson.decodeFromString(CheckpointDiffResponse.serializer(), body)
+    }
+
+    suspend fun restoreCheckpoint(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+        turnId: String
+    ): BridgeOptionalResult<CheckpointRestoreResponse> = executeOptional {
+        val url = buildUrl(baseUrl, "api", "v1", "sessions", sessionId, "checkpoints", turnId, "restore")
+        val body = executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .post("{}".toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build()
+        )
+        if (body.isBlank()) CheckpointRestoreResponse(restoredTurnId = turnId) else AgyJson.decodeFromString(CheckpointRestoreResponse.serializer(), body)
     }
 
     // -------------------------------------------------------------------------
@@ -1095,6 +1218,18 @@ class BridgeRestClient(
             AgentListResponse()
         } else {
             AgyJson.decodeFromString(AgentListResponse.serializer(), body)
+        }
+    }
+
+    private suspend inline fun <T> executeOptional(
+        crossinline block: suspend () -> T
+    ): BridgeOptionalResult<T> = try {
+        BridgeOptionalResult.Success(block())
+    } catch (e: BridgeApiException) {
+        if (e.isUnsupportedEndpoint()) {
+            BridgeOptionalResult.Unsupported(e.httpStatus)
+        } else {
+            throw e
         }
     }
 

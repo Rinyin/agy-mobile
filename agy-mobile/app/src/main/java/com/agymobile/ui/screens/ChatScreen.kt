@@ -62,6 +62,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -193,6 +194,8 @@ fun ChatScreen(
     onRewindAndEdit: (targetSeq: Long, editedText: String) -> Unit = { _, _ -> },
     onForkFromSeq: (upToSeq: Long) -> Unit = {},
     onOpenBranchesSheet: () -> Unit = {},
+    onOpenGitBranchSwitcher: () -> Unit = {},
+    onOpenCheckpointsSheet: () -> Unit = {},
     onDismissBtwCard: () -> Unit = {},
     onPromoteBtwToMain: () -> Unit = {},
     onOpenPermissionSheet: (PendingPermission) -> Unit,
@@ -515,7 +518,8 @@ fun ChatScreen(
                     ComposerStatusChips(
                         session = activeSession,
                         uiState = uiState,
-                        onOpenAgentActivity = onOpenAgentActivitySheet
+                        onOpenAgentActivity = onOpenAgentActivitySheet,
+                        onOpenGitBranchSwitcher = onOpenGitBranchSwitcher
                     )
                 }
             } else {
@@ -529,9 +533,15 @@ fun ChatScreen(
             dirtyCount = uiState.activeProject?.dirtyCount ?: 0,
             hasBranches = uiState.hasBranchTree,
             branchCount = uiState.sessionBranches.size,
+            checkpointsCount = uiState.checkpoints.size,
             onOpenDiff = { onSelectTab(WorkspaceTab.DIFF) },
             onOpenFiles = { onSelectTab(WorkspaceTab.FILES) },
             onOpenBranches = onOpenBranchesSheet,
+            onOpenCheckpoints = if (sessionHasProject && !uiState.checkpointsUnsupported) {
+                onOpenCheckpointsSheet
+            } else {
+                null
+            },
             onPickImage = {
                 imagePickerLauncher.launch(
                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -680,7 +690,8 @@ private fun ChatTimelineList(
 private fun ComposerStatusChips(
     session: SessionSummary,
     uiState: AgyUiState,
-    onOpenAgentActivity: () -> Unit
+    onOpenAgentActivity: () -> Unit,
+    onOpenGitBranchSwitcher: () -> Unit
 ) {
     val effectiveActivity = uiState.effectiveActiveAgentActivity
     val hasSwarmOrSubagents = effectiveActivity?.hasAnyActivity == true ||
@@ -688,8 +699,10 @@ private fun ComposerStatusChips(
         session.subagentCount > 0
     val isSandbox = session.isSandbox
     val isAutoApproveAll = session.autoApproveAll
+    val worktreeSlug = uiState.activeSessionWorktreeSlug
+    val branchName = if (session.projectId.isNotBlank()) uiState.activeBranchName else null
 
-    if (!hasSwarmOrSubagents && !isSandbox && !isAutoApproveAll) return
+    if (!hasSwarmOrSubagents && !isSandbox && !isAutoApproveAll && worktreeSlug == null && branchName == null) return
 
     Row(
         modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -702,6 +715,63 @@ private fun ComposerStatusChips(
                 session = session,
                 onClick = onOpenAgentActivity
             )
+        }
+        if (worktreeSlug != null) {
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
+            ) {
+                Text(
+                    text = "wt: $worktreeSlug",
+                    style = AgyTheme.codeTypography.badgeMono,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                )
+            }
+        }
+        if (branchName != null) {
+            val switcherSupported = !uiState.gitBranchesUnsupported
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = if (switcherSupported) {
+                    Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(onClick = onOpenGitBranchSwitcher)
+                } else {
+                    Modifier
+                }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.AccountTree,
+                        contentDescription = "Git 分支",
+                        modifier = Modifier.size(11.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = branchName,
+                        style = AgyTheme.codeTypography.badgeMono,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1
+                    )
+                    if (switcherSupported) {
+                        Icon(
+                            imageVector = Icons.Filled.ExpandMore,
+                            contentDescription = "切换分支",
+                            modifier = Modifier.size(12.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
         }
         if (isSandbox) {
             Surface(
@@ -1597,9 +1667,11 @@ private fun ChatComposerBar(
     dirtyCount: Int = 0,
     hasBranches: Boolean = false,
     branchCount: Int = 0,
+    checkpointsCount: Int = 0,
     onOpenDiff: () -> Unit = {},
     onOpenFiles: () -> Unit = {},
     onOpenBranches: () -> Unit = {},
+    onOpenCheckpoints: (() -> Unit)? = null,
     onPickImage: () -> Unit,
     onPickFile: () -> Unit,
     onStageAttachmentUri: (String) -> Unit,
@@ -2059,10 +2131,12 @@ private fun ChatComposerBar(
                                 dirtyCount = dirtyCount,
                                 hasBranches = hasBranches,
                                 branchCount = branchCount,
+                                checkpointsCount = checkpointsCount,
                                 contextLabel = contextLabel,
                                 onOpenDiff = onOpenDiff,
                                 onOpenFiles = onOpenFiles,
                                 onOpenBranches = onOpenBranches,
+                                onOpenCheckpoints = onOpenCheckpoints,
                                 onOpenContextUsage = if (hasSession) onOpenContextUsage else null,
                                 onDismiss = { onPlusMenuPageChange(null) }
                             )

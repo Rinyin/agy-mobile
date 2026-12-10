@@ -36,6 +36,7 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.History
@@ -92,6 +93,9 @@ fun FilesGitScreen(
     onCloseFile: () -> Unit,
     onRefreshGit: () -> Unit,
     onInspectDiffEntry: (path: String, staged: Boolean) -> Unit,
+    onInspectCommit: (GitLogEntry) -> Unit = {},
+    onOpenBranchSwitcher: () -> Unit = {},
+    onOpenCheckpoints: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var subTab by rememberSaveable { mutableStateOf(FilesSubTab.BROWSER) }
@@ -206,10 +210,19 @@ fun FilesGitScreen(
             FilesSubTab.GIT -> GitOverviewPane(
                 gitStatus = uiState.gitStatus,
                 gitLog = uiState.gitLog,
+                fallbackBranchName = uiState.activeBranchName,
+                worktreeSlug = uiState.activeSessionWorktreeSlug,
+                gitBranchesUnsupported = uiState.gitBranchesUnsupported,
+                hasActiveSession = uiState.activeSession != null,
+                checkpointsCount = uiState.checkpoints.size,
+                checkpointsUnsupported = uiState.checkpointsUnsupported,
                 isLoading = uiState.isLoadingGit,
                 error = uiState.filesError,
                 onRefresh = onRefreshGit,
-                onInspectDiffEntry = onInspectDiffEntry
+                onInspectDiffEntry = onInspectDiffEntry,
+                onInspectCommit = onInspectCommit,
+                onOpenBranchSwitcher = onOpenBranchSwitcher,
+                onOpenCheckpoints = onOpenCheckpoints
             )
         }
     }
@@ -774,10 +787,19 @@ private fun SourceCodeLineRow(
 private fun GitOverviewPane(
     gitStatus: GitStatusResponse?,
     gitLog: List<GitLogEntry>,
+    fallbackBranchName: String?,
+    worktreeSlug: String?,
+    gitBranchesUnsupported: Boolean,
+    hasActiveSession: Boolean,
+    checkpointsCount: Int,
+    checkpointsUnsupported: Boolean,
     isLoading: Boolean,
     error: String?,
     onRefresh: () -> Unit,
-    onInspectDiffEntry: (path: String, staged: Boolean) -> Unit
+    onInspectDiffEntry: (path: String, staged: Boolean) -> Unit,
+    onInspectCommit: (GitLogEntry) -> Unit,
+    onOpenBranchSwitcher: () -> Unit,
+    onOpenCheckpoints: () -> Unit
 ) {
     if (isLoading && gitStatus == null && gitLog.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -811,7 +833,16 @@ private fun GitOverviewPane(
 
         if (gitStatus != null) {
             item(key = "git_branch_card", contentType = "git_branch") {
-                GitBranchHeader(status = gitStatus)
+                GitBranchHeader(
+                    status = gitStatus,
+                    fallbackBranchName = fallbackBranchName,
+                    worktreeSlug = worktreeSlug,
+                    branchSwitcherSupported = !gitBranchesUnsupported,
+                    onOpenBranchSwitcher = onOpenBranchSwitcher,
+                    showCheckpointsAction = hasActiveSession && !checkpointsUnsupported,
+                    checkpointsCount = checkpointsCount,
+                    onOpenCheckpoints = onOpenCheckpoints
+                )
                 HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
             }
 
@@ -932,7 +963,10 @@ private fun GitOverviewPane(
                 key = { it.hash },
                 contentType = { "git_commit" }
             ) { commit ->
-                GitCommitRow(commit = commit)
+                GitCommitRow(
+                    commit = commit,
+                    onClick = { onInspectCommit(commit) }
+                )
                 HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
             }
         }
@@ -944,11 +978,23 @@ private fun GitOverviewPane(
 }
 
 @Composable
-private fun GitBranchHeader(status: GitStatusResponse) {
+private fun GitBranchHeader(
+    status: GitStatusResponse,
+    fallbackBranchName: String?,
+    worktreeSlug: String?,
+    branchSwitcherSupported: Boolean,
+    onOpenBranchSwitcher: () -> Unit,
+    showCheckpointsAction: Boolean,
+    checkpointsCount: Int,
+    onOpenCheckpoints: () -> Unit
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(MaterialTheme.colorScheme.surface)
+            .let { base ->
+                if (branchSwitcherSupported) base.clickable(onClick = onOpenBranchSwitcher) else base
+            }
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -962,13 +1008,24 @@ private fun GitBranchHeader(status: GitStatusResponse) {
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
-                    text = status.branch.ifBlank { "HEAD" },
+                    text = status.branch.ifBlank { fallbackBranchName ?: "HEAD" },
                     style = AgyTheme.codeTypography.filePath.copy(fontWeight = FontWeight.SemiBold),
-                    color = MaterialTheme.colorScheme.onSurface
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
+                if (branchSwitcherSupported) {
+                    Icon(
+                        imageVector = Icons.Filled.ExpandMore,
+                        contentDescription = "切换分支",
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 if (status.ahead > 0) {
                     Text(
                         text = "↑${status.ahead}",
@@ -984,14 +1041,62 @@ private fun GitBranchHeader(status: GitStatusResponse) {
                     )
                 }
             }
-            Text(
-                text = "${status.dirtyCount} 项变更",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "${status.dirtyCount} 项变更",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (!worktreeSlug.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(4.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer
+                    ) {
+                        Text(
+                            text = "wt: $worktreeSlug",
+                            style = AgyTheme.codeTypography.badgeMono,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+            }
         }
         if (status.totalAdditions > 0 || status.totalDeletions > 0) {
             DiffStatsText(additions = status.totalAdditions, deletions = status.totalDeletions)
+        }
+        if (showCheckpointsAction) {
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .clickable(onClick = onOpenCheckpoints)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.History,
+                        contentDescription = null,
+                        modifier = Modifier.size(13.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = if (checkpointsCount > 0) "检查点 $checkpointsCount" else "检查点",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
         }
     }
 }
@@ -1039,46 +1144,62 @@ private fun GitStatusEntryRow(
 }
 
 @Composable
-private fun GitCommitRow(commit: GitLogEntry) {
-    Column(
+private fun GitCommitRow(
+    commit: GitLogEntry,
+    onClick: () -> Unit
+) {
+    Row(
         modifier = Modifier
             .fillMaxWidth()
+            .clickable(onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 11.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Surface(
-                shape = RoundedCornerShape(4.dp),
-                color = MaterialTheme.colorScheme.surfaceContainer
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                Surface(
+                    shape = RoundedCornerShape(4.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer
+                ) {
+                    Text(
+                        text = commit.shortHash.ifBlank { commit.hash.take(7) },
+                        style = AgyTheme.codeTypography.badgeMono,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
                 Text(
-                    text = commit.shortHash.ifBlank { commit.hash.take(7) },
-                    style = AgyTheme.codeTypography.badgeMono,
+                    text = commit.message.ifBlank { "（无提交说明）" },
+                    style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
             }
-            Text(
-                text = commit.message.ifBlank { "（无提交说明）" },
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
+            val meta = listOf(commit.author, commit.date).filter { it.isNotBlank() }.joinToString(" · ")
+            if (meta.isNotBlank()) {
+                Text(
+                    text = meta,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
-        val meta = listOf(commit.author, commit.date).filter { it.isNotBlank() }.joinToString(" · ")
-        if (meta.isNotBlank()) {
-            Text(
-                text = meta,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
+        Icon(
+            imageVector = Icons.Filled.ChevronRight,
+            contentDescription = "查看提交变更",
+            modifier = Modifier.size(16.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
 

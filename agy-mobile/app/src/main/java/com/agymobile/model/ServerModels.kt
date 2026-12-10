@@ -116,8 +116,81 @@ data class ServerInfo(
     val proxy: ProxyStatus? = null,
     @SerialName("recent_config")
     @JsonNames("recentConfig")
-    val recentConfig: RecentSessionConfig? = null
+    val recentConfig: RecentSessionConfig? = null,
+    @SerialName("warm_pool")
+    @JsonNames("warmPool")
+    val warmPool: WarmPoolStatus? = null
 )
+
+/**
+ * Read-only warm session pool slot metadata returned inside `GET /api/v1/info`.
+ */
+@Immutable
+@Serializable
+data class WarmPoolSlotStatus(
+    @SerialName("pool")
+    val pool: String = "standard",
+    @SerialName("project_id")
+    @JsonNames("projectId")
+    val projectId: String = "",
+    @SerialName("role")
+    val role: String = "",
+    @SerialName("state")
+    val state: String = "",
+    @SerialName("created_at")
+    @JsonNames("createdAt")
+    val createdAt: String = "",
+    @SerialName("last_used_at")
+    @JsonNames("lastUsedAt")
+    val lastUsedAt: String = ""
+)
+
+/**
+ * Read-only ACP warm session pool telemetry returned inside `GET /api/v1/info`.
+ */
+@Immutable
+@Serializable
+data class WarmPoolStatus(
+    @SerialName("enabled")
+    val enabled: Boolean = false,
+    @SerialName("initial_idle")
+    @JsonNames("initialIdle")
+    val initialIdle: Int = 0,
+    @SerialName("min_idle")
+    @JsonNames("minIdle")
+    val minIdle: Int = 0,
+    @SerialName("max_overflow")
+    @JsonNames("maxOverflow")
+    val maxOverflow: Int = 0,
+    @SerialName("hard_cap")
+    @JsonNames("hardCap")
+    val hardCap: Int = 0,
+    @SerialName("ready_count")
+    @JsonNames("readyCount")
+    val readyCount: Int = 0,
+    @SerialName("warming_count")
+    @JsonNames("warmingCount")
+    val warmingCount: Int = 0,
+    @SerialName("paused_reason")
+    @JsonNames("pausedReason")
+    val pausedReason: String = "",
+    @SerialName("hits")
+    val hits: Long = 0L,
+    @SerialName("inflight_hits")
+    @JsonNames("inflightHits")
+    val inflightHits: Long = 0L,
+    @SerialName("misses")
+    val misses: Long = 0L,
+    @SerialName("evictions")
+    val evictions: Long = 0L,
+    @SerialName("slots")
+    val slots: List<WarmPoolSlotStatus> = emptyList()
+)
+
+sealed interface BridgeOptionalResult<out T> {
+    data class Success<T>(val data: T) : BridgeOptionalResult<T>
+    data class Unsupported(val httpStatus: Int) : BridgeOptionalResult<Nothing>
+}
 
 /**
  * Parsed result of a pairing QR URI:
@@ -160,3 +233,22 @@ class BridgeApiException(
     val errorCode: String,
     override val message: String
 ) : Exception(message)
+
+/**
+ * Classifies HTTP 404/405 responses caused by an older `agy-bridge` lacking a Wave 2/3 endpoint,
+ * without masking genuine resource-not-found errors (`commit not found`, `project "..." not found`, etc.).
+ */
+fun BridgeApiException.isUnsupportedEndpoint(): Boolean {
+    if (httpStatus == 405) return true
+    if (httpStatus != 404) return false
+    val msg = message.trim().lowercase()
+    return !(
+        msg.contains("commit not found") ||
+            msg.contains("checkpoint not found") ||
+            msg.contains("worktree not found") ||
+            msg.contains("session not found") ||
+            msg.contains("project not found") ||
+            (msg.contains("project ") && msg.contains(" not found")) ||
+            (msg.contains("session ") && msg.contains(" not found"))
+        )
+}

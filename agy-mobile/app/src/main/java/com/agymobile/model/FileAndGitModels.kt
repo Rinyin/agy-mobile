@@ -190,10 +190,178 @@ data class GitDiffResponse(
     val staged: Boolean = false,
     @SerialName("diff")
     @JsonNames("unified_diff", "unifiedDiff", "patch")
-    val unifiedDiff: String = ""
+    val unifiedDiff: String = "",
+    @SerialName("truncated")
+    val truncated: Boolean = false
 ) {
     fun parsedFiles(): List<GitDiffFile> = UnifiedDiffParser.parse(unifiedDiff)
 }
+
+@Immutable
+@Serializable
+data class GitShowResponse(
+    @SerialName("hash")
+    val hash: String = "",
+    @SerialName("short_hash")
+    @JsonNames("shortHash")
+    val shortHash: String = "",
+    @SerialName("author")
+    val author: String = "",
+    @SerialName("email")
+    val email: String = "",
+    @SerialName("date")
+    @JsonNames("timestamp", "committed_at")
+    val date: String = "",
+    @SerialName("subject")
+    val subject: String = "",
+    @SerialName("message")
+    val message: String = "",
+    @SerialName("body")
+    val body: String = "",
+    @SerialName("stat")
+    val stat: String = "",
+    @SerialName("diff")
+    @JsonNames("unified_diff", "unifiedDiff", "patch")
+    val diff: String = "",
+    @SerialName("truncated")
+    val truncated: Boolean = false
+) {
+    val effectiveShortHash: String
+        get() = shortHash.ifBlank { hash.take(7) }
+
+    val effectiveMessage: String
+        get() = message.ifBlank { subject }
+
+    fun parsedFiles(): List<GitDiffFile> = UnifiedDiffParser.parse(diff)
+}
+
+@Immutable
+@Serializable
+data class GitBranchInfo(
+    @SerialName("name")
+    val name: String = "",
+    @SerialName("short_hash")
+    @JsonNames("shortHash")
+    val shortHash: String = "",
+    @SerialName("upstream")
+    val upstream: String = "",
+    @SerialName("current")
+    val current: Boolean = false
+)
+
+@Immutable
+@Serializable
+data class GitBranchesResponse(
+    @SerialName("current")
+    val current: String = "",
+    @SerialName("detached")
+    val detached: Boolean = false,
+    @SerialName("branches")
+    val branches: List<GitBranchInfo> = emptyList()
+)
+
+@Serializable
+data class GitCheckoutRequest(
+    @SerialName("branch")
+    val branch: String,
+    @SerialName("create")
+    val create: Boolean = false,
+    @SerialName("base_ref")
+    @JsonNames("baseRef")
+    val baseRef: String = "",
+    @SerialName("worktree_path")
+    @JsonNames("worktreePath")
+    val worktreePath: String = ""
+)
+
+@Immutable
+@Serializable
+data class GitCheckoutResponse(
+    @SerialName("branch")
+    val branch: String = "",
+    @SerialName("status")
+    val status: GitStatusResponse? = null
+)
+
+@Immutable
+@Serializable
+data class CheckpointInfo(
+    @SerialName("turn_id")
+    @JsonNames("turnId")
+    val turnId: String = "",
+    @SerialName("ref")
+    val ref: String = "",
+    @SerialName("commit")
+    val commit: String = "",
+    @SerialName("base_commit")
+    @JsonNames("baseCommit")
+    val baseCommit: String = "",
+    @SerialName("files_changed")
+    @JsonNames("filesChanged")
+    val filesChanged: Int = 0,
+    @SerialName("additions")
+    val additions: Int = 0,
+    @SerialName("deletions")
+    val deletions: Int = 0,
+    @SerialName("created_at")
+    @JsonNames("createdAt")
+    val createdAt: String = "",
+    @SerialName("phase")
+    val phase: String = ""
+) {
+    val effectiveShortCommit: String
+        get() = commit.take(7)
+}
+
+@Immutable
+@Serializable
+data class CheckpointListResponse(
+    @SerialName("session_id")
+    @JsonNames("sessionId")
+    val sessionId: String = "",
+    @SerialName("checkpoints")
+    val checkpoints: List<CheckpointInfo> = emptyList()
+)
+
+@Immutable
+@Serializable
+data class CheckpointDiffResponse(
+    @SerialName("turn_id")
+    @JsonNames("turnId")
+    val turnId: String = "",
+    @SerialName("base_commit")
+    @JsonNames("baseCommit")
+    val baseCommit: String = "",
+    @SerialName("commit")
+    val commit: String = "",
+    @SerialName("files_changed")
+    @JsonNames("filesChanged")
+    val filesChanged: Int = 0,
+    @SerialName("additions")
+    val additions: Int = 0,
+    @SerialName("deletions")
+    val deletions: Int = 0,
+    @SerialName("diff")
+    @JsonNames("unified_diff", "unifiedDiff", "patch")
+    val diff: String = "",
+    @SerialName("truncated")
+    val truncated: Boolean = false
+) {
+    fun parsedFiles(): List<GitDiffFile> = UnifiedDiffParser.parse(diff)
+}
+
+@Immutable
+@Serializable
+data class CheckpointRestoreResponse(
+    @SerialName("restored_turn_id")
+    @JsonNames("restoredTurnId")
+    val restoredTurnId: String = "",
+    @SerialName("undo_turn_id")
+    @JsonNames("undoTurnId")
+    val undoTurnId: String = "",
+    @SerialName("commit")
+    val commit: String = ""
+)
 
 @Immutable
 @Serializable
