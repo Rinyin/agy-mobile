@@ -2,12 +2,12 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown, GitBranch, Loader2, Plus, Search, X } from 'lucide-react';
 import { fuzzyMatch } from '../lib/fuzzy';
 import { useImeComposition } from '../lib/ime';
-import { extractWorktreeLabel } from '../lib/threadStatus';
+import { formatWorktreeSlug, resolveEffectiveWorktreePath } from '../lib/worktreePath';
 import {
   computeLocalBranches,
+  gitBranchCacheKey,
   PROJECT_FILTER_ALL,
   PROJECT_FILTER_NONE,
-  projectKey,
   sessionKey,
   useAppStore,
 } from '../state/useAppStore';
@@ -201,10 +201,16 @@ export function GitBranchSwitcher() {
     return projects[0] ?? null;
   }, [activeSession, activeSessionId, draftProjectId, selectedProjectFilter, projects]);
 
-  const worktreePath = activeSession?.worktree_path || (!activeSessionId ? draftWorktreePath : null) || undefined;
-  const worktreeLabel = extractWorktreeLabel(worktreePath);
+  const worktreePath = resolveEffectiveWorktreePath({
+    session: activeSession,
+    projectRoot: activeProject?.path,
+    draftWorktreePath: !activeSessionId ? draftWorktreePath : null,
+  });
+  const worktreeLabel = formatWorktreeSlug(worktreePath, { stripWorktreePrefix: true });
 
-  const pk = activeProject ? projectKey(activeServerId, activeProject.id) : '';
+  const pk = activeProject
+    ? gitBranchCacheKey(activeServerId, activeProject.id, worktreePath)
+    : '';
   const branchData = pk ? gitBranchesByProject[pk] : undefined;
   const isUnsupported = Boolean(branchData?.unsupported || unsupportedCaps?.gitBranches);
   const currentBranch = branchData?.current || activeProject?.git_branch || '';

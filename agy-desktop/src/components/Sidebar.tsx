@@ -41,7 +41,6 @@ import {
 import * as tauri from '../api/tauri';
 import { useImeComposition } from '../lib/ime';
 import {
-  extractWorktreeLabel,
   getThreadActivityStyle,
   loadSidebarSortMode,
   matchesThreadSearch,
@@ -51,6 +50,7 @@ import {
   type SidebarSortMode,
   type ThreadActivityContext,
 } from '../lib/threadStatus';
+import { deriveSessionWorktreePath, formatWorktreeSlug } from '../lib/worktreePath';
 import { collectChildSessionIds } from '../state/childSessions';
 import {
   PROJECT_FILTER_NONE,
@@ -368,8 +368,10 @@ export function Sidebar() {
     const activityStyle = getThreadActivityStyle(activity);
     const menuOpenHere = rowMenu?.kind === 'thread' && rowMenu.id === sess.session_id;
     const age = compactAge(sess.updated_at || sess.created_at);
-    const worktreeLabel = extractWorktreeLabel(sess.worktree_path);
-    const projHint = opts?.showProjectHint && sess.project_id ? projectById.get(sess.project_id)?.name : '';
+    const proj = sess.project_id ? projectById.get(sess.project_id) : undefined;
+    const effectiveWorktreePath = deriveSessionWorktreePath(sess, proj?.path);
+    const worktreeSlug = formatWorktreeSlug(effectiveWorktreePath, { stripWorktreePrefix: true });
+    const projHint = opts?.showProjectHint && proj ? proj.name : '';
 
     return (
       <div
@@ -433,7 +435,7 @@ export function Sidebar() {
               [
                 sess.title || `对话 ${sess.session_id.slice(0, 8)}`,
                 projHint ? `项目: ${projHint}` : null,
-                sess.worktree_path ? `Worktree: ${sess.worktree_path}` : null,
+                effectiveWorktreePath ? `Worktree: ${effectiveWorktreePath}` : null,
               ]
                 .filter(Boolean)
                 .join(' · ')
@@ -443,13 +445,13 @@ export function Sidebar() {
             <span className="codex-fade-mask block min-w-0 flex-1 overflow-hidden whitespace-nowrap text-[13px] leading-[18px]">
               {sess.title || `对话 ${sess.session_id.slice(0, 8)}`}
             </span>
-            {worktreeLabel && (
+            {worktreeSlug && (
               <span
                 data-testid={`thread-worktree-${sess.session_id}`}
-                title={`Worktree: ${sess.worktree_path}`}
-                className="max-w-[64px] shrink-0 truncate rounded bg-[var(--bg-surface-subtle)] px-1 py-0.2 font-mono text-[9.5px] text-[var(--ink-muted)] ring-1 ring-[var(--border-subtle)]"
+                title={`Worktree: ${effectiveWorktreePath}`}
+                className="max-w-[96px] shrink-0 truncate rounded bg-[var(--bg-surface-subtle)] px-1 py-0.2 font-mono text-[9.5px] text-[var(--ink-muted)] ring-1 ring-[var(--border-subtle)]"
               >
-                {worktreeLabel}
+                wt:{worktreeSlug}
               </span>
             )}
             {sess.pool === 'sandbox' && (

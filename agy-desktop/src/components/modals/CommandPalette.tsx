@@ -27,6 +27,7 @@ import {
   Shield,
   ShieldAlert,
   SlidersHorizontal,
+  Sparkles,
   Square,
   Sun,
   TerminalSquare,
@@ -40,8 +41,20 @@ import {
   SHORTCUT_BY_ID,
   type ShortcutId,
 } from '../../lib/keybindings';
+import { expandPromptSnippet, loadPromptSnippets } from '../../lib/promptSnippets';
+import {
+  deriveSessionWorktreePath,
+  formatWorktreeSlug,
+  resolveEffectiveWorktreePath,
+} from '../../lib/worktreePath';
 import { collectChildSessionIds } from '../../state/childSessions';
-import { sessionKey, useAppStore } from '../../state/useAppStore';
+import {
+  gitBranchCacheKey,
+  PROJECT_FILTER_ALL,
+  PROJECT_FILTER_NONE,
+  sessionKey,
+  useAppStore,
+} from '../../state/useAppStore';
 import { exportSessionAsMarkdown } from '../../utils/format';
 
 export type PaletteMode = 'all' | 'commands' | 'files' | 'sessions';
@@ -62,6 +75,8 @@ interface PaletteItem {
   label: string;
   detail?: string;
   keywords?: string;
+  titleTooltip?: string;
+  archived?: boolean;
   shortcutId?: ShortcutId;
   badgeTone?: 'warn' | 'accent';
   icon: typeof Search;
@@ -155,6 +170,10 @@ export function CommandPalette({
   const childSessionRegistry = useAppStore((s) => s.childSessionRegistry);
   const activeServerId = useAppStore((s) => s.activeServerId);
   const activeSessionId = useAppStore((s) => s.activeSessionId);
+  const draftProjectId = useAppStore((s) => s.draftProjectId);
+  const draftWorktreePath = useAppStore((s) => s.draftWorktreePath);
+  const selectedProjectFilter = useAppStore((s) => s.selectedProjectFilter);
+  const gitBranchesByProject = useAppStore((s) => s.gitBranchesByProject);
   const chatItemsBySession = useAppStore((s) => s.chatItemsBySession);
   const pendingPermissions = useAppStore((s) => s.pendingPermissions);
   const sidebarCollapsed = useAppStore((s) => s.sidebarCollapsed);
@@ -176,17 +195,21 @@ export function CommandPalette({
   const setSidebarCollapsed = useAppStore((s) => s.setSidebarCollapsed);
   const setRightPaneOpen = useAppStore((s) => s.setRightPaneOpen);
   const setRightPaneTab = useAppStore((s) => s.setRightPaneTab);
+  const setRightPaneFilesSubTab = useAppStore((s) => s.setRightPaneFilesSubTab);
   const refreshRightPane = useAppStore((s) => s.refreshRightPane);
   const setTerminalOpen = useAppStore((s) => s.setTerminalOpen);
   const cancelActiveTurn = useAppStore((s) => s.cancelActiveTurn);
   const forkSession = useAppStore((s) => s.forkSession);
   const sendPrompt = useAppStore((s) => s.sendPrompt);
   const injectComposerDraft = useAppStore((s) => s.injectComposerDraft);
+  const insertComposerReference = useAppStore((s) => s.insertComposerReference);
+  const focusComposer = useAppStore((s) => s.focusComposer);
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [mode, setMode] = useState<PaletteMode>(initialMode);
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const snippets = useMemo(() => loadPromptSnippets(), []);
 
   const inputRef = useRef<HTMLInputElement>(null);
   const itemRefs = useRef(new Map<number, HTMLButtonElement>());
@@ -494,7 +517,21 @@ export function CommandPalette({
         shortcutId: 'inspector.files',
         icon: FolderOpen,
         run: () => {
-          setRightPaneTab('files');
+          setRightPaneFilesSubTab('files', { openPane: true });
+          setActiveModal(null);
+        },
+      },
+      {
+        id: 'act_inspector_git',
+        bucket: 'commands',
+        group: 'Inspector',
+        label: 'Open Git Status & History',
+        detail: 'Inspect staged changes, commits, and quick git actions · Git 状态与提交',
+        keywords: 'git status commit log stage branches 历史 提交',
+        shortcutId: 'inspector.git',
+        icon: FolderOpen,
+        run: () => {
+          setRightPaneFilesSubTab('git', { openPane: true });
           setActiveModal(null);
         },
       },
@@ -629,6 +666,76 @@ export function CommandPalette({
       }
     );
 
+    // 5.5 Prompt Snippets
+    const activeProjects = projectsByServer[activeServerId] ?? [];
+    const activeProject =
+      (activeSession?.project_id
+        ? activeProjects.find((p) => p.id === activeSession.project_id)
+        : undefined) ??
+      (!activeSessionId && draftProjectId && draftProjectId !== PROJECT_FILTER_NONE
+        ? activeProjects.find((p) => p.id === draftProjectId)
+        : undefined) ??
+      (selectedProjectFilter &&
+      selectedProjectFilter !== PROJECT_FILTER_ALL &&
+      selectedProjectFilter !== PROJECT_FILTER_NONE
+        ? activeProjects.find((p) => p.id === selectedProjectFilter)
+        : undefined) ??
+      activeProjects[0];
+
+    const effectiveCwd =
+      resolveEffectiveWorktreePath({
+        session: activeSession,
+        projectRoot: activeProject?.path,
+        draftWorktreePath: !activeSessionId ? draftWorktreePath : null,
+      }) ??
+      activeSession?.cwd ??
+      activeProject?.path ??
+      '';
+
+    const activeBranchKey = activeProject
+      ? gitBranchCacheKey(
+          activeServerId,
+          activeProject.id,
+          resolveEffectiveWorktreePath({
+            session: activeSession,
+            projectRoot: activeProject.path,
+            draftWorktreePath: !activeSessionId ? draftWorktreePath : null,
+          })
+        )
+      : '';
+    const activeBranch =
+      (activeBranchKey ? gitBranchesByProject[activeBranchKey]?.current : undefined) ??
+      activeProject?.git_branch ??
+      '';
+
+    for (const snip of snippets) {
+      out.push({
+        id: `snippet_${snip.id}`,
+        bucket: 'commands',
+        group: 'Snippets',
+        label: `/${snip.trigger} · ${snip.title}`,
+        detail: snip.body,
+        keywords: `snippet prompt template 片段 ${snip.trigger} ${snip.title}`,
+        badgeTone: 'accent',
+        icon: Sparkles,
+        run: () => {
+          const expanded = expandPromptSnippet(snip.body, {
+            branch: activeBranch,
+            project: activeProject?.name ?? '',
+            cwd: effectiveCwd,
+            date: new Date(),
+          });
+          setActiveModal(null);
+          insertComposerReference(expanded);
+          if (onFocusComposer) {
+            onFocusComposer();
+          } else {
+            focusComposer();
+          }
+        },
+      });
+    }
+
     // 6. Machines
     for (const srv of servers) {
       out.push({
@@ -666,16 +773,29 @@ export function CommandPalette({
     // 8. Threads / Sessions
     for (const srv of servers) {
       const list = sessionsByServer[srv.id] ?? [];
+      const srvProjects = projectsByServer[srv.id] ?? [];
+      const projMap = new Map(srvProjects.map((p) => [p.id, p]));
       const childIds = collectChildSessionIds(srv.id, list, activityBySession, childSessionRegistry);
       for (const sess of list) {
         if (childIds.has(sess.session_id)) continue;
+        const proj = sess.project_id ? projMap.get(sess.project_id) : undefined;
+        const wtPath = deriveSessionWorktreePath(sess, proj?.path);
+        const wtSlug = formatWorktreeSlug(wtPath, { stripWorktreePrefix: true });
+        const detailParts = [
+          srv.isLocal ? 'This PC' : srv.name,
+          proj?.name || null,
+          wtSlug ? `wt:${wtSlug}` : null,
+          sess.archived ? 'Archived' : sess.status,
+        ].filter(Boolean);
         out.push({
           id: `sess_${srv.id}_${sess.session_id}`,
           bucket: 'sessions',
-          group: 'Threads',
+          group: sess.archived ? 'Archived' : 'Threads',
           label: sess.title || `Thread ${sess.session_id.slice(0, 8)}`,
-          detail: `${srv.isLocal ? 'This PC' : srv.name} · ${sess.status}${sess.cwd ? ` · ${sess.cwd}` : ''}`,
-          keywords: `${sess.session_id} ${sess.model || ''} ${sess.pool || ''}`,
+          detail: detailParts.join(' · '),
+          titleTooltip: wtPath || sess.cwd || undefined,
+          archived: Boolean(sess.archived),
+          keywords: `${sess.session_id} ${sess.model || ''} ${sess.pool || ''} ${proj?.name || ''} ${wtSlug} ${sess.cwd || ''}`,
           icon: MessageSquare,
           run: () => {
             setActiveModal(null);
@@ -716,7 +836,12 @@ export function CommandPalette({
   }, [
     pendingPermissions,
     activeSession,
+    activeSessionId,
     activeServerId,
+    draftProjectId,
+    draftWorktreePath,
+    selectedProjectFilter,
+    gitBranchesByProject,
     chatItemsBySession,
     draftSandbox,
     sidebarCollapsed,
@@ -728,6 +853,7 @@ export function CommandPalette({
     activityBySession,
     childSessionRegistry,
     workspaceFileIndex,
+    snippets,
     setActiveModal,
     selectSession,
     startNewDraft,
@@ -743,6 +869,7 @@ export function CommandPalette({
     setTerminalOpen,
     setRightPaneOpen,
     setRightPaneTab,
+    setRightPaneFilesSubTab,
     refreshRightPane,
     setTheme,
     onOpenShortcuts,
@@ -750,6 +877,8 @@ export function CommandPalette({
     setProjectFilter,
     openProjectFile,
     injectComposerDraft,
+    insertComposerReference,
+    focusComposer,
   ]);
 
   const bucketCounts = useMemo(() => {
@@ -757,12 +886,13 @@ export function CommandPalette({
     let files = 0;
     let sessions = 0;
     for (const item of allItems) {
+      if (item.archived && !searchQuery) continue;
       if (item.bucket === 'commands') commands += 1;
       else if (item.bucket === 'files') files += 1;
       else sessions += 1;
     }
-    return { all: allItems.length, commands, files, sessions };
-  }, [allItems]);
+    return { all: commands + files + sessions, commands, files, sessions };
+  }, [allItems, searchQuery]);
 
   const { rankedItems, totalMatched } = useMemo(() => {
     const scoped =
@@ -771,14 +901,15 @@ export function CommandPalette({
         : allItems.filter((item) => item.bucket === effectiveMode);
 
     if (!searchQuery) {
+      const activeOnly = scoped.filter((item) => !item.archived);
       return {
-        rankedItems: scoped.slice(0, MAX_PALETTE_RESULTS).map<RankedPaletteItem>((item) => ({
+        rankedItems: activeOnly.slice(0, MAX_PALETTE_RESULTS).map<RankedPaletteItem>((item) => ({
           item,
           labelMatches: [],
           detailMatches: [],
           score: 0,
         })),
-        totalMatched: scoped.length,
+        totalMatched: activeOnly.length,
       };
     }
 
@@ -802,6 +933,7 @@ export function CommandPalette({
       if (fullPathHit) bestScore = Math.max(bestScore, fullPathHit.score + 200);
       if (detailHit) bestScore = Math.max(bestScore, detailHit.score);
       if (metaHit) bestScore = Math.max(bestScore, metaHit.score - 400);
+      if (item.archived) bestScore -= 600;
 
       // Compute highlight indices cleanly on label and detail
       let labelMatches = labelHit?.matches ?? [];
@@ -983,7 +1115,7 @@ export function CommandPalette({
         <div
           role="listbox"
           aria-label="Palette results"
-          className="max-h-[380px] overflow-y-auto p-1.5"
+          className="max-h-[388px] overflow-y-auto px-1.5 pt-1.5 pb-2.5"
         >
           {rankedItems.map((entry, idx) => {
             const { item, labelMatches, detailMatches } = entry;
@@ -1015,8 +1147,9 @@ export function CommandPalette({
                   type="button"
                   role="option"
                   aria-selected={isSelected}
+                  title={item.titleTooltip}
                   onClick={item.run}
-                  className="flex min-w-0 flex-1 items-center justify-between gap-3 px-3 py-2 text-left text-[12.5px] focus:outline-none"
+                  className="flex min-w-0 flex-1 items-center justify-between gap-3 px-3 py-2 text-left text-[12.5px] leading-normal focus:outline-none"
                 >
                   <div className="flex min-w-0 items-center gap-2.5">
                     <Icon
@@ -1030,11 +1163,11 @@ export function CommandPalette({
                       strokeWidth={1.75}
                     />
                     <div className="min-w-0">
-                      <div className="truncate font-medium">
+                      <div className="truncate font-medium leading-snug">
                         <HighlightedText text={item.label} matches={labelMatches} />
                       </div>
                       {item.detail && (
-                        <div className="truncate text-[11px] text-[var(--ink-faint)]">
+                        <div className="mt-0.5 truncate text-[11px] leading-snug text-[var(--ink-faint)]">
                           <HighlightedText text={item.detail} matches={detailMatches} />
                         </div>
                       )}

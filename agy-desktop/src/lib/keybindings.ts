@@ -14,6 +14,7 @@ export type ShortcutCategory = 'navigation' | 'session' | 'inspector' | 'compose
 export type ShortcutId =
   | 'palette.open'
   | 'palette.quickOpen'
+  | 'conversation.find'
   | 'shortcuts.open'
   | 'sidebar.toggle'
   | 'sidebar.filter'
@@ -446,6 +447,15 @@ export const SHORTCUTS: readonly ShortcutDescriptor[] = [
     description: 'Fuzzy-find and preview any file in the active workspace',
   },
   {
+    id: 'conversation.find',
+    category: 'navigation',
+    chord: 'Mod+F',
+    when: 'hasActiveSession && noModal',
+    label: 'Find in Conversation',
+    labelZh: '在当前对话中查找',
+    description: 'Search messages and tool output inside the active thread',
+  },
+  {
     id: 'sidebar.toggle',
     category: 'navigation',
     chord: 'Mod+B',
@@ -675,6 +685,7 @@ export function matchKeybinding(
     notTyping: ctx.notTyping,
     terminalFocus: ctx.terminalFocus,
     hasSession: ctx.hasSession,
+    hasActiveSession: ctx.hasSession,
     hasProject: ctx.hasProject,
   };
 
@@ -795,6 +806,7 @@ export function useKeybindings(
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
       const ctx = getContextRef.current(event);
       const matched = matchKeybinding(event, ctx, SHORTCUTS, isMac);
       if (!matched) return;

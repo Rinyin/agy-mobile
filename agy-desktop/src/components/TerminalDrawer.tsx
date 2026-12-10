@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import * as tauri from '../api/tauri';
+import { resolveEffectiveWorktreePath } from '../lib/worktreePath';
 import { PROJECT_FILTER_NONE, useAppStore } from '../state/useAppStore';
 import type { ProjectSummary, SessionSummary } from '../types/models';
 
@@ -64,20 +65,29 @@ export function TerminalDrawer() {
   const projects = useAppStore((s) => s.projectsByServer[s.activeServerId]) ?? EMPTY_PROJECTS;
   const selectedProjectFilter = useAppStore((s) => s.selectedProjectFilter);
   const draftProjectId = useAppStore((s) => s.draftProjectId);
+  const draftWorktreePath = useAppStore((s) => s.draftWorktreePath);
 
   const activeServer = servers.find((s) => s.id === activeServerId);
   const isLocal = activeServer?.isLocal ?? true;
 
   const cwd = useMemo(() => {
     const sess = sessions.find((s) => s.session_id === activeSessionId);
+    const proj =
+      (sess?.project_id ? projects.find((p) => p.id === sess.project_id) : undefined) ??
+      (!activeSessionId && draftProjectId && draftProjectId !== PROJECT_FILTER_NONE
+        ? projects.find((p) => p.id === draftProjectId)
+        : undefined) ??
+      projects.find((p) => p.id === selectedProjectFilter) ??
+      projects[0];
+    const effectiveWorktree = resolveEffectiveWorktreePath({
+      session: sess,
+      projectRoot: proj?.path,
+      draftWorktreePath: !activeSessionId ? draftWorktreePath : null,
+    });
+    if (effectiveWorktree) return effectiveWorktree;
     if (sess?.cwd) return sess.cwd;
-    if (!activeSessionId && draftProjectId && draftProjectId !== PROJECT_FILTER_NONE) {
-      const draftProj = projects.find((p) => p.id === draftProjectId);
-      if (draftProj?.path) return draftProj.path;
-    }
-    const proj = projects.find((p) => p.id === selectedProjectFilter) ?? projects[0];
     return proj?.path || 'C:\\';
-  }, [sessions, activeSessionId, draftProjectId, projects, selectedProjectFilter]);
+  }, [sessions, activeSessionId, draftProjectId, draftWorktreePath, projects, selectedProjectFilter]);
 
   const [tabs, setTabs] = useState<TermTab[]>([
     { id: 'tab_1', label: 'PowerShell', shell: 'powershell', ptyId: null, cwd: null, exited: false },

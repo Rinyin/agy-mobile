@@ -12,11 +12,14 @@ import {
   ShieldCheck,
   Sun,
   Trash2,
+  Volume2,
 } from 'lucide-react';
+import { playCue } from '../../lib/soundCue';
 import { useAppStore } from '../../state/useAppStore';
 import type { ProxyMode, ThemeMode } from '../../types/models';
 import { ConfirmDialog } from './ConfirmDialog';
 import { ModalShell, ToggleSwitch } from './EcosystemModal';
+import { SnippetsSection } from './SnippetsSection';
 
 export function SettingsModal() {
   const preferences = useAppStore((s) => s.preferences);
@@ -24,9 +27,11 @@ export function SettingsModal() {
   const servers = useAppStore((s) => s.servers);
   const activeServerId = useAppStore((s) => s.activeServerId);
   const globalAutoApprove = useAppStore((s) => Boolean(s.globalAutoApproveByServer[s.activeServerId]));
+  const soundCueEnabled = useAppStore((s) => s.soundCueEnabled);
 
   const setActiveModal = useAppStore((s) => s.setActiveModal);
   const setTheme = useAppStore((s) => s.setTheme);
+  const setSoundCueEnabled = useAppStore((s) => s.setSoundCueEnabled);
   const updatePreferences = useAppStore((s) => s.updatePreferences);
   const updateProxyConfig = useAppStore((s) => s.updateProxyConfig);
   const reloadProxy = useAppStore((s) => s.reloadProxy);
@@ -440,6 +445,33 @@ export function SettingsModal() {
               </div>
               <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-2">
                 <div className="pr-3">
+                  <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">
+                    后台任务提示音 (Sound Cues)
+                  </div>
+                  <div className="text-[11px] text-[var(--ink-muted)]">
+                    后台对话完成、失败或收到权限审批请求时播放轻柔提示音
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="test-sound-cue-btn"
+                    onClick={() => playCue('completed', { enabled: true })}
+                    title="试听提示音"
+                    className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
+                  >
+                    <Volume2 className="h-3 w-3" />
+                    <span>试听</span>
+                  </button>
+                  <ToggleSwitch
+                    checked={soundCueEnabled}
+                    label="Background Sound Cues"
+                    onChange={(v) => setSoundCueEnabled(v)}
+                  />
+                </div>
+              </div>
+              <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-2">
+                <div className="pr-3">
                   <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--ink-primary)]">
                     <span>全局自动批准全部权限</span>
                     {globalAutoApprove && (
@@ -466,6 +498,9 @@ export function SettingsModal() {
               </div>
             </div>
           </section>
+
+          {/* 4.5 Prompt Snippets Manager */}
+          <SnippetsSection />
 
           {/* 5. Keyboard Shortcuts & ToS Compliance */}
           <section className="grid grid-cols-1 gap-3 border-t border-[var(--border-subtle)] pt-5 md:grid-cols-2">

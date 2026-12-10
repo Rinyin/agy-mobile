@@ -186,4 +186,28 @@ describe('keybindings registry & matcher', () => {
     expect(formatChord('Escape Escape', true)).toBe('Esc Esc');
     expect(formatChord('Escape Escape', false)).toBe('Esc Esc');
   });
+
+  it('skips already defaultPrevented events and matches Mod+F only when a session is active with no modal', () => {
+    const prevented = makeKeyEvent({ key: 'ArrowUp', code: 'ArrowUp', altKey: true });
+    prevented.preventDefault();
+    expect(matchKeybinding(prevented, DEFAULT_CTX, undefined, false)).toBeNull();
+
+    const findActive = makeKeyEvent({ key: 'f', code: 'KeyF', ctrlKey: true });
+    expect(matchKeybinding(findActive, DEFAULT_CTX, undefined, false)?.id).toBe('conversation.find');
+
+    const findDraft = makeKeyEvent({ key: 'f', code: 'KeyF', ctrlKey: true });
+    expect(
+      matchKeybinding(findDraft, { ...DEFAULT_CTX, hasSession: false }, undefined, false)
+    ).toBeNull();
+
+    const findInModal = makeKeyEvent({ key: 'f', code: 'KeyF', ctrlKey: true });
+    expect(
+      matchKeybinding(
+        findInModal,
+        { ...DEFAULT_CTX, noModal: false, modalOpen: true },
+        undefined,
+        false
+      )
+    ).toBeNull();
+  });
 });

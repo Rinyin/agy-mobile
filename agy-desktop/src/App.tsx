@@ -1,20 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { ChatCanvas } from './components/ChatCanvas';
-import { AttachmentPreviewModal } from './components/modals/AttachmentPreviewModal';
 import { CommandPalette, type PaletteMode } from './components/modals/CommandPalette';
-import { EcosystemModal } from './components/modals/EcosystemModal';
-import { QuotaModal } from './components/modals/QuotaModal';
-import {
-  AddRemoteServerModal,
-  NewSessionModal,
-  PairingQrModal,
-} from './components/modals/ServerModals';
-import { SettingsModal } from './components/modals/SettingsModal';
 import { ShortcutCheatsheetModal } from './components/modals/ShortcutCheatsheetModal';
 import { ResizeHandle } from './components/ResizeHandle';
-import { RightPane } from './components/RightPane';
 import { Sidebar } from './components/Sidebar';
-import { TerminalDrawer } from './components/TerminalDrawer';
 import { Titlebar } from './components/Titlebar';
 import { ToastHost } from './components/ToastHost';
 import {
@@ -27,9 +16,41 @@ import {
 import { collectChildSessionIds } from './state/childSessions';
 import { PROJECT_FILTER_ALL, PROJECT_FILTER_NONE, useAppStore } from './state/useAppStore';
 
+// Code-split heavy on-demand panels and modals so initial startup chunk stays lean
+const TerminalDrawer = lazy(() =>
+  import('./components/TerminalDrawer').then((m) => ({ default: m.TerminalDrawer }))
+);
+const RightPane = lazy(() =>
+  import('./components/RightPane').then((m) => ({ default: m.RightPane }))
+);
+const EcosystemModal = lazy(() =>
+  import('./components/modals/EcosystemModal').then((m) => ({ default: m.EcosystemModal }))
+);
+const QuotaModal = lazy(() =>
+  import('./components/modals/QuotaModal').then((m) => ({ default: m.QuotaModal }))
+);
+const SettingsModal = lazy(() =>
+  import('./components/modals/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+);
+const AddRemoteServerModal = lazy(() =>
+  import('./components/modals/ServerModals').then((m) => ({ default: m.AddRemoteServerModal }))
+);
+const NewSessionModal = lazy(() =>
+  import('./components/modals/ServerModals').then((m) => ({ default: m.NewSessionModal }))
+);
+const PairingQrModal = lazy(() =>
+  import('./components/modals/ServerModals').then((m) => ({ default: m.PairingQrModal }))
+);
+const AttachmentPreviewModal = lazy(() =>
+  import('./components/modals/AttachmentPreviewModal').then((m) => ({
+    default: m.AttachmentPreviewModal,
+  }))
+);
+
 export function App() {
   const initialize = useAppStore((s) => s.initialize);
   const activeModal = useAppStore((s) => s.activeModal);
+  const previewAttachment = useAppStore((s) => s.previewAttachment);
   const sidebarCollapsed = useAppStore((s) => s.sidebarCollapsed);
   const rightPaneOpen = useAppStore((s) => s.rightPaneOpen);
   const terminalOpen = useAppStore((s) => s.terminalOpen);
@@ -57,10 +78,12 @@ export function App() {
     if (state.sidebarCollapsed) {
       state.setSidebarCollapsed(false);
     }
-    requestAnimationFrame(() => {
-      const input = document.querySelector<HTMLInputElement>(
-        'input[aria-label="Search threads input"]'
+    const queryFilterInput = () =>
+      document.querySelector<HTMLInputElement>(
+        'input[data-sidebar-filter="true"], input[aria-label="Search threads input"]'
       );
+    requestAnimationFrame(() => {
+      const input = queryFilterInput();
       if (input) {
         input.focus();
         input.select();
@@ -70,9 +93,7 @@ export function App() {
       if (trigger) {
         trigger.click();
         requestAnimationFrame(() => {
-          document
-            .querySelector<HTMLInputElement>('input[aria-label="Search threads input"]')
-            ?.focus();
+          queryFilterInput()?.focus();
         });
       }
     });
@@ -91,7 +112,7 @@ export function App() {
       state.childSessionRegistry
     );
 
-    const visible = all.filter((sess) => !childIds.has(sess.session_id));
+    const visible = all.filter((sess) => !childIds.has(sess.session_id) && !sess.archived);
     if (visible.length === 0) return;
 
     const filter = state.selectedProjectFilter;
@@ -123,7 +144,11 @@ export function App() {
 
   const getKeybindingContext = useCallback((event: KeyboardEvent): KeybindingContext => {
     const state = useAppStore.getState();
-    const modalOpen = state.activeModal !== null || state.previewAttachment !== null;
+    const hasDomDialog =
+      typeof document !== 'undefined' &&
+      Boolean(document.querySelector('[role="dialog"], [role="alertdialog"]'));
+    const modalOpen =
+      state.activeModal !== null || state.previewAttachment !== null || hasDomDialog;
     const terminalFocus = isTerminalTarget(event.target);
     const editable = isEditableTarget(event.target);
     const projects = state.projectsByServer[state.activeServerId] ?? [];
@@ -156,6 +181,9 @@ export function App() {
           setPaletteInitialMode('files');
           state.setActiveModal('command-palette');
         }
+      },
+      'conversation.find': () => {
+        window.dispatchEvent(new CustomEvent('tern:open-find'));
       },
       'shortcuts.open': () => {
         const state = useAppStore.getState();
@@ -198,14 +226,27 @@ export function App() {
       },
       'inspector.files': () => {
         const state = useAppStore.getState();
-        if (state.rightPaneOpen && state.rightPaneTab === 'files') {
+        if (
+          state.rightPaneOpen &&
+          state.rightPaneTab === 'files' &&
+          state.rightPaneFilesSubTab === 'files'
+        ) {
           state.setRightPaneOpen(false);
         } else {
-          state.setRightPaneTab('files');
+          state.setRightPaneFilesSubTab('files', { openPane: true });
         }
       },
       'inspector.git': () => {
-        useAppStore.getState().setRightPaneTab('files');
+        const state = useAppStore.getState();
+        if (
+          state.rightPaneOpen &&
+          state.rightPaneTab === 'files' &&
+          state.rightPaneFilesSubTab === 'git'
+        ) {
+          state.setRightPaneOpen(false);
+        } else {
+          state.setRightPaneFilesSubTab('git', { openPane: true });
+        }
       },
       'inspector.swarm': () => {
         const state = useAppStore.getState();
@@ -259,7 +300,11 @@ export function App() {
               onDelta={(d) => setTerminalHeight(useAppStore.getState().terminalHeight - d)}
             />
           )}
-          {terminalMounted && <TerminalDrawer />}
+          {terminalMounted && (
+            <Suspense fallback={null}>
+              <TerminalDrawer />
+            </Suspense>
+          )}
         </div>
 
         {rightPaneOpen && (
@@ -268,18 +313,23 @@ export function App() {
               direction="horizontal"
               onDelta={(d) => setRightPaneWidth(useAppStore.getState().rightPaneWidth - d)}
             />
-            <RightPane />
+            <Suspense fallback={null}>
+              <RightPane />
+            </Suspense>
           </>
         )}
       </div>
 
       {/* Modals */}
-      {activeModal === 'ecosystem' && <EcosystemModal />}
-      {activeModal === 'quota' && <QuotaModal />}
-      {activeModal === 'settings' && <SettingsModal />}
-      {activeModal === 'add-server' && <AddRemoteServerModal />}
-      {activeModal === 'pairing-qr' && <PairingQrModal />}
-      {activeModal === 'new-session' && <NewSessionModal />}
+      <Suspense fallback={null}>
+        {activeModal === 'ecosystem' && <EcosystemModal />}
+        {activeModal === 'quota' && <QuotaModal />}
+        {activeModal === 'settings' && <SettingsModal />}
+        {activeModal === 'add-server' && <AddRemoteServerModal />}
+        {activeModal === 'pairing-qr' && <PairingQrModal />}
+        {activeModal === 'new-session' && <NewSessionModal />}
+        {previewAttachment && <AttachmentPreviewModal />}
+      </Suspense>
       {activeModal === 'command-palette' && (
         <CommandPalette
           initialMode={paletteInitialMode}
@@ -291,7 +341,6 @@ export function App() {
       {activeModal === 'shortcuts' && (
         <ShortcutCheatsheetModal onClose={() => useAppStore.getState().setActiveModal(null)} />
       )}
-      <AttachmentPreviewModal />
       <ToastHost />
     </div>
   );

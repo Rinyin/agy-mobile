@@ -239,4 +239,21 @@ describe('TerminalDrawer ConPTY lifecycle & leak guards', () => {
     expect(killSpy).toHaveBeenCalled();
     expect(useAppStore.getState().terminalOpen).toBe(false);
   });
+
+  it('spawns terminal in draftWorktreePath when composing a draft inside a linked worktree', async () => {
+    const wtPath = 'C:\\Work\\agy-mobile\\.worktrees\\feat-ui';
+    useAppStore.setState({
+      activeSessionId: null,
+      draftProjectId: 'proj_1',
+      draftWorktreePath: wtPath,
+    });
+    const spawnSpy = vi.spyOn(tauri, 'ptySpawn').mockResolvedValue({ pty_id: 'pty_wt_1' });
+    vi.spyOn(tauri, 'ptyKill').mockResolvedValue(undefined);
+
+    const { unmount } = render(<TerminalDrawer />);
+    await waitFor(() => {
+      expect(spawnSpy).toHaveBeenCalledWith(expect.objectContaining({ cwd: wtPath }));
+    });
+    unmount();
+  });
 });

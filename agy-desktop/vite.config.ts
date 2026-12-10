@@ -28,12 +28,27 @@ export default defineConfig({
     sourcemap: false,
     rollupOptions: {
       output: {
-        manualChunks: {
-          react: ['react', 'react-dom', 'zustand'],
-          markdown: ['react-markdown', 'remark-gfm'],
-          xterm: ['@xterm/xterm', '@xterm/addon-fit'],
-          qr: ['qrcode', 'jsqr'],
-          icons: ['lucide-react'],
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined;
+          if (id.includes('/react/') || id.includes('/react-dom/') || id.includes('/zustand/') || id.includes('/scheduler/')) {
+            return 'react';
+          }
+          if (id.includes('/react-markdown/') || id.includes('/remark-') || id.includes('/unified/') || id.includes('/micromark') || id.includes('/mdast') || id.includes('/hast')) {
+            return 'markdown';
+          }
+          if (id.includes('/@xterm/')) {
+            return 'xterm';
+          }
+          if (id.includes('/qrcode/') || id.includes('/jsqr/')) {
+            return 'qr';
+          }
+          if (id.includes('/lucide-react/')) {
+            return 'icons';
+          }
+          if (id.includes('/@tauri-apps/')) {
+            return 'tauri';
+          }
+          return undefined;
         },
       },
     },

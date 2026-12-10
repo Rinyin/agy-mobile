@@ -76,4 +76,77 @@ describe('CommandPalette & ShortcutCheatsheetModal integration', () => {
     fireEvent.keyDown(filterInput, { key: 'Escape' });
     expect(screen.queryByRole('dialog', { name: 'Keyboard Shortcuts' })).not.toBeInTheDocument();
   });
+
+  it('guards local DOM dialogs in noModal, syncs Mod+Shift+G to git sub-tab, dispatches tern:open-find, skips archived threads, and expands snippets', async () => {
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('workspace-sheet')).toBeInTheDocument();
+      expect(useAppStore.getState().activeSessionId).toBeTruthy();
+    });
+
+    // 1. Mod+F dispatches `tern:open-find` when session is active
+    const findSpy = vi.fn();
+    window.addEventListener('tern:open-find', findSpy);
+    fireEvent.keyDown(window, { key: 'f', code: 'KeyF', ctrlKey: true });
+    expect(findSpy).toHaveBeenCalledTimes(1);
+    window.removeEventListener('tern:open-find', findSpy);
+
+    // 2. Mod+Shift+G switches rightPaneFilesSubTab to 'git' and opens right pane
+    act(() => {
+      useAppStore.setState({ rightPaneOpen: false, rightPaneFilesSubTab: 'files' });
+    });
+    fireEvent.keyDown(window, { key: 'G', code: 'KeyG', ctrlKey: true, shiftKey: true });
+    expect(useAppStore.getState().rightPaneOpen).toBe(true);
+    expect(useAppStore.getState().rightPaneTab).toBe('files');
+    expect(useAppStore.getState().rightPaneFilesSubTab).toBe('git');
+
+    // 3. Local-state DOM dialog (`role="dialog"`) blocks `noModal` shortcuts like Mod+N
+    const localDialog = document.createElement('div');
+    localDialog.setAttribute('role', 'dialog');
+    document.body.appendChild(localDialog);
+    const activeBefore = useAppStore.getState().activeSessionId;
+    fireEvent.keyDown(window, { key: 'n', code: 'KeyN', ctrlKey: true });
+    expect(useAppStore.getState().activeSessionId).toBe(activeBefore);
+    localDialog.remove();
+
+    // 4. Alt+ArrowDown skips archived sessions, and CommandPalette hides archived threads until searched
+    const curSessions = useAppStore.getState().sessionsByServer['local'] ?? [];
+    const archivedStub = {
+      ...curSessions[0],
+      session_id: 'sess_archived_skip',
+      title: 'Archived Secret Thread',
+      archived: true,
+    };
+    const selectSpy = vi.spyOn(useAppStore.getState(), 'selectSession').mockResolvedValue(undefined);
+    act(() => {
+      useAppStore.setState({
+        sessionsByServer: {
+          ...useAppStore.getState().sessionsByServer,
+          local: [curSessions[0], archivedStub],
+        },
+        activeSessionId: curSessions[0].session_id,
+      });
+    });
+    fireEvent.keyDown(document.body, { key: 'ArrowDown', code: 'ArrowDown', altKey: true });
+    expect(selectSpy).not.toHaveBeenCalledWith('local', 'sess_archived_skip');
+
+    // CommandPalette hides archived thread when query is empty, surfaces it when searched
+    fireEvent.keyDown(window, { key: 'k', code: 'KeyK', ctrlKey: true });
+    const palette = screen.getByRole('dialog', { name: 'Command Palette' });
+    expect(within(palette).queryByText('Archived Secret Thread')).not.toBeInTheDocument();
+
+    const input = within(palette).getByLabelText('Command palette search');
+    fireEvent.change(input, { target: { value: 'Archived Secret' } });
+    expect(within(palette).getByRole('option', { name: /Archived Secret Thread/i })).toBeInTheDocument();
+
+    // Prompt snippets appear in CommandPalette and expand template vars into Composer textarea
+    fireEvent.change(input, { target: { value: '>review-diff' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => {
+      const composer = screen.getByLabelText('Prompt input') as HTMLTextAreaElement;
+      expect(composer.value).toContain('请审查项目');
+      expect(composer.value).not.toContain('{{branch}}');
+      expect(composer.value).not.toContain('{{project}}');
+    });
+  });
 });

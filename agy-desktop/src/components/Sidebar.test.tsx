@@ -151,9 +151,9 @@ describe('Wave 2 fe-sidebar: Sidebar, ConfirmDialog, Titlebar, GitBranchSwitcher
     const pinnedSec = screen.getByTestId('pinned-threads-section');
     expect(within(pinnedSec).getByText('Pinned Architecture Spec')).toBeInTheDocument();
 
-    // Project git_branch pill and session worktree badge render
+    // Project git_branch pill and session worktree badge render (`wt:<slug>` format)
     expect(screen.getByTestId('project-branch-proj_1')).toHaveTextContent('dev');
-    expect(screen.getByTestId('thread-worktree-sess_err')).toHaveTextContent('fix-build');
+    expect(screen.getByTestId('thread-worktree-sess_err')).toHaveTextContent('wt:fix-build');
 
     // Archived thread is hidden by default until toggle clicked
     expect(screen.queryByText('Old Archived Thread')).not.toBeInTheDocument();
@@ -267,6 +267,26 @@ describe('Wave 2 fe-sidebar: Sidebar, ConfirmDialog, Titlebar, GitBranchSwitcher
     // Shortcuts button opens 'shortcuts' modal
     fireEvent.click(screen.getByRole('button', { name: /查看全部快捷键/ }));
     expect(setModalSpy).toHaveBeenCalledWith('shortcuts');
+
+    // Sound cues toggle & Prompt Snippets CRUD (including reserved /logout guard)
+    const soundSwitch = screen.getByRole('switch', { name: 'Background Sound Cues' });
+    expect(soundSwitch).toBeInTheDocument();
+    fireEvent.click(soundSwitch);
+    expect(useAppStore.getState().soundCueEnabled).toBe(true);
+
+    expect(screen.getByTestId('settings-snippets-section')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /新建片段/ }));
+    fireEvent.change(screen.getByLabelText('Snippet trigger'), { target: { value: 'logout' } });
+    fireEvent.change(screen.getByLabelText('Snippet title'), { target: { value: 'Blocked' } });
+    fireEvent.change(screen.getByLabelText('Snippet body'), { target: { value: 'Nope' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存片段' }));
+    expect(screen.getByText(/保留命令 \/logout/)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Snippet trigger'), { target: { value: 'ship-check' } });
+    fireEvent.change(screen.getByLabelText('Snippet title'), { target: { value: '发布检查' } });
+    fireEvent.change(screen.getByLabelText('Snippet body'), { target: { value: 'Check {{branch}}' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存片段' }));
+    expect(screen.getByTestId('snippet-row-ship-check')).toBeInTheDocument();
   });
 
   it('renders Titlebar warm_pool pill and GitBranchSwitcher with graceful unsupported degradation', async () => {
