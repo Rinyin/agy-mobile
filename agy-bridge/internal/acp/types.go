@@ -43,10 +43,10 @@ type PromptCapabilities struct {
 }
 
 type InitializeResult struct {
-	ProtocolVersion    int                `json:"protocolVersion"`
-	AgentInfo          AgentInfo          `json:"agentInfo"`
-	AgentCapabilities  AgentCapabilities  `json:"agentCapabilities"`
-	AuthMethods        []json.RawMessage  `json:"authMethods,omitempty"`
+	ProtocolVersion   int               `json:"protocolVersion"`
+	AgentInfo         AgentInfo         `json:"agentInfo"`
+	AgentCapabilities AgentCapabilities `json:"agentCapabilities"`
+	AuthMethods       []json.RawMessage `json:"authMethods,omitempty"`
 }
 
 type AgentCapabilities struct {
@@ -527,6 +527,9 @@ type NormalizedUpdate struct {
 	Usage             *UsageUpdate
 	ToolRaw           *ToolRawData
 	AvailableCommands []AvailableCommand
+	CommandsRev       uint64
+	OriginClient      *RPCClient
+	PoolGeneration    uint64
 }
 
 // NormalizeSessionUpdate parses an ACP `session/update` notification payload

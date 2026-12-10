@@ -22,8 +22,10 @@ const (
 )
 
 var (
-	ErrClientClosed = errors.New("acp rpc client closed")
-	ErrAuthRequired = errors.New("agy authentication required")
+	ErrClientClosed       = errors.New("acp rpc client closed")
+	ErrAuthRequired       = errors.New("agy authentication required")
+	errDecodeResult       = errors.New("decode acp rpc result")
+	errAmbiguousStreamEnd = errors.New("acp rpc stream ended with request in flight")
 )
 
 // RPCError represents a JSON-RPC 2.0 error object.
@@ -68,8 +70,18 @@ type rpcEnvelope struct {
 }
 
 type rpcResponse struct {
-	Result json.RawMessage
-	Err    error
+	Result      json.RawMessage
+	Err         error
+	Sent        bool // a frame may have reached the upstream process
+	StreamEnded bool
+}
+
+type pendingCall struct {
+	ch           chan rpcResponse
+	result       *rpcResponse // protected by pendingMu, including after removal from the map
+	late         func(rpcResponse)
+	abandoned    bool
+	possibleSent atomic.Bool
 }
 
 const (
@@ -80,9 +92,10 @@ const (
 )
 
 type rpcWrite struct {
-	data   []byte
-	state  atomic.Uint32
-	result chan error
+	data         []byte
+	state        atomic.Uint32
+	result       chan error
+	possibleSent *atomic.Bool
 }
 
 // NotificationHandler receives server-to-client JSON-RPC notifications (e.g., session/update).
@@ -106,12 +119,13 @@ type RPCClient struct {
 	onRequest RequestHandler
 	onExit    func(err error)
 
-	writes         chan *rpcWrite
-	closeStdinOnce sync.Once
-	nextID         atomic.Int64
+	writes             chan *rpcWrite
+	closeStdinOnce     sync.Once
+	nextID             atomic.Int64
+	afterWriteComplete func()
 
 	pendingMu sync.Mutex
-	pending   map[string]chan rpcResponse
+	pending   map[string]*pendingCall
 
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -183,7 +197,7 @@ func newRPCClient(stdin io.WriteCloser, stdout, stderr io.ReadCloser, cmd *exec.
 		onNotify:  opts.OnNotify,
 		onRequest: opts.OnRequest,
 		onExit:    opts.OnExit,
-		pending:   make(map[string]chan rpcResponse),
+		pending:   make(map[string]*pendingCall),
 		writes:    make(chan *rpcWrite),
 		ctx:       ctx,
 		cancel:    cancel,
@@ -198,79 +212,96 @@ func newRPCClient(stdin io.WriteCloser, stdout, stderr io.ReadCloser, cmd *exec.
 	return c
 }
 
-// Call sends a JSON-RPC 2.0 request and waits for its response until ctx expires or the client closes.
+// Call sends a JSON-RPC request and preserves the existing caller API.
 func (c *RPCClient) Call(ctx context.Context, method string, params any, out any) error {
-	if c.closed.Load() {
-		return ErrClientClosed
+	_, err := c.CallWithLateHandler(ctx, method, params, out, nil)
+	return err
+}
+
+// CallWithLateHandler returns detached=true when the callback owns completion.
+// The callback owns even a response already buffered when caller cancellation
+// wins. Registration, delivery and handoff all use the same pendingMu.
+func (c *RPCClient) CallWithLateHandler(ctx context.Context, method string, params any, out any, onLate func(rpcResponse)) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
-
-	idNum := c.nextID.Add(1)
-	idRaw := json.RawMessage(fmt.Sprintf("%d", idNum))
-	idKey := canonicalIDKey(idRaw)
-
-	ch := make(chan rpcResponse, 1)
+	if c.closed.Load() {
+		return false, ErrClientClosed
+	}
+	idRaw := json.RawMessage(fmt.Sprintf("%d", c.nextID.Add(1)))
+	key := canonicalIDKey(idRaw)
+	entry := &pendingCall{ch: make(chan rpcResponse, 1), late: onLate}
 	c.pendingMu.Lock()
 	if c.closed.Load() {
 		c.pendingMu.Unlock()
-		return ErrClientClosed
+		return false, ErrClientClosed
 	}
-	c.pending[idKey] = ch
+	c.pending[key] = entry
 	c.pendingMu.Unlock()
-
-	cleanup := func() {
-		c.pendingMu.Lock()
-		delete(c.pending, idKey)
-		c.pendingMu.Unlock()
-	}
+	remove := func() { c.pendingMu.Lock(); delete(c.pending, key); c.pendingMu.Unlock() }
 
 	var paramsRaw json.RawMessage
 	if params != nil {
 		b, err := json.Marshal(params)
 		if err != nil {
-			cleanup()
-			return fmt.Errorf("marshal params for %s: %w", method, err)
+			remove()
+			return false, fmt.Errorf("marshal params for %s: %w", method, err)
 		}
 		paramsRaw = b
 	}
-
-	frame := rpcEnvelope{
-		JSONRPC: "2.0",
-		ID:      idRaw,
-		Method:  method,
-		Params:  paramsRaw,
-	}
+	frame := rpcEnvelope{JSONRPC: "2.0", ID: idRaw, Method: method, Params: paramsRaw}
 	writeCtx, cancelWrite := context.WithTimeout(ctx, timeoutSessionOp)
-	err := c.writeFrame(writeCtx, frame)
+	err := c.writeFrameTracked(writeCtx, frame, &entry.possibleSent)
 	cancelWrite()
 	if err != nil {
-		cleanup()
-		return fmt.Errorf("write request %s: %w", method, err)
+		return c.abandonPending(key, entry, err), fmt.Errorf("write request %s: %w", method, err)
 	}
-
 	var resp rpcResponse
 	select {
-	case resp = <-ch:
+	case resp = <-entry.ch:
 	case <-ctx.Done():
-		cleanup()
-		return ctx.Err()
+		return c.abandonPending(key, entry, ctx.Err()), ctx.Err()
 	case <-c.ctx.Done():
-		// Process exit can race with delivery of a final response already read from stdout.
 		select {
-		case resp = <-ch:
+		case resp = <-entry.ch:
 		default:
-			cleanup()
-			return c.getExitErr()
+			return c.abandonPending(key, entry, c.getExitErr()), c.getExitErr()
 		}
 	}
 	if resp.Err != nil {
-		return resp.Err
+		if resp.Sent && resp.StreamEnded {
+			return false, fmt.Errorf("%w: %w", errAmbiguousStreamEnd, resp.Err)
+		}
+		return false, resp.Err
 	}
 	if out != nil && len(resp.Result) > 0 && !bytes.Equal(bytes.TrimSpace(resp.Result), []byte("null")) {
 		if err := json.Unmarshal(resp.Result, out); err != nil {
-			return fmt.Errorf("unmarshal result for %s: %w", method, err)
+			return false, fmt.Errorf("unmarshal result for %s: %w: %w", method, errDecodeResult, err)
 		}
 	}
-	return nil
+	return false, nil
+}
+
+// abandonPending is the atomic handoff used even after a response left the map.
+func (c *RPCClient) abandonPending(key string, entry *pendingCall, cause error) bool {
+	c.pendingMu.Lock()
+	entry.abandoned = true
+	var completed *rpcResponse
+	if entry.result != nil {
+		copyResult := *entry.result
+		completed = &copyResult
+	} else if !entry.possibleSent.Load() {
+		delete(c.pending, key)
+		completed = &rpcResponse{Err: cause}
+	}
+	if entry.late == nil {
+		delete(c.pending, key)
+	}
+	c.pendingMu.Unlock()
+	if entry.late != nil && completed != nil {
+		go entry.late(*completed)
+	}
+	return entry.late != nil
 }
 
 // Notify sends a JSON-RPC 2.0 notification (no ID, no response expected).
@@ -367,6 +398,10 @@ func (c *RPCClient) abortWrite() {
 }
 
 func (c *RPCClient) writeFrame(ctx context.Context, v any) error {
+	return c.writeFrameTracked(ctx, v, nil)
+}
+
+func (c *RPCClient) writeFrameTracked(ctx context.Context, v any, possibleSent *atomic.Bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -374,7 +409,7 @@ func (c *RPCClient) writeFrame(ctx context.Context, v any) error {
 	if err != nil {
 		return err
 	}
-	request := &rpcWrite{data: append(data, '\n'), result: make(chan error, 1)}
+	request := &rpcWrite{data: append(data, '\n'), result: make(chan error, 1), possibleSent: possibleSent}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -389,11 +424,19 @@ func (c *RPCClient) writeFrame(ctx context.Context, v any) error {
 	case err := <-request.result:
 		return err
 	case <-ctx.Done():
-		if !request.state.CompareAndSwap(writeWaiting, writeCancelled) && request.state.CompareAndSwap(writeStarted, writeCancelled) {
-			c.abortWrite()
+		if !request.state.CompareAndSwap(writeWaiting, writeCancelled) {
+			if possibleSent != nil {
+				possibleSent.Store(true)
+			}
+			if request.state.CompareAndSwap(writeStarted, writeCancelled) {
+				c.abortWrite()
+			}
 		}
 		return ctx.Err()
 	case <-c.ctx.Done():
+		if !request.state.CompareAndSwap(writeWaiting, writeCancelled) && possibleSent != nil {
+			possibleSent.Store(true)
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -410,6 +453,9 @@ func (c *RPCClient) writeLoop() {
 			if !request.state.CompareAndSwap(writeWaiting, writeStarted) {
 				continue
 			}
+			if request.possibleSent != nil {
+				request.possibleSent.Store(true)
+			}
 			if c.closed.Load() || c.stdin == nil {
 				request.result <- ErrClientClosed
 				return
@@ -419,6 +465,9 @@ func (c *RPCClient) writeLoop() {
 				err = io.ErrShortWrite
 			}
 			request.state.Store(writeFinished)
+			if c.afterWriteComplete != nil {
+				c.afterWriteComplete()
+			}
 			request.result <- err
 			if err != nil {
 				c.abortWrite()
@@ -461,13 +510,24 @@ func (c *RPCClient) readLoop() {
 		c.exitErr = readErr
 		c.exitMu.Unlock()
 
-		// Fail all in-flight RPC callers.
+		// End abandoned ownership too; callers retain entry.result after map removal.
+		var late []func()
 		c.pendingMu.Lock()
-		for k, ch := range c.pending {
-			ch <- rpcResponse{Err: readErr}
-			delete(c.pending, k)
+		for key, entry := range c.pending {
+			resp := rpcResponse{Err: readErr, Sent: entry.possibleSent.Load(), StreamEnded: true}
+			entry.result = &resp
+			if entry.abandoned && entry.late != nil {
+				callback := entry.late
+				late = append(late, func() { callback(resp) })
+			} else {
+				entry.ch <- resp
+			}
+			delete(c.pending, key)
 		}
 		c.pendingMu.Unlock()
+		for _, callback := range late {
+			go callback()
+		}
 
 		close(c.doneCh)
 		if c.onExit != nil {
@@ -528,20 +588,29 @@ func (c *RPCClient) handleLine(line []byte) {
 	case !hasMethod && hasID:
 		// Response to an outbound request.
 		key := canonicalIDKey(env.ID)
+		resp := rpcResponse{Result: env.Result}
+		if env.Error != nil {
+			resp.Err = env.Error
+		}
 		c.pendingMu.Lock()
-		ch, ok := c.pending[key]
+		entry, ok := c.pending[key]
+		var callback func(rpcResponse)
 		if ok {
+			resp.Sent = entry.possibleSent.Load()
+			entry.result = &resp
 			delete(c.pending, key)
+			if entry.abandoned {
+				callback = entry.late
+			} else {
+				entry.ch <- resp
+			}
 		}
 		c.pendingMu.Unlock()
-		if !ok {
-			c.logger.Debug("acp response for unknown/expired request id", "pool", c.label, "id", key)
-			return
+		if callback != nil {
+			go callback(resp)
 		}
-		if env.Error != nil {
-			ch <- rpcResponse{Err: env.Error}
-		} else {
-			ch <- rpcResponse{Result: env.Result}
+		if !ok {
+			c.logger.Debug("acp response for expired request", "pool", c.label, "id", key)
 		}
 
 	default:

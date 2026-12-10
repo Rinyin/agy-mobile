@@ -82,7 +82,7 @@ func TestHelperUpgradeMockACP(t *testing.T) {
 
 		case "session/new":
 			seq++
-			sid := fmt.Sprintf("upg-sess-%d", seq)
+			sid := fmt.Sprintf("upg-sess-%d-%d", os.Getpid(), seq)
 			var p struct {
 				Cwd                   string   `json:"cwd"`
 				AdditionalDirectories []string `json:"additionalDirectories"`
@@ -608,6 +608,11 @@ func TestSmartProxyReloadIdleVsActiveTurnAndForce(t *testing.T) {
 
 	// 2. Start a long-running turn (blocked on releaseFile).
 	rCreate := doReq(t, "POST", ts.URL+"/api/v1/sessions", token, strings.NewReader(`{"project_id":"demo"}`), "application/json")
+	if rCreate.StatusCode != http.StatusCreated {
+		rawCreate, _ := io.ReadAll(rCreate.Body)
+		_ = rCreate.Body.Close()
+		t.Fatalf("expected 201 create session after proxy reload, got %d %s", rCreate.StatusCode, string(rawCreate))
+	}
 	var sessResp struct {
 		SessionID string `json:"session_id"`
 	}

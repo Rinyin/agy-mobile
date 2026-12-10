@@ -83,6 +83,7 @@ type warmSlot struct {
 	state      string
 	epoch      uint64
 	poolGen    uint64
+	client     *acp.RPCClient
 	sessionID  string
 	meta       *acp.SessionMeta
 	err        error
@@ -116,6 +117,11 @@ type warmPool struct {
 	shuttingDown     bool
 	pausedReason     string
 	recovering       bool
+	recoveryPending  bool
+	lastAuthSeq      uint64
+	invalidatedGen   map[string]uint64
+	resources        map[*warmSlot]*warmResource
+	resourceChanged  chan struct{}
 	recoveryGen      uint64
 	recoveryStopCh   chan struct{}
 	lastStdProjectID string
@@ -126,10 +132,12 @@ type warmPool struct {
 	misses       int64
 	evictions    int64
 
-	backoffSchedule  []time.Duration
-	now              func() time.Time
-	isSessionLiveFn  func(sessionID, pool string, generation uint64) bool
-	onDiscardStaleFn func(sessionID string)
+	backoffSchedule         []time.Duration
+	now                     func() time.Time
+	isSessionLiveFn         func(sessionID, pool string, generation uint64) bool
+	onDiscardStaleFn        func(sessionID string)
+	beforeRecoveryReleaseFn func()
+	afterSessionNewFn       func()
 }
 
 func newWarmPool(srv *Server) *warmPool {
@@ -147,6 +155,9 @@ func newWarmPool(srv *Server) *warmPool {
 	copy(backoff, defaultWarmBackoff)
 	return &warmPool{
 		server:          srv,
+		invalidatedGen:  make(map[string]uint64),
+		resources:       make(map[*warmSlot]*warmResource),
+		resourceChanged: make(chan struct{}),
 		enabled:         enabled,
 		initialIdle:     initialIdle,
 		minIdle:         minIdle,
@@ -179,45 +190,8 @@ func normalizeWarmPoolName(pool string) string {
 }
 
 func isSafeDefaultWorkspacePath(raw string) (string, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", false
-	}
-	cleanPath := filepath.Clean(trimmed)
-	if !filepath.IsAbs(cleanPath) || config.IsGeminiPath(cleanPath) {
-		return "", false
-	}
-	if resolved, err := filepath.EvalSymlinks(cleanPath); err == nil {
-		if config.IsGeminiPath(resolved) {
-			return "", false
-		}
-		return cleanPath, true
-	}
-	cur := cleanPath
-	for cur != "" {
-		if info, err := os.Lstat(cur); err == nil && info.Mode()&os.ModeSymlink != 0 {
-			if target, rerr := os.Readlink(cur); rerr == nil {
-				if !filepath.IsAbs(target) {
-					target = filepath.Join(filepath.Dir(cur), target)
-				}
-				if config.IsGeminiPath(filepath.Clean(target)) {
-					return "", false
-				}
-			}
-		}
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-			if config.IsGeminiPath(resolved) {
-				return "", false
-			}
-			break
-		}
-		next := filepath.Dir(cur)
-		if next == cur {
-			break
-		}
-		cur = next
-	}
-	return cleanPath, true
+	cwd, err := config.ResolveSafeWorkspacePath(raw)
+	return cwd, err == nil
 }
 
 func (p *warmPool) checkSessionLive(sessionID, pool string, generation uint64) bool {
@@ -355,6 +329,7 @@ func (p *warmPool) isStoppedOrStale(epoch uint64) bool {
 func (p *warmPool) stopRecoveryLocked() {
 	p.recoveryGen++
 	p.recovering = false
+	p.recoveryPending = false
 	if p.recoveryStopCh != nil {
 		close(p.recoveryStopCh)
 		p.recoveryStopCh = make(chan struct{})
@@ -412,7 +387,7 @@ func (p *warmPool) SeedStartup() {
 			cancel()
 			if err != nil {
 				if acp.IsAuthRequiredError(err) {
-					p.Pause(acp.AuthStatusUnauthenticated)
+					p.syncAuthFromManager()
 				} else if !p.isStoppedOrStale(epoch) {
 					p.startRecoveryLoop()
 				}
@@ -527,8 +502,8 @@ func (p *warmPool) planStartupTargets() []warmSeedTarget {
 		if rawPath == "" {
 			continue
 		}
-		cleanPath := filepath.Clean(rawPath)
-		if !isValidAutoDiscoverDir(cleanPath) {
+		cleanPath, resolveErr := config.ResolveSafeWorkspacePath(rawPath)
+		if resolveErr != nil || !isValidAutoDiscoverDir(cleanPath) {
 			continue
 		}
 		p.server.cfgMu.RLock()
@@ -554,6 +529,9 @@ func (p *warmPool) planStartupTargets() []warmSeedTarget {
 		ctx, cancel := context.WithTimeout(p.ctx, 5*time.Second)
 		rows, err := p.server.store.ListNonChildSessionUsage(ctx)
 		cancel()
+		if err != nil && p.ctx.Err() == nil {
+			p.server.logger.Warn("read warm startup session usage failed", "err", err)
+		}
 		if err == nil {
 			cutoff := p.now().UTC().Add(-warmActiveWindow)
 			for _, row := range rows {
@@ -571,6 +549,9 @@ func (p *warmPool) planStartupTargets() []warmSeedTarget {
 				if !ok && pid == "" {
 					normCwd := config.NormalizeACPCwd(row.Cwd)
 					if normCwd != "" {
+						if canonicalCwd, cerr := config.ResolveSafeWorkspacePath(normCwd); cerr == nil {
+							normCwd = canonicalCwd
+						}
 						proj, ok = validByCwd[normalizeCwdKey(normCwd)]
 					}
 				}
@@ -739,7 +720,10 @@ func (p *warmPool) Hint(pool, projectID, cwd string) string {
 		return "disabled"
 	}
 	normPool := normalizeWarmPoolName(pool)
-	cleanCwd := filepath.Clean(strings.TrimSpace(cwd))
+	cleanCwd, resolveErr := config.ResolveSafeWorkspacePath(cwd)
+	if resolveErr != nil {
+		return "skipped"
+	}
 	cwdKey := normalizeCwdKey(cleanCwd)
 	projID := canonicalWarmProjectID(projectID)
 
@@ -869,7 +853,10 @@ func (p *warmPool) Claim(ctx context.Context, pool, projectID, cwd string) (*acp
 		return nil, nil, false
 	}
 	normPool := normalizeWarmPoolName(pool)
-	cleanCwd := filepath.Clean(strings.TrimSpace(cwd))
+	cleanCwd, resolveErr := config.ResolveSafeWorkspacePath(cwd)
+	if resolveErr != nil {
+		return nil, nil, false
+	}
 	cwdKey := normalizeCwdKey(cleanCwd)
 	projID := canonicalWarmProjectID(projectID)
 
@@ -897,10 +884,11 @@ func (p *warmPool) Claim(ctx context.Context, pool, projectID, cwd string) (*acp
 		live := p.checkSessionLive(sid, normPool, gen)
 		if live {
 			p.mu.Lock()
-			invalid := ready.evicted || p.shuttingDown || p.reloading || p.pausedReason != ""
+			invalid := ready.poolGen <= p.invalidatedGen[normPool] || ready.evicted || p.shuttingDown || p.reloading || p.pausedReason != ""
 			wasEvicted := ready.evicted
 			if !invalid {
 				p.removeSlotLocked(ready)
+				p.releaseResourceLocked(ready)
 				p.hits++
 				needRefill := p.shouldRefillLocked()
 				p.mu.Unlock()
@@ -959,9 +947,10 @@ func (p *warmPool) Claim(ctx context.Context, pool, projectID, cwd string) (*acp
 	case <-done:
 		if warming.err == nil && warming.sessionID != "" && p.checkSessionLive(warming.sessionID, normPool, warming.poolGen) {
 			p.mu.Lock()
-			invalid := warming.evicted || p.shuttingDown || p.reloading || p.pausedReason != "" || warming.epoch != p.reloadEpoch
+			invalid := warming.poolGen <= p.invalidatedGen[normPool] || warming.evicted || p.shuttingDown || p.reloading || p.pausedReason != "" || warming.epoch != p.reloadEpoch
 			wasEvicted := warming.evicted
 			if !invalid {
+				p.releaseResourceLocked(warming)
 				p.inflightHits++
 				p.mu.Unlock()
 				meta := p.server.acpMgr.CachedSessionMeta(warming.sessionID)
@@ -1002,9 +991,9 @@ func (p *warmPool) Claim(ctx context.Context, pool, projectID, cwd string) (*acp
 				warming.epoch == p.reloadEpoch && p.unclaimedCountLocked() < p.hardCap &&
 				!p.hasSessionIDLocked(sid)
 			p.mu.Unlock()
-			if canConsider && p.server.acpMgr.IsSessionLive(sid, normPool, gen) && !p.server.isCommittedACPSession(sid) {
+			if canConsider && p.checkSessionLive(sid, normPool, gen) {
 				p.mu.Lock()
-				if !p.shuttingDown && !p.reloading && p.pausedReason == "" &&
+				if !warming.evicted && warming.poolGen > p.invalidatedGen[normPool] && !p.shuttingDown && !p.reloading && p.pausedReason == "" &&
 					warming.epoch == p.reloadEpoch && p.unclaimedCountLocked() < p.hardCap &&
 					!p.hasSessionIDLocked(sid) {
 					warming.claimed = false
@@ -1014,11 +1003,17 @@ func (p *warmPool) Claim(ctx context.Context, pool, projectID, cwd string) (*acp
 				}
 				p.mu.Unlock()
 			}
-			if warming.err == nil && sid != "" && !p.isSessionIDInUse(sid) {
-				discardID = sid
+			if warming.err == nil && sid != "" {
+				if !p.isSessionIDInUse(sid) {
+					discardID = sid
+				} else {
+					p.mu.Lock()
+					p.releaseResourceLocked(warming)
+					p.mu.Unlock()
+				}
 			}
 		default:
-			if !warming.evicted && !p.shuttingDown && !p.reloading && p.pausedReason == "" &&
+			if !warming.evicted && (warming.poolGen == 0 || warming.poolGen > p.invalidatedGen[normPool]) && !p.shuttingDown && !p.reloading && p.pausedReason == "" &&
 				warming.epoch == p.reloadEpoch && p.unclaimedCountLocked() < p.hardCap {
 				warming.claimed = false
 			} else {
@@ -1048,7 +1043,10 @@ func (p *warmPool) EnsureMinIdle(pool, projectID, cwd string) {
 	if rawCwd == "" {
 		return
 	}
-	cleanCwd := filepath.Clean(rawCwd)
+	cleanCwd, resolveErr := config.ResolveSafeWorkspacePath(rawCwd)
+	if resolveErr != nil {
+		return
+	}
 	cwdKey := normalizeCwdKey(cleanCwd)
 	projID := canonicalWarmProjectID(projectID)
 
@@ -1100,7 +1098,7 @@ func (p *warmPool) runWarmSlot(slotCtx context.Context, sl *warmSlot) {
 			p.failWarmSlot(sl, config.ErrForbiddenPath, false)
 			return
 		}
-		if err := os.MkdirAll(safeCwd, 0755); err != nil {
+		if _, err := config.EnsureSafeWorkspaceDir(safeCwd); err != nil {
 			p.failWarmSlot(sl, err, false)
 			return
 		}
@@ -1109,14 +1107,49 @@ func (p *warmPool) runWarmSlot(slotCtx context.Context, sl *warmSlot) {
 		return
 	}
 
+	if err := p.acquireResource(slotCtx, sl); err != nil {
+		p.failWarmSlot(sl, err, false)
+		return
+	}
 	endCreate := p.server.beginSessionCreate()
-	meta, poolGen, err := p.server.acpMgr.NewSessionInPoolWithGen(slotCtx, sl.pool, sl.cwd, nil)
+	meta, poolGen, err := p.server.acpMgr.NewSessionInPoolWithHooks(slotCtx, sl.pool, sl.cwd, nil, acp.SessionCreateHooks{
+		Assigned: func(client *acp.RPCClient, gen uint64) bool {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			sl.poolGen, sl.client = gen, client
+			if resource := p.resources[sl]; resource != nil {
+				resource.client, resource.gen = client, gen
+			}
+			return !sl.evicted && !p.shuttingDown && !p.reloading && p.pausedReason == "" && sl.epoch == p.reloadEpoch && gen > p.invalidatedGen[sl.pool]
+		},
+		Late: func(ctx context.Context, pool string, gen uint64, client *acp.RPCClient, sid string) {
+			p.mu.Lock()
+			if resource := p.resources[sl]; resource != nil {
+				resource.sid = sid
+			}
+			p.mu.Unlock()
+			p.server.disposeSession(ctx, sid, pool, gen, client, true)
+		},
+		Finished: func(client *acp.RPCClient, gen uint64, sid string, abandoned bool) {
+			p.mu.Lock()
+			if resource := p.resources[sl]; resource != nil {
+				resource.sid = sid
+			}
+			if sid == "" || abandoned && (client == nil || client.IsClosed()) {
+				p.releaseResourceLocked(sl)
+			}
+			p.mu.Unlock()
+		},
+	})
 	endCreate()
 	if err != nil {
 		p.failWarmSlot(sl, err, acp.IsAuthRequiredError(err))
 		return
 	}
 
+	if p.afterSessionNewFn != nil {
+		p.afterSessionNewFn()
+	}
 	sid := meta.SessionID
 	live := p.server.acpMgr.IsSessionLive(sid, sl.pool, poolGen)
 	committed := p.server.isCommittedACPSession(sid)
@@ -1130,9 +1163,12 @@ func (p *warmPool) runWarmSlot(slotCtx context.Context, sl *warmSlot) {
 
 	if sl.claimed {
 		p.removeSlotLocked(sl)
-		valid := !sl.evicted && !p.shuttingDown && !p.reloading && p.pausedReason == "" && sl.epoch == p.reloadEpoch && live && !committed
+		valid := !sl.evicted && !p.shuttingDown && !p.reloading && p.pausedReason == "" && sl.epoch == p.reloadEpoch && sl.poolGen > p.invalidatedGen[sl.pool] && live && !committed
 		if !valid {
 			sl.err = context.Canceled
+			if isDup {
+				p.releaseResourceLocked(sl)
+			}
 			close(sl.done)
 			p.mu.Unlock()
 			if !isDup {
@@ -1147,7 +1183,7 @@ func (p *warmPool) runWarmSlot(slotCtx context.Context, sl *warmSlot) {
 	}
 
 	keep := !sl.evicted && !p.shuttingDown && !p.reloading && p.pausedReason == "" &&
-		sl.epoch == p.reloadEpoch && live && !isDup && p.unclaimedCountLocked() <= p.hardCap
+		sl.epoch == p.reloadEpoch && sl.poolGen > p.invalidatedGen[sl.pool] && live && !isDup && p.unclaimedCountLocked() <= p.hardCap
 	if keep {
 		sl.state = warmStateReady
 		close(sl.done)
@@ -1157,6 +1193,9 @@ func (p *warmPool) runWarmSlot(slotCtx context.Context, sl *warmSlot) {
 
 	sl.err = context.Canceled
 	p.removeSlotLocked(sl)
+	if isDup {
+		p.releaseResourceLocked(sl)
+	}
 	close(sl.done)
 	p.mu.Unlock()
 	if !isDup {
@@ -1171,15 +1210,18 @@ func (p *warmPool) failWarmSlot(sl *warmSlot, err error, authRequired bool) {
 	close(sl.done)
 	p.mu.Unlock()
 	if authRequired {
-		p.Pause(acp.AuthStatusUnauthenticated)
+		p.syncAuthFromManager()
 	}
 }
 
 func (p *warmPool) makeAbortCleanup(sessionID string) func() {
 	var once sync.Once
+	client, gen, pool := p.sessionResourceOwner(sessionID)
 	return func() {
 		once.Do(func() {
-			p.server.abortUncommittedSession(sessionID)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			p.server.disposeSession(ctx, sessionID, pool, gen, client, true)
 		})
 	}
 }
@@ -1227,7 +1269,7 @@ func (p *warmPool) FinishReload(epoch uint64, startErr error) {
 		return
 	}
 	if acp.IsAuthRequiredError(startErr) {
-		p.Pause(acp.AuthStatusUnauthenticated)
+		p.syncAuthFromManager()
 		return
 	}
 	p.startRecoveryLoop()
@@ -1254,13 +1296,19 @@ func (p *warmPool) invalidatePoolSlots(pool string, generation uint64) ([]contex
 	normPool := normalizeWarmPoolName(pool)
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.invalidatedGen[normPool] = max(p.invalidatedGen[normPool], generation)
+	for sl, resource := range p.resources {
+		if resource.pool == normPool && resource.gen <= generation && resource.client != nil && resource.client.IsClosed() {
+			p.releaseResourceLocked(sl)
+		}
+	}
 	kept := p.slots[:0]
 	var (
 		cancels  []context.CancelFunc
 		readyIDs []string
 	)
 	for _, sl := range p.slots {
-		if sl.pool == normPool && (sl.poolGen == 0 || sl.poolGen == generation) {
+		if sl.pool == normPool && sl.poolGen != 0 && sl.poolGen <= generation {
 			sl.evicted = true
 			if sl.cancel != nil {
 				cancels = append(cancels, sl.cancel)
@@ -1297,6 +1345,9 @@ func (p *warmPool) HandleUnexpectedExit(pool string, generation uint64) {
 		return
 	}
 	if normPool == acp.PoolStandard {
+		if p.server.acpMgr.PoolGeneration(normPool) > generation && p.server.acpMgr.IsPoolReady(normPool) {
+			return
+		}
 		p.startRecoveryLoop()
 		return
 	}
@@ -1321,33 +1372,35 @@ func (p *warmPool) startRecoveryLoop() {
 		return
 	}
 	p.mu.Lock()
-	if !p.enabled || p.shuttingDown || p.reloading || p.pausedReason != "" || p.recovering {
+	if !p.enabled || p.shuttingDown || p.reloading || p.pausedReason != "" {
+		p.mu.Unlock()
+		return
+	}
+	if p.recovering {
+		p.recoveryPending = true
 		p.mu.Unlock()
 		return
 	}
 	p.recovering = true
-	recGen := p.recoveryGen
-	epoch := p.reloadEpoch
-	stopCh := p.recoveryStopCh
+	recGen, epoch, stopCh := p.recoveryGen, p.reloadEpoch, p.recoveryStopCh
 	schedule := append([]time.Duration(nil), p.backoffSchedule...)
 	if len(schedule) == 0 {
-		schedule = append([]time.Duration(nil), defaultWarmBackoff...)
+		schedule = append(schedule, defaultWarmBackoff...)
 	}
 	p.wg.Add(1)
 	p.mu.Unlock()
-
 	go func() {
+		released := false
 		defer func() {
 			p.mu.Lock()
-			if p.recoveryGen == recGen {
+			if !released && p.recoveryGen == recGen {
 				p.recovering = false
 			}
 			p.mu.Unlock()
 			p.wg.Done()
 		}()
 		for attempt := 0; ; attempt++ {
-			delay := schedule[min(attempt, len(schedule)-1)]
-			timer := time.NewTimer(delay)
+			timer := time.NewTimer(schedule[min(attempt, len(schedule)-1)])
 			select {
 			case <-timer.C:
 			case <-stopCh:
@@ -1357,26 +1410,46 @@ func (p *warmPool) startRecoveryLoop() {
 				timer.Stop()
 				return
 			}
-
-			if p.isStoppedOrStale(epoch) {
+			p.mu.Lock()
+			active := p.recoveryGen == recGen && p.reloadEpoch == epoch && !p.shuttingDown && !p.reloading && p.pausedReason == ""
+			if active {
+				p.recoveryPending = false
+			}
+			p.mu.Unlock()
+			if !active {
 				return
 			}
-			if p.server.acpMgr.IsPoolReady(acp.PoolStandard) {
-				p.SeedStartup()
-				return
+			var err error
+			if !p.server.acpMgr.IsPoolReady(acp.PoolStandard) {
+				ctx, cancel := context.WithTimeout(p.ctx, warmStartPoolTimeout)
+				_, err = p.server.acpMgr.Start(ctx)
+				cancel()
 			}
-
-			startCtx, cancel := context.WithTimeout(p.ctx, warmStartPoolTimeout)
-			_, err := p.server.acpMgr.Start(startCtx)
-			cancel()
-			if err == nil {
-				p.SeedStartup()
-				return
+			if err != nil {
+				if acp.IsAuthRequiredError(err) {
+					p.syncAuthFromManager()
+					return
+				}
+				continue
 			}
-			if acp.IsAuthRequiredError(err) {
-				p.Pause(acp.AuthStatusUnauthenticated)
-				return
+			p.SeedStartup()
+			if p.beforeRecoveryReleaseFn != nil {
+				p.beforeRecoveryReleaseFn()
 			}
+			p.mu.Lock()
+			active = p.recoveryGen == recGen && p.reloadEpoch == epoch && !p.shuttingDown && !p.reloading && p.pausedReason == ""
+			if active && p.recoveryPending {
+				p.recoveryPending = false
+				attempt = -1
+				p.mu.Unlock()
+				continue
+			}
+			if p.recoveryGen == recGen {
+				p.recovering = false
+			}
+			released = true
+			p.mu.Unlock()
+			return
 		}
 	}()
 }
@@ -1466,6 +1539,7 @@ func (p *warmPool) Shutdown(ctx context.Context) {
 		p.closeCancel()
 	case <-shutCtx.Done():
 		p.closeCancel()
+		_ = p.server.acpMgr.Stop()
 		<-done
 	}
 }
@@ -1489,68 +1563,44 @@ func (p *warmPool) drainAllSlotsLocked() ([]context.CancelFunc, []string) {
 }
 
 func (p *warmPool) closeAndRetireBatch(ctx context.Context, sessionIDs []string) {
-	if len(sessionIDs) == 0 {
-		return
-	}
 	batchCtx, cancel := context.WithTimeout(ctx, warmBatchCloseTimeout)
 	defer cancel()
-	var wg sync.WaitGroup
+	var tasks []*disposalTask
 	for _, sid := range sessionIDs {
-		id := sid
-		if id == "" || p.isSessionIDInUse(id) {
+		if sid == "" || p.isSessionIDInUse(sid) {
 			continue
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			p.server.retireWarmACPSession(id)
-			_ = p.server.acpMgr.CloseSession(batchCtx, id)
-		}()
+		client, gen, pool := p.sessionResourceOwner(sid)
+		tasks = append(tasks, p.server.startDisposal(batchCtx, sid, pool, gen, client, true))
 	}
-	wg.Wait()
-}
-
-func (p *warmPool) closeAndRetireAsync(sessionID string) {
-	if sessionID == "" {
-		return
-	}
-	p.mu.Lock()
-	if p.shuttingDown {
-		p.mu.Unlock()
-		return
-	}
-	p.wg.Add(1)
-	p.mu.Unlock()
-	go func() {
-		defer p.wg.Done()
-		if p.isSessionIDInUse(sessionID) {
+	for _, task := range tasks {
+		select {
+		case <-task.done:
+		case <-batchCtx.Done():
 			return
 		}
-		p.server.retireWarmACPSession(sessionID)
-		ctx, cancel := context.WithTimeout(p.closeCtx, warmCloseTimeout)
-		_ = p.server.acpMgr.CloseSession(ctx, sessionID)
-		cancel()
-	}()
+	}
 }
 
-func (p *warmPool) retireAsync(sessionID string) {
-	if sessionID == "" {
+func (p *warmPool) closeAndRetireAsync(sid string) {
+	if sid == "" || p.isSessionIDInUse(sid) {
 		return
 	}
-	p.mu.Lock()
-	if p.shuttingDown {
-		p.mu.Unlock()
+	client, gen, pool := p.sessionResourceOwner(sid)
+	ctx, cancel := context.WithTimeout(context.Background(), warmCloseTimeout)
+	task := p.server.startDisposal(ctx, sid, pool, gen, client, true)
+	// Cancellation is owned by the tracked cleanup job, not an untracked waiter.
+	p.server.trackDisposalCancel(task, cancel)
+}
+
+func (p *warmPool) retireAsync(sid string) {
+	if sid == "" || p.isSessionIDInUse(sid) {
 		return
 	}
-	p.wg.Add(1)
-	p.mu.Unlock()
-	go func() {
-		defer p.wg.Done()
-		if p.isSessionIDInUse(sessionID) {
-			return
-		}
-		p.server.retireWarmACPSession(sessionID)
-	}()
+	client, gen, pool := p.sessionResourceOwner(sid)
+	ctx, cancel := context.WithTimeout(context.Background(), warmCloseTimeout)
+	task := p.server.startDisposal(ctx, sid, pool, gen, client, false)
+	p.server.trackDisposalCancel(task, cancel)
 }
 
 // Snapshot returns a sanitized copy of warm pool metrics and unclaimed slots for GET /api/v1/info.

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"agy-bridge/internal/acp"
 )
 
 type sessionOperations struct {
@@ -56,6 +58,10 @@ func (s *Server) beginSessionOperation(w http.ResponseWriter, sessionID string, 
 // Unassigned warm sessions and unknown sessions emitting updates while a session/new RPC is
 // in flight are suppressed so they never persist orphan events or broadcast over WebSocket.
 func (s *Server) beginACPWrite(acpID string) (func(), bool) {
+	return s.beginACPWriteInPool(acpID, acp.PoolStandard)
+}
+
+func (s *Server) beginACPWriteInPool(acpID, pool string) (func(), bool) {
 	sid := strings.TrimSpace(acpID)
 	checkedStore := false
 	for {
@@ -65,7 +71,7 @@ func (s *Server) beginACPWrite(acpID string) (func(), bool) {
 		_, warm := s.warmACPIDs[sid]
 		_, committed := s.committedACPIDs[sid]
 		_, aliased := s.acpToLogical[sid]
-		inFlight := s.inFlightSessionCreates > 0
+		inFlight := s.inFlightSessionCreates > 0 || s.acpMgr.IsDiscoveryQuarantined(pool)
 		s.acpAliasMu.RUnlock()
 		if retired || warm {
 			s.acpRewindMu.RUnlock()
@@ -217,29 +223,9 @@ func (s *Server) isCommittedACPSession(acpID string) bool {
 // retireWarmACPSession marks an unused/evicted warm ACP session retired both in memory and
 // in SQLite (when available), never disturbing an ID already owned by a committed session.
 func (s *Server) retireWarmACPSession(acpID string) {
-	sid := strings.TrimSpace(acpID)
-	if sid == "" {
-		return
-	}
-	s.acpRewindMu.Lock()
-	s.acpAliasMu.Lock()
-	_, committed := s.committedACPIDs[sid]
-	_, aliased := s.acpToLogical[sid]
-	if committed || aliased {
-		s.acpAliasMu.Unlock()
-		s.acpRewindMu.Unlock()
-		return
-	}
-	delete(s.warmACPIDs, sid)
-	s.retiredACPIDs[sid] = struct{}{}
-	s.acpAliasMu.Unlock()
-	s.acpRewindMu.Unlock()
-
-	if s.store != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = s.store.RetireACPSession(ctx, sid)
-		cancel()
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, _ = s.retireWarmACPSessionCtx(ctx, acpID)
 }
 
 // markRetiredACPSession is called while the caller holds acpRewindMu for writing.

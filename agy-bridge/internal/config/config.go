@@ -21,10 +21,10 @@ import (
 )
 
 var (
-	ErrInsecurePermissions   = errors.New("config file must have 0600 permissions")
+	ErrInsecurePermissions    = errors.New("config file must have 0600 permissions")
 	ErrAllInterfacesForbidden = errors.New("binding to all interfaces (0.0.0.0 / ::) is refused unless --allow-all-interfaces is explicitly set")
-	ErrInvalidConfig         = errors.New("invalid configuration")
-	ErrForbiddenPath         = errors.New("path references forbidden ~/.gemini directory")
+	ErrInvalidConfig          = errors.New("invalid configuration")
+	ErrForbiddenPath          = errors.New("path references forbidden ~/.gemini directory")
 )
 
 const (
@@ -669,6 +669,11 @@ func normalizeACPCwdForOS(raw, goos string) string {
 			}
 		}
 		s = expandPath(s)
+		if normalized, err := normalizeWindowsNamespace(s); err == nil {
+			s = normalized
+		} else {
+			return s
+		}
 		s = strings.ReplaceAll(s, "/", `\`)
 		if len(s) == 2 && isASCIIAlpha(s[0]) && s[1] == ':' {
 			s += `\`
@@ -846,6 +851,11 @@ func pathWithinRoot(candidate, root string) bool {
 // normalizeWindowsPathForMatch trims NTFS trailing dots/spaces from each path segment
 // so paths like `C:\Users\me\.gemini.` cannot bypass containment checks on Windows.
 func normalizeWindowsPathForMatch(p string) string {
+	normalized, err := normalizeWindowsNamespace(p)
+	if err != nil {
+		return ""
+	}
+	p = normalized
 	vol := filepath.VolumeName(p)
 	rest := strings.TrimPrefix(p, vol)
 	segs := strings.Split(strings.ReplaceAll(rest, "/", `\`), `\`)
@@ -860,8 +870,8 @@ func normalizeWindowsPathForMatch(p string) string {
 
 func resolveBestEffort(p string) string {
 	cleaned := filepath.Clean(expandPath(p))
-	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
-		return filepath.Clean(resolved)
+	if resolved, err := ResolveSafeWorkspacePath(cleaned); err == nil {
+		return resolved
 	}
 	return cleaned
 }
@@ -885,12 +895,10 @@ func isGeminiPath(p string) bool {
 	return isGeminiPathSingle(trimmed)
 }
 
-func isGeminiPathSingle(trimmed string) bool {
-	cleaned := filepath.Clean(expandPath(trimmed))
-	if abs, err := filepath.Abs(cleaned); err == nil {
-		cleaned = filepath.Clean(abs)
+func matchesResolvedGeminiRoot(candidates ...string) bool {
+	if len(candidates) == 0 {
+		return false
 	}
-
 	var homes []string
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
 		homes = append(homes, filepath.Clean(home))
@@ -900,44 +908,18 @@ func isGeminiPathSingle(trimmed string) bool {
 			homes = append(homes, filepath.Clean(up))
 		}
 	}
-
-	candidates := []string{cleaned}
-	if resolved, err := resolvePathFollowJunctions(cleaned); err == nil && resolved != "" {
-		candidates = append(candidates, resolved)
-	}
-	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
-		candidates = append(candidates, filepath.Clean(resolved))
-	} else {
-		// Walk up existing ancestors in case p is a non-existent child beneath a symlink/junction into .gemini.
-		cur := cleaned
-		var tail []string
-		for {
-			parent := filepath.Dir(cur)
-			if parent == cur {
-				break
-			}
-			tail = append(tail, filepath.Base(cur))
-			cur = parent
-			if resAnc, err := resolvePathFollowJunctions(cur); err == nil && resAnc != "" {
-				rebuilt := resAnc
-				for i := len(tail) - 1; i >= 0; i-- {
-					rebuilt = filepath.Join(rebuilt, tail[i])
-				}
-				candidates = append(candidates, filepath.Clean(rebuilt))
-				break
-			}
-		}
-	}
-
 	for _, home := range homes {
 		geminiRoots := []string{filepath.Join(home, ".gemini")}
-		if resHome, err := filepath.EvalSymlinks(home); err == nil {
+		if resHome, err := filepath.EvalSymlinks(home); err == nil && strings.TrimSpace(resHome) != "" {
 			geminiRoots = append(geminiRoots, filepath.Join(filepath.Clean(resHome), ".gemini"))
 		}
-		if resGem, err := filepath.EvalSymlinks(filepath.Join(home, ".gemini")); err == nil {
+		if resGem, err := filepath.EvalSymlinks(filepath.Join(home, ".gemini")); err == nil && strings.TrimSpace(resGem) != "" {
 			geminiRoots = append(geminiRoots, filepath.Clean(resGem))
 		}
 		for _, cand := range candidates {
+			if strings.TrimSpace(cand) == "" {
+				continue
+			}
 			for _, gRoot := range geminiRoots {
 				if pathWithinRoot(cand, gRoot) {
 					return true
@@ -948,30 +930,27 @@ func isGeminiPathSingle(trimmed string) bool {
 	return false
 }
 
+func isGeminiPathSingle(trimmed string) bool {
+	if forbiddenWorkspaceLexical(trimmed) {
+		return true
+	}
+	cleaned := expandPath(trimmed)
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		cleaned = abs
+	}
+	resolved, err := ResolveSafeWorkspacePath(cleaned)
+	if errors.Is(err, ErrForbiddenPath) {
+		return true
+	}
+	candidates := []string{filepath.Clean(cleaned)}
+	if err == nil && resolved != "" {
+		candidates = append(candidates, resolved)
+	}
+	return matchesResolvedGeminiRoot(candidates...)
+}
+
 // resolvePathFollowJunctions resolves both POSIX symlinks and Windows NTFS directory junctions
 // (where Go's os.Lstat reports os.ModeIrregular and only os.Readlink dereferences them).
 func resolvePathFollowJunctions(p string) (string, error) {
-	cur := filepath.Clean(p)
-	for hops := 0; hops < 20; hops++ {
-		fi, err := os.Lstat(cur)
-		if err != nil {
-			return "", err
-		}
-		if fi.Mode()&os.ModeSymlink != 0 || (runtime.GOOS == "windows" && fi.Mode()&os.ModeIrregular != 0) {
-			target, rerr := os.Readlink(cur)
-			if rerr != nil {
-				return "", rerr
-			}
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(cur), target)
-			}
-			cur = filepath.Clean(target)
-			continue
-		}
-		if ev, eerr := filepath.EvalSymlinks(cur); eerr == nil {
-			return filepath.Clean(ev), nil
-		}
-		return cur, nil
-	}
-	return cur, nil
+	return ResolveSafeWorkspacePath(p)
 }

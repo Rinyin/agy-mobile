@@ -230,6 +230,9 @@ func (s *Store) init() error {
 	}
 
 	schema := `
+CREATE TABLE IF NOT EXISTS acp_discovery_quarantine (
+    pool TEXT PRIMARY KEY
+);
 CREATE TABLE IF NOT EXISTS sessions (
     session_id          TEXT PRIMARY KEY,
     project_id          TEXT NOT NULL,

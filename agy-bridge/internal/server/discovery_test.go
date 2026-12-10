@@ -282,6 +282,11 @@ func setupDiscoveryTestServer(
 	if err := srv.StartACP(ctx); err != nil {
 		t.Fatalf("StartACP failed: %v", err)
 	}
+	if delayMs == 0 {
+		waitWarmCond(t, 5*time.Second, "warm startup seed and initial discovery sync", func() bool {
+			return srv.warmPool.Snapshot().ReadyCount == cfg.WarmPoolInitialIdle() && srv.hasCompletedInitialSync()
+		})
+	}
 
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(func() {

@@ -105,7 +105,20 @@ type Server struct {
 	syncDeferredAfterCreate bool
 	lastDeferredSyncEpoch   uint64
 
-	warmPool *warmPool
+	warmPool               *warmPool
+	createOpsMu            sync.Mutex
+	createOpsWG            sync.WaitGroup
+	createOpsClosed        bool
+	cleanupMu              sync.Mutex
+	cleanupWG              sync.WaitGroup
+	cleanupSealed          bool
+	disposals              map[disposalKey]*disposalTask
+	pendingRetireIDs       map[string]struct{}
+	pendingQuarantinePools map[string]struct{}
+	statusDeliveryMu       sync.Mutex
+	lastStatusSeq          uint64
+	commandsMu             sync.Mutex
+	lastEmittedCommands    map[string]emittedCommands
 
 	listCacheMu   sync.RWMutex
 	cachedACPList []acp.SessionListItem
@@ -165,25 +178,29 @@ func New(opts Options) *Server {
 
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	s := &Server{
-		cfg:              opts.Config,
-		configPath:       strings.TrimSpace(opts.ConfigPath),
-		localListenAddr:  localAddr,
-		remoteListenAddr: remoteAddr,
-		extraListenAddrs: extraAddrs,
-		store:            opts.Store,
-		promptQueue:      newPromptQueue(),
-		logger:           logger,
-		tokenSHA256:      opts.Config.Server.TokenSHA256,
-		activeTurns:      make(map[string]*sessionTurnState),
-		activityTrackers: make(map[string]*agentviz.Tracker),
-		childParents:     make(map[string]string),
-		acpToLogical:     make(map[string]string),
-		retiredACPIDs:    make(map[string]struct{}),
-		warmACPIDs:       make(map[string]struct{}),
-		committedACPIDs:  make(map[string]struct{}),
-		ephemeralACP:     make(map[string]func(*acp.NormalizedUpdate)),
-		rootCtx:          rootCtx,
-		rootCancel:       rootCancel,
+		cfg:                    opts.Config,
+		configPath:             strings.TrimSpace(opts.ConfigPath),
+		localListenAddr:        localAddr,
+		remoteListenAddr:       remoteAddr,
+		extraListenAddrs:       extraAddrs,
+		store:                  opts.Store,
+		promptQueue:            newPromptQueue(),
+		logger:                 logger,
+		tokenSHA256:            opts.Config.Server.TokenSHA256,
+		activeTurns:            make(map[string]*sessionTurnState),
+		activityTrackers:       make(map[string]*agentviz.Tracker),
+		childParents:           make(map[string]string),
+		acpToLogical:           make(map[string]string),
+		retiredACPIDs:          make(map[string]struct{}),
+		warmACPIDs:             make(map[string]struct{}),
+		disposals:              make(map[disposalKey]*disposalTask),
+		pendingRetireIDs:       make(map[string]struct{}),
+		pendingQuarantinePools: make(map[string]struct{}),
+		lastEmittedCommands:    make(map[string]emittedCommands),
+		committedACPIDs:        make(map[string]struct{}),
+		ephemeralACP:           make(map[string]func(*acp.NormalizedUpdate)),
+		rootCtx:                rootCtx,
+		rootCancel:             rootCancel,
 	}
 
 	if opts.ProxyManager != nil {
@@ -216,20 +233,23 @@ func New(opts Options) *Server {
 	initialEnv := s.effectiveChildEnv()
 
 	s.acpMgr = acp.NewPoolManager(acp.ManagerOptions{
-		BinaryPath:       binPath,
-		DefaultCwd:       opts.Config.DefaultWorkspaceDir(),
-		AppDataDir:       opts.Config.Agy.AppDataDir,
-		ExtraAppDataDirs: opts.Config.Agy.ExtraAppDataDirs,
-		ExtraEnv:         opts.Config.Agy.ExtraEnv,
-		ProxyEnv:         initialEnv,
-		DisableTelemetry: opts.Config.Agy.DisableTelemetry,
-		Logger:           logger,
-		OnUpdate:         s.onACPUpdate,
-		OnPermission:     s.onACPPermissionRequest,
-		OnServerStatus:   s.onACPServerStatus,
-		OnSessionCreated: s.onACPSessionCreated,
-		OnPoolExit:       s.onACPPoolExit,
-		ProcessFactory:   opts.ProcessFactory,
+		BinaryPath:            binPath,
+		DefaultCwd:            opts.Config.DefaultWorkspaceDir(),
+		AppDataDir:            opts.Config.Agy.AppDataDir,
+		ExtraAppDataDirs:      opts.Config.Agy.ExtraAppDataDirs,
+		ExtraEnv:              opts.Config.Agy.ExtraEnv,
+		ProxyEnv:              initialEnv,
+		DisableTelemetry:      opts.Config.Agy.DisableTelemetry,
+		Logger:                logger,
+		OnUpdate:              s.onACPUpdate,
+		OnPermission:          s.onACPPermissionRequest,
+		OnServerStatusSeq:     s.onACPServerStatusSeq,
+		OnLateSessionCreated:  s.onLateSessionCreated,
+		OnDiscoveryQuarantine: s.onDiscoveryQuarantine,
+		OnCreatesSettled:      s.onCreatesSettled,
+		OnSessionCreated:      s.onACPSessionCreated,
+		OnPoolExit:            s.onACPPoolExit,
+		ProcessFactory:        opts.ProcessFactory,
 	})
 
 	s.quota = newQuotaService(binPath, opts.Config.Agy.ExtraEnv, s.acpMgr.CachedTier, rootCtx)
@@ -255,6 +275,11 @@ func New(opts Options) *Server {
 			}
 		}
 		s.restoreRetiredACPSessions(ctx)
+		if pools, err := st.ListACPDiscoveryQuarantines(ctx); err == nil {
+			for _, pool := range pools {
+				s.acpMgr.RestoreQuarantinedPool(pool)
+			}
+		}
 		cancel()
 	}
 
@@ -403,7 +428,7 @@ func (s *Server) StartACP(ctx context.Context) error {
 	if _, err := s.acpMgr.Start(ctx); err != nil {
 		if s.warmPool != nil && s.warmPool.Enabled() {
 			if acp.IsAuthRequiredError(err) {
-				s.warmPool.Pause(acp.AuthStatusUnauthenticated)
+				s.warmPool.syncAuthFromManager()
 			} else {
 				s.warmPool.startRecoveryLoop()
 			}
@@ -436,7 +461,10 @@ func (s *Server) currentTokenHash() string {
 
 // Shutdown gracefully stops running turns, pending permissions, WS connections, and ACP pools.
 func (s *Server) Shutdown() {
+	s.createOpsMu.Lock()
+	s.createOpsClosed = true
 	s.shuttingDown.Store(true)
+	s.createOpsMu.Unlock()
 	if s.rootCancel != nil {
 		s.rootCancel()
 	}
@@ -457,7 +485,22 @@ func (s *Server) Shutdown() {
 		s.warmPool.Shutdown(warmCtx)
 		warmCancel()
 	}
+	_ = s.acpMgr.Stop()
+	s.createOpsWG.Wait()
 	_ = s.acpMgr.Close()
+	s.cleanupMu.Lock()
+	s.cleanupSealed = true
+	s.cleanupMu.Unlock()
+	s.cleanupWG.Wait()
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	s.flushPendingRetires(flushCtx)
+	flushCancel()
+	s.cleanupMu.Lock()
+	pending := len(s.pendingRetireIDs) + len(s.pendingQuarantinePools)
+	s.cleanupMu.Unlock()
+	if pending > 0 {
+		s.logger.Error("shutdown left durable ACP retirement/quarantine writes pending", "count", pending)
+	}
 }
 
 func (s *Server) registerRoutes() {
@@ -559,6 +602,9 @@ func (s *Server) emitEvent(sessionID, evType string, payload any) {
 }
 
 func (s *Server) createSessionWithEvent(ctx context.Context, sess store.Session) error {
+	if err := s.rejectRetiredCreate(sess.SessionID); err != nil {
+		return err
+	}
 	s.eventMu.Lock()
 	defer s.eventMu.Unlock()
 	ev, err := s.store.CreateSessionWithEvent(ctx, sess)
@@ -612,6 +658,9 @@ func (s *Server) onACPUpdate(pool string, upd *acp.NormalizedUpdate) {
 	if upd == nil {
 		return
 	}
+	if upd.OriginClient != nil && !s.acpMgr.IsClientCurrent(pool, upd.OriginClient, upd.PoolGeneration, upd.SessionID) {
+		return
+	}
 	receivedAt := time.Now()
 
 	// Ephemeral /btw side-question sessions are completely isolated: collect chunks in memory
@@ -619,7 +668,7 @@ func (s *Server) onACPUpdate(pool string, upd *acp.NormalizedUpdate) {
 	if upd.SessionID != "" && s.dispatchEphemeralACPUpdate(upd) {
 		return
 	}
-	finish, ok := s.beginACPWrite(upd.SessionID)
+	finish, ok := s.beginACPWriteInPool(upd.SessionID, pool)
 	if !ok {
 		return
 	}
@@ -710,7 +759,11 @@ func (s *Server) onACPUpdate(pool string, upd *acp.NormalizedUpdate) {
 	}
 
 	if upd.EmitEvent {
-		s.emitEvent(upd.SessionID, "session.update", upd.Payload)
+		if upd.Kind == "available_commands" {
+			s.publishCommands(upd.SessionID, rawACPSessionID, upd.OriginClient, upd.PoolGeneration, upd.AvailableCommands, upd.CommandsRev)
+		} else {
+			s.emitEvent(upd.SessionID, "session.update", upd.Payload)
+		}
 	}
 	if shouldParkAfterEmit && upd.SessionID != "" {
 		for _, tcID := range danglingToolsToSettle {
@@ -977,18 +1030,14 @@ func (s *Server) reconcileIdleSessionActivity(ctx context.Context, sessionID str
 }
 
 func (s *Server) onACPServerStatus(agyReady bool, authStatus string) {
-	if s.warmPool != nil {
-		switch authStatus {
-		case acp.AuthStatusUnauthenticated:
-			s.warmPool.Pause(acp.AuthStatusUnauthenticated)
-		case acp.AuthStatusAuthenticated:
-			s.warmPool.Resume()
-		}
+	if s.acpMgr != nil {
+		s.acpMgr.PublishStatus(agyReady, authStatus)
+		return
 	}
-	s.emitEvent("", "server.status", map[string]any{
-		"agy_ready":   agyReady,
-		"auth_status": authStatus,
-	})
+	s.statusDeliveryMu.Lock()
+	nextSeq := s.lastStatusSeq + 1
+	s.statusDeliveryMu.Unlock()
+	s.onACPServerStatusSeq(agyReady, authStatus, nextSeq)
 }
 
 func (s *Server) onACPPoolExit(pool string, generation uint64, intentional bool) {
@@ -999,16 +1048,10 @@ func (s *Server) onACPPoolExit(pool string, generation uint64, intentional bool)
 }
 
 func (s *Server) abortUncommittedSession(sessionID string) {
-	sid := strings.TrimSpace(sessionID)
-	if sid == "" || s.isCommittedACPSession(sid) {
-		return
-	}
-	s.retireWarmACPSession(sid)
-	if s.acpMgr != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = s.acpMgr.CloseSession(ctx, sid)
-		cancel()
-	}
+	cl, gen, pool := s.acpMgr.SessionOwner(sessionID)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s.disposeSession(ctx, sessionID, pool, gen, cl, true)
 }
 
 // onACPPermissionRequest handles `session/request_permission` from `agy acp`.
@@ -1023,7 +1066,7 @@ func (s *Server) onACPPermissionRequest(reqCtx context.Context, pool string, rpc
 		// Ephemeral /btw side-questions must never hang waiting for interactive tool approval.
 		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
 	}
-	finish, ok := s.beginACPWrite(rawSessionID)
+	finish, ok := s.beginACPWriteInPool(rawSessionID, pool)
 	if !ok {
 		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
 	}
@@ -1351,8 +1394,10 @@ func (s *Server) syncSessionsFromACP(ctx context.Context, force bool) error {
 }
 
 func (s *Server) runSyncSessionsFromACP(ctx context.Context) (bool, bool, uint64, error) {
+	s.flushPendingRetires(ctx)
 	startInFlight, startEpoch := s.sessionCreateSnapshot()
-	items, err := s.acpMgr.ListSessions(ctx)
+	reconcileEpochs := s.acpMgr.SnapshotPermanentQuarantines()
+	items, listedPools, err := s.acpMgr.ListSessionsWithPools(ctx)
 	if err != nil {
 		return false, false, startEpoch, err
 	}
@@ -1361,6 +1406,19 @@ func (s *Server) runSyncSessionsFromACP(ctx context.Context) (bool, bool, uint64
 	endInFlight, endEpoch := s.sessionCreateSnapshot()
 	overlapped := startInFlight > 0 || endInFlight > 0 || startEpoch != endEpoch
 	s.setCachedACPList(items)
+
+	canReconcilePool := func(pool string) bool {
+		if overlapped || !listedPools[pool] || len(reconcileEpochs) == 0 {
+			return false
+		}
+		expectedEpoch, ok := reconcileEpochs[pool]
+		if !ok || s.acpMgr.HasUnresolvedCreates(pool) {
+			return false
+		}
+		curEpoch, active := s.acpMgr.PermanentQuarantineEpoch(pool)
+		return active && curEpoch == expectedEpoch
+	}
+	reconcileFailed := make(map[string]bool)
 
 	autoDiscover := s.autoDiscoverWorkspaces()
 	defaultWorkspace := s.cfg.DefaultWorkspaceDir()
@@ -1376,15 +1434,32 @@ func (s *Server) runSyncSessionsFromACP(ctx context.Context) (bool, bool, uint64
 		if s.shouldSkipSyncedACPSession(sessionID) {
 			continue
 		}
-		existing, getErr := s.store.GetSession(ctx, sessionID)
-		isExisting := getErr == nil && existing != nil
-		if !isExisting && overlapped {
-			skippedUnknown = true
-			continue
-		}
 		pool := strings.TrimSpace(it.Pool)
 		if pool == "" {
 			pool = store.PoolStandard
+		}
+		existing, getErr := s.store.GetSession(ctx, sessionID)
+		isExisting := getErr == nil && existing != nil
+		if !isExisting && s.acpMgr.IsDiscoveryQuarantined(pool) {
+			if canReconcilePool(pool) {
+				if getErr != nil && !errors.Is(getErr, store.ErrNotFound) {
+					reconcileFailed[pool] = true
+				} else if _, rerr := s.retireWarmACPSessionCtx(ctx, sessionID); rerr != nil {
+					reconcileFailed[pool] = true
+				}
+				continue
+			}
+			if !s.acpMgr.IsDiscoveryPermanentlyQuarantined(pool) {
+				s.acpAliasMu.Lock()
+				s.syncDeferredAfterCreate = true
+				s.acpAliasMu.Unlock()
+				skippedUnknown = true
+			}
+			continue
+		}
+		if !isExisting && overlapped {
+			skippedUnknown = true
+			continue
 		}
 
 		normCwd := config.NormalizeACPCwd(it.Cwd)
@@ -1487,6 +1562,25 @@ func (s *Server) runSyncSessionsFromACP(ctx context.Context) (bool, bool, uint64
 			s.markACPSessionCommitted(sessionID)
 		}
 		s.acpMgr.RegisterSessionPool(sessionID, pool)
+	}
+
+	for pool, expectedEpoch := range reconcileEpochs {
+		if reconcileFailed[pool] || !canReconcilePool(pool) {
+			continue
+		}
+		s.cleanupMu.Lock()
+		delete(s.pendingQuarantinePools, pool)
+		s.cleanupMu.Unlock()
+		if err := s.store.ClearACPDiscoveryQuarantine(ctx, pool); err != nil {
+			s.cleanupMu.Lock()
+			s.pendingQuarantinePools[pool] = struct{}{}
+			s.cleanupMu.Unlock()
+			s.logger.Warn("clear ACP discovery quarantine failed", "pool", pool, "err", err)
+			continue
+		}
+		if !s.acpMgr.ClearDiscoveryQuarantine(pool, expectedEpoch) && s.acpMgr.IsDiscoveryPermanentlyQuarantined(pool) {
+			s.onDiscoveryQuarantine(pool)
+		}
 	}
 
 	if projectsAdded && !s.shuttingDown.Load() {
@@ -1594,33 +1688,31 @@ func isProjectlessID(id string) bool {
 func (s *Server) resolveSessionProjectTarget(rawProjectID string, requireDirExists bool) (projectID, cwd string, statusCode int, errCode, errMsg string) {
 	trimmed := strings.TrimSpace(rawProjectID)
 	if proj, ok := s.projectByID(trimmed); ok {
-		cleanPath := filepath.Clean(strings.TrimSpace(proj.Path))
-		if config.IsGeminiPath(cleanPath) {
-			return "", "", http.StatusForbidden, CodeForbiddenPath, "project path cannot reference ~/.gemini"
-		}
-		if resolved, err := filepath.EvalSymlinks(cleanPath); err == nil && config.IsGeminiPath(resolved) {
-			return "", "", http.StatusForbidden, CodeForbiddenPath, "project symlink target cannot reference ~/.gemini"
+		resolved, err := config.ResolveSafeWorkspacePath(proj.Path)
+		if err != nil {
+			return "", "", http.StatusForbidden, CodeForbiddenPath, "project path is unsafe"
 		}
 		if requireDirExists {
-			info, err := os.Stat(cleanPath)
+			info, err := os.Stat(resolved)
 			if err != nil || !info.IsDir() {
 				return "", "", http.StatusBadRequest, CodeBadRequest, fmt.Sprintf("project %q directory does not exist", proj.ID)
 			}
 		}
-		return proj.ID, cleanPath, 0, "", ""
+		return proj.ID, resolved, 0, "", ""
 	}
 	if isProjectlessID(trimmed) {
-		defCwd := filepath.Clean(s.cfg.DefaultWorkspaceDir())
-		if config.IsGeminiPath(defCwd) {
-			return "", "", http.StatusForbidden, CodeForbiddenPath, "default workspace path cannot reference ~/.gemini"
+		s.cfgMu.RLock()
+		raw := s.cfg.DefaultWorkspaceDir()
+		s.cfgMu.RUnlock()
+		resolved, err := config.ResolveSafeWorkspacePath(raw)
+		if err != nil {
+			return "", "", http.StatusForbidden, CodeForbiddenPath, "default workspace path is unsafe"
 		}
-		if resolved, err := filepath.EvalSymlinks(defCwd); err == nil && config.IsGeminiPath(resolved) {
-			return "", "", http.StatusForbidden, CodeForbiddenPath, "default workspace symlink target cannot reference ~/.gemini"
-		}
-		if err := os.MkdirAll(defCwd, 0755); err != nil {
+		resolved, err = config.EnsureSafeWorkspaceDir(resolved)
+		if err != nil {
 			return "", "", http.StatusInternalServerError, CodeInternalError, fmt.Sprintf("prepare default CLI workspace: %v", err)
 		}
-		return "", defCwd, 0, "", ""
+		return "", resolved, 0, "", ""
 	}
 	return "", "", http.StatusNotFound, CodeNotFound, fmt.Sprintf("project %q is not in configured whitelist", rawProjectID)
 }
@@ -1690,6 +1782,12 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
 	defer cancel()
+	ctx, endOperation, admitted := s.admitSessionCreate(ctx)
+	if !admitted {
+		writeError(w, http.StatusServiceUnavailable, CodeInternalError, "server is shutting down")
+		return
+	}
+	defer endOperation()
 
 	var (
 		meta          *acp.SessionMeta
@@ -1713,8 +1811,11 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		coldID := meta.SessionID
+		coldClient, coldGen, coldPool := s.acpMgr.SessionOwner(coldID)
 		abortSession = func() {
-			s.abortUncommittedSession(coldID)
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cleanupCancel()
+			s.disposeSession(cleanupCtx, coldID, coldPool, coldGen, coldClient, true)
 		}
 	}
 	committed := false
@@ -1759,22 +1860,21 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt:     now,
 	}
 	s.acpDiscoveryMu.Lock()
+	s.acpRewindMu.Lock()
 	err = s.createSessionWithEvent(ctx, sess)
+	cmds := []acp.AvailableCommand{}
+	if err == nil {
+		cmds = s.replaySessionCommands(sess.SessionID, sess.SessionID)
+	}
+	s.acpRewindMu.Unlock()
 	s.acpDiscoveryMu.Unlock()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
 		return
 	}
 	committed = true
-	cmds := s.acpMgr.CachedAvailableCommands(sess.SessionID)
-	if len(cmds) > 0 {
-		s.emitEvent(sess.SessionID, "session.update", map[string]any{
-			"kind":     "available_commands",
-			"commands": cmds,
-		})
-	}
 	if s.warmPool != nil {
-		resumedSeed := s.warmPool.Resume()
+		resumedSeed := s.warmPool.syncAuthFromManager()
 		if !resumedSeed && !usedWarmClaim {
 			s.warmPool.EnsureMinIdle(pool, warmProjID, cwd)
 		}
@@ -1795,6 +1895,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 //  1. Apply model first (only if offered in configOptions and different from currentValue),
 //     updating meta from the response since valid thinking levels can depend on the selected model.
 //  2. Inspect the refreshed configOptions and apply thinking intensity only if offered and different.
+//
 // Unsupported/deprecated values or RPC errors are gracefully skipped so session creation never fails.
 func (s *Server) applyPreferredSessionConfig(
 	ctx context.Context,
@@ -2230,6 +2331,9 @@ func (s *Server) deleteSessionWithEvent(ctx context.Context, sessionID, acpID st
 		return err
 	}
 	s.unbindACPSessionAliasesForLogical(sessionID)
+	s.commandsMu.Lock()
+	delete(s.lastEmittedCommands, sessionID)
+	s.commandsMu.Unlock()
 	s.markRetiredACPSession(acpID)
 	s.hub.Broadcast(ev)
 	return nil

@@ -7,13 +7,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"agy-bridge/internal/acp"
+	"agy-bridge/internal/config"
 	"agy-bridge/internal/store"
 )
 
@@ -124,6 +124,7 @@ func (s *Server) registerEphemeralACP(acpID string, fn func(*acp.NormalizedUpdat
 	}
 	s.acpAliasMu.Lock()
 	s.ephemeralACP[acpID] = fn
+	delete(s.warmACPIDs, acpID)
 	s.acpAliasMu.Unlock()
 }
 
@@ -649,21 +650,33 @@ func (s *Server) handleRewindSession(w http.ResponseWriter, r *http.Request) {
 	// Prepare the replacement before interrupting the current session.
 	safeCwd := s.resolveSafeActivateCwd(ctx, sess, "")
 	if safeCwd != "" {
-		_ = os.MkdirAll(safeCwd, 0755)
+		var pathErr error
+		safeCwd, pathErr = config.EnsureSafeWorkspaceDir(safeCwd)
+		if pathErr != nil {
+			writeError(w, http.StatusForbidden, CodeForbiddenPath, "unsafe session workspace")
+			return
+		}
 	}
-	s.acpDiscoveryMu.Lock()
+	ctx, endOperation, admitted := s.admitSessionCreate(ctx)
+	if !admitted {
+		writeError(w, http.StatusServiceUnavailable, CodeInternalError, "server is shutting down")
+		return
+	}
+	defer endOperation()
+	endCreate := s.beginSessionCreate()
 	meta, err := s.acpMgr.NewSessionInPool(ctx, safeCwd, sess.Pool)
+	endCreate()
 	if err != nil {
-		s.acpDiscoveryMu.Unlock()
 		s.writeACPError(w, err)
 		return
 	}
+	createdClient, createdGen, createdPool := s.acpMgr.SessionOwner(meta.SessionID)
 	oldACPID := effectiveACPSessionID(sess)
 	if meta.SessionID == oldACPID {
-		s.acpDiscoveryMu.Unlock()
 		writeError(w, http.StatusBadGateway, CodeInternalError, "ACP reused the current session ID during rewind")
 		return
 	}
+	s.acpDiscoveryMu.Lock()
 	s.acpRewindMu.Lock()
 	s.markRetiredACPSession(meta.SessionID)
 	s.acpRewindMu.Unlock()
@@ -673,7 +686,7 @@ func (s *Server) handleRewindSession(w http.ResponseWriter, r *http.Request) {
 		if !committed {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cleanupCancel()
-			_ = s.acpMgr.CloseSession(cleanupCtx, meta.SessionID)
+			s.disposeSession(cleanupCtx, meta.SessionID, createdPool, createdGen, createdClient, true)
 		}
 	}()
 	meta = s.applyInheritedSessionConfig(ctx, meta.SessionID, meta, sess.Model, sess.ThinkingLevel, sess.Mode)
@@ -723,6 +736,7 @@ func (s *Server) handleRewindSession(w http.ResponseWriter, r *http.Request) {
 	s.promptQueue.ClearSession(sessionID)
 	s.hub.Broadcast(ev)
 	s.eventMu.Unlock()
+	s.replaySessionCommands(sessionID, meta.SessionID)
 	s.acpRewindMu.Unlock()
 	s.acpDiscoveryMu.Unlock()
 	s.permQueue.CancelSession(sessionID)
@@ -808,15 +822,28 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 
 	safeCwd := s.resolveSafeActivateCwd(ctx, src, "")
 	if safeCwd != "" {
-		_ = os.MkdirAll(safeCwd, 0755)
+		var pathErr error
+		safeCwd, pathErr = config.EnsureSafeWorkspaceDir(safeCwd)
+		if pathErr != nil {
+			writeError(w, http.StatusForbidden, CodeForbiddenPath, "unsafe session workspace")
+			return
+		}
 	}
-	s.acpDiscoveryMu.Lock()
+	ctx, endOperation, admitted := s.admitSessionCreate(ctx)
+	if !admitted {
+		writeError(w, http.StatusServiceUnavailable, CodeInternalError, "server is shutting down")
+		return
+	}
+	defer endOperation()
+	endCreate := s.beginSessionCreate()
 	meta, err := s.acpMgr.NewSessionInPool(ctx, safeCwd, src.Pool)
+	endCreate()
 	if err != nil {
-		s.acpDiscoveryMu.Unlock()
 		s.writeACPError(w, err)
 		return
 	}
+	createdClient, createdGen, createdPool := s.acpMgr.SessionOwner(meta.SessionID)
+	s.acpDiscoveryMu.Lock()
 	s.acpRewindMu.Lock()
 	s.markRetiredACPSession(meta.SessionID)
 	s.acpRewindMu.Unlock()
@@ -826,7 +853,7 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 		if !committed {
 			closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer closeCancel()
-			_ = s.acpMgr.CloseSession(closeCtx, meta.SessionID)
+			s.disposeSession(closeCtx, meta.SessionID, createdPool, createdGen, createdClient, true)
 		}
 	}()
 	releaseBranch, ok := s.beginSessionOperation(w, meta.SessionID, true)
@@ -886,6 +913,9 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 		s.hub.Broadcast(ev)
 	}
 	s.eventMu.Unlock()
+	if err == nil {
+		s.replaySessionCommands(newSess.SessionID, newSess.SessionID)
+	}
 	s.acpRewindMu.Unlock()
 	s.acpDiscoveryMu.Unlock()
 	if err != nil {
@@ -1037,21 +1067,34 @@ func (s *Server) handleBtwSession(w http.ResponseWriter, r *http.Request) {
 
 	safeCwd := s.resolveSafeActivateCwd(ctx, sess, "")
 	if safeCwd != "" {
-		_ = os.MkdirAll(safeCwd, 0755)
+		var pathErr error
+		safeCwd, pathErr = config.EnsureSafeWorkspaceDir(safeCwd)
+		if pathErr != nil {
+			writeError(w, http.StatusForbidden, CodeForbiddenPath, "unsafe session workspace")
+			return
+		}
 	}
-	s.acpDiscoveryMu.Lock()
+	ctx, endOperation, admitted := s.admitSessionCreate(ctx)
+	if !admitted {
+		writeError(w, http.StatusServiceUnavailable, CodeInternalError, "server is shutting down")
+		return
+	}
+	defer endOperation()
+	endCreate := s.beginSessionCreate()
 	meta, err := s.acpMgr.NewSessionInPool(ctx, safeCwd, sess.Pool)
+	endCreate()
 	if err != nil {
-		s.acpDiscoveryMu.Unlock()
 		s.writeACPError(w, err)
 		return
 	}
+	createdClient, createdGen, createdPool := s.acpMgr.SessionOwner(meta.SessionID)
 	ephemeralID := meta.SessionID
 
 	var (
 		ansMu sync.Mutex
 		ans   strings.Builder
 	)
+	s.acpDiscoveryMu.Lock()
 	s.registerEphemeralACP(ephemeralID, func(upd *acp.NormalizedUpdate) {
 		if upd == nil || upd.Kind != "message_chunk" || upd.Payload == nil {
 			return
@@ -1068,7 +1111,7 @@ func (s *Server) handleBtwSession(w http.ResponseWriter, r *http.Request) {
 		s.unregisterEphemeralACP(ephemeralID)
 		s.acpRewindMu.Unlock()
 		closeCtx, closeCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_ = s.acpMgr.CloseSession(closeCtx, ephemeralID)
+		s.disposeSession(closeCtx, ephemeralID, createdPool, createdGen, createdClient, true)
 		closeCancel()
 	}()
 

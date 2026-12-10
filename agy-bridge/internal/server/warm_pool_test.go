@@ -34,6 +34,13 @@ type warmFakeNewReq struct {
 	SessionID      string
 }
 
+type warmFakeCloseReq struct {
+	Pool       string
+	Generation uint64
+	Client     *acp.RPCClient
+	SessionID  string
+}
+
 type warmFakeACP struct {
 	mu               sync.Mutex
 	seq              atomic.Int64
@@ -41,11 +48,14 @@ type warmFakeACP struct {
 	clients          map[string][]*io.PipeWriter
 	newReqs          []warmFakeNewReq
 	closedIDs        []string
+	closedReqs       []warmFakeCloseReq
 	listItems        []acp.SessionListItem
 	initErrFn        func(pool string, spawnNum int) *acp.RPCError
 	onNewFn          func(pool, cwd, sid string, additionalDirs []string, sendNotify func(string, any)) *acp.RPCError
 	emitCmdsBeforeID bool
 	closeDelay       time.Duration
+	closeGate        <-chan struct{}
+	closeErrFn       func(sid string) *acp.RPCError
 }
 
 func newWarmFakeACP() *warmFakeACP {
@@ -66,6 +76,7 @@ func (f *warmFakeACP) factory() acp.ProcessFactory {
 		f.clients[pool] = append(f.clients[pool], serverOut)
 		f.mu.Unlock()
 
+		var createdClient *acp.RPCClient
 		var writeMu sync.Mutex
 		send := func(v any) error {
 			data, err := json.Marshal(v)
@@ -129,6 +140,13 @@ func (f *warmFakeACP) factory() acp.ProcessFactory {
 						f.mu.Unlock()
 						out := make([]map[string]any, 0, len(items))
 						for _, it := range items {
+							itemPool := it.Pool
+							if itemPool == "" {
+								itemPool = acp.PoolStandard
+							}
+							if itemPool != pool {
+								continue
+							}
 							out = append(out, map[string]any{
 								"sessionId": it.SessionID,
 								"cwd":       it.Cwd,
@@ -163,6 +181,17 @@ func (f *warmFakeACP) factory() acp.ProcessFactory {
 								return
 							}
 						}
+						f.mu.Lock()
+						found := false
+						for _, item := range f.listItems {
+							if item.SessionID == sid {
+								found = true
+							}
+						}
+						if !found {
+							f.listItems = append(f.listItems, acp.SessionListItem{SessionID: sid, Cwd: p.Cwd, Pool: pool, UpdatedAt: time.Now().UTC()})
+						}
+						f.mu.Unlock()
 						if emitCmds {
 							sendNotify("session/update", map[string]any{
 								"sessionId": sid,
@@ -223,10 +252,22 @@ func (f *warmFakeACP) factory() acp.ProcessFactory {
 						_ = json.Unmarshal(params, &p)
 						f.mu.Lock()
 						delay := f.closeDelay
+						gate := f.closeGate
+						closeErrFn := f.closeErrFn
 						f.closedIDs = append(f.closedIDs, p.SessionID)
+						f.closedReqs = append(f.closedReqs, warmFakeCloseReq{Pool: pool, Generation: uint64(spawnNum), Client: createdClient, SessionID: p.SessionID})
 						f.mu.Unlock()
+						if gate != nil {
+							<-gate
+						}
 						if delay > 0 {
 							time.Sleep(delay)
+						}
+						if closeErrFn != nil {
+							if rpcErr := closeErrFn(p.SessionID); rpcErr != nil {
+								resp["error"] = rpcErr
+								break
+							}
 						}
 						resp["result"] = map[string]any{}
 
@@ -237,7 +278,11 @@ func (f *warmFakeACP) factory() acp.ProcessFactory {
 				}(req.ID, req.Method, req.Params)
 			}
 		}()
-		return acp.NewPipeRPC(bridgeIn, bridgeOut, nil, opts), nil
+		client := acp.NewPipeRPC(bridgeIn, bridgeOut, nil, opts)
+		f.mu.Lock()
+		createdClient = client
+		f.mu.Unlock()
+		return client, nil
 	}
 }
 
@@ -648,14 +693,20 @@ func TestWarmPoolHintOverflowEvictionAndSandbox(t *testing.T) {
 	// Verify no_project evicted before most_active when no recent/hint/refill remain.
 	srv.warmPool.mu.Lock()
 	kept := srv.warmPool.slots[:0]
+	var removedIDs []string
 	for _, sl := range srv.warmPool.slots {
 		if sl.role == warmRoleMostActive || sl.role == warmRoleNoProject {
 			kept = append(kept, sl)
+		} else {
+			removedIDs = append(removedIDs, sl.sessionID)
 		}
 	}
 	srv.warmPool.slots = kept
 	srv.warmPool.hardCap = 2
 	srv.warmPool.mu.Unlock()
+	for _, id := range removedIDs {
+		srv.warmPool.closeAndRetireAsync(id)
+	}
 	advance(10 * time.Second)
 	if st := srv.warmPool.Hint(acp.PoolStandard, "p5", dirs["p5"]); st != "queued" {
 		t.Fatalf("expected queued for p5, got %s", st)
@@ -711,13 +762,18 @@ func TestWarmPoolHintOverflowEvictionAndSandbox(t *testing.T) {
 		return srv2.warmPool.Snapshot().Evictions == 1 && srv2.warmPool.Snapshot().ReadyCount == 2 && p1WarmID.Load() != nil
 	})
 	_ = p2WarmID.Load()
-	// Wait briefly to confirm evicted warming slot ID is either cancelled before return or closed if it returned.
 	evictedID := p1WarmID.Load().(string)
-	waitWarmCond(t, 5*time.Second, "p1WarmID not in ready pool", func() bool {
-		srv2.warmPool.mu.Lock()
-		defer srv2.warmPool.mu.Unlock()
-		return !srv2.warmPool.hasSessionIDLocked(evictedID) && len(srv2.warmPool.slots) == 2
+	waitWarmCond(t, 5*time.Second, "evicted warming ID closed and durably retired", func() bool {
+		retired, err := srv2.store.ListRetiredACPSessions(context.Background())
+		return err == nil && slices.Contains(retired, evictedID) && slices.Contains(fake2.getClosedIDs(), evictedID)
 	})
+	if err := srv2.syncSessionsFromACP(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv2.store.GetSession(context.Background(), evictedID); err == nil {
+		t.Fatal("evicted ID imported from upstream history")
+	}
+
 }
 
 func TestWarmPoolInflightClaimCoalesceAndCancel(t *testing.T) {
@@ -802,8 +858,8 @@ func TestWarmPoolInflightClaimCoalesceAndCancel(t *testing.T) {
 	if st := srv.warmPool.Hint(acp.PoolStandard, "p2", dirs["p2"]); st != "queued" {
 		t.Fatalf("expected queued p2, got %s", st)
 	}
-	waitWarmCond(t, 2*time.Second, "p2 ready occupying hard_cap=1", func() bool {
-		return srv.warmPool.Snapshot().ReadyCount == 1
+	waitWarmCond(t, 2*time.Second, "p2 queued behind the outstanding upstream resource", func() bool {
+		return srv.warmPool.Snapshot().WarmingCount == 1
 	})
 	cancel2()
 	if <-doneClaim {
@@ -947,8 +1003,12 @@ func TestWarmPoolUnexpectedExitBackoffAndAuthPause(t *testing.T) {
 
 	// Sandbox crash does NOT respawn sandbox; refills 1 standard slot when unclaimed drops below min_idle.
 	srv.warmPool.mu.Lock()
-	srv.warmPool.drainAllSlotsLocked()
+	drainCancels, drainReadyIDs := srv.warmPool.drainAllSlotsLocked()
 	srv.warmPool.mu.Unlock()
+	for _, cancelFn := range drainCancels {
+		cancelFn()
+	}
+	srv.warmPool.closeAndRetireBatch(ctx, drainReadyIDs)
 	if st := srv.warmPool.Hint(acp.PoolSandbox, "p1", dirs["p1"]); st != "queued" {
 		t.Fatalf("expected sandbox queued, got %s", st)
 	}
