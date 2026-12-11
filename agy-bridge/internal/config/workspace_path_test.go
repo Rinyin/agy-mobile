@@ -111,19 +111,33 @@ func TestIsGeminiPathBlocksSymlinkedGeminiTarget(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
+
+	// Per RL2 / N01, validating unrelated safe paths must NEVER probe ~/.gemini on disk.
+	// However, any path under ~/.gemini (including when ~/.gemini itself is symlinked)
+	// AND any candidate symlink pointing into a .gemini directory MUST be rejected.
 	realTarget := filepath.Join(t.TempDir(), "redirected-store")
 	if err := os.MkdirAll(realTarget, 0755); err != nil {
 		t.Fatal(err)
 	}
-	workspaceSymlink(t, realTarget, filepath.Join(home, ".gemini"))
-	if !IsGeminiPath(realTarget) {
-		t.Fatalf("expected redirected ~/.gemini target %q to be rejected by IsGeminiPath", realTarget)
+	homeGemini := filepath.Join(home, ".gemini")
+	workspaceSymlink(t, realTarget, homeGemini)
+	if !IsGeminiPath(homeGemini) {
+		t.Fatalf("expected symlinked ~/.gemini %q to be rejected by IsGeminiPath", homeGemini)
 	}
-	nested := filepath.Join(realTarget, "sub")
-	if !IsGeminiPath(nested) {
-		t.Fatalf("expected nested redirected ~/.gemini target %q to be rejected by IsGeminiPath", nested)
+	if !IsGeminiPath(filepath.Join(homeGemini, "sub")) {
+		t.Fatalf("expected nested path under symlinked ~/.gemini to be rejected by IsGeminiPath")
 	}
-	if _, err := ResolveSafeWorkspacePath(nested); !errors.Is(err, ErrForbiddenPath) {
-		t.Fatalf("expected ResolveSafeWorkspacePath to reject redirected ~/.gemini target, got %v", err)
+	if _, err := ResolveSafeWorkspacePath(filepath.Join(homeGemini, "sub")); !errors.Is(err, ErrForbiddenPath) {
+		t.Fatalf("expected ResolveSafeWorkspacePath to reject ~/.gemini/sub, got %v", err)
+	}
+
+	// Candidate symlink pointing into ~/.gemini must be rejected via permitted-ancestor resolution.
+	safeAlias := filepath.Join(t.TempDir(), "safe-alias")
+	workspaceSymlink(t, homeGemini, safeAlias)
+	if !IsGeminiPath(safeAlias) {
+		t.Fatalf("expected candidate symlink %q -> ~/.gemini to be rejected by IsGeminiPath", safeAlias)
+	}
+	if _, err := ResolveSafeWorkspacePath(filepath.Join(safeAlias, "sub")); !errors.Is(err, ErrForbiddenPath) {
+		t.Fatalf("expected ResolveSafeWorkspacePath to reject alias into ~/.gemini, got %v", err)
 	}
 }

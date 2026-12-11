@@ -81,17 +81,36 @@ func TestSessionNewQuarantinesEmptyAndMalformedResults(t *testing.T) {
 		}
 	})
 
-	t.Run("late_malformed_array_quarantines", func(t *testing.T) {
+	runLateCreateCase := func(t *testing.T, rawReply map[string]any) *PoolManager {
+		t.Helper()
 		gate := make(chan struct{})
 		started := make(chan struct{}, 1)
 		settled := make(chan string, 2)
 		mgr := NewPoolManager(ManagerOptions{
-			ProcessFactory: newCustomFactory(gate, started, map[string]any{"result": []any{}}),
+			ProcessFactory: newCustomFactory(gate, started, rawReply),
 			OnCreatesSettled: func(pool string) {
 				settled <- pool
 			},
 		})
-		defer mgr.Close()
+		t.Cleanup(func() { _ = mgr.Close() })
+
+		// Initialize the pool first and wait for the session/new write to complete before
+		// canceling callCtx, preventing io.Pipe write-abort races from closing the stream early.
+		initCtx, initCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if _, err := mgr.Start(initCtx); err != nil {
+			initCancel()
+			t.Fatal(err)
+		}
+		initCancel()
+
+		wrote := make(chan struct{}, 1)
+		cl, _ := mgr.PoolClient(PoolStandard)
+		cl.afterWriteComplete = func() {
+			select {
+			case wrote <- struct{}{}:
+			default:
+			}
+		}
 
 		callCtx, cancel := context.WithCancel(context.Background())
 		errCh := make(chan error, 1)
@@ -103,6 +122,11 @@ func TestSessionNewQuarantinesEmptyAndMalformedResults(t *testing.T) {
 		case <-started:
 		case <-time.After(3 * time.Second):
 			t.Fatal("timed out waiting for session/new")
+		}
+		select {
+		case <-wrote:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for session/new frame write completion")
 		}
 		cancel()
 		select {
@@ -117,82 +141,27 @@ func TestSessionNewQuarantinesEmptyAndMalformedResults(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("timed out waiting for late session/new settle")
 		}
+		return mgr
+	}
+
+	t.Run("late_malformed_array_quarantines", func(t *testing.T) {
+		mgr := runLateCreateCase(t, map[string]any{"result": []any{}})
 		if !mgr.IsDiscoveryPermanentlyQuarantined(PoolStandard) {
 			t.Fatal("expected permanent discovery quarantine on late malformed [] session/new result")
 		}
 	})
 
 	t.Run("late_empty_object_quarantines", func(t *testing.T) {
-		gate := make(chan struct{})
-		started := make(chan struct{}, 1)
-		settled := make(chan string, 2)
-		mgr := NewPoolManager(ManagerOptions{
-			ProcessFactory: newCustomFactory(gate, started, map[string]any{"result": map[string]any{}}),
-			OnCreatesSettled: func(pool string) {
-				settled <- pool
-			},
-		})
-		defer mgr.Close()
-
-		callCtx, cancel := context.WithCancel(context.Background())
-		errCh := make(chan error, 1)
-		go func() {
-			_, _, err := mgr.NewSessionInPoolWithGen(callCtx, PoolStandard, t.TempDir(), nil)
-			errCh <- err
-		}()
-		select {
-		case <-started:
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for session/new")
-		}
-		cancel()
-		<-errCh
-
-		close(gate)
-		select {
-		case <-settled:
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for late empty-object settle")
-		}
+		mgr := runLateCreateCase(t, map[string]any{"result": map[string]any{}})
 		if !mgr.IsDiscoveryPermanentlyQuarantined(PoolStandard) {
 			t.Fatal("expected permanent discovery quarantine on late {} empty-ID session/new result")
 		}
 	})
 
 	t.Run("late_rpc_error_does_not_permanently_quarantine", func(t *testing.T) {
-		gate := make(chan struct{})
-		started := make(chan struct{}, 1)
-		settled := make(chan string, 2)
-		mgr := NewPoolManager(ManagerOptions{
-			ProcessFactory: newCustomFactory(gate, started, map[string]any{
-				"error": &RPCError{Code: -32603, Message: "rejected"},
-			}),
-			OnCreatesSettled: func(pool string) {
-				settled <- pool
-			},
+		mgr := runLateCreateCase(t, map[string]any{
+			"error": &RPCError{Code: -32603, Message: "rejected"},
 		})
-		defer mgr.Close()
-
-		callCtx, cancel := context.WithCancel(context.Background())
-		errCh := make(chan error, 1)
-		go func() {
-			_, _, err := mgr.NewSessionInPoolWithGen(callCtx, PoolStandard, t.TempDir(), nil)
-			errCh <- err
-		}()
-		select {
-		case <-started:
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for session/new")
-		}
-		cancel()
-		<-errCh
-
-		close(gate)
-		select {
-		case <-settled:
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for late RPC error settle")
-		}
 		if mgr.IsDiscoveryQuarantined(PoolStandard) {
 			t.Fatal("clean late JSON-RPC error should not leave pool quarantined")
 		}
