@@ -107,7 +107,10 @@ fun DiffStatsText(
 
 private sealed interface DiffDisplayRow {
     data class FileHeader(val file: GitDiffFile) : DiffDisplayRow
-    data class Line(val line: DiffLine) : DiffDisplayRow
+    data class Line(
+        val line: DiffLine,
+        val wordSpans: List<WordDiffSpan>? = null
+    ) : DiffDisplayRow
     data class EmptyPatch(val path: String) : DiffDisplayRow
 }
 
@@ -132,8 +135,9 @@ fun UnifiedDiffLazyList(
                     add(DiffDisplayRow.EmptyPatch(file.path))
                 } else {
                     for (hunk in file.hunks) {
-                        for (line in hunk.lines) {
-                            add(DiffDisplayRow.Line(line))
+                        val wordDiffMap = WordDiff.computeLineBlockWordDiffs(hunk.lines)
+                        hunk.lines.forEachIndexed { lineIdx, line ->
+                            add(DiffDisplayRow.Line(line = line, wordSpans = wordDiffMap[lineIdx]))
                         }
                     }
                 }
@@ -246,6 +250,9 @@ fun UnifiedDiffPreview(
     val visibleLines = remember(parsedLines, maxLines) {
         if (parsedLines.size > maxLines) parsedLines.take(maxLines) else parsedLines
     }
+    val previewWordDiffs = remember(visibleLines) {
+        WordDiff.computeLineBlockWordDiffs(visibleLines)
+    }
     val hiddenCount = (parsedLines.size - visibleLines.size).coerceAtLeast(0)
 
     val vScroll = rememberScrollState()
@@ -269,8 +276,12 @@ fun UnifiedDiffPreview(
                     }
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
-                    visibleLines.forEach { line ->
-                        DiffLineRow(line = line, wrapLines = wrapLines)
+                    visibleLines.forEachIndexed { lineIdx, line ->
+                        DiffLineRow(
+                            line = line,
+                            wrapLines = wrapLines,
+                            wordSpans = previewWordDiffs[lineIdx]
+                        )
                     }
                     if (hiddenCount > 0) {
                         Text(
@@ -325,7 +336,11 @@ private fun DiffDisplayRowItem(
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
             )
         }
-        is DiffDisplayRow.Line -> DiffLineRow(line = row.line, wrapLines = wrapLines)
+        is DiffDisplayRow.Line -> DiffLineRow(
+            line = row.line,
+            wrapLines = wrapLines,
+            wordSpans = row.wordSpans
+        )
     }
 }
 
@@ -364,9 +379,11 @@ private fun DiffFileHeaderRow(file: GitDiffFile) {
 @Composable
 private fun DiffLineRow(
     line: DiffLine,
-    wrapLines: Boolean
+    wrapLines: Boolean,
+    wordSpans: List<WordDiffSpan>? = null
 ) {
     val agyColors = AgyTheme.colors
+    val isDark = AgyTheme.isDark
     val codeTypo = AgyTheme.codeTypography
 
     if (line.type == DiffLineType.HEADER) {
@@ -457,14 +474,34 @@ private fun DiffLineRow(
             maxLines = 1,
             modifier = Modifier.width(18.dp)
         )
-        Text(
-            text = line.content,
-            style = codeTypo.diffLine,
-            color = textColor,
-            softWrap = wrapLines,
-            maxLines = if (wrapLines) Int.MAX_VALUE else 1,
-            modifier = Modifier.padding(end = 10.dp)
-        )
+        val inlineHighlightBg = when (line.type) {
+            DiffLineType.ADD -> agyColors.diffAddText.copy(alpha = if (isDark) 0.28f else 0.18f)
+            DiffLineType.DELETE -> agyColors.diffDeleteText.copy(alpha = if (isDark) 0.30f else 0.18f)
+            else -> Color.Transparent
+        }
+        val hasChangedSpan = wordSpans != null && wordSpans.any { it.changed }
+        if (hasChangedSpan && wordSpans != null) {
+            val annotated = remember(wordSpans, inlineHighlightBg) {
+                WordDiff.buildHighlightedAnnotatedString(wordSpans, inlineHighlightBg)
+            }
+            Text(
+                text = annotated,
+                style = codeTypo.diffLine,
+                color = textColor,
+                softWrap = wrapLines,
+                maxLines = if (wrapLines) Int.MAX_VALUE else 1,
+                modifier = Modifier.padding(end = 10.dp)
+            )
+        } else {
+            Text(
+                text = line.content,
+                style = codeTypo.diffLine,
+                color = textColor,
+                softWrap = wrapLines,
+                maxLines = if (wrapLines) Int.MAX_VALUE else 1,
+                modifier = Modifier.padding(end = 10.dp)
+            )
+        }
     }
 }
 

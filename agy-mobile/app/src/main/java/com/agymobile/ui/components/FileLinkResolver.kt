@@ -600,6 +600,31 @@ object FileLinkResolver {
         return ntfsCleaned.equals(".gemini", ignoreCase = true)
     }
 
+    /**
+     * Client-side pre-flight validation for project registration (`POST /api/v1/projects`),
+     * enforcing Google Antigravity ToS Red Line #2 by rejecting `.gemini` segments (including
+     * Windows device prefixes `\\?\` / `\\.\`, URL-encoded dots, trailing dot/space, and NTFS ADS).
+     * Returns a user-facing error message if blocked, or `null` when allowed to submit to bridge.
+     */
+    fun validateProjectRegistrationPath(rawPath: String): String? {
+        val trimmed = rawPath.trim()
+        if (trimmed.isEmpty()) return "请输入服务器上的绝对目录路径"
+        if (containsNullByte(trimmed)) return "路径包含非法字符"
+        val slashPath = trimmed
+            .replace('\\', '/')
+            .removePrefix("//?/")
+            .removePrefix("//./")
+        val segments = slashPath.split('/')
+        for (rawSeg in segments) {
+            if (rawSeg.isEmpty()) continue
+            val decoded = percentDecodeUtf8(rawSeg)
+            if (isForbiddenGeminiSegment(rawSeg) || isForbiddenGeminiSegment(decoded)) {
+                return "禁止添加受保护目录 (.gemini)，请改选普通工作区目录"
+            }
+        }
+        return null
+    }
+
     private fun isParentTraversalSegment(segment: String): Boolean {
         if (segment == "..") return true
         val trimmedSpaces = segment.trimEnd(' ')

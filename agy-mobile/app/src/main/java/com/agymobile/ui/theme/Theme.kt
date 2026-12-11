@@ -1,5 +1,8 @@
 package com.agymobile.ui.theme
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
@@ -12,13 +15,16 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
 
 /**
  * ChatGPT-mobile-inspired monochrome-first Light color scheme:
@@ -328,6 +334,7 @@ val AgyTypography = Typography(
 
 val LocalAgyColors = staticCompositionLocalOf { LightAgySemanticColors }
 val LocalAgyCodeTypography = staticCompositionLocalOf { AgyCodeTypography() }
+val LocalAgyIsDark = staticCompositionLocalOf { false }
 
 object AgyTheme {
     val colors: AgySemanticColors
@@ -339,11 +346,23 @@ object AgyTheme {
         @Composable
         @ReadOnlyComposable
         get() = LocalAgyCodeTypography.current
+
+    val isDark: Boolean
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalAgyIsDark.current
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }
 
 /**
  * Monochrome-first Material 3 theme inspired by ChatGPT mobile.
- * Follows system dark/light theme automatically; supports optional Android 12+ dynamic color.
+ * Supports explicit System / Light / Dark override with WindowInsetsControllerCompat bar icon sync,
+ * plus optional Android 12+ dynamic color.
  */
 @Composable
 fun AgyMobileTheme(
@@ -351,6 +370,16 @@ fun AgyMobileTheme(
     dynamicColor: Boolean = false,
     content: @Composable () -> Unit
 ) {
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val window = view.context.findActivity()?.window ?: return@SideEffect
+            val insetsController = WindowCompat.getInsetsController(window, view)
+            insetsController.isAppearanceLightStatusBars = !darkTheme
+            insetsController.isAppearanceLightNavigationBars = !darkTheme
+        }
+    }
+
     val colorScheme = when {
         dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
             val context = LocalContext.current
@@ -365,7 +394,8 @@ fun AgyMobileTheme(
 
     CompositionLocalProvider(
         LocalAgyColors provides semanticColors,
-        LocalAgyCodeTypography provides codeTypography
+        LocalAgyCodeTypography provides codeTypography,
+        LocalAgyIsDark provides darkTheme
     ) {
         MaterialTheme(
             colorScheme = colorScheme,

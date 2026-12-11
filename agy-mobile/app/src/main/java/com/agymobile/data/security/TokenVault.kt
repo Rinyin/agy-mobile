@@ -8,6 +8,7 @@ import android.security.keystore.KeyProperties
 import android.util.Log
 import java.nio.charset.StandardCharsets
 import java.security.GeneralSecurityException
+import java.security.InvalidKeyException
 import java.security.KeyStore
 import java.security.ProviderException
 import java.security.UnrecoverableKeyException
@@ -87,12 +88,21 @@ class AndroidKeystoreTokenVault(
         require(token.isNotBlank()) { "token must not be blank" }
         val encrypted = try {
             AesGcmCodec.encrypt(getOrCreateSecretKey(), token)
-        } catch (e: Exception) {
-            if (!isRecoverableKeystoreException(e)) throw e
-            Log.w(TAG, "Keystore key invalid during token save (${e.javaClass.simpleName}); regenerating alias")
-            invalidateAndDeleteKey()
-            // Never fall back to plaintext storage; retry once with a freshly generated Keystore key.
-            AesGcmCodec.encrypt(getOrCreateSecretKey(), token)
+        } catch (firstErr: Exception) {
+            if (!isRecoverableKeystoreException(firstErr)) throw firstErr
+            // First retry with a fresh KeyStore lookup only (do not wipe the shared alias on transient TEE glitches).
+            cachedSecretKey = null
+            try {
+                AesGcmCodec.encrypt(getOrCreateSecretKey(), token)
+            } catch (secondErr: Exception) {
+                if (!isTerminalKeyInvalidationException(secondErr) && !isTerminalKeyInvalidationException(firstErr)) {
+                    throw secondErr
+                }
+                Log.w(TAG, "Keystore key terminally invalid during token save (${secondErr.javaClass.simpleName}); regenerating alias")
+                invalidateAndDeleteKey()
+                // Never fall back to plaintext storage; retry once with a freshly generated Keystore key.
+                AesGcmCodec.encrypt(getOrCreateSecretKey(), token)
+            }
         }
         val persisted = prefs.edit().putString(prefKey(serverId), encrypted).commit()
         check(persisted) { "无法持久化加密后的认证令牌" }
@@ -169,6 +179,13 @@ class AndroidKeystoreTokenVault(
             }
         }
     }
+
+    private fun isTerminalKeyInvalidationException(error: Throwable): Boolean =
+        generateSequence(error) { it.cause }.any { cause ->
+            cause is KeyPermanentlyInvalidatedException ||
+                cause is UnrecoverableKeyException ||
+                cause is InvalidKeyException
+        }
 
     private fun isRecoverableKeystoreException(error: Throwable): Boolean =
         generateSequence(error) { it.cause }.any { cause ->

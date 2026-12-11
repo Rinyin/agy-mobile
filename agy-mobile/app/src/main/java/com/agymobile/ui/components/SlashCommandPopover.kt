@@ -29,6 +29,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.agymobile.data.local.PromptSnippet
 import com.agymobile.model.SlashCommandItem
 import com.agymobile.ui.theme.AgyTheme
 
@@ -45,12 +46,15 @@ fun SlashCommandPopover(
     onSelect: (SlashCommandItem) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    snippets: List<PromptSnippet> = emptyList(),
+    onSelectSnippet: (PromptSnippet) -> Unit = {},
     emptyHint: String? = null,
     onRefresh: (() -> Unit)? = null
 ) {
-    if (commands.isEmpty() && emptyHint.isNullOrBlank()) return
+    if (commands.isEmpty() && snippets.isEmpty() && emptyHint.isNullOrBlank()) return
 
     val agyColors = AgyTheme.colors
+    val totalCount = commands.size + snippets.size
 
     Surface(
         shape = RoundedCornerShape(18.dp),
@@ -75,7 +79,12 @@ fun SlashCommandPopover(
                     tint = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    text = if (commands.isNotEmpty()) "斜杠命令（${commands.size}）" else "斜杠命令",
+                    text = when {
+                        commands.isNotEmpty() && snippets.isNotEmpty() -> "斜杠命令与片段（$totalCount）"
+                        commands.isNotEmpty() -> "斜杠命令（${commands.size}）"
+                        snippets.isNotEmpty() -> "常用片段（${snippets.size}）"
+                        else -> "斜杠命令"
+                    },
                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f)
@@ -111,7 +120,7 @@ fun SlashCommandPopover(
                 color = MaterialTheme.colorScheme.outlineVariant
             )
 
-            if (commands.isEmpty()) {
+            if (commands.isEmpty() && snippets.isEmpty()) {
                 Text(
                     text = emptyHint.orEmpty(),
                     style = MaterialTheme.typography.bodySmall,
@@ -131,6 +140,19 @@ fun SlashCommandPopover(
                         SlashCommandRow(
                             command = cmd,
                             onClick = { onSelect(cmd) }
+                        )
+                    }
+                    if (commands.isNotEmpty() && snippets.isNotEmpty()) {
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = MaterialTheme.colorScheme.outlineVariant,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                    snippets.forEach { snippet ->
+                        PromptSnippetSlashRow(
+                            snippet = snippet,
+                            onClick = { onSelectSnippet(snippet) }
                         )
                     }
                 }
@@ -187,6 +209,59 @@ private fun SlashCommandRow(
                     overflow = TextOverflow.Ellipsis
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun PromptSnippetSlashRow(
+    snippet: PromptSnippet,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = snippet.slashTrigger,
+                    style = AgyTheme.codeTypography.inlineCode.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh
+                ) {
+                    Text(
+                        text = "片段",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                    )
+                }
+            }
+            Text(
+                text = snippet.title,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

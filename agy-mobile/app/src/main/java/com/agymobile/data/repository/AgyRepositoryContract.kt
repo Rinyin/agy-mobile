@@ -18,6 +18,7 @@ import com.agymobile.model.ConnectionState
 import com.agymobile.model.CreateWorktreeRequest
 import com.agymobile.model.CreateWorktreeResponse
 import com.agymobile.model.DiagnosticsSnapshot
+import com.agymobile.model.DrawerSortMode
 import com.agymobile.model.FileContentResponse
 import com.agymobile.model.FileTreeResponse
 import com.agymobile.model.ForkSessionResponse
@@ -36,6 +37,8 @@ import com.agymobile.model.GitShowResponse
 import com.agymobile.model.GitStatusResponse
 import com.agymobile.model.MarkSessionReadResponse
 import com.agymobile.model.McpListResponse
+import com.agymobile.model.PairingInfoResponse
+import com.agymobile.model.PairingRotateResponse
 import com.agymobile.model.PendingAttachment
 import com.agymobile.model.PendingPermission
 import com.agymobile.model.PluginListResponse
@@ -58,6 +61,7 @@ import com.agymobile.model.SessionSearchResponse
 import com.agymobile.model.SessionSummary
 import com.agymobile.model.SlashCommandItem
 import com.agymobile.model.SystemPermissionsStatus
+import com.agymobile.model.ThemeMode
 import com.agymobile.model.UpdateProxyRequest
 import com.agymobile.model.WarmPoolStatus
 import com.agymobile.model.WorktreesListResponse
@@ -82,6 +86,15 @@ private val EMPTY_WARM_POOL_STATUSES: StateFlow<Map<String, WarmPoolStatus?>> =
 private val EMPTY_SLASH_COMMANDS: StateFlow<List<SlashCommandItem>> =
     MutableStateFlow<List<SlashCommandItem>>(emptyList()).asStateFlow()
 
+private val DEFAULT_THEME_MODE_FLOW: StateFlow<ThemeMode> =
+    MutableStateFlow(ThemeMode.SYSTEM).asStateFlow()
+
+private val DEFAULT_DRAWER_SORT_MODE_FLOW: StateFlow<DrawerSortMode> =
+    MutableStateFlow(DrawerSortMode.ACTIVITY).asStateFlow()
+
+private val DEFAULT_DRAWER_COLLAPSED_PROJECTS_FLOW: StateFlow<Set<String>> =
+    MutableStateFlow<Set<String>>(emptySet()).asStateFlow()
+
 /**
  * Contract between ViewModel/Service layer and the data/network/storage orchestration layer.
  */
@@ -92,6 +105,12 @@ interface AgyRepositoryContract {
     val allPendingPermissions: StateFlow<List<PendingPermission>>
     val globalRunningCount: StateFlow<Int>
     val hideLowRiskOnLockscreen: StateFlow<Boolean>
+    val themeMode: StateFlow<ThemeMode>
+        get() = DEFAULT_THEME_MODE_FLOW
+    val drawerSortMode: StateFlow<DrawerSortMode>
+        get() = DEFAULT_DRAWER_SORT_MODE_FLOW
+    val drawerCollapsedProjects: StateFlow<Set<String>>
+        get() = DEFAULT_DRAWER_COLLAPSED_PROJECTS_FLOW
     val proxyStatuses: StateFlow<Map<String, ProxyStatus?>>
     val serverPlatforms: StateFlow<Map<String, String>>
     val lastConnectedServerId: StateFlow<String?>
@@ -466,4 +485,33 @@ interface AgyRepositoryContract {
         Result.success(BridgeOptionalResult.Unsupported(404))
 
     fun setHideLowRiskOnLockscreen(hide: Boolean)
+
+    fun setThemeMode(mode: ThemeMode) {}
+    fun setDrawerSortMode(mode: DrawerSortMode) {}
+    fun setDrawerCollapsedProjects(keys: Set<String>) {}
+
+    fun getCachedChatItemsSnapshot(serverId: String, sessionId: String): List<ChatItem> = emptyList()
+
+    suspend fun createProject(
+        serverId: String,
+        path: String,
+        name: String = ""
+    ): Result<ProjectSummary> =
+        Result.failure(UnsupportedOperationException("createProject unsupported"))
+
+    suspend fun deleteProject(
+        serverId: String,
+        projectId: String
+    ): Result<Unit> =
+        Result.failure(UnsupportedOperationException("deleteProject unsupported"))
+
+    suspend fun getPairingInfo(
+        serverId: String
+    ): Result<BridgeOptionalResult<PairingInfoResponse>> =
+        Result.success(BridgeOptionalResult.Unsupported(404))
+
+    suspend fun rotatePairingToken(
+        serverId: String
+    ): Result<BridgeOptionalResult<PairingRotateResponse>> =
+        Result.success(BridgeOptionalResult.Unsupported(404))
 }

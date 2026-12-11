@@ -16,7 +16,8 @@ class MainActivity : ComponentActivity() {
         val app = application as AgyMobileApplication
         AgyMainViewModel.provideFactory(
             repository = app.container.repository,
-            draftStore = app.container.composerDraftStore
+            draftStore = app.container.composerDraftStore,
+            snippetStore = app.container.promptSnippetStore
         )
     }
 

@@ -20,6 +20,23 @@ val AgyJson: Json = Json {
     explicitNulls = false
 }
 
+enum class ThemeMode(
+    val storageValue: String,
+    val displayLabel: String
+) {
+    SYSTEM("system", "跟随系统"),
+    LIGHT("light", "浅色"),
+    DARK("dark", "深色");
+
+    companion object {
+        fun fromStorage(raw: String?): ThemeMode = when (raw?.trim()?.lowercase()) {
+            "light" -> LIGHT
+            "dark" -> DARK
+            else -> SYSTEM
+        }
+    }
+}
+
 enum class ConnectionState {
     DISCONNECTED,
     CONNECTING,
@@ -304,12 +321,81 @@ class BridgeApiException(
     override val message: String
 ) : Exception(message)
 
+@Immutable
+@Serializable
+data class PairingInfoResponse(
+    @SerialName("server_name")
+    @JsonNames("serverName")
+    val serverName: String = "",
+    @SerialName("url")
+    val url: String = "",
+    @SerialName("urls")
+    val urls: List<String> = emptyList(),
+    @SerialName("listen")
+    val listen: String = "",
+    @SerialName("local_listen")
+    @JsonNames("localListen")
+    val localListen: String = "",
+    @SerialName("tailscale_ip")
+    @JsonNames("tailscaleIp")
+    val tailscaleIp: String = "",
+    @SerialName("private_ip")
+    @JsonNames("privateIp")
+    val privateIp: String = ""
+)
+
+@Immutable
+@Serializable
+data class PairingRotateResponse(
+    @SerialName("raw_token")
+    @JsonNames("rawToken")
+    val rawToken: String = "",
+    @SerialName("sha256")
+    val sha256: String = "",
+    @SerialName("pairing_uri")
+    @JsonNames("pairingUri")
+    val pairingUri: String = "",
+    @SerialName("url")
+    val url: String = "",
+    @SerialName("urls")
+    val urls: List<String> = emptyList(),
+    @SerialName("server_name")
+    @JsonNames("serverName")
+    val serverName: String = ""
+)
+
+@Serializable
+data class CreateProjectRequest(
+    @SerialName("path")
+    val path: String,
+    @SerialName("name")
+    val name: String = "",
+    @SerialName("id")
+    val id: String = ""
+)
+
+@Immutable
+@Serializable
+data class CreateProjectResponse(
+    @SerialName("project")
+    val project: ProjectSummary
+)
+
+@Immutable
+@Serializable
+data class DeleteProjectResponse(
+    @SerialName("deleted")
+    val deleted: Boolean = true,
+    @SerialName("id")
+    val id: String = ""
+)
+
 /**
- * Classifies HTTP 404/405 responses caused by an older `agy-bridge` lacking a Wave 2/3 endpoint,
+ * Classifies HTTP 404/405/501 responses caused by an older `agy-bridge` lacking a Wave 2/3 endpoint,
  * without masking genuine resource-not-found errors (`commit not found`, `project "..." not found`, etc.).
  */
 fun BridgeApiException.isUnsupportedEndpoint(): Boolean {
-    if (httpStatus == 405) return true
+    if (httpStatus == 405 || httpStatus == 501) return true
     if (httpStatus != 404) return false
     val msg = message.trim().lowercase()
     return !(

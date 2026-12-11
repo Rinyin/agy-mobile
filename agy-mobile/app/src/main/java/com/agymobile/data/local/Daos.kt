@@ -80,6 +80,12 @@ interface ProjectDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(projects: List<ProjectEntity>)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(project: ProjectEntity)
+
+    @Query("DELETE FROM projects WHERE server_id = :serverId AND id = :projectId")
+    suspend fun deleteById(serverId: String, projectId: String)
+
     @Query("DELETE FROM projects WHERE server_id = :serverId")
     suspend fun deleteByServer(serverId: String)
 

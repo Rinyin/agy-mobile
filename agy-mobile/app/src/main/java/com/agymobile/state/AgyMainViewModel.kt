@@ -5,6 +5,9 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.agymobile.data.local.ComposerDraftStore
+import com.agymobile.data.local.PromptSnippetHelper
+import com.agymobile.data.local.PromptSnippetStore
+import com.agymobile.data.local.SessionExportFormatter
 import com.agymobile.data.repository.AgyRepositoryContract
 import com.agymobile.data.repository.ChatEventAccumulator
 import com.agymobile.data.repository.RecentSessionConfigHelper
@@ -17,6 +20,8 @@ import com.agymobile.model.BridgeApiException
 import com.agymobile.model.BridgeOptionalResult
 import com.agymobile.model.ChatItem
 import com.agymobile.model.ConnectionState
+import com.agymobile.model.CreateWorktreeRequest
+import com.agymobile.model.DrawerSortMode
 import com.agymobile.model.FileMentionMatcher
 import com.agymobile.model.FormattedDiffContext
 import com.agymobile.model.GitCheckoutRequest
@@ -24,14 +29,18 @@ import com.agymobile.model.GitCommitRequest
 import com.agymobile.model.GitDiscardRequest
 import com.agymobile.model.GitPathsRequest
 import com.agymobile.model.GitStatusResponse
+import com.agymobile.model.WorktreeInfo
 import com.agymobile.model.WorktreePathHelper
+import com.agymobile.model.isUnsupportedEndpoint
 import com.agymobile.model.PendingAttachment
 import com.agymobile.model.PendingPermission
 import com.agymobile.model.PromptMode
 import com.agymobile.model.QueuedPromptItem
 import com.agymobile.model.SessionConfigOptions
 import com.agymobile.model.SessionStatus
+import com.agymobile.model.SessionSummary
 import com.agymobile.model.SlashCommandMatcher
+import com.agymobile.model.ThemeMode
 import com.agymobile.model.UpdateProxyRequest
 import com.agymobile.model.VirtualMentionKind
 import com.agymobile.ui.components.FileLinkResolution
@@ -61,7 +70,8 @@ import java.util.UUID
 class AgyMainViewModel(
     private val repository: AgyRepositoryContract,
     private val draftStore: ComposerDraftStore? = null,
-    private val draftIoDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val draftIoDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val snippetStore: PromptSnippetStore? = null
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(AgyUiState())
@@ -104,6 +114,14 @@ class AgyMainViewModel(
     private var drawerSearchJob: Job? = null
     private var openPermissionJob: Job? = null
     private var draftPersistJob: Job? = null
+    private var markReadJob: Job? = null
+    private var worktreesJob: Job? = null
+    private var diagnosticsJob: Job? = null
+    private var pairingInfoJob: Job? = null
+    private var exportSessionJob: Job? = null
+    private var snippetsMutated = false
+    private val lastSentReadSeqBySession = mutableMapOf<String, Long>()
+    private val readCursorUnsupportedServers = mutableSetOf<String>()
     private var mentionRequestAttempt = 0L
     private var drawerSearchAttempt = 0L
     private val inFlightThumbnailIds = mutableSetOf<String>()
@@ -123,9 +141,20 @@ class AgyMainViewModel(
 
     init {
         hydratePersistedDrafts()
+        hydratePromptSnippets()
         observeGlobalState()
         viewModelScope.launch {
             repository.startMonitoringAllServers()
+        }
+    }
+
+    private fun hydratePromptSnippets() {
+        val store = snippetStore ?: return
+        viewModelScope.launch {
+            val loaded = withContext(draftIoDispatcher) { store.loadAll() }
+            if (!snippetsMutated) {
+                _uiState.update { it.copy(promptSnippets = loaded) }
+            }
         }
     }
 
@@ -261,6 +290,24 @@ class AgyMainViewModel(
         }
 
         viewModelScope.launch {
+            repository.themeMode.collectLatest { mode ->
+                _uiState.update { it.copy(themeMode = mode) }
+            }
+        }
+
+        viewModelScope.launch {
+            repository.drawerSortMode.collectLatest { mode ->
+                _uiState.update { it.copy(drawerSortMode = mode) }
+            }
+        }
+
+        viewModelScope.launch {
+            repository.drawerCollapsedProjects.collectLatest { collapsed ->
+                _uiState.update { it.copy(drawerCollapsedProjects = collapsed) }
+            }
+        }
+
+        viewModelScope.launch {
             repository.proxyStatuses.collectLatest { map ->
                 val srvId = _uiState.value.activeServerId ?: return@collectLatest
                 val incoming = map[srvId]
@@ -350,6 +397,14 @@ class AgyMainViewModel(
         drawerSearchJob?.cancel()
         drawerSearchJob = null
         drawerSearchAttempt++
+        markReadJob?.cancel()
+        markReadJob = null
+        worktreesJob?.cancel()
+        worktreesJob = null
+        diagnosticsJob?.cancel()
+        diagnosticsJob = null
+        pairingInfoJob?.cancel()
+        pairingInfoJob = null
         cancelWave3Jobs()
         cancelChildInspectorJobs()
         _uiState.update {
@@ -416,7 +471,27 @@ class AgyMainViewModel(
                 globalAutoApproveAll = false,
                 isLoadingSystemPermissions = false,
                 isUpdatingSystemPermissions = false,
-                systemPermissionsUnsupported = false
+                systemPermissionsUnsupported = false,
+                draftWorktreePath = null,
+                gitWorktreeOverridePath = null,
+                worktreesProjectId = null,
+                worktrees = emptyList(),
+                isLoadingWorktrees = false,
+                isMutatingWorktree = false,
+                worktreesError = null,
+                worktreesUnsupported = false,
+                diagnosticsSnapshot = null,
+                isLoadingDiagnostics = false,
+                diagnosticsError = null,
+                diagnosticsUnsupported = false,
+                pairingInfo = null,
+                isLoadingPairingInfo = false,
+                pairingInfoError = null,
+                pairingInfoUnsupported = false,
+                isRotatingPairingToken = false,
+                rotatedPairingResult = null,
+                isMutatingProject = false,
+                projectMutationError = null
             )
         }
         bindDraftCommands(serverId)
@@ -495,6 +570,9 @@ class AgyMainViewModel(
                         toKey = sessionDraftKey(serverId, nextSession)
                     )
                     bindActiveSession(serverId, nextSession)
+                    scheduleMarkSessionReadIfNeeded(serverId, nextSessionObj)
+                } else if (nextSession != null) {
+                    scheduleMarkSessionReadIfNeeded(serverId, nextSessionObj)
                 } else if (nextSession == null) {
                     if (currentSession != null) {
                         repository.markDraftConfigManuallySelected(serverId, false)
@@ -600,6 +678,14 @@ class AgyMainViewModel(
         drawerSearchJob?.cancel()
         drawerSearchJob = null
         drawerSearchAttempt++
+        markReadJob?.cancel()
+        markReadJob = null
+        worktreesJob?.cancel()
+        worktreesJob = null
+        diagnosticsJob?.cancel()
+        diagnosticsJob = null
+        pairingInfoJob?.cancel()
+        pairingInfoJob = null
         branchesJob?.cancel()
         branchesJob = null
         cancelWave3Jobs()
@@ -689,7 +775,27 @@ class AgyMainViewModel(
                 globalAutoApproveAll = false,
                 isLoadingSystemPermissions = false,
                 isUpdatingSystemPermissions = false,
-                systemPermissionsUnsupported = false
+                systemPermissionsUnsupported = false,
+                draftWorktreePath = null,
+                gitWorktreeOverridePath = null,
+                worktreesProjectId = null,
+                worktrees = emptyList(),
+                isLoadingWorktrees = false,
+                isMutatingWorktree = false,
+                worktreesError = null,
+                worktreesUnsupported = false,
+                diagnosticsSnapshot = null,
+                isLoadingDiagnostics = false,
+                diagnosticsError = null,
+                diagnosticsUnsupported = false,
+                pairingInfo = null,
+                isLoadingPairingInfo = false,
+                pairingInfoError = null,
+                pairingInfoUnsupported = false,
+                isRotatingPairingToken = false,
+                rotatedPairingResult = null,
+                isMutatingProject = false,
+                projectMutationError = null
             )
         }
     }
@@ -732,6 +838,7 @@ class AgyMainViewModel(
                 draftMode = null,
                 draftAutoApproveAll = false,
                 draftModelManuallySelected = false,
+                gitWorktreeOverridePath = null,
                 availableCommands = initialCommands,
                 sessionBranches = emptyList(),
                 rootBranchSessionId = "",
@@ -755,6 +862,9 @@ class AgyMainViewModel(
                 gitWriteError = null
             )
         }
+
+        val existingSessionSummary = _uiState.value.sessions.firstOrNull { it.sessionId == sessionId }
+        scheduleMarkSessionReadIfNeeded(serverId, existingSessionSummary)
 
         chatJob = viewModelScope.launch {
             repository.observeChatItems(serverId, sessionId).collectLatest { items ->
@@ -879,6 +989,14 @@ class AgyMainViewModel(
         drawerSearchJob?.cancel()
         drawerSearchJob = null
         drawerSearchAttempt++
+        markReadJob?.cancel()
+        markReadJob = null
+        worktreesJob?.cancel()
+        worktreesJob = null
+        diagnosticsJob?.cancel()
+        diagnosticsJob = null
+        pairingInfoJob?.cancel()
+        pairingInfoJob = null
         branchesJob?.cancel()
         branchesJob = null
         cancelWave3Jobs()
@@ -965,7 +1083,27 @@ class AgyMainViewModel(
                 globalAutoApproveAll = false,
                 isLoadingSystemPermissions = false,
                 isUpdatingSystemPermissions = false,
-                systemPermissionsUnsupported = false
+                systemPermissionsUnsupported = false,
+                draftWorktreePath = null,
+                gitWorktreeOverridePath = null,
+                worktreesProjectId = null,
+                worktrees = emptyList(),
+                isLoadingWorktrees = false,
+                isMutatingWorktree = false,
+                worktreesError = null,
+                worktreesUnsupported = false,
+                diagnosticsSnapshot = null,
+                isLoadingDiagnostics = false,
+                diagnosticsError = null,
+                diagnosticsUnsupported = false,
+                pairingInfo = null,
+                isLoadingPairingInfo = false,
+                pairingInfoError = null,
+                pairingInfoUnsupported = false,
+                isRotatingPairingToken = false,
+                rotatedPairingResult = null,
+                isMutatingProject = false,
+                projectMutationError = null
             )
         }
         bindActiveServer(serverId)
@@ -1128,10 +1266,27 @@ class AgyMainViewModel(
     fun selectDraftProject(projectId: String?) {
         val normalized = projectId?.trim()?.ifBlank { PROJECT_FILTER_NONE } ?: PROJECT_FILTER_NONE
         clearFileMention()
-        _uiState.update { it.copy(draftProjectId = normalized) }
+        _uiState.update { state ->
+            val projectChanged = state.draftProjectId != normalized
+            state.copy(
+                draftProjectId = normalized,
+                draftWorktreePath = if (projectChanged) null else state.draftWorktreePath
+            )
+        }
         val updated = _uiState.value
         if (updated.activeSessionId == null && !updated.isSendingPrompt) {
             scheduleDraftPrewarm(updated.effectiveDraftProjectId, sandbox = false)
+        }
+    }
+
+    fun setDraftWorktreePath(projectId: String?, worktreePath: String?) {
+        val normalizedProject = projectId?.trim()?.ifBlank { null }
+        val normalizedWt = worktreePath?.trim()?.ifBlank { null }
+        _uiState.update { state ->
+            state.copy(
+                draftProjectId = normalizedProject ?: state.draftProjectId,
+                draftWorktreePath = normalizedWt
+            )
         }
     }
 
@@ -1210,6 +1365,8 @@ class AgyMainViewModel(
                 btwCard = null,
                 selectedTab = WorkspaceTab.CHAT,
                 draftProjectId = null,
+                draftWorktreePath = null,
+                gitWorktreeOverridePath = null,
                 draftMode = null,
                 draftAutoApproveAll = false,
                 draftModelManuallySelected = false,
@@ -1530,12 +1687,19 @@ class AgyMainViewModel(
         }
     }
 
-    fun createSession(projectId: String? = null, sandbox: Boolean = false, title: String = "") {
+    fun createSession(
+        projectId: String? = null,
+        sandbox: Boolean = false,
+        title: String = "",
+        worktreePath: String? = null
+    ) {
         val serverId = _uiState.value.activeServerId ?: return
         cancelDraftPrewarm()
         val wasDraft = _uiState.value.activeSessionId == null
         val pendingDraftMode = if (wasDraft) _uiState.value.draftMode?.trim()?.ifBlank { null } else null
         val pendingDraftAutoApproveAll = if (wasDraft) _uiState.value.draftAutoApproveAll else false
+        val effectiveWorktree = worktreePath?.trim()?.ifBlank { null }
+            ?: if (wasDraft) _uiState.value.draftWorktreePath?.trim()?.ifBlank { null } else null
         val prevExplicitDraftMode = inExplicitDraftMode
         if (wasDraft) {
             inExplicitDraftMode = true
@@ -1550,7 +1714,8 @@ class AgyMainViewModel(
                     serverId = serverId,
                     projectId = normalizedProjectId,
                     sandbox = sandbox,
-                    title = title.ifBlank { null }
+                    title = title.ifBlank { null },
+                    worktreePath = effectiveWorktree
                 ).onSuccess { session ->
                     if (_uiState.value.activeServerId != serverId) {
                         _uiState.update {
@@ -1589,6 +1754,8 @@ class AgyMainViewModel(
                             parentSessionBreadcrumb = null,
                             selectedTab = WorkspaceTab.CHAT,
                             draftProjectId = null,
+                            draftWorktreePath = null,
+                            gitWorktreeOverridePath = null,
                             draftMode = null,
                             draftAutoApproveAll = false,
                             draftModelManuallySelected = false,
@@ -2599,12 +2766,22 @@ class AgyMainViewModel(
                     val targetProjectId = state.effectiveDraftProjectId.takeUnless {
                         it == PROJECT_FILTER_NONE
                     }
-                    val createRes = repository.createSession(
-                        serverId = serverId,
-                        projectId = targetProjectId,
-                        sandbox = false,
-                        title = null
-                    )
+                    val createRes = if (state.draftWorktreePath.isNullOrBlank()) {
+                        repository.createSession(
+                            serverId = serverId,
+                            projectId = targetProjectId,
+                            sandbox = false,
+                            title = null
+                        )
+                    } else {
+                        repository.createSession(
+                            serverId = serverId,
+                            projectId = targetProjectId,
+                            sandbox = false,
+                            title = null,
+                            worktreePath = state.draftWorktreePath.trim()
+                        )
+                    }
                     if (createRes.isFailure) {
                         if (_uiState.value.activeSessionId == null) {
                             inExplicitDraftMode = prevExplicitDraftMode
@@ -2630,6 +2807,8 @@ class AgyMainViewModel(
                                 parentSessionBreadcrumb = null,
                                 selectedTab = WorkspaceTab.CHAT,
                                 draftProjectId = null,
+                                draftWorktreePath = null,
+                                gitWorktreeOverridePath = null,
                                 draftMode = null,
                                 draftAutoApproveAll = false,
                                 draftModelManuallySelected = false,
@@ -4661,6 +4840,743 @@ class AgyMainViewModel(
         repository.setHideLowRiskOnLockscreen(hide)
     }
 
+    fun setThemeMode(mode: ThemeMode) {
+        _uiState.update { it.copy(themeMode = mode) }
+        repository.setThemeMode(mode)
+    }
+
+    // -------------------------------------------------------------------------
+    // Wave 2: Cross-Device Read Cursor & Drawer Grouping / Sort / Attention
+    // -------------------------------------------------------------------------
+
+    fun toggleDrawerAttentionFilter() {
+        _uiState.update { it.copy(drawerAttentionOnly = !it.drawerAttentionOnly) }
+    }
+
+    fun setDrawerSortMode(mode: DrawerSortMode) {
+        _uiState.update { it.copy(drawerSortMode = mode) }
+        repository.setDrawerSortMode(mode)
+    }
+
+    fun toggleDrawerSortMode() {
+        val next = if (_uiState.value.drawerSortMode == DrawerSortMode.ACTIVITY) {
+            DrawerSortMode.RECENT
+        } else {
+            DrawerSortMode.ACTIVITY
+        }
+        setDrawerSortMode(next)
+    }
+
+    fun toggleDrawerProjectGroupCollapsed(groupKey: String) {
+        val cleanKey = groupKey.trim().ifBlank { return }
+        val current = _uiState.value.drawerCollapsedProjects
+        val next = if (cleanKey in current) current - cleanKey else current + cleanKey
+        _uiState.update { it.copy(drawerCollapsedProjects = next) }
+        repository.setDrawerCollapsedProjects(next)
+    }
+
+    internal fun scheduleMarkSessionReadIfNeeded(serverId: String, session: SessionSummary?) {
+        if (session == null || serverId.isBlank() || serverId in readCursorUnsupportedServers) return
+        if (!session.needsReadCursorSync) return
+        val sessionId = session.sessionId
+        if (sessionId.isBlank()) return
+        val targetSeq = session.latestSeq.coerceAtLeast(0L)
+        val dedupKey = "$serverId::$sessionId"
+        val sentSeq = lastSentReadSeqBySession[dedupKey]
+        val dedupToken = if (targetSeq > 0L) targetSeq else -1L
+        if (sentSeq != null && ((targetSeq > 0L && sentSeq >= targetSeq) || (targetSeq == 0L && sentSeq == -1L))) {
+            return
+        }
+        markReadJob?.cancel()
+        markReadJob = viewModelScope.launch {
+            delay(MARK_READ_DEBOUNCE_MS)
+            val current = _uiState.value
+            if (!isActive || current.activeServerId != serverId || current.activeSessionId != sessionId) {
+                return@launch
+            }
+            val latestSent = lastSentReadSeqBySession[dedupKey]
+            if (latestSent != null && ((targetSeq > 0L && latestSent >= targetSeq) || (targetSeq == 0L && latestSent == -1L))) {
+                return@launch
+            }
+            lastSentReadSeqBySession[dedupKey] = dedupToken
+            repository.markSessionRead(
+                serverId = serverId,
+                sessionId = sessionId,
+                seq = targetSeq.takeIf { it > 0L }
+            ).onSuccess { result ->
+                when (result) {
+                    is BridgeOptionalResult.Success -> {
+                        val confirmed = maxOf(result.data.lastReadSeq, targetSeq)
+                        if (confirmed > 0L) {
+                            lastSentReadSeqBySession[dedupKey] = confirmed
+                        }
+                    }
+                    is BridgeOptionalResult.Unsupported -> {
+                        readCursorUnsupportedServers.add(serverId)
+                    }
+                }
+            }.onFailure {
+                // Allow retry on next focus/update if the transient request failed.
+                if (lastSentReadSeqBySession[dedupKey] == dedupToken) {
+                    lastSentReadSeqBySession.remove(dedupKey)
+                }
+            }
+        }
+    }
+
+    fun markSessionAsReadNow(sessionId: String) {
+        val state = _uiState.value
+        val serverId = state.activeServerId ?: return
+        val session = state.sessions.firstOrNull { it.sessionId == sessionId }
+        val targetSeq = session?.latestSeq?.takeIf { it > 0L }
+        val dedupKey = "$serverId::$sessionId"
+        viewModelScope.launch {
+            repository.markSessionRead(serverId = serverId, sessionId = sessionId, seq = targetSeq)
+                .onSuccess { result ->
+                    when (result) {
+                        is BridgeOptionalResult.Success -> {
+                            val confirmed = maxOf(result.data.lastReadSeq, targetSeq ?: 0L)
+                            if (confirmed > 0L) lastSentReadSeqBySession[dedupKey] = confirmed
+                            _uiState.update { it.copy(snackbarMessage = "已标记为已读") }
+                        }
+                        is BridgeOptionalResult.Unsupported -> {
+                            readCursorUnsupportedServers.add(serverId)
+                            _uiState.update { it.copy(snackbarMessage = "当前 Bridge 版本暂不支持已读同步") }
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(snackbarMessage = "标记已读失败：${err.message}") }
+                }
+        }
+    }
+
+    fun markAllSessionsAsRead() {
+        val state = _uiState.value
+        val serverId = state.activeServerId ?: return
+        val targets = state.sessions.filter { !it.archived && it.needsReadCursorSync }
+        if (targets.isEmpty()) return
+        viewModelScope.launch {
+            var markedCount = 0
+            var unsupported = false
+            for (session in targets) {
+                val targetSeq = session.latestSeq.takeIf { it > 0L }
+                val res = repository.markSessionRead(serverId, session.sessionId, targetSeq)
+                val opt = res.getOrNull()
+                if (opt is BridgeOptionalResult.Unsupported) {
+                    readCursorUnsupportedServers.add(serverId)
+                    unsupported = true
+                    break
+                } else if (opt is BridgeOptionalResult.Success) {
+                    val confirmed = maxOf(opt.data.lastReadSeq, targetSeq ?: 0L)
+                    if (confirmed > 0L) {
+                        lastSentReadSeqBySession["$serverId::${session.sessionId}"] = confirmed
+                    }
+                    markedCount++
+                }
+            }
+            val msg = when {
+                unsupported -> "当前 Bridge 版本暂不支持已读同步"
+                markedCount > 0 -> "已全部标记为已读（$markedCount）"
+                else -> "标记全部已读失败，请稍后重试"
+            }
+            _uiState.update { it.copy(snackbarMessage = msg) }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Wave 2: Prompt Queue Edit-in-Composer & Prompt Snippets
+    // -------------------------------------------------------------------------
+
+    /**
+     * Cancels [item] from the remote FIFO queue and loads [resolvedComposerText] back into the
+     * active composer (callers resolve merge vs replace whenever unsent draft text already exists).
+     */
+    fun editQueuedPrompt(item: QueuedPromptItem, resolvedComposerText: String = item.text) {
+        val state = _uiState.value
+        val serverId = state.activeServerId ?: return
+        val sessionId = state.activeSessionId ?: return
+        val targetKey = sessionDraftKey(serverId, sessionId)
+        viewModelScope.launch {
+            repository.cancelQueuedPrompt(serverId, sessionId, item.queueId)
+                .onSuccess {
+                    if (targetKey != null) {
+                        saveComposerDraft(targetKey, resolvedComposerText)
+                    }
+                    if (currentDraftKey() == targetKey) {
+                        _uiState.update {
+                            it.copy(
+                                composerText = resolvedComposerText,
+                                snackbarMessage = "已撤回排队指令到输入框"
+                            )
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(snackbarMessage = "撤回排队指令失败：${err.message}") }
+                }
+        }
+    }
+
+    fun savePromptSnippet(
+        id: String? = null,
+        trigger: String,
+        title: String,
+        body: String
+    ): Result<Unit> = runCatching {
+        val updated = PromptSnippetHelper.upsert(
+            existing = _uiState.value.promptSnippets,
+            id = id,
+            trigger = trigger,
+            title = title,
+            body = body
+        )
+        snippetsMutated = true
+        _uiState.update {
+            it.copy(
+                promptSnippets = updated,
+                snackbarMessage = if (id.isNullOrBlank()) "已保存常用片段" else "已更新常用片段"
+            )
+        }
+        val store = snippetStore
+        if (store != null) {
+            viewModelScope.launch(draftIoDispatcher) {
+                store.saveAll(updated)
+            }
+        }
+    }
+
+    fun deletePromptSnippet(id: String) {
+        val updated = PromptSnippetHelper.delete(_uiState.value.promptSnippets, id)
+        snippetsMutated = true
+        _uiState.update {
+            it.copy(
+                promptSnippets = updated,
+                snackbarMessage = "已删除常用片段"
+            )
+        }
+        val store = snippetStore
+        if (store != null) {
+            viewModelScope.launch(draftIoDispatcher) {
+                store.saveAll(updated)
+            }
+        }
+    }
+
+    fun resetPromptSnippets() {
+        val defaults = PromptSnippetHelper.DEFAULT_SNIPPETS
+        snippetsMutated = true
+        _uiState.update {
+            it.copy(
+                promptSnippets = defaults,
+                snackbarMessage = "已恢复默认片段"
+            )
+        }
+        val store = snippetStore
+        if (store != null) {
+            viewModelScope.launch(draftIoDispatcher) {
+                store.saveAll(defaults)
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Wave 2: Git Worktree Management & New-Session Binding
+    // -------------------------------------------------------------------------
+
+    fun loadWorktrees(projectId: String? = null) {
+        val state = _uiState.value
+        val serverId = state.activeServerId ?: return
+        val targetPid = projectId?.trim()?.takeUnless { it.isEmpty() || it == PROJECT_FILTER_NONE }
+            ?: state.activeProject?.id
+            ?: state.effectiveDraftProject?.id
+            ?: return
+        worktreesJob?.cancel()
+        worktreesJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    worktreesProjectId = targetPid,
+                    isLoadingWorktrees = true,
+                    worktreesError = null,
+                    worktreesUnsupported = false
+                )
+            }
+            repository.listWorktrees(serverId, targetPid)
+                .onSuccess { opt ->
+                    if (!isActive || _uiState.value.activeServerId != serverId) return@onSuccess
+                    when (opt) {
+                        is BridgeOptionalResult.Success -> _uiState.update {
+                            it.copy(
+                                worktreesProjectId = targetPid,
+                                worktrees = opt.data.worktrees,
+                                isLoadingWorktrees = false,
+                                worktreesError = null,
+                                worktreesUnsupported = false
+                            )
+                        }
+                        is BridgeOptionalResult.Unsupported -> _uiState.update {
+                            it.copy(
+                                worktreesProjectId = targetPid,
+                                worktrees = emptyList(),
+                                isLoadingWorktrees = false,
+                                worktreesError = null,
+                                worktreesUnsupported = true
+                            )
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    if (!isActive || _uiState.value.activeServerId != serverId) return@onFailure
+                    _uiState.update {
+                        it.copy(
+                            worktreesProjectId = targetPid,
+                            isLoadingWorktrees = false,
+                            worktreesError = err.message ?: "加载 Worktree 列表失败"
+                        )
+                    }
+                }
+        }
+    }
+
+    fun createWorktree(
+        projectId: String,
+        branch: String,
+        baseRef: String = "",
+        name: String = "",
+        createBranch: Boolean = true,
+        onCreated: (WorktreeInfo) -> Unit = {}
+    ) {
+        val serverId = _uiState.value.activeServerId ?: return
+        val cleanBranch = branch.trim()
+        val cleanName = name.trim().ifBlank {
+            cleanBranch.replace('/', '-').replace('\\', '-').replace(' ', '-')
+        }
+        if (cleanName.isEmpty()) {
+            _uiState.update { it.copy(worktreesError = "请输入分支或 Worktree 名称") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isMutatingWorktree = true, worktreesError = null) }
+            val request = CreateWorktreeRequest(
+                name = cleanName,
+                branch = cleanBranch,
+                baseRef = baseRef.trim(),
+                createBranch = createBranch
+            )
+            repository.createWorktree(serverId, projectId, request)
+                .onSuccess { opt ->
+                    if (_uiState.value.activeServerId != serverId) return@onSuccess
+                    when (opt) {
+                        is BridgeOptionalResult.Success -> {
+                            _uiState.update {
+                                it.copy(
+                                    isMutatingWorktree = false,
+                                    worktreesError = null,
+                                    snackbarMessage = "已创建 Worktree：${opt.data.worktree.slug.ifBlank { cleanName }}"
+                                )
+                            }
+                            loadWorktrees(projectId)
+                            onCreated(opt.data.worktree)
+                        }
+                        is BridgeOptionalResult.Unsupported -> _uiState.update {
+                            it.copy(
+                                isMutatingWorktree = false,
+                                worktreesUnsupported = true
+                            )
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    if (_uiState.value.activeServerId != serverId) return@onFailure
+                    _uiState.update {
+                        it.copy(
+                            isMutatingWorktree = false,
+                            worktreesError = err.message ?: "创建 Worktree 失败"
+                        )
+                    }
+                }
+        }
+    }
+
+    fun deleteWorktree(
+        projectId: String,
+        path: String,
+        force: Boolean = false,
+        deleteBranch: Boolean = false
+    ) {
+        val serverId = _uiState.value.activeServerId ?: return
+        val cleanPath = path.trim()
+        if (cleanPath.isEmpty()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isMutatingWorktree = true, worktreesError = null) }
+            repository.deleteWorktree(
+                serverId = serverId,
+                projectId = projectId,
+                path = cleanPath,
+                force = force,
+                deleteBranch = deleteBranch
+            ).onSuccess { opt ->
+                if (_uiState.value.activeServerId != serverId) return@onSuccess
+                when (opt) {
+                    is BridgeOptionalResult.Success -> {
+                        val slug = WorktreePathHelper.slugFromWorktreePath(cleanPath) ?: cleanPath
+                        _uiState.update { state ->
+                            state.copy(
+                                isMutatingWorktree = false,
+                                worktreesError = null,
+                                draftWorktreePath = state.draftWorktreePath?.takeUnless { it == cleanPath },
+                                gitWorktreeOverridePath = state.gitWorktreeOverridePath?.takeUnless { it == cleanPath },
+                                snackbarMessage = "已删除 Worktree：$slug"
+                            )
+                        }
+                        loadWorktrees(projectId)
+                    }
+                    is BridgeOptionalResult.Unsupported -> _uiState.update {
+                        it.copy(
+                            isMutatingWorktree = false,
+                            worktreesUnsupported = true
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                if (_uiState.value.activeServerId != serverId) return@onFailure
+                _uiState.update {
+                    it.copy(
+                        isMutatingWorktree = false,
+                        worktreesError = err.message ?: "删除 Worktree 失败"
+                    )
+                }
+            }
+        }
+    }
+
+    fun startNewSessionInWorktree(projectId: String, worktree: WorktreeInfo) {
+        val targetWt = if (worktree.isMain) null else worktree.path.trim().ifBlank { null }
+        createSession(
+            projectId = projectId,
+            sandbox = false,
+            title = "",
+            worktreePath = targetWt
+        )
+    }
+
+    fun bindDraftToWorktree(projectId: String, worktree: WorktreeInfo) {
+        val targetWt = if (worktree.isMain) null else worktree.path.trim().ifBlank { null }
+        if (_uiState.value.activeSessionId != null) {
+            startNewDraft()
+        }
+        setDraftWorktreePath(projectId = projectId, worktreePath = targetWt)
+        val label = if (targetWt == null) {
+            "新对话已切换回主工作区"
+        } else {
+            "新对话已绑定 Worktree：${worktree.slug.ifBlank { worktree.branch }}"
+        }
+        _uiState.update { it.copy(snackbarMessage = label) }
+    }
+
+    fun applyWorktreeToFilesAndGit(worktree: WorktreeInfo) {
+        val nextOverride = if (worktree.isMain) null else worktree.path.trim().ifBlank { null }
+        val label = if (nextOverride == null) {
+            "已切换 Git / 变更视图至主工作区"
+        } else {
+            "已切换 Git / 变更视图至 wt:${worktree.slug.ifBlank { worktree.branch }}"
+        }
+        _uiState.update {
+            it.copy(
+                gitWorktreeOverridePath = nextOverride,
+                snackbarMessage = label
+            )
+        }
+        when (_uiState.value.selectedTab) {
+            WorkspaceTab.DIFF -> loadDiff(staged = _uiState.value.diffStaged)
+            WorkspaceTab.FILES -> loadGitOverview()
+            WorkspaceTab.CHAT -> Unit
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Wave 2: Session Export & Redacted Diagnostics
+    // -------------------------------------------------------------------------
+
+    fun exportSessionTranscript(sessionId: String, format: String) {
+        val state = _uiState.value
+        val serverId = state.activeServerId ?: return
+        val normalizedFormat = if (format.trim().equals("json", ignoreCase = true)) "json" else "markdown"
+        val session = state.sessions.firstOrNull { it.sessionId == sessionId }
+        val localItems = if (state.activeSessionId == sessionId) {
+            _activeChatItems.value
+        } else {
+            repository.getCachedChatItemsSnapshot(serverId, sessionId)
+        }
+        exportSessionJob?.cancel()
+        exportSessionJob = viewModelScope.launch {
+            _uiState.update { it.copy(isExportingSession = true) }
+            repository.exportSession(serverId, sessionId, normalizedFormat)
+                .onSuccess { opt ->
+                    if (!isActive || _uiState.value.activeServerId != serverId) return@onSuccess
+                    val exported = when (opt) {
+                        is BridgeOptionalResult.Success -> opt.data
+                        is BridgeOptionalResult.Unsupported -> SessionExportFormatter.formatLocalFallback(
+                            sessionId = sessionId,
+                            session = session,
+                            items = localItems,
+                            format = normalizedFormat
+                        )
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isExportingSession = false,
+                            pendingSessionExport = exported
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    if (!isActive || _uiState.value.activeServerId != serverId) return@onFailure
+                    val isUnsupported = err is BridgeApiException && err.isUnsupportedEndpoint()
+                    if (isUnsupported) {
+                        val fallback = SessionExportFormatter.formatLocalFallback(
+                            sessionId = sessionId,
+                            session = session,
+                            items = localItems,
+                            format = normalizedFormat
+                        )
+                        _uiState.update {
+                            it.copy(
+                                isExportingSession = false,
+                                pendingSessionExport = fallback
+                            )
+                        }
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                isExportingSession = false,
+                                snackbarMessage = "导出会话失败：${err.message}"
+                            )
+                        }
+                    }
+                }
+        }
+    }
+
+    fun consumePendingSessionExport() {
+        _uiState.update { it.copy(pendingSessionExport = null) }
+    }
+
+    fun loadDiagnostics(force: Boolean = false) {
+        val state = _uiState.value
+        val serverId = state.activeServerId ?: return
+        if (!force && state.diagnosticsSnapshot != null && !state.isLoadingDiagnostics) return
+        diagnosticsJob?.cancel()
+        diagnosticsJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isLoadingDiagnostics = true,
+                    diagnosticsError = null,
+                    diagnosticsUnsupported = false
+                )
+            }
+            repository.getDiagnostics(serverId)
+                .onSuccess { opt ->
+                    if (!isActive || _uiState.value.activeServerId != serverId) return@onSuccess
+                    when (opt) {
+                        is BridgeOptionalResult.Success -> _uiState.update {
+                            it.copy(
+                                diagnosticsSnapshot = opt.data,
+                                isLoadingDiagnostics = false,
+                                diagnosticsError = null,
+                                diagnosticsUnsupported = false
+                            )
+                        }
+                        is BridgeOptionalResult.Unsupported -> _uiState.update {
+                            it.copy(
+                                diagnosticsSnapshot = null,
+                                isLoadingDiagnostics = false,
+                                diagnosticsError = null,
+                                diagnosticsUnsupported = true
+                            )
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    if (!isActive || _uiState.value.activeServerId != serverId) return@onFailure
+                    _uiState.update {
+                        it.copy(
+                            isLoadingDiagnostics = false,
+                            diagnosticsError = err.message ?: "获取系统诊断失败"
+                        )
+                    }
+                }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Wave 2: Project Whitelist CRUD & Pairing Info / Token Rotation
+    // -------------------------------------------------------------------------
+
+    fun clearProjectMutationError() {
+        _uiState.update { it.copy(projectMutationError = null) }
+    }
+
+    fun addProject(path: String, name: String = "", onSuccess: () -> Unit = {}) {
+        val serverId = _uiState.value.activeServerId ?: return
+        val blockReason = FileLinkResolver.validateProjectRegistrationPath(path)
+        if (blockReason != null) {
+            _uiState.update { it.copy(projectMutationError = blockReason) }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isMutatingProject = true, projectMutationError = null) }
+            repository.createProject(serverId = serverId, path = path.trim(), name = name.trim())
+                .onSuccess { project ->
+                    if (_uiState.value.activeServerId != serverId) return@onSuccess
+                    _uiState.update {
+                        it.copy(
+                            isMutatingProject = false,
+                            projectMutationError = null,
+                            snackbarMessage = "已添加项目：${project.name}"
+                        )
+                    }
+                    onSuccess()
+                }
+                .onFailure { err ->
+                    if (_uiState.value.activeServerId != serverId) return@onFailure
+                    _uiState.update {
+                        it.copy(
+                            isMutatingProject = false,
+                            projectMutationError = err.message ?: "添加项目失败"
+                        )
+                    }
+                }
+        }
+    }
+
+    fun removeProject(projectId: String) {
+        val serverId = _uiState.value.activeServerId ?: return
+        val cleanId = projectId.trim()
+        if (cleanId.isEmpty()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isMutatingProject = true, projectMutationError = null) }
+            repository.deleteProject(serverId = serverId, projectId = cleanId)
+                .onSuccess {
+                    if (_uiState.value.activeServerId != serverId) return@onSuccess
+                    _uiState.update { state ->
+                        state.copy(
+                            isMutatingProject = false,
+                            projectMutationError = null,
+                            selectedProjectId = state.selectedProjectId?.takeUnless { it == cleanId },
+                            draftProjectId = state.draftProjectId?.takeUnless { it == cleanId },
+                            snackbarMessage = "已从白名单移除项目（不会删除磁盘文件）"
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    if (_uiState.value.activeServerId != serverId) return@onFailure
+                    _uiState.update {
+                        it.copy(
+                            isMutatingProject = false,
+                            projectMutationError = err.message ?: "移除项目失败"
+                        )
+                    }
+                }
+        }
+    }
+
+    fun loadPairingInfo(force: Boolean = false) {
+        val state = _uiState.value
+        val serverId = state.activeServerId ?: return
+        if (!force && state.pairingInfo != null && !state.isLoadingPairingInfo) return
+        pairingInfoJob?.cancel()
+        pairingInfoJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isLoadingPairingInfo = true,
+                    pairingInfoError = null,
+                    pairingInfoUnsupported = false
+                )
+            }
+            repository.getPairingInfo(serverId)
+                .onSuccess { opt ->
+                    if (!isActive || _uiState.value.activeServerId != serverId) return@onSuccess
+                    when (opt) {
+                        is BridgeOptionalResult.Success -> _uiState.update {
+                            it.copy(
+                                pairingInfo = opt.data,
+                                isLoadingPairingInfo = false,
+                                pairingInfoError = null,
+                                pairingInfoUnsupported = false
+                            )
+                        }
+                        is BridgeOptionalResult.Unsupported -> _uiState.update {
+                            it.copy(
+                                pairingInfo = null,
+                                isLoadingPairingInfo = false,
+                                pairingInfoError = null,
+                                pairingInfoUnsupported = true
+                            )
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    if (!isActive || _uiState.value.activeServerId != serverId) return@onFailure
+                    _uiState.update {
+                        it.copy(
+                            isLoadingPairingInfo = false,
+                            pairingInfoError = err.message ?: "获取配对信息失败"
+                        )
+                    }
+                }
+        }
+    }
+
+    fun rotatePairingToken() {
+        val serverId = _uiState.value.activeServerId ?: return
+        if (_uiState.value.isRotatingPairingToken) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isRotatingPairingToken = true, pairingInfoError = null) }
+            repository.rotatePairingToken(serverId)
+                .onSuccess { opt ->
+                    if (_uiState.value.activeServerId != serverId) return@onSuccess
+                    when (opt) {
+                        is BridgeOptionalResult.Success -> {
+                            val hasNewToken = opt.data.rawToken.isNotBlank()
+                            _uiState.update {
+                                it.copy(
+                                    isRotatingPairingToken = false,
+                                    rotatedPairingResult = opt.data,
+                                    pairingInfoError = null,
+                                    snackbarMessage = if (hasNewToken) {
+                                        "令牌已轮换，本机已自动保存并重连"
+                                    } else {
+                                        "令牌已轮换，请重新扫码或粘贴新令牌配对"
+                                    }
+                                )
+                            }
+                        }
+                        is BridgeOptionalResult.Unsupported -> _uiState.update {
+                            it.copy(
+                                isRotatingPairingToken = false,
+                                pairingInfoUnsupported = true,
+                                snackbarMessage = "当前 Bridge 版本暂不支持令牌轮换"
+                            )
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    if (_uiState.value.activeServerId != serverId) return@onFailure
+                    _uiState.update {
+                        it.copy(
+                            isRotatingPairingToken = false,
+                            pairingInfoError = err.message ?: "轮换令牌失败"
+                        )
+                    }
+                }
+        }
+    }
+
+    fun clearRotatedPairingResult() {
+        _uiState.update { it.copy(rotatedPairingResult = null) }
+    }
+
     fun showSnackbarMessage(message: String) {
         val clean = message.trim()
         if (clean.isNotBlank()) {
@@ -4730,9 +5646,13 @@ class AgyMainViewModel(
         /** Debounce window before querying cross-session transcript matches in the drawer. */
         internal const val SESSION_SEARCH_DEBOUNCE_MS = 200L
 
+        /** Debounce window before sending cross-device read cursor updates (`POST /sessions/{id}/read`). */
+        internal const val MARK_READ_DEBOUNCE_MS = 400L
+
         fun provideFactory(
             repository: AgyRepositoryContract,
-            draftStore: ComposerDraftStore? = null
+            draftStore: ComposerDraftStore? = null,
+            snippetStore: PromptSnippetStore? = null
         ): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
@@ -4740,7 +5660,11 @@ class AgyMainViewModel(
                     require(modelClass.isAssignableFrom(AgyMainViewModel::class.java)) {
                         "Unknown ViewModel class: ${modelClass.name}"
                     }
-                    return AgyMainViewModel(repository = repository, draftStore = draftStore) as T
+                    return AgyMainViewModel(
+                        repository = repository,
+                        draftStore = draftStore,
+                        snippetStore = snippetStore
+                    ) as T
                 }
             }
     }
