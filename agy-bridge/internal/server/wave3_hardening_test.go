@@ -8,12 +8,15 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
 
+	"agy-bridge/internal/config"
+	"agy-bridge/internal/fsgit"
 	"agy-bridge/internal/store"
 )
 
@@ -117,6 +120,89 @@ func TestWave3AttachmentRejectsBeforeAnyProbe(t *testing.T) {
 		if status != http.StatusForbidden || probes != 0 {
 			t.Fatalf("%q status=%d probes=%d", path, status, probes)
 		}
+	}
+}
+
+func TestWave3AttachmentAllowsCanonicalizedShortRootAndBlocksEscapes(t *testing.T) {
+	base := t.TempDir()
+	shortUpload := filepath.Join(base, "RUNNER~1", "uploads")
+	longUpload := filepath.Join(base, "runneradmin", "uploads")
+	diskPath := filepath.Join(shortUpload, "sess1", "att_1-photo.png")
+	wantResolved := filepath.Join(longUpload, "sess1", "att_1-photo.png")
+
+	var statTarget string
+	root := func(raw string) (string, error) {
+		// Mirror config.ResolveSafeWorkspacePath on Windows, which retains 8.3 short segments.
+		return filepath.Clean(raw), nil
+	}
+	resolve := func(rootDir, rel string) (string, error) {
+		// Mirror fsgit.SafeResolvePath expanding 8.3 short paths via filepath.EvalSymlinks.
+		if rel == "." {
+			return longUpload, nil
+		}
+		return filepath.Join(longUpload, rel), nil
+	}
+	stat := func(p string) (os.FileInfo, error) {
+		statTarget = p
+		return nil, nil
+	}
+
+	got, status, code, msg := resolveSafeAttachmentPathWithOps(shortUpload, diskPath, root, resolve, stat)
+	if status != 0 || code != "" || got != wantResolved || statTarget != wantResolved {
+		t.Fatalf("short-vs-long canonicalization failed: got=%q stat=%q status=%d code=%q msg=%q", got, statTarget, status, code, msg)
+	}
+
+	if runtime.GOOS == "windows" {
+		statTarget = ""
+		mixedUpload := strings.ToUpper(shortUpload)
+		mixedDisk := strings.ToLower(diskPath)
+		mixedCanonical := filepath.Join(base, "RunnerAdmin", "Uploads")
+		mixedResolve := func(_ string, rel string) (string, error) {
+			if rel == "." {
+				return mixedCanonical, nil
+			}
+			return filepath.Join(mixedCanonical, rel), nil
+		}
+		gotMixed, stMixed, codeMixed, msgMixed := resolveSafeAttachmentPathWithOps(mixedUpload, mixedDisk, root, mixedResolve, stat)
+		if stMixed != 0 || codeMixed != "" || !config.PathsEqual(gotMixed, filepath.Join(mixedCanonical, "sess1", "att_1-photo.png")) {
+			t.Fatalf("windows mixed-case short-vs-long failed: got=%q status=%d code=%q msg=%q", gotMixed, stMixed, codeMixed, msgMixed)
+		}
+	}
+
+	// Escaping canonicalUploadDir or resolving into a .gemini segment must still fail closed before stat.
+	for _, escaped := range []string{
+		filepath.Join(base, "outside", "secret.png"),
+		filepath.Join(longUpload, ".gemini", "secret.png"),
+	} {
+		statCalled := false
+		escapeResolve := func(_ string, rel string) (string, error) {
+			if rel == "." {
+				return longUpload, nil
+			}
+			return escaped, nil
+		}
+		escapeStat := func(string) (os.FileInfo, error) {
+			statCalled = true
+			return nil, nil
+		}
+		_, st, c, _ := resolveSafeAttachmentPathWithOps(shortUpload, diskPath, root, escapeResolve, escapeStat)
+		if st != http.StatusForbidden || c != CodePathOutOfBounds || statCalled {
+			t.Fatalf("escaped %q: status=%d code=%q statCalled=%v", escaped, st, c, statCalled)
+		}
+	}
+
+	// Real filesystem end-to-end check (covers Windows runner 8.3 TempDir directly with production ops).
+	realUpload := filepath.Join(base, "real-uploads")
+	realFile := filepath.Join(realUpload, "sess1", "photo.png")
+	if err := os.MkdirAll(filepath.Dir(realFile), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(realFile, []byte("ok"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gotReal, stReal, codeReal, msgReal := resolveSafeAttachmentPathWithOps(realUpload, realFile, config.ResolveSafeWorkspacePath, fsgit.SafeResolvePath, os.Stat)
+	if stReal != 0 || codeReal != "" || gotReal == "" {
+		t.Fatalf("real attachment resolve failed: got=%q status=%d code=%q msg=%q", gotReal, stReal, codeReal, msgReal)
 	}
 }
 

@@ -1300,10 +1300,10 @@ func (p *warmPool) BeginReload(ctx context.Context) uint64 {
 	cancels, readyIDs := p.drainAllSlotsLocked()
 	p.mu.Unlock()
 
+	p.closeAndRetireBatch(ctx, readyIDs)
 	for _, c := range cancels {
 		c()
 	}
-	p.closeAndRetireBatch(ctx, readyIDs)
 	return epoch
 }
 
@@ -1582,11 +1582,14 @@ func (p *warmPool) Shutdown(ctx context.Context) {
 	p.mu.Unlock()
 
 	if !already {
+		// Close and retire ready unclaimed warm sessions before cancelling in-flight warmups:
+		// cancelling a concurrent session/new whose stdin write has not yet marked writeFinished
+		// can trigger RPCClient.abortWrite() and close the shared pool client prematurely.
+		p.closeAndRetireBatch(shutCtx, readyIDs)
 		p.cancel()
 		for _, c := range cancels {
 			c()
 		}
-		p.closeAndRetireBatch(shutCtx, readyIDs)
 	}
 
 	done := make(chan struct{})

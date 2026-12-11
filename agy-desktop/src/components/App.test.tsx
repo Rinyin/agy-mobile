@@ -334,6 +334,7 @@ describe('Desktop UI Components & Store Transitions', () => {
       await useAppStore.getState().selectSession('local', 'sess_proxy_01');
       useAppStore.getState().setRightPaneOpen(true);
     });
+    await screen.findByTitle('刷新检查器', undefined, { timeout: 10000 });
     const swarmTab = await screen.findByRole('button', { name: 'Swarm' }, { timeout: 8000 });
     fireEvent.click(swarmTab);
     const killedCard = await screen.findByTestId('swarm-member-proxy-audit');

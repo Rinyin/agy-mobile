@@ -4176,8 +4176,12 @@ func resolveSafeAttachmentPathWithOps(uploadDir, diskPath string, resolveRoot fu
 	if err != nil {
 		return "", http.StatusForbidden, CodePathOutOfBounds, "attachment upload directory cannot be resolved"
 	}
-	resolvedSafe, err := resolvePath(realUploadDir, rel)
-	if err != nil || !isStrictlyWithinDir(realUploadDir, resolvedSafe) {
+	canonicalUploadDir, err := resolvePath(realUploadDir, ".")
+	if err != nil || canonicalUploadDir == "" || unsafeLexical(canonicalUploadDir) {
+		return "", http.StatusForbidden, CodePathOutOfBounds, "attachment upload directory cannot be resolved"
+	}
+	resolvedSafe, err := resolvePath(canonicalUploadDir, rel)
+	if err != nil || unsafeLexical(resolvedSafe) || !isStrictlyWithinDir(canonicalUploadDir, resolvedSafe) {
 		return "", http.StatusForbidden, CodePathOutOfBounds, "attachment path escapes upload directory"
 	}
 	if _, err := stat(resolvedSafe); err != nil {
