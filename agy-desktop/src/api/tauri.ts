@@ -33,6 +33,8 @@ export interface BridgeWsStatePayload {
   server_id: string;
   state: string;
   error?: string | null;
+  code?: number | null;
+  reason?: string | null;
 }
 
 export interface PtyOutputPayload {
@@ -285,10 +287,16 @@ export async function bridgeWsConnect(req: BridgeWsConnectRequest): Promise<void
         error: 'WebSocket connection error',
       });
     };
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       if (browserSockets.get(req.server_id) === ws) {
         browserSockets.delete(req.server_id);
-        emitBrowserEvent('bridge-ws-state', { server_id: req.server_id, state: 'disconnected' });
+        emitBrowserEvent('bridge-ws-state', {
+          server_id: req.server_id,
+          state: ev.code === 4401 ? 'auth_error' : 'disconnected',
+          error: ev.reason || (ev.code === 4401 ? 'token rotated' : null),
+          code: ev.code,
+          reason: ev.reason || null,
+        });
       }
     };
   } catch (err) {

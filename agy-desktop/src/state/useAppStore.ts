@@ -3,6 +3,8 @@ import {
   BridgeApiError,
   bridgeClient,
   buildWsUrl,
+  formatBridgeErrorMessage,
+  isAgyStartingError,
   isUnsupportedEndpointError,
   normalizePermission,
   normalizeSlashCommands,
@@ -16,6 +18,7 @@ import type {
   AppPreferences,
   AppPreferencesPatch,
   AttachmentSummary,
+  AttentionState,
   BtwCardState,
   ChatItem,
   CheckpointDiffResponse,
@@ -85,6 +88,7 @@ import {
 import {
   MAX_AUTO_DRAIN_ATTEMPTS,
   clearComposerDraft,
+  composerThreadKey,
   computeAutoDrainDelayMs,
   loadPersistedQueues,
   reorderQueueList,
@@ -102,6 +106,7 @@ import {
 } from '../lib/worktreePath';
 import { isForbiddenGeminiPath } from '../utils/pairing';
 import { IncrementalChatAccumulator, type OptimisticUserMessage } from './chatAccumulator';
+import { collectChildSessionIds } from './childSessions';
 
 export { deriveSessionWorktreePath, formatWorktreeSlug, resolveEffectiveWorktreePath };
 
@@ -159,7 +164,10 @@ export const CONFIG_TEMPLATE_STORAGE_KEY = 'tern:config-template:v1';
 export const MAX_PERSISTED_CONFIG_TEMPLATES = 20;
 export const COMMANDS_TEMPLATE_STORAGE_KEY = 'tern:commands-template:v1';
 export const MAX_PERSISTED_COMMANDS_TEMPLATES = 20;
+export const DB_EPOCH_STORAGE_KEY = 'tern:db-epoch:v1';
 export const DRAFT_PREWARM_DEBOUNCE_MS = 300;
+const AGY_READY_POLL_MS = 2500;
+const TOKEN_ROTATED_REMOTE_MESSAGE = '认证令牌已轮换，请重新配对';
 
 export const MODEL_CONFIG_KEYS = ['model'] as const;
 export const THINKING_CONFIG_KEYS = [
@@ -555,6 +563,12 @@ export function sessionKey(serverId: string, sessionId: string): string {
   return `${serverId}::${sessionId}`;
 }
 
+function parseSessionKey(key: string): [string, string] {
+  const sep = key.indexOf('::');
+  if (sep < 0) return [key, ''];
+  return [key.slice(0, sep), key.slice(sep + 2)];
+}
+
 export function projectKey(serverId: string, projectId: string): string {
   return `${serverId}::${projectId}`;
 }
@@ -585,7 +599,8 @@ const DEFAULT_PERSISTED_LAYOUT: PersistedLayout = {
   rightPaneWidth: 360,
   terminalHeight: 215,
   sidebarOpen: true,
-  rightPaneOpen: true,
+  // Diff / Files / Swarm inspector starts closed on fresh launch; saved tern:layout:v1 overrides this.
+  rightPaneOpen: false,
   rightPaneTab: 'diff',
 };
 
@@ -954,7 +969,333 @@ function omitServerCapability(
 const sessionHistoryLoads = new Map<string, { liveAfterSeq: number }>();
 const initialStreamSeqByServer = new Map<string, number>();
 const snapshotSeqByServer = new Map<string, number>();
+const lastAckedSeqByServer = new Map<string, number>();
+const dbEpochByServer = new Map<string, string>();
+let dbEpochHydrated = false;
+const wsPendingConnByServer = new Map<string, { baseUrl: string; token: string }>();
+const wsConnectedByServer = new Map<string, { baseUrl: string; token: string }>();
+const localTokenRefreshAttempted = new Set<string>();
+const localTokenRefreshInFlight = new Set<string>();
+const agyReadyPollTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const lastDraftSendSessionByServer = new Map<string, string | null>();
 const legacySessionRefreshes = new Map<string, Promise<void>>();
+const asyncReqSeq = {
+  rightPane: 0,
+  treePath: 0,
+  openFile: 0,
+  commitDiff: 0,
+  quota: 0,
+  ecosystem: 0,
+};
+
+function hydrateDbEpochs(): void {
+  if (dbEpochHydrated) return;
+  dbEpochHydrated = true;
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const raw = localStorage.getItem(DB_EPOCH_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isPlainRecord(parsed)) return;
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === 'string' && v.trim()) {
+        dbEpochByServer.set(k, v.trim());
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function saveDbEpochs(): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const out: Record<string, string> = {};
+    for (const [k, v] of dbEpochByServer.entries()) {
+      if (v) out[k] = v;
+    }
+    localStorage.setItem(DB_EPOCH_STORAGE_KEY, JSON.stringify(out));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+/** Non-reactive live WebSocket ack sequence cursor per server (avoids 33 Hz reactive servers[] churn). */
+export function getServerLastAckedSeq(serverId: string): number {
+  return lastAckedSeqByServer.get(serverId) ?? 0;
+}
+
+export function setServerLastAckedSeq(serverId: string, seq: number): void {
+  if (!Number.isSafeInteger(seq) || seq <= 0) {
+    lastAckedSeqByServer.set(serverId, 0);
+    return;
+  }
+  lastAckedSeqByServer.set(serverId, seq);
+}
+
+export function resetServerLastAckedSeq(serverId?: string): void {
+  if (serverId !== undefined) {
+    lastAckedSeqByServer.delete(serverId);
+    return;
+  }
+  lastAckedSeqByServer.clear();
+}
+
+export function getServerDbEpoch(serverId: string): string {
+  hydrateDbEpochs();
+  return dbEpochByServer.get(serverId) ?? '';
+}
+
+export function resetServerDbEpoch(serverId?: string, opts?: { persist?: boolean }): void {
+  if (serverId !== undefined) {
+    hydrateDbEpochs();
+    dbEpochByServer.delete(serverId);
+    if (opts?.persist !== false) saveDbEpochs();
+    return;
+  }
+  dbEpochByServer.clear();
+  dbEpochHydrated = false;
+  if (opts?.persist) {
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.removeItem(DB_EPOCH_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/** Returns the session created during the most recent draft send for `serverId`, if any. */
+export function getLastDraftSendSessionId(serverId: string): string | null {
+  return lastDraftSendSessionByServer.get(serverId) ?? null;
+}
+
+function clearServerModuleCaches(serverId: string): void {
+  const prefix = `${serverId}::`;
+  for (const k of Array.from(accumulators.keys())) {
+    if (k.startsWith(prefix)) accumulators.delete(k);
+  }
+  for (const k of Array.from(optimisticBySession.keys())) {
+    if (k.startsWith(prefix)) optimisticBySession.delete(k);
+  }
+  for (const k of Array.from(sessionHistoryLoads.keys())) {
+    if (k.startsWith(prefix)) sessionHistoryLoads.delete(k);
+  }
+}
+
+function reconcileServerEpochAndSeq(
+  serverId: string,
+  incomingEpoch: unknown,
+  latestSeq: unknown
+): boolean {
+  hydrateDbEpochs();
+  const cleanEpoch = typeof incomingEpoch === 'string' ? incomingEpoch.trim() : '';
+  const prevEpoch = dbEpochByServer.get(serverId) ?? '';
+  const epochChanged = Boolean(cleanEpoch && prevEpoch && cleanEpoch !== prevEpoch);
+  const currentAck = getServerLastAckedSeq(serverId);
+  const numLatest = typeof latestSeq === 'number' ? latestSeq : Number.NaN;
+  const seqRegressed =
+    Number.isSafeInteger(numLatest) && numLatest >= 0 && currentAck > 0 && numLatest < currentAck;
+
+  if (cleanEpoch && cleanEpoch !== prevEpoch) {
+    dbEpochByServer.set(serverId, cleanEpoch);
+    saveDbEpochs();
+  }
+
+  if (epochChanged || seqRegressed) {
+    lastAckedSeqByServer.set(serverId, 0);
+    initialStreamSeqByServer.set(serverId, 0);
+    snapshotSeqByServer.delete(serverId);
+    wsConnectedByServer.delete(serverId);
+    clearServerModuleCaches(serverId);
+    return true;
+  }
+  return false;
+}
+
+function clearAgyReadyPoll(serverId?: string): void {
+  if (serverId !== undefined) {
+    const timer = agyReadyPollTimers.get(serverId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      agyReadyPollTimers.delete(serverId);
+    }
+    return;
+  }
+  for (const timer of agyReadyPollTimers.values()) clearTimeout(timer);
+  agyReadyPollTimers.clear();
+}
+
+function revokeAttachmentUrls(items: readonly StagedAttachment[] | undefined): void {
+  if (!items || items.length === 0) return;
+  if (typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return;
+  for (const att of items) {
+    if (att.previewUrl && att.previewUrl.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(att.previewUrl);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function getStagedListForKey(
+  state: Pick<AppState, 'activeServerId' | 'activeSessionId' | 'stagedAttachments' | 'stagedAttachmentsBySession'>,
+  threadKey: string
+): StagedAttachment[] {
+  if (threadKey in state.stagedAttachmentsBySession) {
+    return state.stagedAttachmentsBySession[threadKey];
+  }
+  if (composerThreadKey(state.activeServerId, state.activeSessionId) === threadKey) {
+    return state.stagedAttachments;
+  }
+  return [];
+}
+
+function withStagedListForKey(
+  state: Pick<AppState, 'activeServerId' | 'activeSessionId' | 'stagedAttachments' | 'stagedAttachmentsBySession'>,
+  threadKey: string,
+  nextList: StagedAttachment[]
+): Pick<AppState, 'stagedAttachments' | 'stagedAttachmentsBySession'> {
+  const nextMap = { ...state.stagedAttachmentsBySession };
+  if (nextList.length === 0) {
+    delete nextMap[threadKey];
+  } else {
+    nextMap[threadKey] = nextList;
+  }
+  const activeKey = composerThreadKey(state.activeServerId, state.activeSessionId);
+  return {
+    stagedAttachmentsBySession: nextMap,
+    stagedAttachments: activeKey === threadKey ? nextList : state.stagedAttachments,
+  };
+}
+
+function getBtwForKey(
+  state: Pick<AppState, 'activeServerId' | 'activeSessionId' | 'btwCard' | 'btwCardBySession'>,
+  threadKey: string
+): BtwCardState | null {
+  if (threadKey in state.btwCardBySession) {
+    return state.btwCardBySession[threadKey] ?? null;
+  }
+  const card = state.btwCard;
+  if (!card) return null;
+  const cardKey = composerThreadKey(card.serverId ?? state.activeServerId, card.sessionId || null);
+  return cardKey === threadKey ? card : null;
+}
+
+function omitKeys<T>(record: Record<string, T>, keys: ReadonlySet<string>): Record<string, T> {
+  let next: Record<string, T> | null = null;
+  for (const key of keys) {
+    if (key in record) {
+      if (!next) next = { ...record };
+      delete next[key];
+    }
+  }
+  return next ?? record;
+}
+
+function omitServerKeyPrefix<T>(record: Record<string, T>, serverId: string): Record<string, T> {
+  const prefix = `${serverId}::`;
+  let next: Record<string, T> | null = null;
+  for (const key of Object.keys(record)) {
+    if (key.startsWith(prefix)) {
+      if (!next) next = { ...record };
+      delete next[key];
+    }
+  }
+  return next ?? record;
+}
+
+function omitServerKey<T>(record: Record<string, T>, serverId: string): Record<string, T> {
+  if (!(serverId in record)) return record;
+  const next = { ...record };
+  delete next[serverId];
+  return next;
+}
+
+function pickDefaultVisibleSession(
+  serverId: string,
+  sessions: SessionSummary[],
+  activityBySession: AppState['activityBySession'],
+  childSessionRegistry: AppState['childSessionRegistry']
+): SessionSummary | null {
+  if (sessions.length === 0) return null;
+  const childIds = collectChildSessionIds(
+    serverId,
+    sessions,
+    activityBySession,
+    childSessionRegistry
+  );
+  return sessions.find((s) => !s.archived && !childIds.has(s.session_id)) ?? null;
+}
+
+function buildPurgedSessionsPatch(
+  state: AppState,
+  keysToRemove: ReadonlySet<string>,
+  base?: Partial<AppState>
+): Partial<AppState> {
+  const chatItemsBySession = omitKeys(base?.chatItemsBySession ?? state.chatItemsBySession, keysToRemove);
+  const configBySession = omitKeys(base?.configBySession ?? state.configBySession, keysToRemove);
+  const commandsBySession = omitKeys(base?.commandsBySession ?? state.commandsBySession, keysToRemove);
+  const contextUsageBySession = omitKeys(base?.contextUsageBySession ?? state.contextUsageBySession, keysToRemove);
+  const metricsBySession = omitKeys(base?.metricsBySession ?? state.metricsBySession, keysToRemove);
+  const activityBySession = omitKeys(base?.activityBySession ?? state.activityBySession, keysToRemove);
+  const queuedPromptsBySession = omitKeys(base?.queuedPromptsBySession ?? state.queuedPromptsBySession, keysToRemove);
+  const prevLocalQueues = base?.localQueuedPromptsBySession ?? state.localQueuedPromptsBySession;
+  const localQueuedPromptsBySession = omitKeys(prevLocalQueues, keysToRemove);
+  if (localQueuedPromptsBySession !== prevLocalQueues) {
+    savePersistedQueues(localQueuedPromptsBySession);
+  }
+  const parkedQueueBySession = omitKeys(base?.parkedQueueBySession ?? state.parkedQueueBySession, keysToRemove);
+  const securityWarningBySession = omitKeys(base?.securityWarningBySession ?? state.securityWarningBySession, keysToRemove);
+  const unreadBySession = omitKeys(base?.unreadBySession ?? state.unreadBySession, keysToRemove);
+  const checkpointsBySession = omitKeys(base?.checkpointsBySession ?? state.checkpointsBySession, keysToRemove);
+  const parkedBySession = omitKeys(base?.parkedBySession ?? state.parkedBySession, keysToRemove);
+  const branchesBySession = omitKeys(base?.branchesBySession ?? state.branchesBySession, keysToRemove);
+  const prevStagedMap = base?.stagedAttachmentsBySession ?? state.stagedAttachmentsBySession;
+  for (const dk of keysToRemove) {
+    revokeAttachmentUrls(prevStagedMap[dk]);
+    accumulators.delete(dk);
+    optimisticBySession.delete(dk);
+    sessionHistoryLoads.delete(dk);
+    clearQueueDrainTimer(dk);
+    drainAttemptsByKey.delete(dk);
+    clearComposerDraft(dk);
+  }
+  const stagedAttachmentsBySession = omitKeys(prevStagedMap, keysToRemove);
+  const btwCardBySession = omitKeys(base?.btwCardBySession ?? state.btwCardBySession, keysToRemove);
+  const activeKey = composerThreadKey(state.activeServerId, state.activeSessionId);
+  if (keysToRemove.has(activeKey) && !(activeKey in prevStagedMap)) {
+    revokeAttachmentUrls(state.stagedAttachments);
+  }
+  return {
+    chatItemsBySession,
+    configBySession,
+    commandsBySession,
+    contextUsageBySession,
+    metricsBySession,
+    activityBySession,
+    queuedPromptsBySession,
+    localQueuedPromptsBySession,
+    parkedQueueBySession,
+    securityWarningBySession,
+    unreadBySession,
+    checkpointsBySession,
+    parkedBySession,
+    branchesBySession,
+    stagedAttachmentsBySession,
+    btwCardBySession,
+  };
+}
+
+function isTokenRotatedWsState(payload: tauri.BridgeWsStatePayload): boolean {
+  if (payload.code === 4401) return true;
+  if (payload.reason && /token rotated/i.test(payload.reason)) return true;
+  if (payload.error && (/\b4401\b/.test(payload.error) || /token rotated/i.test(payload.error))) {
+    return true;
+  }
+  return false;
+}
 
 function getOrCreateAccumulator(
   key: string,
@@ -1105,11 +1446,13 @@ export interface AppState {
   unsupportedCapabilitiesByServer: Record<string, UnsupportedServerCapabilities>;
   branchesBySession: Record<string, SessionSummary[]>;
   parkedBySession: Record<string, boolean>;
+  btwCardBySession: Record<string, BtwCardState>;
   btwCard: BtwCardState | null;
   pendingPermissions: PendingPermission[];
   globalAutoApproveByServer: Record<string, boolean>;
 
   // Composer state (per-session staged attachments)
+  stagedAttachmentsBySession: Record<string, StagedAttachment[]>;
   stagedAttachments: StagedAttachment[];
   pendingDraftMessage: PendingDraftMessage | null;
   isSendingPrompt: boolean;
@@ -1255,8 +1598,12 @@ export interface AppState {
   }) => Promise<SessionSummary | null>;
   refreshSessionBranches: (serverId?: string, sessionId?: string) => Promise<void>;
   reloadSessionEvents: (serverId: string, sessionId: string) => Promise<void>;
-  askBtw: (question: string) => Promise<void>;
-  dismissBtwCard: () => void;
+  askBtw: (
+    question: string,
+    targetOverride?: { serverId: string; sessionId: string | null }
+  ) => Promise<boolean>;
+  dismissBtwCard: (serverId?: string, sessionId?: string | null) => void;
+  retryBtwCard: () => Promise<boolean>;
   sendBtwToMain: () => Promise<void>;
   respondPermission: (perm: PendingPermission, optionId: string) => Promise<void>;
   allowAllInSession: (serverId: string, sessionId: string) => Promise<void>;
@@ -1265,6 +1612,7 @@ export interface AppState {
 
   // Right pane actions
   refreshRightPane: () => Promise<void>;
+  openFileInDiff: (path: string, staged: boolean) => Promise<void>;
   setDiffStaged: (staged: boolean) => Promise<void>;
   setDiffViewMode: (mode: 'unified' | 'split') => void;
   selectDiffPath: (path: string) => void;
@@ -1526,7 +1874,8 @@ export const useAppStore = create<AppState>((set, get) => {
       additionalDirs?: string[];
       worktreePath?: string;
     },
-    initialOptimistic?: { optMsg: OptimisticUserMessage; pendingDraftLocalId: string }
+    initialOptimistic?: { optMsg: OptimisticUserMessage; pendingDraftLocalId: string },
+    migrateAttachmentIds?: ReadonlySet<string>
   ): Promise<SessionSummary | null> => {
     const serverId = get().activeServerId;
     clearDraftPrewarmTimer(serverId);
@@ -1571,7 +1920,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const newSess: SessionSummary = {
         session_id: sid,
         project_id: proj?.id ?? '',
-        cwd: resolvedWorktreePath ?? proj?.path ?? 'C:\\Users\\Rinyi\\AppData\\Local\\agy-bridge\\workspace',
+        cwd: resolvedWorktreePath ?? proj?.path ?? 'C:\\Users\\dev\\AppData\\Local\\agy-bridge\\workspace',
         ...(resolvedWorktreePath ? { worktree_path: resolvedWorktreePath } : {}),
         pool: sandbox ? 'sandbox' : 'standard',
         title: title?.trim() || 'New Thread',
@@ -1589,32 +1938,57 @@ export const useAppStore = create<AppState>((set, get) => {
         updated_at: now,
       };
       const key = sessionKey(serverId, sid);
+      const draftThreadKey = composerThreadKey(serverId, null);
+      const nextThreadKey = composerThreadKey(serverId, sid);
       const nextLast = persistLastProject(serverId, newSess.project_id);
-      set((s) => ({
-        lastProjectByServer: nextLast,
-        draftProjectId: toDraftProjectValue(newSess.project_id),
-        draftProjectManuallySelected: false,
-        draftModelManuallySelected: false,
-        draftMode: null,
-        draftAutoApproveAll: false,
-        draftSandbox: false,
-        draftWorktreePath: null,
-        draftAdditionalDirs: [],
-        sessionsByServer: {
-          ...s.sessionsByServer,
-          [serverId]: upsertSession(s.sessionsByServer[serverId] ?? [], newSess),
-        },
-        ...(s.activeServerId === serverId && (!initialOptimistic || s.activeSessionId === null)
-          ? { activeSessionId: sid }
-          : {}),
-        parentBreadcrumb: null,
-        activeModal: null,
-        chatItemsBySession: { ...s.chatItemsBySession, [key]: s.chatItemsBySession[key] ?? [] },
-        configBySession: { ...s.configBySession, [key]: resolvedDemoConfig },
-        configTemplateByServer: { ...s.configTemplateByServer, [serverId]: resolvedDemoConfig },
-        commandsTemplateByServer: { ...s.commandsTemplateByServer, [serverId]: demo.DEMO_SLASH_COMMANDS },
-        commandsBySession: { ...s.commandsBySession, [key]: demo.DEMO_SLASH_COMMANDS },
-      }));
+      set((s) => {
+        const shouldActivate =
+          s.activeServerId === serverId && (!initialOptimistic || s.activeSessionId === null);
+        const nextStagedMap = { ...s.stagedAttachmentsBySession };
+        if (migrateAttachmentIds && migrateAttachmentIds.size > 0) {
+          const draftList = getStagedListForKey(s, draftThreadKey);
+          const moved = draftList.filter((a) => migrateAttachmentIds.has(a.localId));
+          const kept = draftList.filter((a) => !migrateAttachmentIds.has(a.localId));
+          if (kept.length === 0) delete nextStagedMap[draftThreadKey];
+          else nextStagedMap[draftThreadKey] = kept;
+          if (moved.length > 0) {
+            nextStagedMap[nextThreadKey] = [...(nextStagedMap[nextThreadKey] ?? []), ...moved];
+          }
+        }
+        const effectiveActiveKey = shouldActivate
+          ? nextThreadKey
+          : composerThreadKey(s.activeServerId, s.activeSessionId);
+        return {
+          lastProjectByServer: nextLast,
+          draftProjectId: toDraftProjectValue(newSess.project_id),
+          draftProjectManuallySelected: false,
+          draftModelManuallySelected: false,
+          draftMode: null,
+          draftAutoApproveAll: false,
+          draftSandbox: false,
+          draftWorktreePath: null,
+          draftAdditionalDirs: [],
+          sessionsByServer: {
+            ...s.sessionsByServer,
+            [serverId]: upsertSession(s.sessionsByServer[serverId] ?? [], newSess),
+          },
+          ...(shouldActivate
+            ? {
+                activeSessionId: sid,
+                btwCard: s.btwCardBySession[nextThreadKey] ?? null,
+              }
+            : {}),
+          stagedAttachmentsBySession: nextStagedMap,
+          stagedAttachments: nextStagedMap[effectiveActiveKey] ?? (shouldActivate ? [] : s.stagedAttachments),
+          parentBreadcrumb: null,
+          activeModal: null,
+          chatItemsBySession: { ...s.chatItemsBySession, [key]: s.chatItemsBySession[key] ?? [] },
+          configBySession: { ...s.configBySession, [key]: resolvedDemoConfig },
+          configTemplateByServer: { ...s.configTemplateByServer, [serverId]: resolvedDemoConfig },
+          commandsTemplateByServer: { ...s.commandsTemplateByServer, [serverId]: demo.DEMO_SLASH_COMMANDS },
+          commandsBySession: { ...s.commandsBySession, [key]: demo.DEMO_SLASH_COMMANDS },
+        };
+      });
       return newSess;
     }
 
@@ -1721,9 +2095,25 @@ export const useAppStore = create<AppState>((set, get) => {
       }
 
       const accLatestCommands = accumulators.get(key)?.latestCommands;
+      const draftThreadKey = composerThreadKey(serverId, null);
+      const nextThreadKey = composerThreadKey(serverId, res.session_id);
       set((s) => {
         const shouldActivate =
           s.activeServerId === serverId && (!initialOptimistic || s.activeSessionId === null);
+        const nextStagedMap = { ...s.stagedAttachmentsBySession };
+        if (migrateAttachmentIds && migrateAttachmentIds.size > 0) {
+          const draftList = getStagedListForKey(s, draftThreadKey);
+          const moved = draftList.filter((a) => migrateAttachmentIds.has(a.localId));
+          const kept = draftList.filter((a) => !migrateAttachmentIds.has(a.localId));
+          if (kept.length === 0) delete nextStagedMap[draftThreadKey];
+          else nextStagedMap[draftThreadKey] = kept;
+          if (moved.length > 0) {
+            nextStagedMap[nextThreadKey] = [...(nextStagedMap[nextThreadKey] ?? []), ...moved];
+          }
+        }
+        const effectiveActiveKey = shouldActivate
+          ? nextThreadKey
+          : composerThreadKey(s.activeServerId, s.activeSessionId);
         const existingSessionCommands = s.commandsBySession[key];
         const resolvedCommands =
           finalCommands.length > 0
@@ -1753,7 +2143,15 @@ export const useAppStore = create<AppState>((set, get) => {
             ...s.sessionsByServer,
             [serverId]: upsertSession(s.sessionsByServer[serverId] ?? [], finalSession),
           },
-          ...(shouldActivate ? { activeSessionId: res.session_id, parentBreadcrumb: null } : {}),
+          ...(shouldActivate
+            ? {
+                activeSessionId: res.session_id,
+                parentBreadcrumb: null,
+                btwCard: s.btwCardBySession[nextThreadKey] ?? null,
+              }
+            : {}),
+          stagedAttachmentsBySession: nextStagedMap,
+          stagedAttachments: nextStagedMap[effectiveActiveKey] ?? (shouldActivate ? [] : s.stagedAttachments),
           ...(initialOptimistic &&
           s.pendingDraftMessage?.localId === initialOptimistic.pendingDraftLocalId
             ? { pendingDraftMessage: null }
@@ -1776,10 +2174,11 @@ export const useAppStore = create<AppState>((set, get) => {
       if (get().rightPaneOpen) void get().refreshRightPane();
       return finalSession;
     } catch (err) {
+      const starting = isAgyStartingError(err);
       get().pushToast({
-        kind: 'error',
-        title: 'Failed to create thread',
-        detail: (err as Error).message,
+        kind: starting ? 'info' : 'error',
+        title: starting ? '正在连接 agy 运行时…' : 'Failed to create thread',
+        detail: formatBridgeErrorMessage(err),
       });
       return null;
     }
@@ -1922,6 +2321,68 @@ export const useAppStore = create<AppState>((set, get) => {
     return nextMap;
   };
 
+  const scheduleAgyReadyPoll = (serverId: string) => {
+    if (get().demoMode || agyReadyPollTimers.has(serverId)) return;
+    const timer = setTimeout(() => {
+      agyReadyPollTimers.delete(serverId);
+      const cur = get();
+      if (cur.demoMode) return;
+      const srv = cur.servers.find((s) => s.id === serverId);
+      if (!srv || srv.connectionState !== 'connected' || srv.info?.agy_ready !== false) return;
+      const target = getTarget(cur.servers, serverId);
+      if (!target) return;
+      void bridgeClient
+        .getInfo(target)
+        .then(({ info, latencyMs }) => {
+          const latest = get();
+          if (!latest.servers.some((s) => s.id === serverId)) return;
+          set((s) => ({
+            servers: s.servers.map((item) =>
+              item.id === serverId ? { ...item, info, latencyMs } : item
+            ),
+          }));
+          if (info.agy_ready) {
+            clearAgyReadyPoll(serverId);
+            void get().syncServerProjectsAndSessions(serverId, { forceSync: true });
+          } else {
+            scheduleAgyReadyPoll(serverId);
+          }
+        })
+        .catch(() => {
+          const latest = get();
+          const still = latest.servers.find((s) => s.id === serverId);
+          if (still && still.connectionState === 'connected' && still.info?.agy_ready === false) {
+            scheduleAgyReadyPoll(serverId);
+          }
+        });
+    }, AGY_READY_POLL_MS);
+    agyReadyPollTimers.set(serverId, timer);
+  };
+
+  const connectServerWs = async (
+    serverId: string,
+    target: BridgeTarget,
+    afterSeq: number | undefined,
+    opts?: { force?: boolean }
+  ) => {
+    const existing = wsConnectedByServer.get(serverId);
+    if (
+      !opts?.force &&
+      existing &&
+      existing.baseUrl === target.baseUrl &&
+      existing.token === target.token
+    ) {
+      return;
+    }
+    wsPendingConnByServer.set(serverId, { baseUrl: target.baseUrl, token: target.token });
+    await tauri.bridgeWsConnect({
+      server_id: serverId,
+      ws_url: buildWsUrl(target.baseUrl, afterSeq),
+      token: target.token,
+      bypass_proxy: true,
+    });
+  };
+
   const processWsBatch = (batch: { serverId: string; envelope: EventEnvelope }[]) => {
     const state = get();
     let servers = state.servers;
@@ -1941,6 +2402,7 @@ export const useAppStore = create<AppState>((set, get) => {
     const newServerInfoPatches = new Map<string, Partial<ManagedServer>>();
     const serversReadyTransition = new Set<string>();
     const serversSyncTruncated = new Set<string>();
+    const serversEpochReset = new Set<string>();
     const serversMissingProjects = new Set<string>();
     const serversMissingSessions = new Set<string>();
     let sessionsChanged = false;
@@ -1988,12 +2450,9 @@ export const useAppStore = create<AppState>((set, get) => {
     for (const { serverId, envelope } of batch) {
       if (envelope.seq > 0) {
         const srv = servers.find((s) => s.id === serverId);
-        const ack = newServerInfoPatches.get(serverId)?.lastAckedSeq ?? srv?.lastAckedSeq ?? 0;
+        const ack = getServerLastAckedSeq(serverId);
         if (srv && envelope.seq > ack) {
-          newServerInfoPatches.set(serverId, {
-            ...(newServerInfoPatches.get(serverId) ?? {}),
-            lastAckedSeq: envelope.seq,
-          });
+          lastAckedSeqByServer.set(serverId, envelope.seq);
         }
       }
 
@@ -2001,7 +2460,11 @@ export const useAppStore = create<AppState>((set, get) => {
 
       if (envelope.type === 'sync.snapshot') {
         const latestSeq = Number(payload.latest_seq ?? 0);
-        snapshotSeqByServer.set(serverId, Number.isSafeInteger(latestSeq) ? latestSeq : 0);
+        const safeLatest = Number.isSafeInteger(latestSeq) ? latestSeq : 0;
+        if (reconcileServerEpochAndSeq(serverId, payload.db_epoch, safeLatest)) {
+          serversEpochReset.add(serverId);
+        }
+        snapshotSeqByServer.set(serverId, safeLatest);
         const snapSessions = Array.isArray(payload.sessions_summary)
           ? (payload.sessions_summary as SessionSummary[])
           : null;
@@ -2069,12 +2532,18 @@ export const useAppStore = create<AppState>((set, get) => {
       if (envelope.type === 'sync.truncated') {
         const latestSeq = Number(payload.latest_seq ?? 0);
         const srv = servers.find((s) => s.id === serverId);
-        const ack = newServerInfoPatches.get(serverId)?.lastAckedSeq ?? srv?.lastAckedSeq ?? 0;
-        if (srv && Number.isSafeInteger(latestSeq) && latestSeq > ack) {
-          newServerInfoPatches.set(serverId, {
-            ...(newServerInfoPatches.get(serverId) ?? {}),
-            lastAckedSeq: latestSeq,
-          });
+        const epochReset = reconcileServerEpochAndSeq(
+          serverId,
+          payload.db_epoch,
+          Number.isSafeInteger(latestSeq) ? latestSeq : undefined
+        );
+        if (epochReset) {
+          serversEpochReset.add(serverId);
+        } else {
+          const ack = getServerLastAckedSeq(serverId);
+          if (srv && Number.isSafeInteger(latestSeq) && latestSeq > ack) {
+            lastAckedSeqByServer.set(serverId, latestSeq);
+          }
         }
         serversSyncTruncated.add(serverId);
         continue;
@@ -2104,7 +2573,7 @@ export const useAppStore = create<AppState>((set, get) => {
                 agy_version: '',
                 auth_status: nextAuth,
                 agy_ready: nextReady,
-                latest_seq: srv.lastAckedSeq,
+                latest_seq: getServerLastAckedSeq(serverId),
                 active_task_count: 0,
                 pending_permission_count: 0,
               };
@@ -2112,6 +2581,11 @@ export const useAppStore = create<AppState>((set, get) => {
             ...(newServerInfoPatches.get(serverId) ?? {}),
             info: nextInfo,
           });
+          if (nextReady) {
+            clearAgyReadyPoll(serverId);
+          } else if (payload.agy_ready === false) {
+            scheduleAgyReadyPoll(serverId);
+          }
           const readyJustTurnedOn = !prevReady && nextReady;
           const authJustVerified = prevAuth !== 'authenticated' && nextAuth === 'authenticated';
           const hasEmptyData =
@@ -2202,15 +2676,75 @@ export const useAppStore = create<AppState>((set, get) => {
       if (envelope.type === 'session.updated') {
         const updated = payload.session as SessionSummary | undefined;
         if (updated?.session_id === sid) {
+          const hasPendingPerm = pendingPermissions.some(
+            (p) => p.server_id === serverId && p.session_id === sid
+          );
+          const guardedUpdated =
+            hasPendingPerm && updated.status === 'running'
+              ? { ...updated, status: 'waiting_permission' as const }
+              : updated;
           const list = sessionsByServer[serverId] ?? [];
           const exists = list.some((item) => item.session_id === sid);
           sessionsByServer = {
             ...sessionsByServer,
             [serverId]: exists
-              ? list.map((item) => (item.session_id === sid ? { ...item, ...updated } : item))
-              : upsertSession(list, updated),
+              ? list.map((item) => (item.session_id === sid ? { ...item, ...guardedUpdated } : item))
+              : upsertSession(list, guardedUpdated),
           };
           sessionsChanged = true;
+        }
+        continue;
+      }
+
+      if (envelope.type === 'session.read') {
+        const targetSid = String(payload.session_id ?? sid);
+        if (targetSid) {
+          const targetKey = sessionKey(serverId, targetSid);
+          const list = sessionsByServer[serverId] ?? [];
+          const idx = list.findIndex((item) => item.session_id === targetSid);
+          if (idx >= 0) {
+            const cur = list[idx];
+            const nextLastRead =
+              typeof payload.last_read_seq === 'number' ? payload.last_read_seq : cur.last_read_seq;
+            const nextLatest =
+              typeof payload.latest_seq === 'number' ? payload.latest_seq : cur.latest_seq;
+            const nextHasUnread =
+              typeof payload.has_unread === 'boolean' ? payload.has_unread : cur.has_unread;
+            const nextPermCount =
+              typeof payload.pending_permission_count === 'number'
+                ? payload.pending_permission_count
+                : cur.pending_permission_count;
+            const nextAttention =
+              typeof payload.attention_state === 'string'
+                ? (payload.attention_state as AttentionState)
+                : cur.attention_state;
+            if (
+              cur.last_read_seq !== nextLastRead ||
+              cur.latest_seq !== nextLatest ||
+              cur.has_unread !== nextHasUnread ||
+              cur.pending_permission_count !== nextPermCount ||
+              cur.attention_state !== nextAttention
+            ) {
+              const nextList = [...list];
+              nextList[idx] = {
+                ...cur,
+                ...(nextLastRead !== undefined ? { last_read_seq: nextLastRead } : {}),
+                ...(nextLatest !== undefined ? { latest_seq: nextLatest } : {}),
+                ...(nextHasUnread !== undefined ? { has_unread: nextHasUnread } : {}),
+                ...(nextPermCount !== undefined ? { pending_permission_count: nextPermCount } : {}),
+                ...(nextAttention !== undefined ? { attention_state: nextAttention } : {}),
+              };
+              sessionsByServer = { ...sessionsByServer, [serverId]: nextList };
+              sessionsChanged = true;
+            }
+          }
+          if (payload.has_unread === false && unreadBySession[targetKey]) {
+            if (unreadBySession === state.unreadBySession) {
+              unreadBySession = { ...unreadBySession };
+            }
+            delete unreadBySession[targetKey];
+            unreadChanged = true;
+          }
         }
         continue;
       }
@@ -2492,43 +3026,83 @@ export const useAppStore = create<AppState>((set, get) => {
       patch.checkpointsBySession = checkpointsBySession;
     }
 
+    if (serversEpochReset.size > 0) {
+      let nextChatItems = patch.chatItemsBySession ?? state.chatItemsBySession;
+      for (const srvId of serversEpochReset) {
+        nextChatItems = omitServerKeyPrefix(nextChatItems, srvId);
+        for (const tk of Array.from(touchedSessionKeys)) {
+          if (tk.startsWith(`${srvId}::`)) touchedSessionKeys.delete(tk);
+        }
+      }
+      if (nextChatItems !== (patch.chatItemsBySession ?? state.chatItemsBySession)) {
+        patch.chatItemsBySession = nextChatItems;
+      }
+    }
+
     if (touchedSessionKeys.size > 0) {
-      const nextItems = { ...state.chatItemsBySession };
-      const nextConfigs = { ...state.configBySession };
+      const baseItems = patch.chatItemsBySession ?? state.chatItemsBySession;
+      let nextItems = baseItems;
+      let itemsDirty = false;
+      const baseConfigs = state.configBySession;
+      let nextConfigs = baseConfigs;
+      let configsDirty = false;
       let nextTemplates = state.configTemplateByServer;
       let templatesChanged = false;
       let nextCommandsTemplates = state.commandsTemplateByServer;
       let commandsTemplatesChanged = false;
-      const nextCommands = { ...state.commandsBySession };
-      const nextUsage = { ...state.contextUsageBySession };
-      const nextMetrics = { ...(patch.metricsBySession ?? state.metricsBySession) };
-      const nextActivity = { ...state.activityBySession };
-      const nextParked = { ...(patch.parkedBySession ?? state.parkedBySession) };
+      const baseCommands = state.commandsBySession;
+      let nextCommands = baseCommands;
+      let commandsDirty = false;
+      const baseUsage = state.contextUsageBySession;
+      let nextUsage = baseUsage;
+      let usageDirty = false;
+      const baseMetrics = patch.metricsBySession ?? state.metricsBySession;
+      let nextMetrics = baseMetrics;
+      let metricsDirty = false;
+      const baseActivity = state.activityBySession;
+      let nextActivity = baseActivity;
+      let activityDirty = false;
+      const baseParked = patch.parkedBySession ?? state.parkedBySession;
+      let nextParked = baseParked;
+      let parkedDirty = false;
       let nextSessions = patch.sessionsByServer ?? state.sessionsByServer;
 
       for (const key of touchedSessionKeys) {
         const acc = accumulators.get(key);
         if (!acc) continue;
-        const [srvId, sid] = key.split('::');
+        const [srvId, sid] = parseSessionKey(key);
         let sess = (nextSessions[srvId] ?? []).find((s) => s.session_id === sid);
         const accStatus = acc.latestSessionStatus;
         if (accStatus && sess) {
+          const hasPendingPerm = pendingPermissions.some(
+            (p) => p.server_id === srvId && p.session_id === sid
+          );
+          const effectiveAccStatus =
+            hasPendingPerm && accStatus.status === 'running'
+              ? 'waiting_permission'
+              : accStatus.status;
           if (
-            sess.status !== accStatus.status ||
+            sess.status !== effectiveAccStatus ||
             Boolean(sess.parked_waiting_subagents) !== accStatus.parkedWaitingSubagents
           ) {
             nextSessions = updateSessionStatusInMap(
               nextSessions,
               srvId,
               sid,
-              accStatus.status,
+              effectiveAccStatus,
               accStatus.parkedWaitingSubagents
             );
             patch.sessionsByServer = nextSessions;
             sessionsChanged = true;
             sess = (nextSessions[srvId] ?? []).find((s) => s.session_id === sid);
           }
-          nextParked[key] = accStatus.parkedWaitingSubagents;
+          if (nextParked[key] !== accStatus.parkedWaitingSubagents) {
+            if (!parkedDirty) {
+              nextParked = { ...baseParked };
+              parkedDirty = true;
+            }
+            nextParked[key] = accStatus.parkedWaitingSubagents;
+          }
         }
         const isIdle = sess
           ? sess.status === 'idle' || sess.status === 'error' || Boolean(sess.parked_waiting_subagents)
@@ -2539,10 +3113,24 @@ export const useAppStore = create<AppState>((set, get) => {
           optimisticBySession.set(key, remainingOpts);
         }
         const snap = acc.snapshot(remainingOpts, isIdle);
-        nextItems[key] = snap.items;
+        if (snap.items !== nextItems[key]) {
+          if (!itemsDirty) {
+            nextItems = { ...baseItems };
+            itemsDirty = true;
+          }
+          nextItems[key] = snap.items;
+        }
         if (snap.latestConfig) {
-          nextConfigs[key] = snap.latestConfig;
-          if (srvId) {
+          const prevConfig = nextConfigs[key];
+          const configRefChanged = snap.latestConfig !== prevConfig;
+          if (configRefChanged) {
+            if (!configsDirty) {
+              nextConfigs = { ...baseConfigs };
+              configsDirty = true;
+            }
+            nextConfigs[key] = snap.latestConfig;
+          }
+          if (srvId && (configRefChanged || !nextTemplates[srvId])) {
             const normalizedTpl = normalizeConfigTemplate(snap.latestConfig);
             if (normalizedTpl && !areConfigTemplatesEqual(nextTemplates[srvId], normalizedTpl)) {
               const updated: Record<string, SessionConfigOptions> = {};
@@ -2556,8 +3144,16 @@ export const useAppStore = create<AppState>((set, get) => {
           }
         }
         if (snap.latestCommands && snap.latestCommands.length > 0) {
-          nextCommands[key] = snap.latestCommands;
-          if (srvId) {
+          const prevCommands = nextCommands[key];
+          const commandsRefChanged = snap.latestCommands !== prevCommands;
+          if (commandsRefChanged) {
+            if (!commandsDirty) {
+              nextCommands = { ...baseCommands };
+              commandsDirty = true;
+            }
+            nextCommands[key] = snap.latestCommands;
+          }
+          if (srvId && (commandsRefChanged || !nextCommandsTemplates[srvId])) {
             const normalizedCmds = normalizeCommandsTemplate(snap.latestCommands);
             if (
               normalizedCmds &&
@@ -2573,11 +3169,43 @@ export const useAppStore = create<AppState>((set, get) => {
             }
           }
         }
-        if (snap.latestContextUsage) nextUsage[key] = snap.latestContextUsage;
-        else if (acc.hasRewindUsage) delete nextUsage[key];
-        if (snap.latestSessionMetrics) nextMetrics[key] = snap.latestSessionMetrics;
-        else if (acc.hasRewindMetrics) delete nextMetrics[key];
-        if (snap.latestAgentActivity) nextActivity[key] = snap.latestAgentActivity;
+        if (snap.latestContextUsage) {
+          if (snap.latestContextUsage !== nextUsage[key]) {
+            if (!usageDirty) {
+              nextUsage = { ...baseUsage };
+              usageDirty = true;
+            }
+            nextUsage[key] = snap.latestContextUsage;
+          }
+        } else if (acc.hasRewindUsage && key in nextUsage) {
+          if (!usageDirty) {
+            nextUsage = { ...baseUsage };
+            usageDirty = true;
+          }
+          delete nextUsage[key];
+        }
+        if (snap.latestSessionMetrics) {
+          if (snap.latestSessionMetrics !== nextMetrics[key]) {
+            if (!metricsDirty) {
+              nextMetrics = { ...baseMetrics };
+              metricsDirty = true;
+            }
+            nextMetrics[key] = snap.latestSessionMetrics;
+          }
+        } else if (acc.hasRewindMetrics && key in nextMetrics) {
+          if (!metricsDirty) {
+            nextMetrics = { ...baseMetrics };
+            metricsDirty = true;
+          }
+          delete nextMetrics[key];
+        }
+        if (snap.latestAgentActivity && snap.latestAgentActivity !== nextActivity[key]) {
+          if (!activityDirty) {
+            nextActivity = { ...baseActivity };
+            activityDirty = true;
+          }
+          nextActivity[key] = snap.latestAgentActivity;
+        }
         if (snap.latestTitle && sess && sess.title !== snap.latestTitle) {
           nextSessions = {
             ...nextSessions,
@@ -2589,8 +3217,8 @@ export const useAppStore = create<AppState>((set, get) => {
         }
       }
 
-      patch.chatItemsBySession = nextItems;
-      patch.configBySession = nextConfigs;
+      if (itemsDirty) patch.chatItemsBySession = nextItems;
+      if (configsDirty) patch.configBySession = nextConfigs;
       if (templatesChanged) {
         patch.configTemplateByServer = nextTemplates;
         if (!state.demoMode) {
@@ -2603,46 +3231,30 @@ export const useAppStore = create<AppState>((set, get) => {
           saveCommandsTemplateByServer(nextCommandsTemplates);
         }
       }
-      patch.commandsBySession = nextCommands;
-      patch.contextUsageBySession = nextUsage;
-      patch.metricsBySession = nextMetrics;
-      patch.activityBySession = nextActivity;
-      patch.parkedBySession = nextParked;
+      if (commandsDirty) patch.commandsBySession = nextCommands;
+      if (usageDirty) patch.contextUsageBySession = nextUsage;
+      if (metricsDirty) patch.metricsBySession = nextMetrics;
+      if (activityDirty) patch.activityBySession = nextActivity;
+      if (parkedDirty) patch.parkedBySession = nextParked;
     }
 
     let nextActiveSessionId: string | null = null;
     if (deletedSessionKeys.size > 0) {
-      const omitDeletedSessions = <T,>(entries: Record<string, T>): Record<string, T> => {
-        const next = { ...entries };
-        for (const key of deletedSessionKeys) delete next[key];
-        return next;
-      };
-      patch.chatItemsBySession = omitDeletedSessions(patch.chatItemsBySession ?? state.chatItemsBySession);
-      patch.configBySession = omitDeletedSessions(patch.configBySession ?? state.configBySession);
-      patch.commandsBySession = omitDeletedSessions(patch.commandsBySession ?? state.commandsBySession);
-      patch.contextUsageBySession = omitDeletedSessions(patch.contextUsageBySession ?? state.contextUsageBySession);
-      patch.metricsBySession = omitDeletedSessions(patch.metricsBySession ?? state.metricsBySession);
-      patch.activityBySession = omitDeletedSessions(patch.activityBySession ?? state.activityBySession);
-      patch.queuedPromptsBySession = omitDeletedSessions(patch.queuedPromptsBySession ?? state.queuedPromptsBySession);
-      const nextLocalQueues = omitDeletedSessions(state.localQueuedPromptsBySession);
-      patch.localQueuedPromptsBySession = nextLocalQueues;
-      savePersistedQueues(nextLocalQueues);
-      patch.parkedQueueBySession = omitDeletedSessions(patch.parkedQueueBySession ?? state.parkedQueueBySession);
-      patch.securityWarningBySession = omitDeletedSessions(patch.securityWarningBySession ?? state.securityWarningBySession);
-      patch.unreadBySession = omitDeletedSessions(patch.unreadBySession ?? state.unreadBySession);
-      patch.checkpointsBySession = omitDeletedSessions(patch.checkpointsBySession ?? state.checkpointsBySession);
-      for (const dk of deletedSessionKeys) {
-        clearQueueDrainTimer(dk);
-        drainAttemptsByKey.delete(dk);
-        clearComposerDraft(dk);
-      }
-      patch.parkedBySession = omitDeletedSessions(patch.parkedBySession ?? state.parkedBySession);
-      patch.branchesBySession = omitDeletedSessions(state.branchesBySession);
+      const purged = buildPurgedSessionsPatch(state, deletedSessionKeys, patch);
+      Object.assign(patch, purged);
       if (state.activeSessionId && deletedSessionKeys.has(sessionKey(state.activeServerId, state.activeSessionId))) {
-        nextActiveSessionId = sessionsByServer[state.activeServerId]?.[0]?.session_id ?? null;
+        const picked = pickDefaultVisibleSession(
+          state.activeServerId,
+          sessionsByServer[state.activeServerId] ?? [],
+          purged.activityBySession ?? state.activityBySession,
+          state.childSessionRegistry
+        );
+        nextActiveSessionId = picked?.session_id ?? null;
+        const nextThreadKey = composerThreadKey(state.activeServerId, nextActiveSessionId);
         patch.activeSessionId = nextActiveSessionId;
         patch.parentBreadcrumb = null;
-        patch.stagedAttachments = [];
+        patch.stagedAttachments = (purged.stagedAttachmentsBySession ?? state.stagedAttachmentsBySession)[nextThreadKey] ?? [];
+        patch.btwCard = (purged.btwCardBySession ?? state.btwCardBySession)[nextThreadKey] ?? null;
       }
     }
 
@@ -2674,7 +3286,7 @@ export const useAppStore = create<AppState>((set, get) => {
     }
 
     for (const rk of rewoundSessionKeys) {
-      const [srvId, sid] = rk.split('::');
+      const [srvId, sid] = parseSessionKey(rk);
       if (srvId && sid) {
         void get().reloadSessionEvents(srvId, sid);
       }
@@ -2690,8 +3302,11 @@ export const useAppStore = create<AppState>((set, get) => {
       });
       legacySessionRefreshes.set(srvId, refresh);
     }
-    for (const srvId of serversSyncTruncated) {
-      void get().syncServerProjectsAndSessions(srvId);
+    const serversNeedingResync = new Set([...serversSyncTruncated, ...serversEpochReset]);
+    for (const srvId of serversNeedingResync) {
+      if (!serversEpochReset.has(srvId) || serversSyncTruncated.has(srvId)) {
+        void get().syncServerProjectsAndSessions(srvId);
+      }
       const current = get();
       if (current.activeServerId === srvId && current.activeSessionId) {
         void current.reloadSessionEvents(srvId, current.activeSessionId);
@@ -2862,10 +3477,12 @@ export const useAppStore = create<AppState>((set, get) => {
     unsupportedCapabilitiesByServer: {},
     branchesBySession: {},
     parkedBySession: {},
+    btwCardBySession: {},
     btwCard: null,
     pendingPermissions: [],
     globalAutoApproveByServer: {},
 
+    stagedAttachmentsBySession: {},
     stagedAttachments: [],
     pendingDraftMessage: null,
     isSendingPrompt: false,
@@ -3084,8 +3701,116 @@ export const useAppStore = create<AppState>((set, get) => {
             // ignore malformed frame
           }
         }),
-        tauri.onBridgeWsState(({ server_id, state, error }) => {
+        tauri.onBridgeWsState((payload) => {
+          const { server_id, state, error } = payload;
+          const rotated = isTokenRotatedWsState(payload);
+          if (rotated) {
+            wsConnectedByServer.delete(server_id);
+            wsPendingConnByServer.delete(server_id);
+            cancelReconnect(server_id);
+            clearAgyReadyPoll(server_id);
+            const srv = get().servers.find((item) => item.id === server_id);
+            if (!srv) return;
+            if (srv.isLocal && !localTokenRefreshInFlight.has(server_id) && !localTokenRefreshAttempted.has(server_id)) {
+              localTokenRefreshInFlight.add(server_id);
+              localTokenRefreshAttempted.add(server_id);
+              set((s) => ({
+                servers: s.servers.map((item) =>
+                  item.id === server_id
+                    ? { ...item, connectionState: 'reconnecting', error: null }
+                    : item
+                ),
+              }));
+              void tauri
+                .getLocalBridgeInfo()
+                .then(async (fresh) => {
+                  const latestSrv = get().servers.find((item) => item.id === server_id);
+                  if (!latestSrv) return;
+                  const nextToken = (fresh.token ?? '').trim();
+                  const nextBaseUrl = (fresh.local_url || latestSrv.baseUrl).trim();
+                  if (!nextToken || !nextBaseUrl) {
+                    set((s) => ({
+                      servers: s.servers.map((item) =>
+                        item.id === server_id
+                          ? { ...item, connectionState: 'auth_error', error: TOKEN_ROTATED_REMOTE_MESSAGE }
+                          : item
+                      ),
+                    }));
+                    return;
+                  }
+                  const mergedRemoteUrls = Array.from(
+                    new Set(
+                      [...(fresh.remote_urls ?? []), fresh.remote_url].filter((u): u is string =>
+                        Boolean(u && u.trim())
+                      )
+                    )
+                  );
+                  set((s) => ({
+                    servers: s.servers.map((item) =>
+                      item.id === server_id
+                        ? {
+                            ...item,
+                            baseUrl: nextBaseUrl,
+                            remoteUrl: fresh.remote_url || item.remoteUrl,
+                            remoteUrls: mergedRemoteUrls.length > 0 ? mergedRemoteUrls : item.remoteUrls,
+                            token: nextToken,
+                            pairingUri: fresh.pairing_uri || item.pairingUri,
+                            error: null,
+                          }
+                        : item
+                    ),
+                  }));
+                  const target = getTarget(get().servers, server_id);
+                  if (target) {
+                    await connectServerWs(
+                      server_id,
+                      target,
+                      getServerLastAckedSeq(server_id) || initialStreamSeqByServer.get(server_id),
+                      { force: true }
+                    );
+                  }
+                })
+                .catch(() => {
+                  set((s) => ({
+                    servers: s.servers.map((item) =>
+                      item.id === server_id
+                        ? { ...item, connectionState: 'auth_error', error: TOKEN_ROTATED_REMOTE_MESSAGE }
+                        : item
+                    ),
+                  }));
+                })
+                .finally(() => {
+                  localTokenRefreshInFlight.delete(server_id);
+                });
+              return;
+            }
+            set((s) => ({
+              servers: s.servers.map((item) =>
+                item.id === server_id
+                  ? {
+                      ...item,
+                      connectionState: 'auth_error',
+                      error: TOKEN_ROTATED_REMOTE_MESSAGE,
+                    }
+                  : item
+              ),
+            }));
+            return;
+          }
+
           const normalized = normalizeWsState(state);
+          if (normalized === 'connected') {
+            const pending = wsPendingConnByServer.get(server_id);
+            const srv = get().servers.find((item) => item.id === server_id);
+            if (pending) {
+              wsConnectedByServer.set(server_id, pending);
+            } else if (srv) {
+              wsConnectedByServer.set(server_id, { baseUrl: srv.baseUrl, token: srv.token });
+            }
+            localTokenRefreshAttempted.delete(server_id);
+          } else {
+            wsConnectedByServer.delete(server_id);
+          }
           set((s) => ({
             servers: s.servers.map((srv) =>
               srv.id === server_id
@@ -3176,29 +3901,43 @@ export const useAppStore = create<AppState>((set, get) => {
       const allServers = [localServer, ...remoteManaged];
       set({ servers: allServers, activeServerId: 'local', windowsProxy: winProxy });
 
-      // Bootstrap all servers concurrently
-      await Promise.allSettled(allServers.map((srv) => get().refreshServer(srv.id)));
+      // Kick off remote servers in the background so slow/unreachable Tailscale/LAN nodes
+      // never block initial load and selection of the local cached workspace.
+      for (const remote of remoteManaged) {
+        void get().refreshServer(remote.id);
+      }
+      await get().refreshServer('local');
 
-      // Auto-select first session on active server, or prepare zero-session Ready-to-Type Draft Canvas
-      const localSessions = get().sessionsByServer['local'] ?? [];
-      const localProjects = get().projectsByServer['local'] ?? [];
-      if (localSessions.length > 0 && !get().activeSessionId) {
-        await get().selectSession('local', localSessions[0].session_id);
-      } else if (!get().activeSessionId) {
-        const nextDraft = get().draftProjectManuallySelected
-          ? get().draftProjectId
+      // Auto-select first visible session on active local server, or prepare Draft Canvas
+      const postInit = get();
+      if (postInit.activeServerId !== 'local' || postInit.activeSessionId) {
+        return;
+      }
+      const localSessions = postInit.sessionsByServer['local'] ?? [];
+      const localProjects = postInit.projectsByServer['local'] ?? [];
+      const defaultLocal = pickDefaultVisibleSession(
+        'local',
+        localSessions,
+        postInit.activityBySession,
+        postInit.childSessionRegistry
+      );
+      if (defaultLocal) {
+        await get().selectSession('local', defaultLocal.session_id);
+      } else {
+        const nextDraft = postInit.draftProjectManuallySelected
+          ? postInit.draftProjectId
           : resolveDefaultDraftProjectId(
               'local',
               localProjects,
               localSessions,
-              get().lastProjectByServer
+              postInit.lastProjectByServer
             );
-        if (!get().draftProjectManuallySelected) {
+        if (!postInit.draftProjectManuallySelected) {
           set({ draftProjectId: nextDraft });
         }
         get().scheduleDraftPrewarm('local', {
           projectId: nextDraft,
-          sandbox: get().draftSandbox,
+          sandbox: postInit.draftSandbox,
         });
       }
     },
@@ -3220,9 +3959,37 @@ export const useAppStore = create<AppState>((set, get) => {
       sessionHistoryLoads.clear();
       initialStreamSeqByServer.clear();
       snapshotSeqByServer.clear();
+      lastAckedSeqByServer.clear();
+      dbEpochByServer.clear();
+      dbEpochHydrated = false;
+      wsPendingConnByServer.clear();
+      wsConnectedByServer.clear();
+      localTokenRefreshAttempted.clear();
+      localTokenRefreshInFlight.clear();
+      lastDraftSendSessionByServer.clear();
+      clearAgyReadyPoll();
       legacySessionRefreshes.clear();
+      asyncReqSeq.rightPane += 1;
+      asyncReqSeq.treePath += 1;
+      asyncReqSeq.openFile += 1;
+      asyncReqSeq.commitDiff += 1;
+      asyncReqSeq.quota += 1;
+      asyncReqSeq.ecosystem += 1;
+      const curState = get();
+      const revoked = new Set<StagedAttachment>();
+      for (const list of Object.values(curState.stagedAttachmentsBySession)) {
+        for (const item of list) revoked.add(item);
+      }
+      for (const item of curState.stagedAttachments) revoked.add(item);
+      revokeAttachmentUrls(Array.from(revoked));
       wsBatcher?.clear();
-      set({ localPromptSend: null });
+      set({
+        localPromptSend: null,
+        stagedAttachments: [],
+        stagedAttachmentsBySession: {},
+        btwCard: null,
+        btwCardBySession: {},
+      });
       initialized = false;
     },
 
@@ -3397,11 +4164,20 @@ export const useAppStore = create<AppState>((set, get) => {
         cachedSessions,
         get().lastProjectByServer
       );
-      set({
+      asyncReqSeq.rightPane += 1;
+      asyncReqSeq.treePath += 1;
+      asyncReqSeq.openFile += 1;
+      asyncReqSeq.commitDiff += 1;
+      asyncReqSeq.quota += 1;
+      asyncReqSeq.ecosystem += 1;
+      const nextDraftThreadKey = composerThreadKey(serverId, null);
+      set((s) => ({
         activeServerId: serverId,
         selectedProjectFilter: PROJECT_FILTER_ALL,
         parentBreadcrumb: null,
-        stagedAttachments: [],
+        childInspector: null,
+        stagedAttachments: s.stagedAttachmentsBySession[nextDraftThreadKey] ?? [],
+        btwCard: s.btwCardBySession[nextDraftThreadKey] ?? null,
         draftProjectId: nextDraftProject,
         draftProjectManuallySelected: false,
         draftModelManuallySelected: false,
@@ -3411,9 +4187,15 @@ export const useAppStore = create<AppState>((set, get) => {
         draftWorktreePath: null,
         draftAdditionalDirs: [],
         ...EMPTY_RIGHT_PANE_STATE,
-      });
-      if (cachedSessions.length > 0) {
-        await get().selectSession(serverId, cachedSessions[0].session_id);
+      }));
+      const defaultCached = pickDefaultVisibleSession(
+        serverId,
+        cachedSessions,
+        get().activityBySession,
+        get().childSessionRegistry
+      );
+      if (defaultCached) {
+        await get().selectSession(serverId, defaultCached.session_id);
       } else {
         set({ activeSessionId: null });
       }
@@ -3422,8 +4204,14 @@ export const useAppStore = create<AppState>((set, get) => {
         if (get().activeServerId !== serverId) return;
         const freshSessions = get().sessionsByServer[serverId] ?? [];
         const freshProjects = get().projectsByServer[serverId] ?? [];
-        if (!get().activeSessionId && freshSessions.length > 0) {
-          await get().selectSession(serverId, freshSessions[0].session_id);
+        const defaultFresh = pickDefaultVisibleSession(
+          serverId,
+          freshSessions,
+          get().activityBySession,
+          get().childSessionRegistry
+        );
+        if (!get().activeSessionId && defaultFresh) {
+          await get().selectSession(serverId, defaultFresh.session_id);
         } else {
           if (!get().activeSessionId) {
             const resolvedDraft = get().draftProjectManuallySelected
@@ -3458,14 +4246,39 @@ export const useAppStore = create<AppState>((set, get) => {
       try {
         // Fetch info, sessions, and permissions first so bridge ACP session/list auto-discovery
         // finishes registering newly discovered Antigravity workspaces before listProjects runs.
-        const [{ info, latencyMs }, fetchedSessions, perms] = await Promise.all([
+        const [infoRes, sessionsRes, permsRes] = await Promise.allSettled([
           bridgeClient.getInfo(target),
-          bridgeClient.listSessions(target).catch(() => []),
-          bridgeClient.listPendingPermissions(target).catch(() => []),
+          bridgeClient.listSessions(target),
+          bridgeClient.listPendingPermissions(target),
         ]);
-        const projects = await bridgeClient.listProjects(target).catch(() => []);
+        if (infoRes.status === 'rejected') {
+          throw infoRes.reason;
+        }
+        // Abort cleanly if the server was removed mid-flight (prevents zombie resurrection).
+        if (!get().servers.some((srv) => srv.id === serverId)) return;
+
+        const { info, latencyMs } = infoRes.value;
+        const fetchedSessions = sessionsRes.status === 'fulfilled' ? sessionsRes.value : null;
+        const fetchedPerms = permsRes.status === 'fulfilled' ? permsRes.value : null;
+        const projectsRes = await bridgeClient.listProjects(target).then(
+          (value) => ({ ok: true as const, value }),
+          () => ({ ok: false as const })
+        );
+        if (!get().servers.some((srv) => srv.id === serverId)) return;
         const proxyStatus =
-          info.proxy ?? (await bridgeClient.getSystemProxy(target).catch(() => null));
+          info.proxy ??
+          (await bridgeClient
+            .getSystemProxy(target)
+            .catch(() => get().servers.find((srv) => srv.id === serverId)?.proxyStatus ?? null));
+        if (!get().servers.some((srv) => srv.id === serverId)) return;
+
+        const epochReset = reconcileServerEpochAndSeq(serverId, info.db_epoch, info.latest_seq);
+
+        if (info.agy_ready === false) {
+          scheduleAgyReadyPoll(serverId);
+        } else {
+          clearAgyReadyPoll(serverId);
+        }
 
         const beforeSrv = before.servers.find((srv) => srv.id === serverId);
         if (
@@ -3477,18 +4290,26 @@ export const useAppStore = create<AppState>((set, get) => {
               beforeSrv.info.bridge_version !== info.bridge_version))
         ) {
           prewarmUnsupportedServers.delete(serverId);
-      fileIndexUnsupportedServers.delete(serverId);
-      clearServerFileIndexCache(serverId);
-      set((s) => ({
-        unsupportedCapabilitiesByServer: omitServerCapability(
-          s.unsupportedCapabilitiesByServer,
-          serverId
-        ),
-      }));
+          fileIndexUnsupportedServers.delete(serverId);
+          clearServerFileIndexCache(serverId);
+          set((s) => ({
+            unsupportedCapabilitiesByServer: omitServerCapability(
+              s.unsupportedCapabilitiesByServer,
+              serverId
+            ),
+          }));
         }
 
         set((s) => {
-          const { sessions, metrics } = reconcileSessionRefresh(serverId, fetchedSessions, before, s);
+          if (!s.servers.some((srv) => srv.id === serverId)) return {};
+          const cachedProjects = s.projectsByServer[serverId] ?? [];
+          const projects = projectsRes.ok ? projectsRes.value : cachedProjects;
+          const cachedSessions = s.sessionsByServer[serverId] ?? [];
+          const reconciled = fetchedSessions
+            ? reconcileSessionRefresh(serverId, fetchedSessions, before, s)
+            : { sessions: cachedSessions, metrics: s.metricsBySession };
+          const sessions = reconciled.sessions;
+          const metrics = reconciled.metrics;
           const shouldResolveDraft =
             s.activeServerId === serverId &&
             !s.activeSessionId &&
@@ -3530,9 +4351,16 @@ export const useAppStore = create<AppState>((set, get) => {
                   }
                 : srv
             ),
-            projectsByServer: { ...s.projectsByServer, [serverId]: projects },
-            sessionsByServer: { ...s.sessionsByServer, [serverId]: sessions },
+            ...(projectsRes.ok || !(serverId in s.projectsByServer)
+              ? { projectsByServer: { ...s.projectsByServer, [serverId]: projects } }
+              : {}),
+            ...(fetchedSessions !== null || !(serverId in s.sessionsByServer)
+              ? { sessionsByServer: { ...s.sessionsByServer, [serverId]: sessions } }
+              : {}),
             metricsBySession: metrics,
+            ...(epochReset
+              ? { chatItemsBySession: omitServerKeyPrefix(s.chatItemsBySession, serverId) }
+              : {}),
             ...(nextLastModelConfig !== s.lastModelConfigByServer
               ? { lastModelConfigByServer: nextLastModelConfig }
               : {}),
@@ -3542,10 +4370,14 @@ export const useAppStore = create<AppState>((set, get) => {
             ...(nextCommandsTemplates !== s.commandsTemplateByServer
               ? { commandsTemplateByServer: nextCommandsTemplates }
               : {}),
-            pendingPermissions: [
-              ...s.pendingPermissions.filter((p) => p.server_id !== serverId),
-              ...perms,
-            ],
+            ...(fetchedPerms !== null
+              ? {
+                  pendingPermissions: [
+                    ...s.pendingPermissions.filter((p) => p.server_id !== serverId),
+                    ...fetchedPerms,
+                  ],
+                }
+              : {}),
             ...(shouldResolveDraft
               ? {
                   draftProjectId: resolveDefaultDraftProjectId(
@@ -3559,22 +4391,29 @@ export const useAppStore = create<AppState>((set, get) => {
           };
         });
 
-        syncTrayFromState(get());
+        const postRefresh = get();
+        if (!postRefresh.servers.some((srv) => srv.id === serverId)) return;
+        syncTrayFromState(postRefresh);
 
-        // Connect WebSocket for live events (always direct, bypassing system proxy)
-        const srv = get().servers.find((s) => s.id === serverId);
-        // On first connection, the REST session history supplies earlier messages. Reconnecting
-        // before receiving a first frame must still use this same baseline to replay the gap.
+        if (epochReset && postRefresh.activeServerId === serverId && postRefresh.activeSessionId) {
+          void postRefresh.reloadSessionEvents(serverId, postRefresh.activeSessionId);
+        }
+
+        // Connect WebSocket for live events (always direct, bypassing system proxy);
+        // reuse an already-open socket matching the same base URL & token unless db_epoch reset.
         if (!initialStreamSeqByServer.has(serverId)) {
           initialStreamSeqByServer.set(serverId, info.latest_seq || 0);
         }
-        await tauri.bridgeWsConnect({
-          server_id: serverId,
-          ws_url: buildWsUrl(target.baseUrl, srv?.lastAckedSeq || initialStreamSeqByServer.get(serverId)),
-          token: target.token,
-          bypass_proxy: true,
-        });
+        await connectServerWs(
+          serverId,
+          target,
+          getServerLastAckedSeq(serverId) || initialStreamSeqByServer.get(serverId),
+          { force: epochReset }
+        );
       } catch (err) {
+        if (!get().servers.some((srv) => srv.id === serverId)) return;
+        wsConnectedByServer.delete(serverId);
+        clearAgyReadyPoll(serverId);
         const message = (err as Error).message;
         const status = (err as { status?: number }).status;
         const code = (err as { code?: string }).code;
@@ -3583,17 +4422,20 @@ export const useAppStore = create<AppState>((set, get) => {
           code === 'UNAUTHORIZED' ||
           message.includes('UNAUTHORIZED') ||
           message.includes('401');
-        set((s) => ({
-          servers: s.servers.map((srv) =>
-            srv.id === serverId
-              ? {
-                  ...srv,
-                  connectionState: isAuth ? 'auth_error' : 'unreachable',
-                  error: message,
-                }
-              : srv
-          ),
-        }));
+        set((s) => {
+          if (!s.servers.some((srv) => srv.id === serverId)) return {};
+          return {
+            servers: s.servers.map((srv) =>
+              srv.id === serverId
+                ? {
+                    ...srv,
+                    connectionState: isAuth ? 'auth_error' : 'unreachable',
+                    error: message,
+                  }
+                : srv
+            ),
+          };
+        });
         if (!isAuth) {
           scheduleReconnect(serverId, get);
         }
@@ -3749,31 +4591,95 @@ export const useAppStore = create<AppState>((set, get) => {
       if (serverId === 'local') return;
       cancelReconnect(serverId);
       clearDraftPrewarmTimer(serverId);
+      clearAgyReadyPoll(serverId);
       prewarmUnsupportedServers.delete(serverId);
       fileIndexUnsupportedServers.delete(serverId);
       clearServerFileIndexCache(serverId);
-      set((s) => ({
-        unsupportedCapabilitiesByServer: omitServerCapability(
-          s.unsupportedCapabilitiesByServer,
-          serverId
-        ),
-      }));
+      clearServerModuleCaches(serverId);
+      const prefix = `${serverId}::`;
+      for (const k of Array.from(drainTimersByKey.keys())) {
+        if (k.startsWith(prefix)) clearQueueDrainTimer(k);
+      }
+      for (const k of Array.from(drainAttemptsByKey.keys())) {
+        if (k.startsWith(prefix)) drainAttemptsByKey.delete(k);
+      }
       initialStreamSeqByServer.delete(serverId);
       snapshotSeqByServer.delete(serverId);
+      lastAckedSeqByServer.delete(serverId);
+      resetServerDbEpoch(serverId);
+      wsPendingConnByServer.delete(serverId);
+      wsConnectedByServer.delete(serverId);
+      localTokenRefreshAttempted.delete(serverId);
+      localTokenRefreshInFlight.delete(serverId);
+      lastDraftSendSessionByServer.delete(serverId);
       legacySessionRefreshes.delete(serverId);
       if (!get().demoMode) {
         await tauri.bridgeWsDisconnect(serverId).catch(() => {});
         await tauri.deleteRemoteServer(serverId);
       }
+      let nextLocalSessionId: string | null = null;
+      const wasActive = get().activeServerId === serverId;
       set((s) => {
+        const prevStaged = s.stagedAttachmentsBySession;
+        for (const [k, list] of Object.entries(prevStaged)) {
+          if (k.startsWith(prefix)) revokeAttachmentUrls(list);
+        }
+        if (s.activeServerId === serverId) {
+          const activeKey = composerThreadKey(s.activeServerId, s.activeSessionId);
+          if (!(activeKey in prevStaged)) revokeAttachmentUrls(s.stagedAttachments);
+        }
+        clearComposerDraft(composerThreadKey(serverId, null));
+        for (const sess of s.sessionsByServer[serverId] ?? []) {
+          clearComposerDraft(sessionKey(serverId, sess.session_id));
+        }
+        const nextStagedMap = omitServerKeyPrefix(prevStaged, serverId);
+        const nextBtwMap = omitServerKeyPrefix(s.btwCardBySession, serverId);
+        const nextLocalQueues = omitServerKeyPrefix(s.localQueuedPromptsBySession, serverId);
+        if (nextLocalQueues !== s.localQueuedPromptsBySession) {
+          savePersistedQueues(nextLocalQueues);
+        }
         const nextTemplates = pruneConfigTemplate(serverId, s.configTemplateByServer);
         const nextCommandsTemplates = pruneCommandsTemplate(
           serverId,
           s.commandsTemplateByServer
         );
+        const switchedToLocal = s.activeServerId === serverId;
+        const nextActivity = omitServerKeyPrefix(s.activityBySession, serverId);
+        const localSessions = s.sessionsByServer['local'] ?? [];
+        const localProjects = s.projectsByServer['local'] ?? [];
+        if (switchedToLocal) {
+          nextLocalSessionId =
+            pickDefaultVisibleSession('local', localSessions, nextActivity, s.childSessionRegistry)
+              ?.session_id ?? null;
+        }
+        const localDraftKey = composerThreadKey('local', null);
         return {
           servers: s.servers.filter((x) => x.id !== serverId),
-          activeServerId: s.activeServerId === serverId ? 'local' : s.activeServerId,
+          projectsByServer: omitServerKey(s.projectsByServer, serverId),
+          sessionsByServer: omitServerKey(s.sessionsByServer, serverId),
+          globalAutoApproveByServer: omitServerKey(s.globalAutoApproveByServer, serverId),
+          unsupportedCapabilitiesByServer: omitServerCapability(
+            s.unsupportedCapabilitiesByServer,
+            serverId
+          ),
+          chatItemsBySession: omitServerKeyPrefix(s.chatItemsBySession, serverId),
+          configBySession: omitServerKeyPrefix(s.configBySession, serverId),
+          commandsBySession: omitServerKeyPrefix(s.commandsBySession, serverId),
+          contextUsageBySession: omitServerKeyPrefix(s.contextUsageBySession, serverId),
+          metricsBySession: omitServerKeyPrefix(s.metricsBySession, serverId),
+          activityBySession: nextActivity,
+          queuedPromptsBySession: omitServerKeyPrefix(s.queuedPromptsBySession, serverId),
+          localQueuedPromptsBySession: nextLocalQueues,
+          parkedQueueBySession: omitServerKeyPrefix(s.parkedQueueBySession, serverId),
+          securityWarningBySession: omitServerKeyPrefix(s.securityWarningBySession, serverId),
+          unreadBySession: omitServerKeyPrefix(s.unreadBySession, serverId),
+          checkpointsBySession: omitServerKeyPrefix(s.checkpointsBySession, serverId),
+          parkedBySession: omitServerKeyPrefix(s.parkedBySession, serverId),
+          branchesBySession: omitServerKeyPrefix(s.branchesBySession, serverId),
+          worktreesByProject: omitServerKeyPrefix(s.worktreesByProject, serverId),
+          gitBranchesByProject: omitServerKeyPrefix(s.gitBranchesByProject, serverId),
+          stagedAttachmentsBySession: nextStagedMap,
+          btwCardBySession: nextBtwMap,
           pendingPermissions: s.pendingPermissions.filter((p) => p.server_id !== serverId),
           ...(nextTemplates !== s.configTemplateByServer
             ? { configTemplateByServer: nextTemplates }
@@ -3781,8 +4687,31 @@ export const useAppStore = create<AppState>((set, get) => {
           ...(nextCommandsTemplates !== s.commandsTemplateByServer
             ? { commandsTemplateByServer: nextCommandsTemplates }
             : {}),
+          ...(switchedToLocal
+            ? {
+                activeServerId: 'local',
+                activeSessionId: null,
+                selectedProjectFilter: PROJECT_FILTER_ALL,
+                parentBreadcrumb: null,
+                childInspector: null,
+                stagedAttachments: nextStagedMap[localDraftKey] ?? [],
+                btwCard: nextBtwMap[localDraftKey] ?? null,
+                draftProjectId: resolveDefaultDraftProjectId(
+                  'local',
+                  localProjects,
+                  localSessions,
+                  s.lastProjectByServer
+                ),
+                draftProjectManuallySelected: false,
+                draftWorktreePath: null,
+                ...EMPTY_RIGHT_PANE_STATE,
+              }
+            : {}),
         };
       });
+      if (wasActive && nextLocalSessionId) {
+        void get().selectSession('local', nextLocalSessionId);
+      }
       get().pushToast({ kind: 'info', title: 'Removed remote server' });
     },
 
@@ -3792,6 +4721,8 @@ export const useAppStore = create<AppState>((set, get) => {
         return;
       }
       clearDraftPrewarmTimer('local');
+      wsConnectedByServer.delete('local');
+      localTokenRefreshAttempted.delete('local');
       prewarmUnsupportedServers.delete('local');
       fileIndexUnsupportedServers.delete('local');
       clearServerFileIndexCache('local');
@@ -3828,6 +4759,8 @@ export const useAppStore = create<AppState>((set, get) => {
 
     rotateLocalToken: async () => {
       const info = await tauri.rotateLocalBridgeToken();
+      wsConnectedByServer.delete('local');
+      localTokenRefreshAttempted.delete('local');
       const mergedRemoteUrls = Array.from(
         new Set(
           [...(info.remote_urls ?? []), info.remote_url].filter((u): u is string => Boolean(u && u.trim()))
@@ -3858,17 +4791,18 @@ export const useAppStore = create<AppState>((set, get) => {
 
     setProjectFilter: (filter) => {
       const normalizedFilter = filter === '__cli__' ? PROJECT_FILTER_NONE : filter;
+      const prev = get();
       const syncDraft =
-        !get().activeSessionId && normalizedFilter !== PROJECT_FILTER_ALL;
+        !prev.activeSessionId && normalizedFilter !== PROJECT_FILTER_ALL;
+      const nextDraftProject =
+        normalizedFilter === PROJECT_FILTER_NONE ? PROJECT_FILTER_NONE : normalizedFilter;
       set({
         selectedProjectFilter: normalizedFilter,
         ...(syncDraft
           ? {
-              draftProjectId:
-                normalizedFilter === PROJECT_FILTER_NONE
-                  ? PROJECT_FILTER_NONE
-                  : normalizedFilter,
+              draftProjectId: nextDraftProject,
               draftProjectManuallySelected: true,
+              ...(nextDraftProject !== prev.draftProjectId ? { draftWorktreePath: null } : {}),
             }
           : {}),
         ...(get().demoMode
@@ -4070,11 +5004,13 @@ export const useAppStore = create<AppState>((set, get) => {
           ? toDraftProjectValue(opts.projectId)
           : resolveDefaultDraftProjectId(serverId, projects, sessions, state.lastProjectByServer);
 
+      const draftThreadKey = composerThreadKey(serverId, null);
       set((s) => ({
         activeSessionId: null,
         parentBreadcrumb: null,
         activeModal: null,
-        stagedAttachments: [],
+        stagedAttachments: s.stagedAttachmentsBySession[draftThreadKey] ?? [],
+        btwCard: s.btwCardBySession[draftThreadKey] ?? null,
         draftProjectId: nextDraftProject,
         draftProjectManuallySelected: opts?.projectId !== undefined,
         draftModelManuallySelected: false,
@@ -4107,6 +5043,7 @@ export const useAppStore = create<AppState>((set, get) => {
       set((s) => ({
         draftProjectId: nextVal,
         draftProjectManuallySelected: true,
+        ...(nextVal !== s.draftProjectId ? { draftWorktreePath: null } : {}),
         ...(s.demoMode
           ? {}
           : {
@@ -4307,8 +5244,10 @@ export const useAppStore = create<AppState>((set, get) => {
     closeChildInspector: () => set({ childInspector: null }),
 
     selectSession: async (serverId, sessionId, opts) => {
+      clearDraftPrewarmTimer(get().activeServerId);
       clearDraftPrewarmTimer(serverId);
       const key = sessionKey(serverId, sessionId);
+      const nextThreadKey = composerThreadKey(serverId, sessionId);
       const existingSess = (get().sessionsByServer[serverId] ?? []).find(
         (s) => s.session_id === sessionId
       );
@@ -4319,17 +5258,21 @@ export const useAppStore = create<AppState>((set, get) => {
       set((s) => {
         const nextUnread = s.unreadBySession[key] ? { ...s.unreadBySession } : s.unreadBySession;
         if (nextUnread !== s.unreadBySession) delete nextUnread[key];
+        const nextDraftProj =
+          !opts?.asChildOf && existingSess ? toDraftProjectValue(existingSess.project_id) : undefined;
         return {
           activeServerId: serverId,
           activeSessionId: sessionId,
           parentBreadcrumb: opts?.asChildOf ?? null,
-          stagedAttachments: [],
+          stagedAttachments: s.stagedAttachmentsBySession[nextThreadKey] ?? [],
+          btwCard: s.btwCardBySession[nextThreadKey] ?? null,
           lastProjectByServer: nextLastFromCache,
           unreadBySession: nextUnread,
-          ...(!opts?.asChildOf && existingSess
+          ...(nextDraftProj !== undefined
             ? {
-                draftProjectId: toDraftProjectValue(existingSess.project_id),
+                draftProjectId: nextDraftProj,
                 draftProjectManuallySelected: false,
+                ...(nextDraftProj !== s.draftProjectId ? { draftWorktreePath: null } : {}),
               }
             : {}),
         };
@@ -4342,7 +5285,7 @@ export const useAppStore = create<AppState>((set, get) => {
           const workerSess: SessionSummary = {
             session_id: sessionId,
             project_id: '',
-            cwd: 'C:\\Users\\Rinyi\\dev\\agy-mobile',
+            cwd: 'C:\\Users\\dev\\workspace\\agy-mobile',
             pool: 'standard',
             title: opts.title || `Worker ${sessionId.slice(0, 8)}`,
             status: 'running',
@@ -4419,10 +5362,24 @@ export const useAppStore = create<AppState>((set, get) => {
         const isParked = Boolean(
           sess?.parked_waiting_subagents || accStatus?.parkedWaitingSubagents
         );
-        const effectiveStatus = accStatus?.status ?? sess?.status ?? 'idle';
+        const rawEffectiveStatus = accStatus?.status ?? sess?.status ?? 'idle';
+        const hasPendingPerm = get().pendingPermissions.some(
+          (p) => p.server_id === serverId && p.session_id === sessionId
+        );
+        const effectiveStatus =
+          hasPendingPerm && rawEffectiveStatus === 'running'
+            ? 'waiting_permission'
+            : rawEffectiveStatus;
         const isIdle =
           effectiveStatus === 'idle' || effectiveStatus === 'error' || isParked;
-        const snap = acc.snapshot([], isIdle);
+        const existingOpts = optimisticBySession.get(key) ?? [];
+        const remainingOpts = existingOpts.filter((o) => !acc.isConfirmedByServer(o));
+        if (remainingOpts.length > 0) {
+          optimisticBySession.set(key, remainingOpts);
+        } else {
+          optimisticBySession.delete(key);
+        }
+        const snap = acc.snapshot(remainingOpts, isIdle);
 
         const resolvedCmds =
           activated.available_commands.length > 0
@@ -4430,11 +5387,6 @@ export const useAppStore = create<AppState>((set, get) => {
             : snap.latestCommands && snap.latestCommands.length > 0
               ? snap.latestCommands
               : cmds;
-
-        const nextLast =
-          !opts?.asChildOf && sess
-            ? persistLastProject(serverId, sess.project_id)
-            : get().lastProjectByServer;
 
         const normalizedSess = sess
           ? {
@@ -4446,6 +5398,15 @@ export const useAppStore = create<AppState>((set, get) => {
 
         const resolvedConfig = snap.latestConfig ?? activated.config;
         set((s) => {
+          const isStillActive = s.activeServerId === serverId && s.activeSessionId === sessionId;
+          const nextLast =
+            isStillActive && !opts?.asChildOf && sess
+              ? persistLastProject(serverId, sess.project_id)
+              : s.lastProjectByServer;
+          const nextDraftProj =
+            isStillActive && !opts?.asChildOf && normalizedSess
+              ? toDraftProjectValue(normalizedSess.project_id)
+              : undefined;
           const nextTemplates = persistConfigTemplate(serverId, resolvedConfig, s.configTemplateByServer);
           const nextCommandsTemplates = persistCommandsTemplate(
             serverId,
@@ -4453,14 +5414,14 @@ export const useAppStore = create<AppState>((set, get) => {
             s.commandsTemplateByServer
           );
           return {
-          lastProjectByServer: nextLast,
-          ...(!opts?.asChildOf && normalizedSess
+          ...(isStillActive ? { lastProjectByServer: nextLast, draftModelManuallySelected: false } : {}),
+          ...(nextDraftProj !== undefined
             ? {
-                draftProjectId: toDraftProjectValue(normalizedSess.project_id),
+                draftProjectId: nextDraftProj,
                 draftProjectManuallySelected: false,
+                ...(nextDraftProj !== s.draftProjectId ? { draftWorktreePath: null } : {}),
               }
             : {}),
-          draftModelManuallySelected: false,
           sessionsByServer: normalizedSess
             ? {
                 ...s.sessionsByServer,
@@ -4515,10 +5476,11 @@ export const useAppStore = create<AppState>((set, get) => {
         }
       } catch (err) {
         if (sessionHistoryLoads.get(key) !== historyLoad) return;
+        const starting = isAgyStartingError(err);
         get().pushToast({
-          kind: 'error',
-          title: 'Failed to load session',
-          detail: (err as Error).message,
+          kind: starting ? 'info' : 'error',
+          title: starting ? '正在连接 agy 运行时…' : 'Failed to load session',
+          detail: formatBridgeErrorMessage(err),
         });
       } finally {
         if (sessionHistoryLoads.get(key) === historyLoad) sessionHistoryLoads.delete(key);
@@ -4690,23 +5652,27 @@ export const useAppStore = create<AppState>((set, get) => {
         if (target) await bridgeClient.deleteSession(target, sessionId);
       }
       const key = sessionKey(serverId, sessionId);
-      accumulators.delete(key);
-      optimisticBySession.delete(key);
-      sessionHistoryLoads.delete(key);
-      clearQueueDrainTimer(key);
-      drainAttemptsByKey.delete(key);
-      clearComposerDraft(key);
-      const nextLocalQueues = { ...get().localQueuedPromptsBySession };
-      if (key in nextLocalQueues) {
-        delete nextLocalQueues[key];
-        savePersistedQueues(nextLocalQueues);
-      }
+      const keysToRemove = new Set([key]);
+      let nextActiveToSelect: string | null = null;
+      let transitionedToDraft: string | null = null;
       set((s) => {
+        const purged = buildPurgedSessionsPatch(s, keysToRemove);
         const remaining = (s.sessionsByServer[serverId] ?? []).filter(
           (sess) => sess.session_id !== sessionId
         );
         const wasActive = s.activeServerId === serverId && s.activeSessionId === sessionId;
-        const nextActive = wasActive ? (remaining[0]?.session_id ?? null) : s.activeSessionId;
+        const picked = wasActive
+          ? pickDefaultVisibleSession(
+              serverId,
+              remaining,
+              purged.activityBySession ?? s.activityBySession,
+              s.childSessionRegistry
+            )
+          : null;
+        const nextActive = wasActive ? (picked?.session_id ?? null) : s.activeSessionId;
+        if (wasActive && nextActive) {
+          nextActiveToSelect = nextActive;
+        }
         const nextDraft =
           wasActive && nextActive === null
             ? deletedSess
@@ -4718,22 +5684,37 @@ export const useAppStore = create<AppState>((set, get) => {
                   s.lastProjectByServer
                 )
             : s.draftProjectId;
-        const nextUnread = { ...s.unreadBySession };
-        delete nextUnread[key];
-        const nextCheckpoints = { ...s.checkpointsBySession };
-        delete nextCheckpoints[key];
+        if (wasActive && nextActive === null) {
+          transitionedToDraft = nextDraft;
+        }
+        const nextThreadKey = composerThreadKey(s.activeServerId, nextActive);
         return {
+          ...purged,
           sessionsByServer: { ...s.sessionsByServer, [serverId]: remaining },
-          localQueuedPromptsBySession: nextLocalQueues,
-          unreadBySession: nextUnread,
-          checkpointsBySession: nextCheckpoints,
           activeSessionId: nextActive,
           draftProjectId: nextDraft,
+          ...(wasActive
+            ? {
+                parentBreadcrumb: null,
+                ...(nextDraft !== s.draftProjectId ? { draftWorktreePath: null } : {}),
+                stagedAttachments:
+                  (purged.stagedAttachmentsBySession ?? s.stagedAttachmentsBySession)[nextThreadKey] ?? [],
+                btwCard: (purged.btwCardBySession ?? s.btwCardBySession)[nextThreadKey] ?? null,
+              }
+            : {}),
           pendingPermissions: s.pendingPermissions.filter(
             (p) => !(p.server_id === serverId && p.session_id === sessionId)
           ),
         };
       });
+      if (nextActiveToSelect) {
+        void get().selectSession(serverId, nextActiveToSelect);
+      } else if (transitionedToDraft !== null) {
+        get().scheduleDraftPrewarm(serverId, {
+          projectId: transitionedToDraft,
+          sandbox: get().draftSandbox,
+        });
+      }
     },
 
     patchActiveSessionConfig: async (patch) => {
@@ -4924,6 +5905,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const { activeServerId, activeSessionId, demoMode } = get();
       if (files.length === 0) return;
 
+      const targetThreadKey = composerThreadKey(activeServerId, activeSessionId);
       const isDraftMode = !activeSessionId;
       const canCreateObjectUrl =
         typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function';
@@ -4952,7 +5934,22 @@ export const useAppStore = create<AppState>((set, get) => {
         };
       });
 
-      set((s) => ({ stagedAttachments: [...s.stagedAttachments, ...staged] }));
+      const updateStagedItem = (
+        localId: string,
+        updater: (item: StagedAttachment) => StagedAttachment
+      ) => {
+        set((s) => {
+          const current = getStagedListForKey(s, targetThreadKey);
+          if (!current.some((a) => a.localId === localId)) return {};
+          const next = current.map((a) => (a.localId === localId ? updater(a) : a));
+          return withStagedListForKey(s, targetThreadKey, next);
+        });
+      };
+
+      set((s) => {
+        const current = getStagedListForKey(s, targetThreadKey);
+        return withStagedListForKey(s, targetThreadKey, [...current, ...staged]);
+      });
 
       // In zero-session live draft mode, defer upload until the session is auto-created on first send.
       if (isDraftMode && !demoMode) {
@@ -4969,11 +5966,7 @@ export const useAppStore = create<AppState>((set, get) => {
             size: item.sizeBytes,
             local_preview_url: item.previewUrl,
           };
-          set((s) => ({
-            stagedAttachments: s.stagedAttachments.map((a) =>
-              a.localId === item.localId ? { ...a, uploadState: 'uploaded', uploaded } : a
-            ),
-          }));
+          updateStagedItem(item.localId, (a) => ({ ...a, uploadState: 'uploaded', uploaded }));
           continue;
         }
 
@@ -4985,24 +5978,16 @@ export const useAppStore = create<AppState>((set, get) => {
             filename: item.filename,
             mimeType: item.mimeType,
           });
-          set((s) => ({
-            stagedAttachments: s.stagedAttachments.map((a) =>
-              a.localId === item.localId
-                ? {
-                    ...a,
-                    uploadState: 'uploaded',
-                    uploaded: { ...uploaded, local_preview_url: item.previewUrl },
-                  }
-                : a
-            ),
+          updateStagedItem(item.localId, (a) => ({
+            ...a,
+            uploadState: 'uploaded',
+            uploaded: { ...uploaded, local_preview_url: item.previewUrl },
           }));
         } catch (err) {
-          set((s) => ({
-            stagedAttachments: s.stagedAttachments.map((a) =>
-              a.localId === item.localId
-                ? { ...a, uploadState: 'failed', error: (err as Error).message }
-                : a
-            ),
+          updateStagedItem(item.localId, (a) => ({
+            ...a,
+            uploadState: 'failed',
+            error: (err as Error).message,
           }));
         }
       }
@@ -5010,21 +5995,17 @@ export const useAppStore = create<AppState>((set, get) => {
 
     removeStagedAttachment: (localId) =>
       set((s) => {
-        const target = s.stagedAttachments.find((a) => a.localId === localId);
-        if (
-          target?.previewUrl &&
-          typeof URL !== 'undefined' &&
-          typeof URL.revokeObjectURL === 'function'
-        ) {
-          try {
-            URL.revokeObjectURL(target.previewUrl);
-          } catch {
-            // ignore
-          }
+        const tk = composerThreadKey(s.activeServerId, s.activeSessionId);
+        const current = getStagedListForKey(s, tk);
+        const target = current.find((a) => a.localId === localId);
+        if (target) {
+          revokeAttachmentUrls([target]);
         }
-        return {
-          stagedAttachments: s.stagedAttachments.filter((a) => a.localId !== localId),
-        };
+        return withStagedListForKey(
+          s,
+          tk,
+          current.filter((a) => a.localId !== localId)
+        );
       }),
 
     sendPrompt: async (rawText, mode = 'auto') => {
@@ -5053,35 +6034,39 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         const { demoMode, activeSessionId } = get();
         if (!demoMode && !activeSessionId) {
-          void get().askBtw(question);
+          await get().askBtw(question);
           return false;
         }
-        void get().askBtw(question);
-        return true;
+        return get().askBtw(question);
       }
 
       const initial = get();
       if (initial.isSendingPrompt) return false;
       const { activeServerId, demoMode } = initial;
-      const hasAnyAttachment = initial.stagedAttachments.some(
+      const sourceThreadKey = composerThreadKey(activeServerId, initial.activeSessionId);
+      const sourceStaged = getStagedListForKey(initial, sourceThreadKey);
+      const sendBatch = sourceStaged.filter(
         (a) => a.uploadState === 'uploaded' || a.uploadState === 'staged'
       );
+      const sendBatchIds = new Set(sendBatch.map((a) => a.localId));
+      const hasAnyAttachment = sendBatch.length > 0;
       if (!text && !hasAnyAttachment) return false;
       clearDraftPrewarmTimer(activeServerId);
+      if (!initial.activeSessionId) {
+        lastDraftSendSessionByServer.set(activeServerId, null);
+      }
 
-      const previewAttachments: AttachmentSummary[] = initial.stagedAttachments
-        .filter((a) => a.uploadState === 'uploaded' || a.uploadState === 'staged')
-        .map(
-          (a) =>
-            a.uploaded ?? {
-              attachment_id: a.localId,
-              kind: a.kind,
-              filename: a.filename,
-              mime_type: a.mimeType,
-              size: a.sizeBytes,
-              local_preview_url: a.previewUrl,
-            }
-        );
+      const previewAttachments: AttachmentSummary[] = sendBatch.map(
+        (a) =>
+          a.uploaded ?? {
+            attachment_id: a.localId,
+            kind: a.kind,
+            filename: a.filename,
+            mime_type: a.mimeType,
+            size: a.sizeBytes,
+            local_preview_url: a.previewUrl,
+          }
+      );
       const localId = `opt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
       const optimisticTimestamp = new Date().toISOString();
       const shouldShowOptimistic = !demoMode && mode !== 'queue';
@@ -5122,7 +6107,8 @@ export const useAppStore = create<AppState>((set, get) => {
             additionalDirs: initial.draftAdditionalDirs,
             ...(initial.draftWorktreePath ? { worktreePath: initial.draftWorktreePath } : {}),
           },
-          initialDraftOpt ? { optMsg: initialDraftOpt, pendingDraftLocalId: localId } : undefined
+          initialDraftOpt ? { optMsg: initialDraftOpt, pendingDraftLocalId: localId } : undefined,
+          sendBatchIds
         );
         if (!created) {
           removeOptimisticMessage(activeServerId, null, localId, localId);
@@ -5130,6 +6116,7 @@ export const useAppStore = create<AppState>((set, get) => {
           return false;
         }
         resolvedSessionId = created.session_id;
+        lastDraftSendSessionByServer.set(activeServerId, resolvedSessionId);
       } else {
         const activeSess = (get().sessionsByServer[activeServerId] ?? []).find(
           (s) => s.session_id === resolvedSessionId
@@ -5166,8 +6153,42 @@ export const useAppStore = create<AppState>((set, get) => {
         }
       }
 
-      // Upload any deferred draft attachments against the now-active session
-      const pendingUploads = get().stagedAttachments.filter((a) => a.uploadState === 'staged');
+      const targetThreadKey = composerThreadKey(activeServerId, resolvedSessionId);
+      const updateTargetStaged = (
+        attLocalId: string,
+        updater: (a: StagedAttachment) => StagedAttachment,
+        extraPatch?: Partial<AppState>
+      ) => {
+        set((s) => {
+          const current = getStagedListForKey(s, targetThreadKey);
+          const next = current.map((a) => (a.localId === attLocalId ? updater(a) : a));
+          return {
+            ...withStagedListForKey(s, targetThreadKey, next),
+            ...(extraPatch ?? {}),
+          };
+        });
+      };
+      const consumeSentAttachments = (extraPatch?: Partial<AppState>) => {
+        set((s) => {
+          const current = getStagedListForKey(s, targetThreadKey);
+          const removed = current.filter((a) => sendBatchIds.has(a.localId));
+          revokeAttachmentUrls(removed);
+          const remaining = current.filter((a) => !sendBatchIds.has(a.localId));
+          return {
+            ...withStagedListForKey(s, targetThreadKey, remaining),
+            ...(extraPatch ?? {}),
+          };
+        });
+      };
+
+      // Upload any deferred draft attachments from this snapshotted batch against the resolved session
+      const pendingUploads = sendBatch.filter((a) => a.uploadState === 'staged');
+      const uploadedByLocalId = new Map<string, AttachmentSummary>();
+      for (const item of sendBatch) {
+        if (item.uploadState === 'uploaded' && item.uploaded) {
+          uploadedByLocalId.set(item.localId, item.uploaded);
+        }
+      }
       if (pendingUploads.length > 0) {
         set({ isSendingPrompt: true });
         for (const item of pendingUploads) {
@@ -5180,11 +6201,8 @@ export const useAppStore = create<AppState>((set, get) => {
               size: item.sizeBytes,
               local_preview_url: item.previewUrl,
             };
-            set((s) => ({
-              stagedAttachments: s.stagedAttachments.map((a) =>
-                a.localId === item.localId ? { ...a, uploadState: 'uploaded', uploaded } : a
-              ),
-            }));
+            uploadedByLocalId.set(item.localId, uploaded);
+            updateTargetStaged(item.localId, (a) => ({ ...a, uploadState: 'uploaded', uploaded }));
             continue;
           }
           const uploadTarget = getTarget(get().servers, activeServerId);
@@ -5193,10 +6211,10 @@ export const useAppStore = create<AppState>((set, get) => {
             set({ isSendingPrompt: false });
             return false;
           }
-          set((s) => ({
-            stagedAttachments: s.stagedAttachments.map((a) =>
-              a.localId === item.localId ? { ...a, uploadState: 'uploading', error: undefined } : a
-            ),
+          updateTargetStaged(item.localId, (a) => ({
+            ...a,
+            uploadState: 'uploading',
+            error: undefined,
           }));
           try {
             const uploaded = await bridgeClient.uploadAttachment(uploadTarget, resolvedSessionId, {
@@ -5204,27 +6222,20 @@ export const useAppStore = create<AppState>((set, get) => {
               filename: item.filename,
               mimeType: item.mimeType,
             });
-            set((s) => ({
-              stagedAttachments: s.stagedAttachments.map((a) =>
-                a.localId === item.localId
-                  ? {
-                      ...a,
-                      uploadState: 'uploaded',
-                      uploaded: { ...uploaded, local_preview_url: item.previewUrl },
-                    }
-                  : a
-              ),
+            const enriched = { ...uploaded, local_preview_url: item.previewUrl };
+            uploadedByLocalId.set(item.localId, enriched);
+            updateTargetStaged(item.localId, (a) => ({
+              ...a,
+              uploadState: 'uploaded',
+              uploaded: enriched,
             }));
           } catch (err) {
             if (optMsg) removeOptimisticMessage(activeServerId, resolvedSessionId, localId, localId);
-            set((s) => ({
-              isSendingPrompt: false,
-              stagedAttachments: s.stagedAttachments.map((a) =>
-                a.localId === item.localId
-                  ? { ...a, uploadState: 'failed', error: (err as Error).message }
-                  : a
-              ),
-            }));
+            updateTargetStaged(
+              item.localId,
+              (a) => ({ ...a, uploadState: 'failed', error: (err as Error).message }),
+              { isSendingPrompt: false }
+            );
             get().pushToast({
               kind: 'error',
               title: `Failed to upload ${item.filename}`,
@@ -5235,9 +6246,9 @@ export const useAppStore = create<AppState>((set, get) => {
         }
       }
 
-      const uploadedAtts = get()
-        .stagedAttachments.filter((a) => a.uploadState === 'uploaded' && a.uploaded)
-        .map((a) => a.uploaded!);
+      const uploadedAtts = sendBatch
+        .map((a) => uploadedByLocalId.get(a.localId))
+        .filter((a): a is AttachmentSummary => Boolean(a));
       if (!text && uploadedAtts.length === 0) {
         if (optMsg) removeOptimisticMessage(activeServerId, resolvedSessionId, localId, localId);
         set({ isSendingPrompt: false });
@@ -5263,14 +6274,19 @@ export const useAppStore = create<AppState>((set, get) => {
             position: (get().queuedPromptsBySession[key]?.length ?? 0) + 1,
             created_at: new Date().toISOString(),
           };
-          set((s) => ({
-            stagedAttachments: [],
-            isSendingPrompt: false,
-            queuedPromptsBySession: {
-              ...s.queuedPromptsBySession,
-              [key]: [...(s.queuedPromptsBySession[key] ?? []), q],
-            },
-          }));
+          set((s) => {
+            const current = getStagedListForKey(s, targetThreadKey);
+            revokeAttachmentUrls(current.filter((a) => sendBatchIds.has(a.localId)));
+            const remaining = current.filter((a) => !sendBatchIds.has(a.localId));
+            return {
+              ...withStagedListForKey(s, targetThreadKey, remaining),
+              isSendingPrompt: false,
+              queuedPromptsBySession: {
+                ...s.queuedPromptsBySession,
+                [key]: [...(s.queuedPromptsBySession[key] ?? []), q],
+              },
+            };
+          });
           return true;
         }
 
@@ -5288,18 +6304,23 @@ export const useAppStore = create<AppState>((set, get) => {
           type: 'turn.started',
           payload: { turn_id: `turn_${baseSeq}`, user_message: text, attachments: uploadedAtts },
         });
-        set((s) => ({
-          stagedAttachments: [],
-          isSendingPrompt: false,
-          localPromptSend: { key, nonce: (s.localPromptSend?.nonce ?? 0) + 1 },
-          chatItemsBySession: { ...s.chatItemsBySession, [key]: acc.snapshot([], false).items },
-          sessionsByServer: updateSessionStatusInMap(
-            s.sessionsByServer,
-            activeServerId,
-            resolvedSessionId,
-            'running'
-          ),
-        }));
+        set((s) => {
+          const current = getStagedListForKey(s, targetThreadKey);
+          revokeAttachmentUrls(current.filter((a) => sendBatchIds.has(a.localId)));
+          const remaining = current.filter((a) => !sendBatchIds.has(a.localId));
+          return {
+            ...withStagedListForKey(s, targetThreadKey, remaining),
+            isSendingPrompt: false,
+            localPromptSend: { key, nonce: (s.localPromptSend?.nonce ?? 0) + 1 },
+            chatItemsBySession: { ...s.chatItemsBySession, [key]: acc.snapshot([], false).items },
+            sessionsByServer: updateSessionStatusInMap(
+              s.sessionsByServer,
+              activeServerId,
+              resolvedSessionId,
+              'running'
+            ),
+          };
+        });
 
         // Simulate smooth streaming response in demo mode
         const reply =
@@ -5359,7 +6380,7 @@ export const useAppStore = create<AppState>((set, get) => {
           attachment_ids: uploadedAtts.map((a) => a.attachment_id),
           mode,
         });
-        set({ stagedAttachments: [], isSendingPrompt: false });
+        consumeSentAttachments({ isSendingPrompt: false });
         if (res.queued && res.queue_id) {
           if (optMsg) removeOptimisticMessage(activeServerId, resolvedSessionId, localId, localId);
           const item: QueuedPromptItem = {
@@ -5399,10 +6420,11 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch (err) {
         if (optMsg) removeOptimisticMessage(activeServerId, resolvedSessionId, localId, localId);
         set({ isSendingPrompt: false });
+        const starting = isAgyStartingError(err);
         get().pushToast({
-          kind: 'error',
-          title: 'Failed to send prompt',
-          detail: (err as Error).message,
+          kind: starting ? 'info' : 'error',
+          title: starting ? '正在连接 agy 运行时…' : 'Failed to send prompt',
+          detail: formatBridgeErrorMessage(err),
         });
         return false;
       }
@@ -5797,14 +6819,20 @@ export const useAppStore = create<AppState>((set, get) => {
         const config = get().configBySession[key] ?? null;
         const acc = getOrCreateAccumulator(key, config);
         acc.replaceHistory(history, config, historyLoad.liveAfterSeq);
-        optimisticBySession.delete(key);
+        const existingOpts = optimisticBySession.get(key) ?? [];
+        const remainingOpts = existingOpts.filter((o) => !acc.isConfirmedByServer(o));
+        if (remainingOpts.length > 0) {
+          optimisticBySession.set(key, remainingOpts);
+        } else {
+          optimisticBySession.delete(key);
+        }
         const sess = (get().sessionsByServer[serverId] ?? []).find(
           (s) => s.session_id === sessionId
         );
         const isIdle = sess
           ? sess.status === 'idle' || sess.status === 'error' || Boolean(sess.parked_waiting_subagents)
           : true;
-        const snap = acc.snapshot([], isIdle);
+        const snap = acc.snapshot(remainingOpts, isIdle);
         set((s) => ({
           chatItemsBySession: { ...s.chatItemsBySession, [key]: snap.items },
           contextUsageBySession: updateSessionValue(
@@ -5867,8 +6895,8 @@ export const useAppStore = create<AppState>((set, get) => {
           target_seq: targetSeq,
           ...(editText !== undefined ? { edit_text: editText } : {}),
         });
-        const server = get().servers.find((item) => item.id === activeServerId);
-        const appliedLive = res.rewind_event_seq && (server?.lastAckedSeq ?? 0) >= res.rewind_event_seq;
+        const appliedLive =
+          res.rewind_event_seq && getServerLastAckedSeq(activeServerId) >= res.rewind_event_seq;
         if (!appliedLive) {
           const session = res.session;
           if (session) {
@@ -5928,7 +6956,7 @@ export const useAppStore = create<AppState>((set, get) => {
           ...(sourceSess ?? {
             session_id: newSid,
             project_id: '',
-            cwd: 'C:\\Users\\Rinyi\\dev\\agy-mobile',
+            cwd: 'C:\\Users\\dev\\workspace\\agy-mobile',
             pool: 'standard',
             title: 'Branched Thread',
             status: 'idle' as const,
@@ -6063,105 +7091,168 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
-    askBtw: async (question) => {
+    askBtw: async (question, targetOverride) => {
       const clean = question.trim();
-      if (!clean) return;
-      const { activeServerId, activeSessionId, demoMode } = get();
+      if (!clean) return false;
+      const stateNow = get();
+      const targetServerId = targetOverride?.serverId ?? stateNow.activeServerId;
+      const targetSessionId =
+        targetOverride !== undefined ? targetOverride.sessionId : stateNow.activeSessionId;
+      const demoMode = stateNow.demoMode;
+      const tk = composerThreadKey(targetServerId, targetSessionId);
       const cardId = `btw_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
 
-      if (!demoMode && !activeSessionId) {
-        set({
-          btwCard: {
-            id: cardId,
-            sessionId: '',
-            question: clean,
-            answer: '',
-            status: 'error',
-            error: '请先打开或开始一个会话后再使用 /btw 侧边提问。',
-          },
+      const writeCard = (card: BtwCardState, requireMatchId?: string): boolean => {
+        if (requireMatchId && get().btwCardBySession[tk]?.id !== requireMatchId) {
+          return false;
+        }
+        set((s) => {
+          if (requireMatchId && s.btwCardBySession[tk]?.id !== requireMatchId) return {};
+          const activeKey = composerThreadKey(s.activeServerId, s.activeSessionId);
+          return {
+            btwCardBySession: { ...s.btwCardBySession, [tk]: card },
+            ...(activeKey === tk ? { btwCard: card } : {}),
+          };
         });
-        return;
-      }
+        return true;
+      };
 
-      set({
-        btwCard: {
+      if (!demoMode && !targetSessionId) {
+        writeCard({
           id: cardId,
-          sessionId: activeSessionId ?? '',
+          serverId: targetServerId,
+          sessionId: '',
           question: clean,
           answer: '',
-          status: 'loading',
-        },
+          status: 'error',
+          error: '请先打开或开始一个会话后再使用 /btw 侧边提问。',
+        });
+        return false;
+      }
+
+      writeCard({
+        id: cardId,
+        serverId: targetServerId,
+        sessionId: targetSessionId ?? '',
+        question: clean,
+        answer: '',
+        status: 'loading',
       });
 
       if (demoMode) {
         await new Promise((resolve) => setTimeout(resolve, 180));
-        if (get().btwCard?.id !== cardId) return;
-        set({
-          btwCard: {
+        return writeCard(
+          {
             id: cardId,
-            sessionId: activeSessionId ?? '',
+            serverId: targetServerId,
+            sessionId: targetSessionId ?? '',
             question: clean,
             answer: `**侧边快答（不污染主上下文）**：\n\n针对「${clean}」，当前主任务仍在独立运行。你可以直接复制此回答，或点击下方将其转为主对话继续深入。`,
             status: 'done',
             durationMs: 180,
           },
-        });
-        return;
+          cardId
+        );
       }
 
-      if (!activeSessionId) return;
+      if (!targetSessionId) return false;
 
-      const target = getTarget(get().servers, activeServerId);
+      const target = getTarget(get().servers, targetServerId);
       if (!target) {
-        set({
-          btwCard: {
+        writeCard(
+          {
             id: cardId,
-            sessionId: activeSessionId,
+            serverId: targetServerId,
+            sessionId: targetSessionId,
             question: clean,
             answer: '',
             status: 'error',
             error: '当前未连接到服务器。',
           },
-        });
-        return;
+          cardId
+        );
+        return false;
       }
 
       try {
-        const res = await bridgeClient.askSessionBtw(target, activeSessionId, clean);
-        if (get().btwCard?.id !== cardId) return;
-        set({
-          btwCard: {
+        const res = await bridgeClient.askSessionBtw(target, targetSessionId, clean);
+        return writeCard(
+          {
             id: cardId,
-            sessionId: activeSessionId,
+            serverId: targetServerId,
+            sessionId: targetSessionId,
             question: res.question || clean,
             answer: res.answer || '（无回答内容）',
             status: 'done',
             durationMs: res.duration_ms,
           },
-        });
+          cardId
+        );
       } catch (err) {
-        if (get().btwCard?.id !== cardId) return;
-        set({
-          btwCard: {
+        writeCard(
+          {
             id: cardId,
-            sessionId: activeSessionId,
+            serverId: targetServerId,
+            sessionId: targetSessionId,
             question: clean,
             answer: '',
             status: 'error',
-            error: (err as Error).message,
+            error: formatBridgeErrorMessage(err),
           },
-        });
+          cardId
+        );
+        return false;
       }
     },
 
-    dismissBtwCard: () => set({ btwCard: null }),
+    dismissBtwCard: (serverIdOverride, sessionIdOverride) =>
+      set((s) => {
+        const targetServerId = serverIdOverride ?? s.activeServerId;
+        const targetSessionId =
+          sessionIdOverride !== undefined ? sessionIdOverride : s.activeSessionId;
+        const tk = composerThreadKey(targetServerId, targetSessionId);
+        const activeKey = composerThreadKey(s.activeServerId, s.activeSessionId);
+        const nextMap = omitKeys(s.btwCardBySession, new Set([tk]));
+        return {
+          ...(nextMap !== s.btwCardBySession ? { btwCardBySession: nextMap } : {}),
+          ...(activeKey === tk ? { btwCard: null } : {}),
+        };
+      }),
+
+    retryBtwCard: async () => {
+      const s = get();
+      const tk = composerThreadKey(s.activeServerId, s.activeSessionId);
+      const card = getBtwForKey(s, tk);
+      if (!card) return false;
+      return get().askBtw(card.question, {
+        serverId: card.serverId ?? s.activeServerId,
+        sessionId: card.sessionId ? card.sessionId : null,
+      });
+    },
 
     sendBtwToMain: async () => {
-      const card = get().btwCard;
+      const s = get();
+      const activeServerId = s.activeServerId;
+      const activeSessionId = s.activeSessionId;
+      const tk = composerThreadKey(activeServerId, activeSessionId);
+      const card = getBtwForKey(s, tk);
       if (!card) return;
-      const q = card.question;
-      set({ btwCard: null });
-      await get().sendPrompt(q, 'auto');
+      const cardServerId = card.serverId ?? activeServerId;
+      if (cardServerId !== activeServerId || card.sessionId !== (activeSessionId ?? '')) {
+        return;
+      }
+      const ok = await get().sendPrompt(card.question, 'auto');
+      if (!ok) return;
+      set((cur) => {
+        const latestCard = cur.btwCardBySession[tk] ?? cur.btwCard;
+        if (!latestCard || latestCard.id !== card.id) return {};
+        const nextMap = omitKeys(cur.btwCardBySession, new Set([tk]));
+        const curActiveKey = composerThreadKey(cur.activeServerId, cur.activeSessionId);
+        return {
+          ...(nextMap !== cur.btwCardBySession ? { btwCardBySession: nextMap } : {}),
+          ...(curActiveKey === tk ? { btwCard: null } : {}),
+        };
+      });
     },
 
     respondPermission: async (perm, optionId) => {
@@ -6365,16 +7456,18 @@ export const useAppStore = create<AppState>((set, get) => {
 
     refreshRightPane: async () => {
       if (get().demoMode) return;
-      const { activeServerId, activeSessionId, diffStaged } = get();
-      const target = getTarget(get().servers, activeServerId);
+      const snapState = get();
+      const { activeServerId, activeSessionId, diffStaged } = snapState;
+      const target = getTarget(snapState.servers, activeServerId);
       if (!target) return;
 
-      const projectId = resolveActiveProjectId(get());
+      const projectId = resolveActiveProjectId(snapState);
       const key = activeSessionId ? sessionKey(activeServerId, activeSessionId) : '';
+      const reqId = ++asyncReqSeq.rightPane;
 
       if (!projectId) {
         if (!activeSessionId) {
-          set({ ...EMPTY_RIGHT_PANE_STATE });
+          set({ ...EMPTY_RIGHT_PANE_STATE, rightPaneLoading: false });
           return;
         }
         set({ ...EMPTY_RIGHT_PANE_STATE, rightPaneLoading: true });
@@ -6382,6 +7475,14 @@ export const useAppStore = create<AppState>((set, get) => {
           const actRes = await bridgeClient
             .getSessionActivity(target, activeSessionId)
             .catch(() => null);
+          const cur = get();
+          if (
+            asyncReqSeq.rightPane !== reqId ||
+            cur.activeServerId !== activeServerId ||
+            cur.activeSessionId !== activeSessionId
+          ) {
+            return;
+          }
           set((s) => ({
             ...(actRes?.activity
               ? { activityBySession: { ...s.activityBySession, [key]: actRes.activity } }
@@ -6397,13 +7498,13 @@ export const useAppStore = create<AppState>((set, get) => {
             rightPaneLoading: false,
           }));
         } catch {
-          set({ rightPaneLoading: false });
+          if (asyncReqSeq.rightPane === reqId) set({ rightPaneLoading: false });
         }
         return;
       }
 
       set({ rightPaneLoading: true });
-      const activeWorktreePath = resolveActiveWorktreePath(get(), projectId);
+      const activeWorktreePath = resolveActiveWorktreePath(snapState, projectId);
       const wtOpts = activeWorktreePath ? { worktreePath: activeWorktreePath } : undefined;
       try {
         const [gitStatus, diffRes, gitLog, rootTree, actRes] = await Promise.all([
@@ -6435,6 +7536,17 @@ export const useAppStore = create<AppState>((set, get) => {
             ? bridgeClient.getSessionActivity(target, activeSessionId).catch(() => null)
             : Promise.resolve(null),
         ]);
+        const cur = get();
+        if (
+          asyncReqSeq.rightPane !== reqId ||
+          cur.activeServerId !== activeServerId ||
+          cur.activeSessionId !== activeSessionId ||
+          cur.diffStaged !== diffStaged ||
+          resolveActiveProjectId(cur) !== projectId ||
+          resolveActiveWorktreePath(cur, projectId) !== activeWorktreePath
+        ) {
+          return;
+        }
         const diffFiles = parseUnifiedDiff(diffRes.diff);
         projectFileIndexCache.delete(`${activeServerId}::${projectId}`);
         set((s) => ({
@@ -6462,7 +7574,20 @@ export const useAppStore = create<AppState>((set, get) => {
           rightPaneLoading: false,
         }));
       } catch {
-        set({ rightPaneLoading: false });
+        if (asyncReqSeq.rightPane === reqId) set({ rightPaneLoading: false });
+      }
+    },
+
+    openFileInDiff: async (path, staged) => {
+      set({
+        selectedDiffPath: path,
+        rightPaneTab: 'diff',
+        rightPaneOpen: true,
+        diffStaged: staged,
+      });
+      schedulePersistLayout(get());
+      if (!get().demoMode) {
+        await get().refreshRightPane();
       }
     },
 
@@ -6479,10 +7604,21 @@ export const useAppStore = create<AppState>((set, get) => {
     loadTreePath: async (path) => {
       set({ currentTreePath: path });
       if (get().demoMode) return;
-      const target = getTarget(get().servers, get().activeServerId);
-      const projectId = resolveActiveProjectId(get());
+      const snapState = get();
+      const serverId = snapState.activeServerId;
+      const target = getTarget(snapState.servers, serverId);
+      const projectId = resolveActiveProjectId(snapState);
       if (!target || !projectId) return;
+      const reqId = ++asyncReqSeq.treePath;
       const res = await bridgeClient.getProjectTree(target, projectId, path);
+      const cur = get();
+      if (
+        asyncReqSeq.treePath !== reqId ||
+        cur.activeServerId !== serverId ||
+        resolveActiveProjectId(cur) !== projectId
+      ) {
+        return;
+      }
       set((s) => ({
         fileTreeByPath: { ...s.fileTreeByPath, [path]: res.entries },
         workspaceFileIndex: Array.from(
@@ -6519,10 +7655,21 @@ export const useAppStore = create<AppState>((set, get) => {
         }));
         return;
       }
-      const target = getTarget(get().servers, get().activeServerId);
-      const projectId = opts?.projectId || resolveActiveProjectId(get());
+      const snapState = get();
+      const serverId = snapState.activeServerId;
+      const target = getTarget(snapState.servers, serverId);
+      const projectId = opts?.projectId || resolveActiveProjectId(snapState);
       if (!target || !projectId) return;
+      const reqId = ++asyncReqSeq.openFile;
       const file = await bridgeClient.getProjectFile(target, projectId, path);
+      const cur = get();
+      if (
+        asyncReqSeq.openFile !== reqId ||
+        cur.activeServerId !== serverId ||
+        (!opts?.projectId && resolveActiveProjectId(cur) !== projectId)
+      ) {
+        return;
+      }
       set((s) => ({
         selectedFile: file,
         selectedFileHighlight: lineRange,
@@ -6828,13 +7975,21 @@ export const useAppStore = create<AppState>((set, get) => {
         return data;
       }
 
-      const target = getTarget(state.servers, state.activeServerId);
+      const serverId = state.activeServerId;
+      const target = getTarget(state.servers, serverId);
       const projectId = projectIdOverride || resolveActiveProjectId(state);
       if (!target || !projectId) return null;
+      const reqId = ++asyncReqSeq.commitDiff;
       set({ selectedCommitDiff: { hash: cleanHash, loading: true, data: null, error: null } });
       try {
         const data = await bridgeClient.getGitShow(target, projectId, cleanHash);
-        if (get().selectedCommitDiff?.hash === cleanHash) {
+        const cur = get();
+        if (
+          asyncReqSeq.commitDiff === reqId &&
+          cur.activeServerId === serverId &&
+          (projectIdOverride || resolveActiveProjectId(cur) === projectId) &&
+          cur.selectedCommitDiff?.hash === cleanHash
+        ) {
           set({ selectedCommitDiff: { hash: cleanHash, loading: false, data, error: null } });
         }
         return data;
@@ -6842,7 +7997,12 @@ export const useAppStore = create<AppState>((set, get) => {
         const msg = isUnsupportedEndpointError(err)
           ? '当前 agy-bridge 版本不支持提交详情查看，请先升级。'
           : (err as Error).message;
-        if (get().selectedCommitDiff?.hash === cleanHash) {
+        const cur = get();
+        if (
+          asyncReqSeq.commitDiff === reqId &&
+          cur.activeServerId === serverId &&
+          cur.selectedCommitDiff?.hash === cleanHash
+        ) {
           set({ selectedCommitDiff: { hash: cleanHash, loading: false, data: null, error: msg } });
         }
         return null;
@@ -7359,13 +8519,17 @@ export const useAppStore = create<AppState>((set, get) => {
         set({ quota: demo.DEMO_QUOTA, quotaLoading: false });
         return;
       }
-      const target = getTarget(get().servers, get().activeServerId);
+      const serverId = get().activeServerId;
+      const target = getTarget(get().servers, serverId);
       if (!target) return;
+      const reqId = ++asyncReqSeq.quota;
       set({ quotaLoading: true });
       try {
         const quota = await bridgeClient.getQuota(target, force);
+        if (asyncReqSeq.quota !== reqId || get().activeServerId !== serverId) return;
         set({ quota, quotaLoading: false });
       } catch (err) {
+        if (asyncReqSeq.quota !== reqId || get().activeServerId !== serverId) return;
         set({ quotaLoading: false });
         get().pushToast({
           kind: 'error',
@@ -7389,8 +8553,10 @@ export const useAppStore = create<AppState>((set, get) => {
         });
         return;
       }
-      const target = getTarget(get().servers, get().activeServerId);
+      const serverId = get().activeServerId;
+      const target = getTarget(get().servers, serverId);
       if (!target) return;
+      const reqId = ++asyncReqSeq.ecosystem;
       set({ ecosystemLoading: true });
       const [mcpRes, pluginRes, agentRes] = await Promise.all([
         bridgeClient.listMcpServers(target).catch((err) => ({
@@ -7409,6 +8575,7 @@ export const useAppStore = create<AppState>((set, get) => {
           unavailable_reason: (err as Error).message,
         })),
       ]);
+      if (asyncReqSeq.ecosystem !== reqId || get().activeServerId !== serverId) return;
       set({
         mcpServers: mcpRes.servers ?? [],
         mcpAvailable: mcpRes.available,
@@ -7555,20 +8722,23 @@ function updateSessionStatusInMap(
 ): Record<string, SessionSummary[]> {
   const list = map[serverId];
   if (!list) return map;
-  return {
-    ...map,
-    [serverId]: list.map((s) =>
-      s.session_id === sessionId
-        ? {
-            ...s,
-            status,
-            ...(parkedWaitingSubagents !== undefined
-              ? { parked_waiting_subagents: parkedWaitingSubagents }
-              : {}),
-          }
-        : s
-    ),
+  const idx = list.findIndex((s) => s.session_id === sessionId);
+  if (idx === -1) return map;
+  const cur = list[idx];
+  const nextParked =
+    parkedWaitingSubagents !== undefined ? parkedWaitingSubagents : cur.parked_waiting_subagents;
+  if (cur.status === status && cur.parked_waiting_subagents === nextParked) {
+    return map;
+  }
+  const nextList = [...list];
+  nextList[idx] = {
+    ...cur,
+    status,
+    ...(parkedWaitingSubagents !== undefined
+      ? { parked_waiting_subagents: parkedWaitingSubagents }
+      : {}),
   };
+  return { ...map, [serverId]: nextList };
 }
 
 export function computeLocalBranches(

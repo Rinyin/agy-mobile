@@ -1,7 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChatCanvas } from './components/ChatCanvas';
-import { CommandPalette, type PaletteMode } from './components/modals/CommandPalette';
-import { ShortcutCheatsheetModal } from './components/modals/ShortcutCheatsheetModal';
+import type { PaletteMode } from './components/modals/CommandPalette';
 import { ResizeHandle } from './components/ResizeHandle';
 import { Sidebar } from './components/Sidebar';
 import { Titlebar } from './components/Titlebar';
@@ -50,6 +49,16 @@ const AttachmentPreviewModal = lazy(() =>
     default: m.AttachmentPreviewModal,
   }))
 );
+const CommandPalette = lazy(() =>
+  import('./components/modals/CommandPalette').then((m) => ({
+    default: m.CommandPalette,
+  }))
+);
+const ShortcutCheatsheetModal = lazy(() =>
+  import('./components/modals/ShortcutCheatsheetModal').then((m) => ({
+    default: m.ShortcutCheatsheetModal,
+  }))
+);
 
 export function App() {
   const initialize = useAppStore((s) => s.initialize);
@@ -84,6 +93,12 @@ export function App() {
     }
   }, [terminalOpen]);
 
+  useEffect(() => {
+    if (activeModal !== 'command-palette') {
+      setPaletteInitialMode('all');
+    }
+  }, [activeModal]);
+
   const focusSidebarFilter = useCallback(() => {
     const state = useAppStore.getState();
     if (state.sidebarCollapsed) {
@@ -91,7 +106,7 @@ export function App() {
     }
     const queryFilterInput = () =>
       document.querySelector<HTMLInputElement>(
-        'input[data-sidebar-filter="true"], input[aria-label="Search threads input"]'
+        'input[data-testid="sidebar-search-input"], input[data-sidebar-filter="true"]'
       );
     requestAnimationFrame(() => {
       const input = queryFilterInput();
@@ -100,7 +115,9 @@ export function App() {
         input.select();
         return;
       }
-      const trigger = document.querySelector<HTMLButtonElement>('button[aria-label="Search threads"]');
+      const trigger = document.querySelector<HTMLButtonElement>(
+        'button[data-testid="sidebar-search-trigger"]'
+      );
       if (trigger) {
         trigger.click();
         requestAnimationFrame(() => {
@@ -440,18 +457,18 @@ export function App() {
         {activeModal === 'pairing-qr' && <PairingQrModal />}
         {activeModal === 'new-session' && <NewSessionModal />}
         {previewAttachment && <AttachmentPreviewModal />}
+        {activeModal === 'command-palette' && (
+          <CommandPalette
+            initialMode={paletteInitialMode}
+            onOpenShortcuts={openShortcuts}
+            onFocusComposer={focusComposer}
+            onFocusSidebarFilter={focusSidebarFilter}
+          />
+        )}
+        {activeModal === 'shortcuts' && (
+          <ShortcutCheatsheetModal onClose={() => useAppStore.getState().setActiveModal(null)} />
+        )}
       </Suspense>
-      {activeModal === 'command-palette' && (
-        <CommandPalette
-          initialMode={paletteInitialMode}
-          onOpenShortcuts={openShortcuts}
-          onFocusComposer={focusComposer}
-          onFocusSidebarFilter={focusSidebarFilter}
-        />
-      )}
-      {activeModal === 'shortcuts' && (
-        <ShortcutCheatsheetModal onClose={() => useAppStore.getState().setActiveModal(null)} />
-      )}
       <ToastHost />
     </div>
   );

@@ -152,6 +152,49 @@ interface TimelineEntryProps extends TimelineCheckpointCallbacks {
   onFork?: (seq: number) => void;
 }
 
+function areOperationGroupsEqual(
+  prev: Extract<ChatTimelineEntry, { type: 'operation_group' }>,
+  next: Extract<ChatTimelineEntry, { type: 'operation_group' }>
+): boolean {
+  if (prev === next) return true;
+  if (
+    prev.groupId !== next.groupId ||
+    prev.stableKey !== next.stableKey ||
+    prev.isActive !== next.isActive ||
+    Boolean(prev.isParked) !== Boolean(next.isParked) ||
+    prev.items.length !== next.items.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < prev.items.length; i++) {
+    if (prev.items[i] !== next.items[i]) return false;
+  }
+  return true;
+}
+
+function areTimelineEntryPropsEqual(prev: TimelineEntryProps, next: TimelineEntryProps): boolean {
+  if (prev.entry.type !== next.entry.type) return false;
+  if (prev.onOpenFileLink !== next.onOpenFileLink) return false;
+  if (prev.entry.type === 'operation_group' && next.entry.type === 'operation_group') {
+    return areOperationGroupsEqual(prev.entry, next.entry);
+  }
+  if (prev.entry.type === 'single' && next.entry.type === 'single') {
+    return (
+      prev.entry.stableKey === next.entry.stableKey &&
+      prev.entry.item === next.entry.item &&
+      prev.checkpoint === next.checkpoint &&
+      prev.isSessionActive === next.isSessionActive &&
+      prev.onPreviewAttachment === next.onPreviewAttachment &&
+      prev.onRewind === next.onRewind &&
+      prev.onEditAndResend === next.onEditAndResend &&
+      prev.onFork === next.onFork &&
+      prev.onLoadCheckpointDiff === next.onLoadCheckpointDiff &&
+      prev.onRestoreCheckpoint === next.onRestoreCheckpoint
+    );
+  }
+  return false;
+}
+
 export const TimelineEntryView = memo(function TimelineEntryView({
   entry,
   checkpoint,
@@ -181,7 +224,7 @@ export const TimelineEntryView = memo(function TimelineEntryView({
       onRestoreCheckpoint={onRestoreCheckpoint}
     />
   );
-});
+}, areTimelineEntryPropsEqual);
 
 const SingleChatItem = memo(function SingleChatItem({
   item,
@@ -927,7 +970,9 @@ const OperationGroupRow = memo(function OperationGroupRow({
       )}
     </div>
   );
-});
+}, (prev, next) =>
+  prev.onOpenFileLink === next.onOpenFileLink && areOperationGroupsEqual(prev.group, next.group)
+);
 
 const ThoughtRow = memo(function ThoughtRow({
   item,

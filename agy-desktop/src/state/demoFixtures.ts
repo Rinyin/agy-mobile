@@ -114,7 +114,7 @@ export const DEMO_PROJECTS_BY_SERVER: Record<string, ProjectSummary[]> = {
     {
       id: 'proj_agy',
       name: 'agy-mobile',
-      path: 'C:\\Users\\Rinyi\\dev\\agy-mobile',
+      path: 'C:\\Users\\dev\\workspace\\agy-mobile',
       git_branch: 'feat/windows-desktop',
       dirty_count: 4,
       active_sessions: 1,
@@ -122,7 +122,7 @@ export const DEMO_PROJECTS_BY_SERVER: Record<string, ProjectSummary[]> = {
     {
       id: 'proj_api',
       name: 'cloud-gateway',
-      path: 'C:\\Users\\Rinyi\\dev\\cloud-gateway',
+      path: 'C:\\Users\\dev\\workspace\\cloud-gateway',
       git_branch: 'main',
       dirty_count: 0,
       active_sessions: 0,
@@ -249,7 +249,7 @@ export const DEMO_SESSIONS_BY_SERVER: Record<string, SessionSummary[]> = {
     {
       session_id: 'sess_proxy_01',
       project_id: 'proj_agy',
-      cwd: 'C:\\Users\\Rinyi\\dev\\agy-mobile',
+      cwd: 'C:\\Users\\dev\\workspace\\agy-mobile',
       pool: 'standard',
       title: 'Windows System Proxy auto-injection & soft UI polish',
       status: 'waiting_permission',
@@ -300,7 +300,7 @@ export const DEMO_SESSIONS_BY_SERVER: Record<string, SessionSummary[]> = {
     {
       session_id: 'sess_mobile_02',
       project_id: 'proj_agy',
-      cwd: 'C:\\Users\\Rinyi\\dev\\agy-mobile',
+      cwd: 'C:\\Users\\dev\\workspace\\agy-mobile',
       pool: 'sandbox',
       title: 'Audit Android EcosystemSheet 404 fallback',
       status: 'idle',
@@ -331,7 +331,7 @@ export const DEMO_SESSIONS_BY_SERVER: Record<string, SessionSummary[]> = {
     {
       session_id: 'sess_cli_03',
       project_id: '',
-      cwd: 'C:\\Users\\Rinyi\\AppData\\Local\\agy-bridge\\workspace',
+      cwd: 'C:\\Users\\dev\\AppData\\Local\\agy-bridge\\workspace',
       pool: 'standard',
       title: 'Quick CLI check: verify agy mcp list & quota',
       status: 'idle',
@@ -856,21 +856,21 @@ export const DEMO_GIT_LOG: GitLogEntry[] = [
   {
     hash: '9e8c3a1f2d74b08123',
     short_hash: '9e8c3a1',
-    author: 'Rinyi',
+    author: 'Developer',
     date: '14m ago',
     message: 'feat(sysproxy): auto-inject Windows WinINET & PAC proxy into agy pools',
   },
   {
     hash: '4b71a2d88f10e93211',
     short_hash: '4b71a2d',
-    author: 'Rinyi',
+    author: 'Developer',
     date: '1h ago',
     message: 'feat(desktop): add Tauri v2 DPAPI vault and ConPTY interactive terminal',
   },
   {
     hash: 'c32d90e7a14f6c0921',
     short_hash: 'c32d90e',
-    author: 'Rinyi',
+    author: 'Developer',
     date: '3h ago',
     message: 'feat(ecosystem): expose official agy mcp/plugin/agents REST endpoints',
   },

@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import { Bot, Package, Plus, Plug, RefreshCw, Trash2, X } from 'lucide-react';
+import { useImeComposition } from '../../lib/ime';
 import { useAppStore } from '../../state/useAppStore';
 
 export function ModalShell({
@@ -82,6 +83,7 @@ export function EcosystemModal() {
   const [mcpArgs, setMcpArgs] = useState('');
   const [mcpUrl, setMcpUrl] = useState('');
   const [pluginTarget, setPluginTarget] = useState('');
+  const ime = useImeComposition();
 
   const handleAddMcp = async () => {
     if (!mcpName.trim()) return;
@@ -176,6 +178,11 @@ export function EcosystemModal() {
                     <input
                       value={mcpName}
                       onChange={(e) => setMcpName(e.target.value)}
+                      {...ime.compositionProps}
+                      onKeyDown={(e) => {
+                        if (ime.isComposing(e)) return;
+                        if (e.key === 'Enter') void handleAddMcp();
+                      }}
                       placeholder="Server name (e.g. github)"
                       className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12.5px] focus:border-[var(--border-focus)] focus:outline-none"
                     />
@@ -194,12 +201,22 @@ export function EcosystemModal() {
                       <input
                         value={mcpCommand}
                         onChange={(e) => setMcpCommand(e.target.value)}
+                        {...ime.compositionProps}
+                        onKeyDown={(e) => {
+                          if (ime.isComposing(e)) return;
+                          if (e.key === 'Enter') void handleAddMcp();
+                        }}
                         placeholder="Command (e.g. npx)"
                         className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[12px] focus:outline-none"
                       />
                       <input
                         value={mcpArgs}
                         onChange={(e) => setMcpArgs(e.target.value)}
+                        {...ime.compositionProps}
+                        onKeyDown={(e) => {
+                          if (ime.isComposing(e)) return;
+                          if (e.key === 'Enter') void handleAddMcp();
+                        }}
                         placeholder="Args (space-separated)"
                         className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[12px] focus:outline-none"
                       />
@@ -208,6 +225,11 @@ export function EcosystemModal() {
                     <input
                       value={mcpUrl}
                       onChange={(e) => setMcpUrl(e.target.value)}
+                      {...ime.compositionProps}
+                      onKeyDown={(e) => {
+                        if (ime.isComposing(e)) return;
+                        if (e.key === 'Enter') void handleAddMcp();
+                      }}
                       placeholder="Server URL (e.g. http://127.0.0.1:4120/mcp)"
                       className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[12px] focus:outline-none"
                     />
@@ -290,7 +312,11 @@ export function EcosystemModal() {
                 <input
                   value={pluginTarget}
                   onChange={(e) => setPluginTarget(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && void handleInstallPlugin()}
+                  {...ime.compositionProps}
+                  onKeyDown={(e) => {
+                    if (ime.isComposing(e)) return;
+                    if (e.key === 'Enter') void handleInstallPlugin();
+                  }}
                   placeholder="Install plugin by name or marketplace id (e.g. cloudflare)…"
                   className="flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1.5 text-[12.5px] focus:border-[var(--border-focus)] focus:outline-none"
                 />

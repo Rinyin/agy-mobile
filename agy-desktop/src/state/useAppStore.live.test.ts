@@ -8,6 +8,7 @@ import {
   LAST_PROJECT_STORAGE_KEY,
   PROJECT_FILTER_ALL,
   PROJECT_FILTER_NONE,
+  getServerLastAckedSeq,
   loadLastModelConfigByServer,
   resolveDefaultDraftProjectId,
   useAppStore,
@@ -157,14 +158,14 @@ describe('useAppStore Live Bridge Behavior', () => {
     const resumeSeq = () => new URL(connect.mock.lastCall![0].ws_url).searchParams.get('after_seq');
     await useAppStore.getState().initialize();
     expect(resumeSeq()).toBe('14');
-    expect(useAppStore.getState().servers[0].lastAckedSeq).toBe(0);
+    expect(getServerLastAckedSeq('local')).toBe(0);
 
     emit(0, 'sync.snapshot', '', {
       latest_seq: 19,
       sessions_summary: [makeSession('reconnect-shared', '')],
     });
     await vi.waitFor(() => expect(useAppStore.getState().sessionsByServer.local).toHaveLength(1));
-    expect(useAppStore.getState().servers[0].lastAckedSeq).toBe(0);
+    expect(getServerLastAckedSeq('local')).toBe(0);
 
     getInfo.mockResolvedValue({ info: { ...info, latest_seq: 20 }, latencyMs: 1 });
     await useAppStore.getState().refreshServer('local');
@@ -172,7 +173,7 @@ describe('useAppStore Live Bridge Behavior', () => {
 
     emit(17, 'test.replay', '', {});
     emit(16, 'test.replay', '', {});
-    await vi.waitFor(() => expect(useAppStore.getState().servers[0].lastAckedSeq).toBe(17));
+    await vi.waitFor(() => expect(getServerLastAckedSeq('local')).toBe(17));
     await useAppStore.getState().refreshServer('local');
     expect(resumeSeq()).toBe('17');
   });
@@ -243,7 +244,7 @@ describe('useAppStore Live Bridge Behavior', () => {
     useAppStore.setState({ activeSessionId: sid });
 
     emit(5, 'session.deleted', sid, {});
-    await vi.waitFor(() => expect(useAppStore.getState().servers[0].lastAckedSeq).toBe(5));
+    await vi.waitFor(() => expect(getServerLastAckedSeq('local')).toBe(5));
     expect(useAppStore.getState().sessionsByServer.local).toEqual([]);
     expect(useAppStore.getState().activeSessionId).toBeNull();
     expect(useAppStore.getState().chatItemsBySession[key]).toBeUndefined();
@@ -322,7 +323,7 @@ describe('useAppStore Live Bridge Behavior', () => {
     emit(2, 'session.rewound', sid, { target_seq: 1 });
     emit(3, 'turn.started', sid, { turn_id: 'newer', user_message: 'Newer turn' });
     emit(4, 'turn.queued', sid, { queue_id: 'another', text: 'Next up', position: 1 });
-    await vi.waitFor(() => expect(useAppStore.getState().servers[0].lastAckedSeq).toBe(4));
+    await vi.waitFor(() => expect(getServerLastAckedSeq('local')).toBe(4));
     respond({ session, rewind_event_seq: 2, rewound_to_seq: 1, restored_text: 'Edit me' });
     expect(await request).toBe(true);
     expect(useAppStore.getState().sessionsByServer.local[0].status).toBe('running');
@@ -348,7 +349,7 @@ describe('useAppStore Live Bridge Behavior', () => {
       emit(1, 'session.deleted', removed.session_id, {});
       emit(2, 'session.created', created.session_id, { session: created });
       emit(3, 'turn.started', started.session_id, { turn_id: 'live', user_message: 'Started' });
-      await vi.waitFor(() => expect(useAppStore.getState().servers[0].lastAckedSeq).toBe(3));
+      await vi.waitFor(() => expect(getServerLastAckedSeq('local')).toBe(3));
 
       respond([removed, started, imported]);
       await request;

@@ -1,3 +1,5 @@
+import { hasForbiddenGeminiSegment } from './fileLinkResolver';
+
 export interface PairingPayload {
   name: string;
   baseUrl: string;
@@ -132,7 +134,7 @@ export function isPrivateOrMeshHost(host: string): boolean {
   if (h === 'localhost' || h === '::1' || h.endsWith('.ts.net') || h.endsWith('.local')) {
     return true;
   }
-  if (h.startsWith('fd') || h.startsWith('fc') || h.startsWith('fe80:')) {
+  if ((((h.startsWith('fd') || h.startsWith('fc')) && h.includes(':')) || h.startsWith('fe80:'))) {
     return true;
   }
   const parts = h.split('.');
@@ -185,10 +187,9 @@ export function classifyEndpointKind(rawUrl: string): 'Tailscale' | 'LAN' | 'Loc
 
 /**
  * Strict agy ToS path guard (case-insensitive for Windows & POSIX):
- * Rejects any path referencing `.gemini` directory segments.
+ * Delegates to `hasForbiddenGeminiSegment` so verbatim prefixes, NTFS trailing
+ * dots/spaces (e.g. `.gemini.`), and ADS syntax (`.gemini:stream`) are rejected uniformly.
  */
 export function isForbiddenGeminiPath(path: string): boolean {
-  const normalized = path.replace(/\\/g, '/').toLowerCase();
-  const segments = normalized.split('/').filter(Boolean);
-  return segments.some((seg) => seg === '.gemini');
+  return hasForbiddenGeminiSegment(path);
 }

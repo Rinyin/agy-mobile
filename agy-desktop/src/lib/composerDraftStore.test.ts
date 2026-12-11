@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BridgeApiError, bridgeClient } from '../api/bridgeClient';
 import * as tauri from '../api/tauri';
-import { useAppStore } from '../state/useAppStore';
+import { getServerLastAckedSeq, useAppStore } from '../state/useAppStore';
 import type { EventEnvelope, ManagedServer, SessionSummary } from '../types/models';
 import {
   COMPOSER_DRAFT_DEBOUNCE_MS,
@@ -471,7 +471,7 @@ describe('useAppStore Wave 1 queue, file index, metadata, and WS contracts', () 
     });
 
     await vi.waitFor(() => {
-      expect(useAppStore.getState().servers[0].lastAckedSeq).toBe(5400);
+      expect(getServerLastAckedSeq('local')).toBe(5400);
       expect(eventsSpy).toHaveBeenCalledWith(expect.anything(), 'sess_1', 0, 500);
     });
     expect(listSessionsSpy.mock.calls.length).toBeGreaterThanOrEqual(2);

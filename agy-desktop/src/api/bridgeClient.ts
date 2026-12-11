@@ -12,6 +12,7 @@ import type {
   ConfigOption,
   CreateWorktreeRequest,
   DeleteWorktreeResponse,
+  DiagnosticsSnapshot,
   EventEnvelope,
   FileContentResponse,
   FileTreeResponse,
@@ -49,6 +50,7 @@ import type {
   ServerInfo,
   SessionBranchesResponse,
   SessionConfigOptions,
+  SessionReadResponse,
   SessionSearchResponse,
   SessionSummary,
   SlashCommandItem,
@@ -62,13 +64,27 @@ import { bridgeHttpRequest, bridgeUploadFile, fileToBase64 } from './tauri';
 export class BridgeApiError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly retryable: boolean;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, retryable = false) {
     super(message);
     this.name = 'BridgeApiError';
     this.status = status;
     this.code = code;
+    this.retryable = retryable;
   }
+}
+
+export function isAgyStartingError(err: unknown): boolean {
+  if (!(err instanceof BridgeApiError)) return false;
+  return err.status === 503 && err.code.toLowerCase() === 'agy_starting';
+}
+
+export function formatBridgeErrorMessage(err: unknown): string {
+  if (isAgyStartingError(err)) {
+    return '正在连接 agy 运行时，请稍后重试。';
+  }
+  return err instanceof Error ? err.message : String(err);
 }
 
 export function isUnsupportedEndpointError(err: unknown): boolean {
@@ -164,19 +180,32 @@ export function buildWsUrl(baseUrl: string, afterSeq?: number): string {
 
 function parseError(status: number, rawBody: string): BridgeApiError {
   try {
-    const parsed = JSON.parse(rawBody) as { error?: { code?: string; message?: string } };
-    if (parsed?.error) {
+    const parsed = JSON.parse(rawBody) as {
+      error?: string | { code?: string; message?: string; retryable?: boolean };
+      code?: string;
+      retryable?: boolean;
+    };
+    if (typeof parsed?.error === 'string' && parsed.error.trim()) {
       return new BridgeApiError(
         status,
-        parsed.error.code || fallbackCode(status),
-        parsed.error.message || `HTTP ${status}`
+        parsed.code || fallbackCode(status),
+        parsed.error.trim(),
+        Boolean(parsed.retryable)
+      );
+    }
+    if (parsed?.error && typeof parsed.error === 'object') {
+      return new BridgeApiError(
+        status,
+        parsed.error.code || parsed.code || fallbackCode(status),
+        parsed.error.message || `HTTP ${status}`,
+        Boolean(parsed.error.retryable ?? parsed.retryable)
       );
     }
   } catch {
     // plain text fallback
   }
   const msg = rawBody.trim().length > 0 && rawBody.trim().length < 280 ? rawBody.trim() : `HTTP ${status}`;
-  return new BridgeApiError(status, fallbackCode(status), msg);
+  return new BridgeApiError(status, fallbackCode(status), msg, status === 503);
 }
 
 function fallbackCode(status: number): string {
@@ -391,6 +420,10 @@ export const bridgeClient = {
     });
   },
 
+  async getDiagnostics(target: BridgeTarget): Promise<DiagnosticsSnapshot> {
+    return requestJson<DiagnosticsSnapshot>(target, 'GET', ['api', 'v1', 'diagnostics']);
+  },
+
   // --- System Proxy ---
   async getSystemProxy(target: BridgeTarget): Promise<ProxyStatus> {
     return requestJson<ProxyStatus>(target, 'GET', ['api', 'v1', 'system', 'proxy']);
@@ -581,6 +614,46 @@ export const bridgeClient = {
       { body: patch }
     );
     return res.session;
+  },
+
+  async markSessionRead(
+    target: BridgeTarget,
+    sessionId: string,
+    seq?: number
+  ): Promise<SessionReadResponse> {
+    const body = typeof seq === 'number' && Number.isFinite(seq) && seq > 0 ? { seq } : {};
+    return requestJson<SessionReadResponse>(
+      target,
+      'POST',
+      ['api', 'v1', 'sessions', sessionId, 'read'],
+      { body }
+    );
+  },
+
+  async exportSession(
+    target: BridgeTarget,
+    sessionId: string,
+    format: 'markdown' | 'json' = 'markdown'
+  ): Promise<{ content: string; contentType: string; format: 'markdown' | 'json' }> {
+    const url = buildUrl(target.baseUrl, ['api', 'v1', 'sessions', sessionId, 'export'], {
+      format,
+    });
+    const resp = await bridgeHttpRequest({
+      method: 'GET',
+      url,
+      token: target.token,
+      bypass_proxy: true,
+    });
+    if (resp.status < 200 || resp.status >= 300) {
+      throw parseError(resp.status, resp.body);
+    }
+    return {
+      content: resp.body,
+      contentType:
+        resp.content_type ||
+        (format === 'json' ? 'application/json; charset=utf-8' : 'text/markdown; charset=utf-8'),
+      format,
+    };
   },
 
   async getSessionEvents(
@@ -801,7 +874,7 @@ export const bridgeClient = {
   async listProjectFiles(
     target: BridgeTarget,
     projectId: string,
-    opts?: { path?: string; q?: string; limit?: number }
+    opts?: { path?: string; q?: string; limit?: number; refresh?: boolean }
   ): Promise<ProjectFilesResponse> {
     const raw = await requestJson<Partial<ProjectFilesResponse>>(
       target,
@@ -812,6 +885,7 @@ export const bridgeClient = {
           path: opts?.path,
           q: opts?.q,
           limit: opts?.limit,
+          refresh: opts?.refresh ? '1' : undefined,
         },
       }
     );

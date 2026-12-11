@@ -16,6 +16,7 @@ import type {
   TurnMetrics,
 } from '../types/models';
 import { normalizeSlashCommands, parseSessionConfigOptions } from '../api/bridgeClient';
+import { hasForbiddenGeminiSegment } from '../utils/fileLinkResolver';
 import { formatDurationMs, mergeContextUsage, normalizeContextUsage } from '../utils/format';
 import {
   MAX_STREAM_CHUNK_GAP_MS,
@@ -136,12 +137,6 @@ const TOOL_PATH_KEYS = [
 
 const INLINE_PATH_RE =
   /(?:[A-Za-z]:\\|\/|\.\.?\/|[\w.-]+\/)[\w./\\-]+\.[A-Za-z0-9]{1,12}/;
-
-function hasForbiddenGeminiSegment(rawPath: string): boolean {
-  return rawPath
-    .split(/[\\/]+/)
-    .some((seg) => seg.replace(/[. ]+$/, '').toLowerCase() === '.gemini');
-}
 
 function sanitizeCandidateToolPath(raw: string): string | null {
   const clean = raw.trim().replace(/^['"`(]+|['"`),:;]+$/g, '');
@@ -489,10 +484,10 @@ export function extractAgentActivity(payload: Record<string, unknown> | null): A
   };
 }
 
-function mergeConfigUpdate(
+export function mergeConfigUpdate(
   current: SessionConfigOptions | null,
   body: Record<string, unknown>,
-  outer: Record<string, unknown>
+  outer: Record<string, unknown> = {}
 ): SessionConfigOptions {
   const base: SessionConfigOptions = current ?? {
     config_options: [],
@@ -507,12 +502,20 @@ function mergeConfigUpdate(
       strField(body, 'current_mode_id', 'currentModeId', 'mode') ??
       strField(outer, 'current_mode_id', 'currentModeId', 'mode') ??
       base.current_mode_id,
+    auto_approve_all:
+      body.auto_approve_all ??
+      body.autoApproveAll ??
+      outer.auto_approve_all ??
+      outer.autoApproveAll,
   });
+  const nextAutoApprove =
+    parsed.auto_approve_all !== undefined ? parsed.auto_approve_all : base.auto_approve_all;
 
   return {
     config_options: parsed.config_options.length > 0 ? parsed.config_options : base.config_options,
     modes: parsed.modes.length > 0 ? parsed.modes : base.modes,
     current_mode_id: parsed.current_mode_id ?? base.current_mode_id,
+    ...(nextAutoApprove !== undefined ? { auto_approve_all: nextAutoApprove } : {}),
   };
 }
 
