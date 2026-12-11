@@ -1,4 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+  type TouchEvent as ReactTouchEvent,
+  type WheelEvent as ReactWheelEvent,
+} from 'react';
 import {
   ArrowDown,
   ArrowLeft,
@@ -36,7 +47,268 @@ import { PermissionBar } from './PermissionBar';
 import { CheckpointTurnFooter, TimelineEntryView } from './TimelineItems';
 import { TurnOutlineRail, type TurnOutlineItem } from './TurnOutlineRail';
 
+export const STICKY_BOTTOM_THRESHOLD_PX = 48;
+export const SCROLL_POSITION_EPSILON_PX = 1.5;
 const JUMP_PILL_MIN_SCROLL_DISTANCE_PX = 160;
+const PROGRAMMATIC_SCROLL_GRACE_MS = 160;
+const TOUCH_DIRECTION_SLOP_PX = 2;
+
+export interface ScrollMetrics {
+  scrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+}
+
+export interface StickyScrollState {
+  isPinned: boolean;
+  upwardIntent: boolean;
+  lastMetrics: ScrollMetrics | null;
+  pendingProgrammaticTargetTop: number | null;
+  pendingProgrammaticExpiresAtMs: number;
+}
+
+export interface ScrollReconcileResult {
+  nextState: StickyScrollState;
+  wasProgrammatic: boolean;
+}
+
+function getNowMs(): number {
+  return typeof performance !== 'undefined' ? performance.now() : Date.now();
+}
+
+function readScrollMetrics(el: Pick<HTMLElement, 'scrollTop' | 'scrollHeight' | 'clientHeight'>): ScrollMetrics {
+  return {
+    scrollTop: el.scrollTop,
+    scrollHeight: el.scrollHeight,
+    clientHeight: el.clientHeight,
+  };
+}
+
+function isEditableEventTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const el = target as { tagName?: string; isContentEditable?: boolean };
+  if (el.isContentEditable) return true;
+  const tag = el.tagName?.toUpperCase();
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+
+export function getMaxScrollTop(metrics: ScrollMetrics): number {
+  return Math.max(0, metrics.scrollHeight - metrics.clientHeight);
+}
+
+export function getDistanceFromBottom(metrics: ScrollMetrics): number {
+  return Math.max(0, metrics.scrollHeight - metrics.scrollTop - metrics.clientHeight);
+}
+
+export function isAtStickyBottom(
+  metrics: ScrollMetrics,
+  thresholdPx: number = STICKY_BOTTOM_THRESHOLD_PX
+): boolean {
+  return getDistanceFromBottom(metrics) <= thresholdPx;
+}
+
+export function canScrollVertically(metrics: ScrollMetrics): boolean {
+  return getMaxScrollTop(metrics) > SCROLL_POSITION_EPSILON_PX;
+}
+
+export function createInitialStickyScrollState(initialPinned = true): StickyScrollState {
+  return {
+    isPinned: initialPinned,
+    upwardIntent: false,
+    lastMetrics: null,
+    pendingProgrammaticTargetTop: null,
+    pendingProgrammaticExpiresAtMs: 0,
+  };
+}
+
+export function clearPendingProgrammaticScroll(state: StickyScrollState): StickyScrollState {
+  if (state.pendingProgrammaticTargetTop === null) return state;
+  return {
+    ...state,
+    pendingProgrammaticTargetTop: null,
+    pendingProgrammaticExpiresAtMs: 0,
+  };
+}
+
+export function markUserUpwardScrollIntent(
+  state: StickyScrollState,
+  metrics: ScrollMetrics,
+  allowUnpinWhenNotScrollable = false
+): StickyScrollState {
+  if (!allowUnpinWhenNotScrollable && !canScrollVertically(metrics)) {
+    return clearPendingProgrammaticScroll(state);
+  }
+  return {
+    isPinned: false,
+    upwardIntent: true,
+    lastMetrics: metrics,
+    pendingProgrammaticTargetTop: null,
+    pendingProgrammaticExpiresAtMs: 0,
+  };
+}
+
+export function markUserDownwardScrollIntent(
+  state: StickyScrollState,
+  metrics: ScrollMetrics,
+  thresholdPx: number = STICKY_BOTTOM_THRESHOLD_PX
+): StickyScrollState {
+  return {
+    ...state,
+    isPinned: state.isPinned || isAtStickyBottom(metrics, thresholdPx),
+    upwardIntent: false,
+    lastMetrics: state.lastMetrics ?? metrics,
+  };
+}
+
+export function recordProgrammaticBottomScroll(
+  state: StickyScrollState,
+  afterMetrics: ScrollMetrics,
+  didWriteScrollTop: boolean,
+  forcePin: boolean,
+  nowMs: number,
+  graceMs: number = PROGRAMMATIC_SCROLL_GRACE_MS
+): StickyScrollState {
+  const hasActivePending =
+    state.pendingProgrammaticTargetTop !== null && nowMs <= state.pendingProgrammaticExpiresAtMs;
+  return {
+    isPinned: forcePin ? true : state.isPinned,
+    upwardIntent: forcePin ? false : state.upwardIntent,
+    lastMetrics: afterMetrics,
+    pendingProgrammaticTargetTop: didWriteScrollTop
+      ? getMaxScrollTop(afterMetrics)
+      : hasActivePending
+        ? state.pendingProgrammaticTargetTop
+        : null,
+    pendingProgrammaticExpiresAtMs: didWriteScrollTop
+      ? nowMs + graceMs
+      : hasActivePending
+        ? state.pendingProgrammaticExpiresAtMs
+        : 0,
+  };
+}
+
+export function reconcileScrollEvent(
+  state: StickyScrollState,
+  metrics: ScrollMetrics,
+  nowMs: number,
+  thresholdPx: number = STICKY_BOTTOM_THRESHOLD_PX
+): ScrollReconcileResult {
+  // Consume delayed scroll events emitted by our own instant scrollTop write, unless
+  // the user already expressed upward intent or moved away from the programmatic target.
+  if (
+    state.pendingProgrammaticTargetTop !== null &&
+    nowMs <= state.pendingProgrammaticExpiresAtMs &&
+    !state.upwardIntent
+  ) {
+    const targetTop = state.pendingProgrammaticTargetTop;
+    const matchesTarget =
+      Math.abs(metrics.scrollTop - targetTop) <= SCROLL_POSITION_EPSILON_PX ||
+      (metrics.scrollTop >= targetTop - SCROLL_POSITION_EPSILON_PX &&
+        getDistanceFromBottom(metrics) <= SCROLL_POSITION_EPSILON_PX);
+    if (matchesTarget) {
+      return {
+        nextState: {
+          isPinned: state.isPinned,
+          upwardIntent: false,
+          lastMetrics: metrics,
+          pendingProgrammaticTargetTop: null,
+          pendingProgrammaticExpiresAtMs: 0,
+        },
+        wasProgrammatic: true,
+      };
+    }
+  }
+
+  const distance = getDistanceFromBottom(metrics);
+  const maxTop = getMaxScrollTop(metrics);
+  const atThreshold = distance <= thresholdPx;
+  const atExactBottom = distance <= SCROLL_POSITION_EPSILON_PX;
+
+  if (maxTop <= SCROLL_POSITION_EPSILON_PX) {
+    return {
+      nextState: {
+        isPinned: true,
+        upwardIntent: false,
+        lastMetrics: metrics,
+        pendingProgrammaticTargetTop: null,
+        pendingProgrammaticExpiresAtMs: 0,
+      },
+      wasProgrammatic: false,
+    };
+  }
+
+  const prev = state.lastMetrics;
+  const hasPriorLayout =
+    prev !== null &&
+    (prev.scrollHeight > SCROLL_POSITION_EPSILON_PX ||
+      prev.clientHeight > SCROLL_POSITION_EPSILON_PX);
+
+  if (!hasPriorLayout) {
+    return {
+      nextState: {
+        isPinned: !state.upwardIntent && atThreshold,
+        upwardIntent: state.upwardIntent,
+        lastMetrics: metrics,
+        pendingProgrammaticTargetTop: null,
+        pendingProgrammaticExpiresAtMs: 0,
+      },
+      wasProgrammatic: false,
+    };
+  }
+
+  const scrollTopDelta = metrics.scrollTop - prev.scrollTop;
+  const scrollHeightDelta = metrics.scrollHeight - prev.scrollHeight;
+  const prevMaxTop = getMaxScrollTop(prev);
+  const clampedByShrink = maxTop < prevMaxTop - SCROLL_POSITION_EPSILON_PX && atExactBottom;
+  const movedUp = scrollTopDelta < -SCROLL_POSITION_EPSILON_PX && !clampedByShrink;
+  const movedDown = scrollTopDelta > SCROLL_POSITION_EPSILON_PX;
+  const stationary = Math.abs(scrollTopDelta) <= SCROLL_POSITION_EPSILON_PX;
+  const anchorCompensatedGrowth =
+    movedDown &&
+    prevMaxTop > SCROLL_POSITION_EPSILON_PX &&
+    scrollHeightDelta > SCROLL_POSITION_EPSILON_PX &&
+    scrollTopDelta <= scrollHeightDelta + SCROLL_POSITION_EPSILON_PX;
+
+  let nextPinned = state.isPinned;
+  let nextUpwardIntent = state.upwardIntent;
+
+  if (state.isPinned) {
+    if (movedUp || state.upwardIntent) {
+      nextPinned = false;
+      nextUpwardIntent = true;
+    } else if (atThreshold || clampedByShrink || stationary || anchorCompensatedGrowth) {
+      nextPinned = true;
+      nextUpwardIntent = false;
+    } else {
+      nextPinned = false;
+      nextUpwardIntent = false;
+    }
+  } else if (movedUp) {
+    nextPinned = false;
+    nextUpwardIntent = true;
+  } else if (movedDown) {
+    nextUpwardIntent = false;
+    nextPinned = atThreshold;
+  } else if (
+    !state.upwardIntent &&
+    atExactBottom &&
+    maxTop < prevMaxTop - SCROLL_POSITION_EPSILON_PX
+  ) {
+    nextPinned = true;
+    nextUpwardIntent = false;
+  }
+
+  return {
+    nextState: {
+      isPinned: nextPinned,
+      upwardIntent: nextUpwardIntent,
+      lastMetrics: metrics,
+      pendingProgrammaticTargetTop: null,
+      pendingProgrammaticExpiresAtMs: 0,
+    },
+    wasProgrammatic: false,
+  };
+}
 
 function isErrorChatItem(item: ChatItem): boolean {
   if (item.kind === 'error_notice') return true;
@@ -231,10 +503,13 @@ export function ChatCanvas() {
   const approvalHostRef = useRef<HTMLDivElement>(null);
   const prevItemCountRef = useRef(displayItems.length);
   const prevTailLenRef = useRef(0);
+  const stickyStateRef = useRef<StickyScrollState>(createInitialStickyScrollState(true));
+  const lastTouchYRef = useRef<number | null>(null);
   const pendingInitialScrollKeyRef = useRef<string | null>(null);
   const seenOptimisticIdsRef = useRef<Set<string>>(new Set());
   const lastHandledSendNonceRef = useRef<number>(localPromptSend?.nonce ?? 0);
 
+  const [isPinnedToBottom, setIsPinnedToBottom] = useState(true);
   const [farFromBottom, setFarFromBottom] = useState(false);
   const [approvalPinnedVisible, setApprovalPinnedVisible] = useState(false);
   const [viewportWidth, setViewportWidth] = useState(0);
@@ -250,18 +525,56 @@ export function ChatCanvas() {
     return rect.top >= 0 && rect.bottom <= window.innerHeight + 4;
   }, []);
 
-  const syncScrollMetrics = useCallback(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const atBottom = distanceFromBottom < 80;
-    const isFar = distanceFromBottom >= JUMP_PILL_MIN_SCROLL_DISTANCE_PX;
-    setFarFromBottom(isFar);
-    const nextH = Math.round(el.clientHeight);
-    setScrollClientHeight((prev) => (prev === nextH ? prev : nextH));
-    setApprovalPinnedVisible(measureApprovalVisible());
-    if (atBottom) setUnseenUpdates(0);
-  }, [measureApprovalVisible]);
+  const syncScrollMetrics = useCallback(
+    (recordLastMetrics = true) => {
+      const el = scrollRef.current;
+      if (!el) return;
+      const metrics = readScrollMetrics(el);
+      if (recordLastMetrics) {
+        stickyStateRef.current = {
+          ...stickyStateRef.current,
+          lastMetrics: metrics,
+        };
+      }
+      const distanceFromBottom = getDistanceFromBottom(metrics);
+      const isFar = distanceFromBottom >= JUMP_PILL_MIN_SCROLL_DISTANCE_PX;
+      setFarFromBottom(isFar);
+      const nextH = Math.round(metrics.clientHeight);
+      setScrollClientHeight((prev) => (prev === nextH ? prev : nextH));
+      setApprovalPinnedVisible(measureApprovalVisible());
+      if (stickyStateRef.current.isPinned && isAtStickyBottom(metrics)) {
+        setUnseenUpdates(0);
+      }
+    },
+    [measureApprovalVisible]
+  );
+
+  const applyBottomScrollInstant = useCallback(
+    (el: HTMLDivElement, forcePin: boolean) => {
+      const before = readScrollMetrics(el);
+      const needsWrite = getDistanceFromBottom(before) > SCROLL_POSITION_EPSILON_PX;
+      if (needsWrite) {
+        el.scrollTop = el.scrollHeight;
+      }
+      const after = readScrollMetrics(el);
+      stickyStateRef.current = recordProgrammaticBottomScroll(
+        stickyStateRef.current,
+        after,
+        needsWrite,
+        forcePin,
+        getNowMs()
+      );
+      if (forcePin) {
+        setIsPinnedToBottom(true);
+      }
+      setFarFromBottom(false);
+      setUnseenUpdates(0);
+      const nextH = Math.round(after.clientHeight);
+      setScrollClientHeight((prev) => (prev === nextH ? prev : nextH));
+      setApprovalPinnedVisible(measureApprovalVisible());
+    },
+    [measureApprovalVisible]
+  );
 
   // Hydrate recorded checkpoints for live sessions (graceful no-op on 404/405 legacy bridges)
   useEffect(() => {
@@ -283,14 +596,17 @@ export function ChatCanvas() {
     loadCheckpoints,
   ]);
 
-  // Schedule one-shot initial scroll & reset transient banners on session switch
-  useEffect(() => {
+  // Start pinned at bottom with a cancellable one-shot initial scroll & reset transient banners on session switch
+  useLayoutEffect(() => {
+    stickyStateRef.current = createInitialStickyScrollState(true);
+    lastTouchYRef.current = null;
     pendingInitialScrollKeyRef.current = key || null;
     seenOptimisticIdsRef.current = new Set(
       displayItems
         .filter((item) => item.kind === 'user_message' && item.id.startsWith('opt_'))
         .map((item) => item.id)
     );
+    setIsPinnedToBottom(true);
     setFarFromBottom(false);
     setUnseenUpdates(0);
     setRewindNoticeVisible(false);
@@ -303,11 +619,12 @@ export function ChatCanvas() {
 
   const hasTimelineContent = entries.length > 0;
 
-  // Expose live measured footer dock height as `--composer-height` & recompute overflow without forcing scroll
+  // Expose live measured footer dock height as `--composer-height` and follow bottom only while pinned
   useEffect(() => {
     const mainEl = mainRef.current;
     const dockEl = footerDockRef.current;
     const hostEl = viewportHostRef.current;
+    const scrollEl = scrollRef.current;
     const contentEl = scrollContentRef.current;
     if (!mainEl || !dockEl) return;
     const syncLayout = () => {
@@ -316,16 +633,23 @@ export function ChatCanvas() {
         const nextWidth = Math.round(hostEl.getBoundingClientRect().width);
         setViewportWidth((prev) => (prev === nextWidth ? prev : nextWidth));
       }
-      syncScrollMetrics();
+      const scroller = scrollRef.current;
+      if (!scroller) return;
+      if (stickyStateRef.current.isPinned && pendingInitialScrollKeyRef.current === null) {
+        applyBottomScrollInstant(scroller, false);
+      } else {
+        syncScrollMetrics(pendingInitialScrollKeyRef.current === null);
+      }
     };
     syncLayout();
     if (typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(syncLayout);
     ro.observe(dockEl);
     if (hostEl) ro.observe(hostEl);
+    if (scrollEl) ro.observe(scrollEl);
     if (contentEl) ro.observe(contentEl);
     return () => ro.disconnect();
-  }, [syncScrollMetrics, hasTimelineContent]);
+  }, [applyBottomScrollInstant, syncScrollMetrics, hasTimelineContent]);
 
   useEffect(() => {
     setApprovalPinnedVisible(measureApprovalVisible());
@@ -336,7 +660,7 @@ export function ChatCanvas() {
 
   useStickyPromptClip(scrollRef, key, turnSections.length, stickyEnabled);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const tail = displayItems[displayItems.length - 1];
     const tailLen = tail && 'text' in tail ? tail.text.length : 0;
     const added = Math.max(0, displayItems.length - prevItemCountRef.current);
@@ -347,7 +671,7 @@ export function ChatCanvas() {
 
     const el = scrollRef.current;
 
-    // 1. One-shot initial load/hydration scroll for an opened/switched session
+    // 1. One-shot initial load/hydration scroll for an opened/switched session (unless user scrolled away first)
     if (pendingInitialScrollKeyRef.current !== null && pendingInitialScrollKeyRef.current === key) {
       if (displayItems.length > 0) {
         pendingInitialScrollKeyRef.current = null;
@@ -360,16 +684,18 @@ export function ChatCanvas() {
           lastHandledSendNonceRef.current = localPromptSend.nonce;
         }
         if (el) {
-          el.scrollTop = el.scrollHeight;
+          applyBottomScrollInstant(el, true);
+        } else {
+          setIsPinnedToBottom(true);
+          setFarFromBottom(false);
+          setUnseenUpdates(0);
+          setApprovalPinnedVisible(measureApprovalVisible());
         }
-        setFarFromBottom(false);
-        setUnseenUpdates(0);
-        setApprovalPinnedVisible(measureApprovalVisible());
       }
       return;
     }
 
-    // 2. Explicit local prompt send scroll (never triggered by async hydration or streaming)
+    // 2. Explicit local prompt send re-pins and scrolls to bottom (never triggered by hydration or remote/streaming updates)
     let hasNewLocalOptimistic = false;
     for (const item of displayItems) {
       if (item.kind === 'user_message' && item.id.startsWith('opt_')) {
@@ -389,36 +715,37 @@ export function ChatCanvas() {
     }
     if (hasNewLocalOptimistic || hasNewLocalSendSignal) {
       if (el) {
-        el.scrollTop = el.scrollHeight;
+        applyBottomScrollInstant(el, true);
+      } else {
+        stickyStateRef.current = {
+          ...stickyStateRef.current,
+          isPinned: true,
+          upwardIntent: false,
+        };
+        setIsPinnedToBottom(true);
+        setFarFromBottom(false);
+        setUnseenUpdates(0);
+        setApprovalPinnedVisible(measureApprovalVisible());
       }
-      setFarFromBottom(false);
-      setUnseenUpdates(0);
-      setApprovalPinnedVisible(measureApprovalVisible());
       return;
     }
 
-    // Streaming/output growth: never force-scroll; recompute overflow & unseen badge instead
-    if (el) {
-      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-      const atBottom = distanceFromBottom < 80;
-      const isFar = distanceFromBottom >= JUMP_PILL_MIN_SCROLL_DISTANCE_PX;
-      setFarFromBottom(isFar);
-      const nextH = Math.round(el.clientHeight);
-      setScrollClientHeight((prev) => (prev === nextH ? prev : nextH));
-      setApprovalPinnedVisible(measureApprovalVisible());
-      if (atBottom) {
-        setUnseenUpdates(0);
-      } else if (added > 0) {
-        setUnseenUpdates((n) => n + added);
-      } else if (tailGrew) {
-        setUnseenUpdates((n) => Math.max(1, n));
+    // 3. Sticky-bottom follow while already pinned at the bottom
+    if (stickyStateRef.current.isPinned) {
+      if (el) {
+        applyBottomScrollInstant(el, false);
       }
-    } else if (added > 0) {
+      return;
+    }
+
+    // 4. Unpinned while user reads earlier messages: never snap downward; refresh overflow & unseen badge
+    syncScrollMetrics();
+    if (added > 0) {
       setUnseenUpdates((n) => n + added);
     } else if (tailGrew) {
       setUnseenUpdates((n) => Math.max(1, n));
     }
-  }, [displayItems, entries, key, localPromptSend, measureApprovalVisible]);
+  }, [applyBottomScrollInstant, displayItems, entries, key, localPromptSend, measureApprovalVisible, syncScrollMetrics]);
 
   const cancelPendingInitialScroll = useCallback(() => {
     if (pendingInitialScrollKeyRef.current !== null) {
@@ -426,26 +753,154 @@ export function ChatCanvas() {
     }
   }, []);
 
+  const handleUpwardScrollIntent = useCallback(
+    (el: HTMLDivElement) => {
+      const hadPendingInitial = pendingInitialScrollKeyRef.current !== null;
+      cancelPendingInitialScroll();
+      const next = markUserUpwardScrollIntent(
+        stickyStateRef.current,
+        readScrollMetrics(el),
+        hadPendingInitial
+      );
+      stickyStateRef.current = next;
+      setIsPinnedToBottom(next.isPinned);
+    },
+    [cancelPendingInitialScroll]
+  );
+
+  const handleDownwardScrollIntent = useCallback((el: HTMLDivElement) => {
+    const next = markUserDownwardScrollIntent(stickyStateRef.current, readScrollMetrics(el));
+    stickyStateRef.current = next;
+    setIsPinnedToBottom(next.isPinned);
+    if (next.isPinned) {
+      setUnseenUpdates(0);
+    }
+  }, []);
+
+  const handleWheel = useCallback(
+    (e: ReactWheelEvent<HTMLDivElement>) => {
+      const el = scrollRef.current;
+      if (!el) return;
+      if (e.deltaY < 0) {
+        handleUpwardScrollIntent(el);
+      } else if (e.deltaY > 0) {
+        handleDownwardScrollIntent(el);
+      }
+    },
+    [handleDownwardScrollIntent, handleUpwardScrollIntent]
+  );
+
+  const handlePointerDown = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const hasGutterScrollbar = el.offsetWidth > el.clientWidth;
+    const onVerticalScrollbar =
+      hasGutterScrollbar &&
+      rect.width > 0 &&
+      (e.clientX >= rect.left + el.clientWidth || e.clientX <= rect.left);
+    if (onVerticalScrollbar) {
+      stickyStateRef.current = clearPendingProgrammaticScroll(stickyStateRef.current);
+    }
+  }, []);
+
+  const handleTouchStart = useCallback((e: ReactTouchEvent<HTMLDivElement>) => {
+    if (e.touches.length > 0) {
+      lastTouchYRef.current = e.touches[0].clientY;
+    }
+  }, []);
+
+  const handleTouchMove = useCallback(
+    (e: ReactTouchEvent<HTMLDivElement>) => {
+      const el = scrollRef.current;
+      if (!el || e.touches.length === 0) return;
+      const currentY = e.touches[0].clientY;
+      const prevY = lastTouchYRef.current;
+      lastTouchYRef.current = currentY;
+      if (prevY === null) return;
+      // Dragging a finger downward pulls older content into view (scrolls upward).
+      if (currentY > prevY + TOUCH_DIRECTION_SLOP_PX) {
+        handleUpwardScrollIntent(el);
+      } else if (currentY < prevY - TOUCH_DIRECTION_SLOP_PX) {
+        handleDownwardScrollIntent(el);
+      }
+    },
+    [handleDownwardScrollIntent, handleUpwardScrollIntent]
+  );
+
+  const handleTouchEnd = useCallback(() => {
+    lastTouchYRef.current = null;
+  }, []);
+
+  const handleKeyDown = useCallback(
+    (e: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (e.altKey || isEditableEventTarget(e.target)) return;
+      const el = scrollRef.current;
+      if (!el) return;
+      if (
+        e.key === 'ArrowUp' ||
+        e.key === 'PageUp' ||
+        e.key === 'Home' ||
+        (e.key === ' ' && e.shiftKey)
+      ) {
+        handleUpwardScrollIntent(el);
+      } else if (
+        e.key === 'ArrowDown' ||
+        e.key === 'PageDown' ||
+        e.key === 'End' ||
+        (e.key === ' ' && !e.shiftKey)
+      ) {
+        handleDownwardScrollIntent(el);
+      }
+    },
+    [handleDownwardScrollIntent, handleUpwardScrollIntent]
+  );
+
   const handleScroll = useCallback(() => {
-    cancelPendingInitialScroll();
-    syncScrollMetrics();
-  }, [cancelPendingInitialScroll, syncScrollMetrics]);
+    const el = scrollRef.current;
+    if (!el) return;
+    const metrics = readScrollMetrics(el);
+    const hadPendingInitial = pendingInitialScrollKeyRef.current !== null;
+    const baseState = hadPendingInitial
+      ? { ...stickyStateRef.current, lastMetrics: null }
+      : stickyStateRef.current;
+    const { nextState, wasProgrammatic } = reconcileScrollEvent(baseState, metrics, getNowMs());
+    stickyStateRef.current = nextState;
+    if (!wasProgrammatic && canScrollVertically(metrics)) {
+      cancelPendingInitialScroll();
+    }
+    setIsPinnedToBottom(nextState.isPinned);
+    const distanceFromBottom = getDistanceFromBottom(metrics);
+    setFarFromBottom(distanceFromBottom >= JUMP_PILL_MIN_SCROLL_DISTANCE_PX);
+    const nextH = Math.round(metrics.clientHeight);
+    setScrollClientHeight((prev) => (prev === nextH ? prev : nextH));
+    setApprovalPinnedVisible(measureApprovalVisible());
+    if (nextState.isPinned && isAtStickyBottom(metrics)) {
+      setUnseenUpdates(0);
+    }
+  }, [cancelPendingInitialScroll, measureApprovalVisible]);
 
   const scrollToBottom = useCallback(() => {
     cancelPendingInitialScroll();
     const el = scrollRef.current;
     if (el) {
-      el.scrollTo?.({ top: el.scrollHeight, behavior: 'smooth' });
-      if (!el.scrollTo) el.scrollTop = el.scrollHeight;
+      applyBottomScrollInstant(el, true);
+      return;
     }
+    stickyStateRef.current = {
+      ...stickyStateRef.current,
+      isPinned: true,
+      upwardIntent: false,
+    };
+    setIsPinnedToBottom(true);
     setFarFromBottom(false);
     setUnseenUpdates(0);
-  }, [cancelPendingInitialScroll]);
+  }, [applyBottomScrollInstant, cancelPendingInitialScroll]);
 
   const jumpToApproval = useCallback(() => {
-    const stackEl = approvalHostRef.current?.querySelector<HTMLElement>('[data-approval-stack]');
-    stackEl?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     scrollToBottom();
+    const stackEl = approvalHostRef.current?.querySelector<HTMLElement>('[data-approval-stack]');
+    stackEl?.scrollIntoView?.({ block: 'nearest', behavior: 'auto' });
   }, [scrollToBottom]);
 
   // Stabilized callbacks preserving React.memo across streaming updates
@@ -505,7 +960,8 @@ export function ChatCanvas() {
   const proxyPendingReload = Boolean(activeServer?.proxyStatus?.reload_pending);
   const hasPendingApproval = activeSessionPerms.length > 0;
   const showApprovalJump = hasPendingApproval && !approvalPinnedVisible;
-  const showJumpPill = farFromBottom && Boolean(activeSession) && entries.length > 0;
+  const showJumpPill =
+    !isPinnedToBottom && farFromBottom && Boolean(activeSession) && entries.length > 0;
   const isCompactScrollViewport = !stickyEnabled;
 
   return (
@@ -634,8 +1090,13 @@ export function ChatCanvas() {
         <div
           ref={scrollRef}
           onScroll={handleScroll}
-          onWheel={cancelPendingInitialScroll}
-          onTouchMove={cancelPendingInitialScroll}
+          onWheel={handleWheel}
+          onPointerDown={handlePointerDown}
+          onTouchStart={handleTouchStart}
+          onTouchMove={handleTouchMove}
+          onTouchEnd={handleTouchEnd}
+          onTouchCancel={handleTouchEnd}
+          onKeyDown={handleKeyDown}
           className="relative min-h-0 flex-1 overflow-y-auto px-6 py-4"
         >
           {!activeSession && entries.length === 0 ? (

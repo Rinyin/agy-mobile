@@ -342,7 +342,7 @@ describe('ChatCanvas dynamic jump pill', () => {
     expect(screen.getByTestId('jump-to-approval-pill')).toHaveTextContent('Jump to approval');
   });
 
-  it('does NOT force-scroll on streaming updates or ResizeObserver and reveals jump-to-bottom pill on overflow', () => {
+  it('follows streaming updates while pinned at bottom, stops once scrolled up, and re-pins on local prompt send', () => {
     const origRO = globalThis.ResizeObserver;
     const roCallbacks: Array<() => void> = [];
     globalThis.ResizeObserver = class {
@@ -430,8 +430,33 @@ describe('ChatCanvas dynamic jump pill', () => {
         set: scrollTopSetter,
       });
 
-      // Stream grows content past viewport while user is reading at top (scrollTop = 0)
+      // Stream grows content past viewport while already pinned at the bottom (400/400/0) -> auto-follows
       mockScrollHeight = 960;
+      act(() => {
+        useAppStore.setState({
+          chatItemsBySession: {
+            'local::sess_stream': [
+              initialItems[0],
+              {
+                ...(initialItems[1] as Extract<ChatItem, { kind: 'agent_message' }>),
+                text: 'Starting answer...\n'.repeat(20),
+              },
+            ],
+          },
+        });
+      });
+      expect(scrollTopSetter).toHaveBeenCalledWith(960);
+      expect(currentScrollTop).toBe(960);
+      expect(screen.queryByTestId('scroll-to-bottom-pill')).not.toBeInTheDocument();
+
+      // User scrolls up to inspect earlier content -> unpins immediately
+      fireEvent.wheel(scroller, { deltaY: -120 });
+      currentScrollTop = 0;
+      fireEvent.scroll(scroller);
+      scrollTopSetter.mockClear();
+
+      // Further streaming output while reading above must NOT force-scroll
+      mockScrollHeight = 1120;
       act(() => {
         useAppStore.setState({
           chatItemsBySession: {
@@ -445,15 +470,13 @@ describe('ChatCanvas dynamic jump pill', () => {
           },
         });
       });
-
-      // Must NOT force-scroll during streaming output
       expect(scrollTopSetter).not.toHaveBeenCalled();
       expect(currentScrollTop).toBe(0);
       // Calm jump-to-bottom pill surfaces automatically with unread count
       expect(screen.getByTestId('scroll-to-bottom-pill')).toBeInTheDocument();
       expect(screen.getByTestId('scroll-unread-count')).toHaveTextContent('1');
 
-      // ResizeObserver growth must also NOT force-scroll
+      // ResizeObserver growth while scrolled up must also NOT force-scroll
       mockScrollHeight = 1200;
       act(() => {
         roCallbacks.forEach((fn) => fn());
@@ -461,7 +484,7 @@ describe('ChatCanvas dynamic jump pill', () => {
       expect(scrollTopSetter).not.toHaveBeenCalled();
       expect(currentScrollTop).toBe(0);
 
-      // Explicit local optimistic prompt send DOES scroll to bottom
+      // Explicit local optimistic prompt send DOES scroll to bottom and re-pin
       act(() => {
         useAppStore.setState({
           chatItemsBySession: {
