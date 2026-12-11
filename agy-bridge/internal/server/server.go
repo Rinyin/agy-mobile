@@ -685,6 +685,11 @@ func (s *Server) onACPUpdate(pool string, upd *acp.NormalizedUpdate) {
 	if upd.SessionID != "" && s.dispatchEphemeralACPUpdate(upd) {
 		return
 	}
+	if upd.Kind == "available_commands" && upd.SessionID != "" && len(upd.AvailableCommands) > 0 && !s.shuttingDown.Load() && !s.isRetiredACPSession(upd.SessionID) {
+		persistCtx, persistCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		s.persistAvailableCommandsTemplate(persistCtx, upd.SessionID, upd.AvailableCommands)
+		persistCancel()
+	}
 	finish, ok := s.beginACPWriteInPool(upd.SessionID, pool)
 	if !ok {
 		return
@@ -1257,6 +1262,46 @@ func (s *Server) persistConfigTemplate(ctx context.Context, meta *acp.SessionMet
 	}
 }
 
+func (s *Server) resolveAvailableCommandsTemplate(ctx context.Context) []acp.AvailableCommand {
+	if s.warmPool != nil {
+		if cmds := s.warmPool.AvailableCommandsTemplate(); len(cmds) > 0 {
+			return cmds
+		}
+	}
+	if s.acpMgr != nil {
+		if cmds := acp.NormalizeAvailableCommands(s.acpMgr.CachedAvailableCommandsTemplate()); len(cmds) > 0 {
+			return cmds
+		}
+	}
+	if s.store == nil {
+		return nil
+	}
+	cmds, err := s.store.GetAvailableCommandsTemplate(ctx)
+	if err != nil {
+		s.logger.Warn("read available commands template failed", "err", err)
+		return nil
+	}
+	return cmds
+}
+
+func (s *Server) persistAvailableCommandsTemplate(ctx context.Context, sessionID string, cmds []acp.AvailableCommand) {
+	if s.store == nil || len(cmds) == 0 {
+		return
+	}
+	normalized := acp.NormalizeAvailableCommands(cmds)
+	if len(normalized) == 0 {
+		return
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+	}
+	if err := s.store.SaveAvailableCommandsTemplate(ctx, normalized); err != nil {
+		s.logger.Warn("persist available commands template failed", "session_id", sessionID, "err", err)
+	}
+}
+
 func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
@@ -1288,6 +1333,9 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	if tpl := s.resolveConfigTemplate(ctx); tpl != nil {
 		resp["config_template"] = tpl
+	}
+	if cmds := s.resolveAvailableCommandsTemplate(ctx); len(cmds) > 0 {
+		resp["available_commands"] = cmds
 	}
 	if s.warmPool != nil {
 		resp["warm_pool"] = s.warmPool.Snapshot()
@@ -1890,11 +1938,17 @@ func (s *Server) handlePrewarmSession(w http.ResponseWriter, r *http.Request) {
 	if s.warmPool != nil {
 		status = s.warmPool.Hint(pool, canonicalWarmProjectID(projectID), cwd)
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{
+	resp := map[string]any{
 		"status":     status,
 		"pool":       pool,
 		"project_id": projectID,
-	})
+	}
+	cmdCtx, cmdCancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cmdCancel()
+	if cmds := s.resolveAvailableCommandsTemplate(cmdCtx); len(cmds) > 0 {
+		resp["available_commands"] = cmds
+	}
+	writeJSON(w, http.StatusAccepted, resp)
 }
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
@@ -2037,6 +2091,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 	committed = true
 	s.persistConfigTemplate(ctx, meta)
+	s.persistAvailableCommandsTemplate(ctx, sess.SessionID, cmds)
 	if s.warmPool != nil {
 		resumedSeed := s.warmPool.syncAuthFromManager()
 		if !useWorktree && !resumedSeed && !usedWarmClaim {
@@ -2239,6 +2294,7 @@ func (s *Server) handleActivateSession(w http.ResponseWriter, r *http.Request) {
 	if len(cmds) == 0 && acpSessionID != sessionID {
 		cmds = s.acpMgr.CachedAvailableCommands(sessionID)
 	}
+	s.persistAvailableCommandsTemplate(ctx, sessionID, cmds)
 	if createdChild {
 		s.emitEvent(sessionID, "session.created", map[string]any{"session": sess})
 	}
@@ -3561,6 +3617,7 @@ func (s *Server) handlePatchSessionConfig(w http.ResponseWriter, r *http.Request
 	if len(cmds) == 0 && acpSessionID != sessionID {
 		cmds = s.acpMgr.CachedAvailableCommands(sessionID)
 	}
+	s.persistAvailableCommandsTemplate(ctx, sessionID, cmds)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"session":            sess,
 		"session_id":         sessionID,

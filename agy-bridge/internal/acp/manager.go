@@ -379,6 +379,24 @@ func (m *PoolManager) CachedAvailableCommands(sessionID string) []AvailableComma
 	return cloneAvailableCommands(cmds)
 }
 
+// CachedAvailableCommandsTemplate returns a copy of the first non-empty cached slash
+// command list in deterministic sorted session-ID order, or nil if none is cached.
+func (m *PoolManager) CachedAvailableCommandsTemplate() []AvailableCommand {
+	m.metaMu.RLock()
+	defer m.metaMu.RUnlock()
+	ids := make([]string, 0, len(m.sessionCommands))
+	for id := range m.sessionCommands {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		if cmds := m.sessionCommands[id]; len(cmds) > 0 {
+			return cloneAvailableCommands(cmds)
+		}
+	}
+	return nil
+}
+
 // MirrorAvailableCommands copies cached slash commands from a backing ACP session ID
 // to a logical bridge session ID (used when a rewound session points to a fresh ACP session).
 func (m *PoolManager) MirrorAvailableCommands(fromSessionID, toSessionID string) {
@@ -1020,6 +1038,9 @@ func (m *PoolManager) setConfig(ctx context.Context, cl *RPCClient, meta *Sessio
 	}
 
 	m.metaMu.Lock()
+	if cmds, ok := m.sessionCommands[sessionID]; ok {
+		meta.AvailableCommands = cloneAvailableCommands(cmds)
+	}
 	m.sessionMetas[sessionID] = cloneSessionMeta(meta)
 	m.metaMu.Unlock()
 

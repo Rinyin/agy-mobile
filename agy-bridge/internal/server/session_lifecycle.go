@@ -220,6 +220,17 @@ func (s *Server) isCommittedACPSession(acpID string) bool {
 	return committed || aliased
 }
 
+func (s *Server) isRetiredACPSession(acpID string) bool {
+	sid := strings.TrimSpace(acpID)
+	if sid == "" {
+		return false
+	}
+	s.acpAliasMu.RLock()
+	_, retired := s.retiredACPIDs[sid]
+	s.acpAliasMu.RUnlock()
+	return retired
+}
+
 // retireWarmACPSession marks an unused/evicted warm ACP session retired both in memory and
 // in SQLite (when available), never disturbing an ID already owned by a committed session.
 func (s *Server) retireWarmACPSession(acpID string) {

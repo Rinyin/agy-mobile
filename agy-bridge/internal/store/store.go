@@ -39,9 +39,10 @@ const (
 	PermStatusResolved  = "resolved"
 	PermStatusCancelled = "cancelled"
 
-	prefRecentModel         = "recent_model"
-	prefRecentThinkingLevel = "recent_thinking_level"
-	prefConfigTemplate      = "session_config_template"
+	prefRecentModel               = "recent_model"
+	prefRecentThinkingLevel       = "recent_thinking_level"
+	prefConfigTemplate            = "session_config_template"
+	prefAvailableCommandsTemplate = "session_available_commands_template"
 )
 
 // RecentModelConfig holds the most recently used model and thinking intensity
@@ -1718,6 +1719,50 @@ ON CONFLICT(key) DO UPDATE SET
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if _, err := s.db.ExecContext(ctx, q, prefConfigTemplate, string(value), now); err != nil {
 		return fmt.Errorf("save config template: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) GetAvailableCommandsTemplate(ctx context.Context) ([]acp.AvailableCommand, error) {
+	var value string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT value FROM bridge_preferences WHERE key = ?;`, prefAvailableCommandsTemplate,
+	).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get available commands template: %w", err)
+	}
+	var cmds []acp.AvailableCommand
+	if err := json.Unmarshal([]byte(value), &cmds); err != nil {
+		return nil, fmt.Errorf("unmarshal available commands template: %w", err)
+	}
+	normalized := acp.NormalizeAvailableCommands(cmds)
+	if len(normalized) == 0 {
+		return nil, nil
+	}
+	return normalized, nil
+}
+
+func (s *Store) SaveAvailableCommandsTemplate(ctx context.Context, cmds []acp.AvailableCommand) error {
+	normalized := acp.NormalizeAvailableCommands(cmds)
+	if len(normalized) == 0 {
+		return nil
+	}
+	value, err := json.Marshal(normalized)
+	if err != nil {
+		return fmt.Errorf("marshal available commands template: %w", err)
+	}
+	const q = `
+INSERT INTO bridge_preferences (key, value, updated_at)
+VALUES (?, ?, ?)
+ON CONFLICT(key) DO UPDATE SET
+    value      = excluded.value,
+    updated_at = excluded.updated_at;`
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := s.db.ExecContext(ctx, q, prefAvailableCommandsTemplate, string(value), now); err != nil {
+		return fmt.Errorf("save available commands template: %w", err)
 	}
 	return nil
 }

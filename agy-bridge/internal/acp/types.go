@@ -844,20 +844,13 @@ func NormalizeSessionUpdate(paramsRaw json.RawMessage) (*NormalizedUpdate, bool)
 	}
 }
 
-func extractAvailableCommands(upd map[string]json.RawMessage) []AvailableCommand {
-	cmds := make([]AvailableCommand, 0)
-	rawList, ok := firstRaw(upd, "availableCommands", "available_commands", "commands")
-	if !ok {
-		return cmds
-	}
-	var items []map[string]json.RawMessage
-	if err := json.Unmarshal(rawList, &items); err != nil {
-		return cmds
-	}
-	seen := make(map[string]struct{}, len(items))
-	for _, it := range items {
-		name := strings.TrimSpace(extractString(it, "name", "command", "id"))
-		name = strings.TrimPrefix(name, "/")
+// NormalizeAvailableCommands trims command names and descriptions, strips a single
+// leading '/', omits blank names, and deduplicates case-insensitively in order.
+func NormalizeAvailableCommands(raw []AvailableCommand) []AvailableCommand {
+	cmds := make([]AvailableCommand, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, it := range raw {
+		name := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(it.Name), "/"))
 		if name == "" {
 			continue
 		}
@@ -866,13 +859,31 @@ func extractAvailableCommands(upd map[string]json.RawMessage) []AvailableCommand
 			continue
 		}
 		seen[key] = struct{}{}
-		desc := strings.TrimSpace(extractString(it, "description", "summary", "hint"))
 		cmds = append(cmds, AvailableCommand{
 			Name:        name,
-			Description: desc,
+			Description: strings.TrimSpace(it.Description),
 		})
 	}
 	return cmds
+}
+
+func extractAvailableCommands(upd map[string]json.RawMessage) []AvailableCommand {
+	rawList, ok := firstRaw(upd, "availableCommands", "available_commands", "commands")
+	if !ok {
+		return []AvailableCommand{}
+	}
+	var items []map[string]json.RawMessage
+	if err := json.Unmarshal(rawList, &items); err != nil {
+		return []AvailableCommand{}
+	}
+	parsed := make([]AvailableCommand, 0, len(items))
+	for _, it := range items {
+		parsed = append(parsed, AvailableCommand{
+			Name:        extractString(it, "name", "command", "id"),
+			Description: extractString(it, "description", "summary", "hint"),
+		})
+	}
+	return NormalizeAvailableCommands(parsed)
 }
 
 func normalizeToolStatus(raw string) string {

@@ -194,6 +194,49 @@ func (p *warmPool) ConfigTemplate() *acp.SessionConfigTemplate {
 	return nil
 }
 
+func (p *warmPool) AvailableCommandsTemplate() []acp.AvailableCommand {
+	if p == nil {
+		return nil
+	}
+	type candidate struct {
+		sessionID string
+		fallback  []acp.AvailableCommand
+	}
+	p.mu.Lock()
+	candidates := make([]candidate, 0, len(p.slots))
+	for _, sl := range p.slots {
+		if sl.claimed || sl.evicted || sl.state != warmStateReady {
+			continue
+		}
+		sid := strings.TrimSpace(sl.sessionID)
+		var fallback []acp.AvailableCommand
+		if sl.meta != nil {
+			if sid == "" {
+				sid = strings.TrimSpace(sl.meta.SessionID)
+			}
+			if len(sl.meta.AvailableCommands) > 0 {
+				fallback = append([]acp.AvailableCommand(nil), sl.meta.AvailableCommands...)
+			}
+		}
+		if sid == "" && len(fallback) == 0 {
+			continue
+		}
+		candidates = append(candidates, candidate{sessionID: sid, fallback: fallback})
+	}
+	p.mu.Unlock()
+	for _, cand := range candidates {
+		if cand.sessionID != "" && p.server != nil && p.server.acpMgr != nil {
+			if cmds := acp.NormalizeAvailableCommands(p.server.acpMgr.CachedAvailableCommands(cand.sessionID)); len(cmds) > 0 {
+				return cmds
+			}
+		}
+		if cmds := acp.NormalizeAvailableCommands(cand.fallback); len(cmds) > 0 {
+			return cmds
+		}
+	}
+	return nil
+}
+
 func isManagedWarmPool(pool string) bool {
 	trimmed := strings.TrimSpace(pool)
 	return trimmed == "" || trimmed == acp.PoolStandard || trimmed == acp.PoolSandbox
