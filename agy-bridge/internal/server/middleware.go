@@ -16,6 +16,7 @@ const (
 	CodeConflict        = "CONFLICT"
 	CodeUnauthorized    = "UNAUTHORIZED"
 	CodeAgyAuthRequired = "AGY_AUTH_REQUIRED"
+	CodeAgyStarting     = "agy_starting"
 	CodeSessionBusy     = "SESSION_BUSY"
 	CodeNotFound        = "NOT_FOUND"
 	CodeBadRequest      = "BAD_REQUEST"
@@ -45,6 +46,15 @@ func writeError(w http.ResponseWriter, status int, code, message string) {
 			Code:    code,
 			Message: message,
 		},
+	})
+}
+
+func writeAgyStartingError(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+		"error":     "agy runtime is still starting; please retry shortly",
+		"code":      CodeAgyStarting,
+		"retryable": true,
 	})
 }
 

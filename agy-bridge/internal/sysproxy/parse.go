@@ -177,7 +177,7 @@ func NormalizeManualProxyURL(raw string) (string, error) {
 	}
 	u, err := url.Parse(s)
 	if err != nil {
-		return "", fmt.Errorf("invalid proxy URL %q: %w", raw, err)
+		return "", fmt.Errorf("invalid proxy URL %q: %s", RedactProxyURL(raw), RedactText(err.Error()))
 	}
 	scheme := strings.ToLower(u.Scheme)
 	switch scheme {
@@ -188,9 +188,331 @@ func NormalizeManualProxyURL(raw string) (string, error) {
 		return "", fmt.Errorf("unsupported proxy scheme %q (expected http, https, socks5, socks5h, or socks4)", u.Scheme)
 	}
 	if u.Host == "" {
-		return "", fmt.Errorf("proxy URL %q is missing host", raw)
+		return "", fmt.Errorf("proxy URL %q is missing host", RedactProxyURL(raw))
 	}
 	return u.String(), nil
+}
+
+const redactedSecretSentinel = "***"
+
+var sensitiveProxyQueryKeys = map[string]struct{}{
+	"token":     {},
+	"key":       {},
+	"password":  {},
+	"pass":      {},
+	"auth":      {},
+	"secret":    {},
+	"sig":       {},
+	"signature": {},
+}
+
+var proxyURLSchemes = []string{"https://", "http://", "socks5h://", "socks5://", "socks4://", "socks://"}
+
+// RedactProxyURL masks embedded userinfo passwords and sensitive query parameter values
+// in a proxy or PAC URL with "***". Usernames are preserved when present
+// (e.g. "http://user:***@proxy.example:8080", or "http://***@proxy.example:8080" for password-only).
+func RedactProxyURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	hadScheme := strings.Contains(s, "://")
+	candidate := s
+	if !hadScheme {
+		if !strings.ContainsAny(s, "@?") {
+			return s
+		}
+		candidate = "http://" + s
+	}
+
+	u, err := url.Parse(candidate)
+	if err != nil || u.Host == "" {
+		redacted := redactRawProxyFallback(candidate)
+		if !hadScheme {
+			return strings.TrimPrefix(redacted, "http://")
+		}
+		return redacted
+	}
+
+	var b strings.Builder
+	if hadScheme {
+		b.WriteString(u.Scheme)
+		b.WriteString("://")
+	}
+	if u.User != nil {
+		user := u.User.Username()
+		_, hasPass := u.User.Password()
+		if hasPass {
+			if user != "" {
+				b.WriteString(url.User(user).String())
+				b.WriteByte(':')
+				b.WriteString(redactedSecretSentinel)
+			} else {
+				b.WriteString(redactedSecretSentinel)
+			}
+		} else if user != "" {
+			b.WriteString(url.User(user).String())
+		}
+		b.WriteByte('@')
+	}
+	b.WriteString(u.Host)
+	b.WriteString(u.EscapedPath())
+	if u.RawQuery != "" {
+		b.WriteByte('?')
+		b.WriteString(redactRawQuery(u.RawQuery))
+	}
+	if u.Fragment != "" {
+		b.WriteByte('#')
+		b.WriteString(u.EscapedFragment())
+	}
+	return b.String()
+}
+
+func redactRawProxyFallback(s string) string {
+	prefix := ""
+	rest := s
+	if idx := strings.Index(s, "://"); idx >= 0 {
+		prefix = s[:idx+3]
+		rest = s[idx+3:]
+	}
+	frag := ""
+	if fIdx := strings.IndexByte(rest, '#'); fIdx >= 0 {
+		frag = rest[fIdx:]
+		rest = rest[:fIdx]
+	}
+	query := ""
+	hasQuery := false
+	if qIdx := strings.IndexByte(rest, '?'); qIdx >= 0 {
+		query = redactRawQuery(rest[qIdx+1:])
+		hasQuery = true
+		rest = rest[:qIdx]
+	}
+	authEnd := strings.IndexByte(rest, '/')
+	authority := rest
+	pathPart := ""
+	if authEnd >= 0 {
+		authority = rest[:authEnd]
+		pathPart = rest[authEnd:]
+	}
+	if atIdx := strings.LastIndexByte(authority, '@'); atIdx >= 0 {
+		userinfo := authority[:atIdx]
+		host := authority[atIdx+1:]
+		if user, _, hasColon := strings.Cut(userinfo, ":"); hasColon {
+			if user != "" {
+				authority = user + ":" + redactedSecretSentinel + "@" + host
+			} else {
+				authority = redactedSecretSentinel + "@" + host
+			}
+		} else {
+			authority = redactedSecretSentinel + "@" + host
+		}
+	}
+	out := prefix + authority + pathPart
+	if hasQuery {
+		out += "?" + query
+	}
+	return out + frag
+}
+
+func redactRawQuery(rawQuery string) string {
+	if rawQuery == "" {
+		return ""
+	}
+	parts := strings.Split(rawQuery, "&")
+	changed := false
+	for i, part := range parts {
+		if part == "" {
+			continue
+		}
+		rawKey, _, hasEq := strings.Cut(part, "=")
+		if !hasEq {
+			continue
+		}
+		key := rawKey
+		if unesc, err := url.QueryUnescape(rawKey); err == nil {
+			key = unesc
+		}
+		if _, sensitive := sensitiveProxyQueryKeys[strings.ToLower(strings.TrimSpace(key))]; sensitive {
+			parts[i] = rawKey + "=" + redactedSecretSentinel
+			changed = true
+		}
+	}
+	if !changed {
+		return rawQuery
+	}
+	return strings.Join(parts, "&")
+}
+
+// URLHasCredentials reports whether raw embeds proxy userinfo credentials or sensitive query parameters.
+func URLHasCredentials(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	candidate := s
+	if !strings.Contains(s, "://") {
+		if !strings.ContainsAny(s, "@?") {
+			return false
+		}
+		candidate = "http://" + s
+	}
+	u, err := url.Parse(candidate)
+	if err != nil {
+		if idx := strings.Index(candidate, "://"); idx >= 0 {
+			rest := candidate[idx+3:]
+			if cut := strings.IndexAny(rest, "/?#"); cut >= 0 {
+				rest = rest[:cut]
+			}
+			if strings.ContainsRune(rest, '@') {
+				return true
+			}
+		}
+		return false
+	}
+	if u.User != nil {
+		if _, hasPass := u.User.Password(); hasPass {
+			return true
+		}
+	}
+	if u.RawQuery != "" && redactRawQuery(u.RawQuery) != u.RawQuery {
+		for _, part := range strings.Split(u.RawQuery, "&") {
+			rawKey, rawVal, hasEq := strings.Cut(part, "=")
+			if !hasEq || rawVal == "" {
+				continue
+			}
+			key := rawKey
+			if unesc, uerr := url.QueryUnescape(rawKey); uerr == nil {
+				key = unesc
+			}
+			if _, sensitive := sensitiveProxyQueryKeys[strings.ToLower(strings.TrimSpace(key))]; sensitive {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ShouldPreserveManualURL reports whether a newly submitted manual_url represents the unchanged
+// redacted projection of stored (or matches stored's scheme/host/port/username/path with the "***"
+// password sentinel), allowing callers to update sibling fields like manual_no_proxy without
+// overwriting stored proxy credentials.
+func ShouldPreserveManualURL(submitted, stored string) bool {
+	sub := strings.TrimSpace(submitted)
+	cur := strings.TrimSpace(stored)
+	if sub == "" || cur == "" || !URLHasCredentials(cur) {
+		return false
+	}
+	if sub == RedactProxyURL(cur) {
+		return true
+	}
+	curNorm := cur
+	if n, err := NormalizeManualProxyURL(cur); err == nil {
+		curNorm = n
+	}
+	subNorm := sub
+	if n, err := NormalizeManualProxyURL(sub); err == nil {
+		subNorm = n
+	}
+	if subNorm == RedactProxyURL(curNorm) {
+		return true
+	}
+	su, serr := url.Parse(subNorm)
+	cu, cerr := url.Parse(curNorm)
+	if serr != nil || cerr != nil || su.Host == "" || cu.Host == "" {
+		return false
+	}
+	if !strings.EqualFold(su.Scheme, cu.Scheme) || !strings.EqualFold(su.Host, cu.Host) || su.EscapedPath() != cu.EscapedPath() {
+		return false
+	}
+	if cu.User != nil {
+		cuUser := cu.User.Username()
+		_, cuHasPass := cu.User.Password()
+		if cuHasPass {
+			if su.User == nil {
+				return false
+			}
+			suUser := su.User.Username()
+			suPass, suHasPass := su.User.Password()
+			passwordSentinelMatch := (cuUser != "" && suUser == cuUser && suHasPass && suPass == redactedSecretSentinel) ||
+				(cuUser == "" && ((suUser == "" && suHasPass && suPass == redactedSecretSentinel) || (suUser == redactedSecretSentinel && !suHasPass)))
+			if !passwordSentinelMatch {
+				return false
+			}
+		} else if su.User == nil || su.User.Username() != cuUser {
+			return false
+		}
+	} else if su.User != nil {
+		return false
+	}
+	return queryMatchesOrPreservesRedacted(su.RawQuery, cu.RawQuery)
+}
+
+func queryMatchesOrPreservesRedacted(submittedQuery, storedQuery string) bool {
+	if submittedQuery == storedQuery {
+		return true
+	}
+	subParts := strings.Split(submittedQuery, "&")
+	curParts := strings.Split(storedQuery, "&")
+	if len(subParts) != len(curParts) {
+		return false
+	}
+	for i := range subParts {
+		if subParts[i] == curParts[i] {
+			continue
+		}
+		sk, sv, sHasEq := strings.Cut(subParts[i], "=")
+		ck, _, cHasEq := strings.Cut(curParts[i], "=")
+		if !sHasEq || !cHasEq || sk != ck || sv != redactedSecretSentinel {
+			return false
+		}
+		key := sk
+		if unesc, err := url.QueryUnescape(sk); err == nil {
+			key = unesc
+		}
+		if _, sensitive := sensitiveProxyQueryKeys[strings.ToLower(strings.TrimSpace(key))]; !sensitive {
+			return false
+		}
+	}
+	return true
+}
+
+// RedactText scans arbitrary log or error text and redacts embedded credentials or sensitive
+// query parameters in any http(s)/socks proxy URL occurrences.
+func RedactText(s string) string {
+	if s == "" || !strings.Contains(s, "://") {
+		return s
+	}
+	lower := strings.ToLower(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	pos := 0
+	for pos < len(s) {
+		best := -1
+		for _, scheme := range proxyURLSchemes {
+			if idx := strings.Index(lower[pos:], scheme); idx >= 0 {
+				cand := pos + idx
+				if best < 0 || cand < best {
+					best = cand
+				}
+			}
+		}
+		if best < 0 {
+			b.WriteString(s[pos:])
+			break
+		}
+		b.WriteString(s[pos:best])
+		end := best
+		for end < len(s) {
+			ch := s[end]
+			if ch <= ' ' || ch == '"' || ch == '\'' || ch == '`' || ch == '<' || ch == '>' || ch == ')' || ch == ']' || ch == ',' || ch == ';' {
+				break
+			}
+			end++
+		}
+		b.WriteString(RedactProxyURL(s[best:end]))
+		pos = end
+	}
+	return b.String()
 }
 
 // BuildChildEnv constructs the environment variable list for official `agy` child processes.

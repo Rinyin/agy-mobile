@@ -240,7 +240,7 @@ func TestSearchSessionsCandidateCap(t *testing.T) {
 		}
 	}
 	hits, truncated, err := st.SearchSessions(ctx, "needle", 20, false)
-	if err != nil || len(hits) != 1 || hits[0].SessionID != "burst" || truncated {
-		t.Fatalf("hits=%+v, truncated=%v, err=%v", hits, truncated, err)
+	if err != nil || len(hits) != 1 || hits[0].SessionID != "burst" || !truncated {
+		t.Fatalf("hits=%+v, truncated=%v, err=%v; want truncated=true", hits, truncated, err)
 	}
 }

@@ -848,6 +848,7 @@ func (m *PoolManager) activateSession(ctx context.Context, sessionID, cwd, pool 
 	}
 
 	m.metaMu.Lock()
+	delete(m.forgottenSessions, sessionID)
 	m.sessionPools[sessionID] = pool
 	if cmds := m.sessionCommands[sessionID]; len(cmds) > 0 && len(meta.AvailableCommands) == 0 {
 		meta.AvailableCommands = cloneAvailableCommands(cmds)
@@ -996,6 +997,16 @@ func (m *PoolManager) setConfig(ctx context.Context, cl *RPCClient, meta *Sessio
 		return nil
 	}
 
+	persistMeta := func() {
+		m.metaMu.Lock()
+		if cmds, ok := m.sessionCommands[sessionID]; ok {
+			meta.AvailableCommands = cloneAvailableCommands(cmds)
+		}
+		m.sessionMetas[sessionID] = cloneSessionMeta(meta)
+		m.metaMu.Unlock()
+	}
+	dirty := false
+
 	// Order matters per probe finding: changing model updates valid thought_level options.
 	if model != "" {
 		if err := applyConfigOption(meta.ModelConfigID(), model); err != nil {
@@ -1004,15 +1015,20 @@ func (m *PoolManager) setConfig(ctx context.Context, cl *RPCClient, meta *Sessio
 		if meta.CurrentModel == "" {
 			meta.CurrentModel = model
 		}
+		dirty = true
 	}
 
 	if thinkingLevel != "" {
 		if err := applyConfigOption(meta.ThinkingConfigID(), thinkingLevel); err != nil {
+			if dirty {
+				persistMeta()
+			}
 			return nil, err
 		}
 		if meta.CurrentThinkingLevel == "" {
 			meta.CurrentThinkingLevel = thinkingLevel
 		}
+		dirty = true
 	}
 
 	if mode != "" {
@@ -1025,6 +1041,9 @@ func (m *PoolManager) setConfig(ctx context.Context, cl *RPCClient, meta *Sessio
 		if err != nil {
 			// Fallback to config option "mode" if set_mode isn't accepted by a specific server.
 			if err2 := applyConfigOption("mode", mode); err2 != nil {
+				if dirty {
+					persistMeta()
+				}
 				return nil, m.classifyRPCErrorForClient(cl, err)
 			}
 		} else {
@@ -1037,13 +1056,7 @@ func (m *PoolManager) setConfig(ctx context.Context, cl *RPCClient, meta *Sessio
 		}
 	}
 
-	m.metaMu.Lock()
-	if cmds, ok := m.sessionCommands[sessionID]; ok {
-		meta.AvailableCommands = cloneAvailableCommands(cmds)
-	}
-	m.sessionMetas[sessionID] = cloneSessionMeta(meta)
-	m.metaMu.Unlock()
-
+	persistMeta()
 	return cloneSessionMeta(meta), nil
 }
 

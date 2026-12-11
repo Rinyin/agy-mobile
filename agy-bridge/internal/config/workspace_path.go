@@ -30,8 +30,69 @@ func normalizeWindowsNamespace(raw string) (string, error) {
 	return p, nil
 }
 
+// StripWindowsADSAndTrailing removes any NTFS Alternate Data Stream suffix (":...")
+// beyond a leading Windows drive prefix (e.g. "C:") and trims NTFS-ignored trailing
+// dots and ASCII spaces from a single path segment.
+func StripWindowsADSAndTrailing(seg string) string {
+	if len(seg) >= 2 && isASCIIAlpha(seg[0]) && seg[1] == ':' {
+		if len(seg) == 2 {
+			return seg
+		}
+		seg = seg[2:]
+	}
+	if idx := strings.IndexByte(seg, ':'); idx >= 0 {
+		seg = seg[:idx]
+	}
+	return strings.TrimRight(seg, ". ")
+}
+
+// HasNonDriveColon reports whether p contains an NTFS Alternate Data Stream (or stray)
+// colon ':' segment outside a leading Windows drive specifier ("X:").
+func HasNonDriveColon(p string) bool {
+	s := strings.ReplaceAll(p, `\`, "/")
+	wasUNC := false
+	if strings.HasPrefix(s, "//?/") || strings.HasPrefix(s, "//./") {
+		s = s[4:]
+		if len(s) >= 4 && strings.EqualFold(s[:4], "unc/") {
+			s = s[4:]
+			wasUNC = true
+		}
+	} else if strings.HasPrefix(s, "//") {
+		s = s[2:]
+		wasUNC = true
+	}
+	firstSeen := false
+	for _, part := range strings.Split(s, "/") {
+		if part == "" {
+			continue
+		}
+		if !firstSeen {
+			firstSeen = true
+			if !wasUNC && len(part) == 2 && isASCIIAlpha(part[0]) && part[1] == ':' {
+				continue
+			}
+		}
+		if strings.ContainsRune(part, ':') {
+			return true
+		}
+	}
+	return false
+}
+
+// HasGeminiSegment reports whether any path component references ".gemini",
+// ignoring case, NTFS trailing dots/spaces, and NTFS Alternate Data Stream suffixes.
+func HasGeminiSegment(p string) bool {
+	for _, part := range strings.Split(strings.ReplaceAll(p, `\`, "/"), "/") {
+		if strings.EqualFold(StripWindowsADSAndTrailing(part), ".gemini") {
+			return true
+		}
+	}
+	return false
+}
+
 // forbiddenWorkspaceLexical never probes a forbidden path. Check both slash
-// forms and NTFS aliases before any Lstat/Readlink of a candidate or link target.
+// forms and NTFS aliases (including ADS suffixes) before any Lstat/Readlink of a
+// candidate or link target.
 func forbiddenWorkspaceLexical(p string) bool {
 	if strings.ContainsRune(p, 0) {
 		return true
@@ -39,12 +100,10 @@ func forbiddenWorkspaceLexical(p string) bool {
 	if _, err := normalizeWindowsNamespace(p); err != nil {
 		return true
 	}
-	for _, part := range strings.Split(strings.ReplaceAll(p, `\`, "/"), "/") {
-		if strings.EqualFold(strings.TrimRight(part, ". "), ".gemini") {
-			return true
-		}
+	if HasNonDriveColon(p) {
+		return true
 	}
-	return false
+	return HasGeminiSegment(p)
 }
 
 func nativeWorkspacePath(raw string) (string, error) {

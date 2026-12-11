@@ -13,25 +13,38 @@ import (
 )
 
 const (
-	DefaultMaxEventsPerSession = 50000
-	DefaultRetentionInterval   = time.Hour
-	DefaultAttachmentTTL       = 7 * 24 * time.Hour
+	DefaultMaxEventsPerSession   = 50000
+	DefaultRetentionInterval     = time.Hour
+	DefaultRetentionInitialDelay = 60 * time.Second
+	DefaultCompactMinAge         = 7 * 24 * time.Hour
+	DefaultAttachmentTTL         = 7 * 24 * time.Hour
 )
 
 // RetentionOptions configures the background database and attachment cleanup worker.
 type RetentionOptions struct {
 	Interval            time.Duration
+	InitialDelay        time.Duration // 0 uses DefaultRetentionInitialDelay; < 0 runs immediately
+	CompactMinAge       time.Duration // 0 uses DefaultCompactMinAge; < 0 disables age guard
 	AttachmentTTL       time.Duration
 	MaxEventsPerSession int
 	UploadDir           string
 	Logger              *slog.Logger
+	OnTick              func(ctx context.Context)
 }
 
 // StartRetentionWorker launches a background goroutine that periodically cleans expired attachments,
-// compacts consecutive streaming chunk events, and prunes sessions exceeding MaxEventsPerSession.
+// compacts aged idle session chunk events, and prunes sessions exceeding MaxEventsPerSession.
+// The initial sweep is deferred by InitialDelay (default 60s) so daemon startup stays responsive.
 func (s *Store) StartRetentionWorker(ctx context.Context, opts RetentionOptions) {
 	if opts.Interval <= 0 {
 		opts.Interval = DefaultRetentionInterval
+	}
+	initialDelay := opts.InitialDelay
+	if initialDelay == 0 {
+		initialDelay = DefaultRetentionInitialDelay
+	}
+	if opts.CompactMinAge == 0 {
+		opts.CompactMinAge = DefaultCompactMinAge
 	}
 	if opts.AttachmentTTL <= 0 {
 		opts.AttachmentTTL = DefaultAttachmentTTL
@@ -45,10 +58,21 @@ func (s *Store) StartRetentionWorker(ctx context.Context, opts RetentionOptions)
 	}
 
 	go func() {
+		if initialDelay > 0 {
+			timer := time.NewTimer(initialDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		} else if ctx.Err() != nil {
+			return
+		}
+
 		ticker := time.NewTicker(opts.Interval)
 		defer ticker.Stop()
 
-		// Run one initial maintenance sweep shortly after startup.
 		s.runRetentionPass(ctx, opts, logger)
 
 		for {
@@ -66,6 +90,10 @@ func (s *Store) runRetentionPass(ctx context.Context, opts RetentionOptions, log
 	passCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 
+	if opts.OnTick != nil {
+		opts.OnTick(passCtx)
+	}
+
 	if removed, err := s.CleanupExpiredAttachments(passCtx, opts.AttachmentTTL, opts.UploadDir); err != nil {
 		logger.Warn("retention: cleanup expired attachments failed", "err", err)
 	} else if removed > 0 {
@@ -78,12 +106,18 @@ func (s *Store) runRetentionPass(ctx context.Context, opts RetentionOptions, log
 		return
 	}
 
+	var compactCutoff time.Time
+	if opts.CompactMinAge > 0 {
+		compactCutoff = time.Now().UTC().Add(-opts.CompactMinAge)
+	}
+
 	for _, sess := range sessions {
 		if passCtx.Err() != nil {
 			return
 		}
-		if sess.Status == StatusIdle || sess.Status == StatusError {
-			if merged, err := s.CompactSessionChunks(passCtx, sess.SessionID); err != nil {
+		eligibleAge := compactCutoff.IsZero() || (!sess.UpdatedAt.IsZero() && sess.UpdatedAt.Before(compactCutoff))
+		if eligibleAge && (sess.Status == StatusIdle || sess.Status == StatusError) {
+			if merged, err := s.compactSessionChunks(passCtx, sess.SessionID, true); err != nil {
 				logger.Warn("retention: compact chunks failed", "session_id", sess.SessionID, "err", err)
 			} else if merged > 0 {
 				logger.Debug("retention: compacted chunk events", "session_id", sess.SessionID, "removed_fragments", merged)
@@ -129,14 +163,21 @@ func (s *Store) CleanupExpiredAttachments(ctx context.Context, ttl time.Duration
 	_ = rows.Close()
 
 	removed := 0
+	var firstErr error
 	for _, item := range expired {
 		if item.diskPath != "" {
 			if err := os.Remove(item.diskPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return removed, fmt.Errorf("remove expired attachment file %s: %w", item.diskPath, err)
+				if firstErr == nil {
+					firstErr = fmt.Errorf("remove expired attachment file %s: %w", item.diskPath, err)
+				}
+				continue
 			}
 		}
 		if _, err := s.db.ExecContext(ctx, `DELETE FROM attachments WHERE attachment_id = ?;`, item.id); err != nil {
-			return removed, fmt.Errorf("delete expired attachment row %s: %w", item.id, err)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("delete expired attachment row %s: %w", item.id, err)
+			}
+			continue
 		}
 		removed++
 	}
@@ -155,14 +196,41 @@ func (s *Store) CleanupExpiredAttachments(ctx context.Context, ttl time.Duration
 		}
 	}
 
-	return removed, nil
+	return removed, firstErr
 }
 
-// CompactSessionChunks merges consecutive message_chunk or thought_chunk session.update events
-// into the last event of each run (preserving its seq so after_seq cursors remain monotonic and lossless).
+// CompactSessionChunks merges consecutive chunk session.update events into the last event of each run,
+// verifying idle/error session status inside the write transaction and preserving any branch/rewind anchor seqs.
 // Returns the number of redundant fragment rows removed.
 func (s *Store) CompactSessionChunks(ctx context.Context, sessionID string) (int, error) {
-	rows, err := s.db.QueryContext(ctx,
+	return s.compactSessionChunks(ctx, sessionID, false)
+}
+
+func (s *Store) compactSessionChunks(ctx context.Context, sessionID string, preserveUserChunks bool) (int, error) {
+	rdb := s.readDB()
+	protectedSeqs := make(map[int64]bool)
+	var maxProtectedSeq int64
+	if bRows, bErr := rdb.QueryContext(ctx,
+		`SELECT DISTINCT branch_from_seq FROM sessions WHERE parent_session_id = ? AND branch_from_seq > 0;`,
+		sessionID,
+	); bErr == nil {
+		for bRows.Next() {
+			var seq int64
+			if bRows.Scan(&seq) == nil && seq > 0 {
+				protectedSeqs[seq] = true
+				if seq > maxProtectedSeq {
+					maxProtectedSeq = seq
+				}
+			}
+		}
+		_ = bRows.Close()
+	}
+	var lastReadSeq int64
+	if err := rdb.QueryRowContext(ctx, `SELECT last_read_seq FROM sessions WHERE session_id = ?;`, sessionID).Scan(&lastReadSeq); err == nil && lastReadSeq > 0 {
+		protectedSeqs[lastReadSeq] = true
+	}
+
+	rows, err := rdb.QueryContext(ctx,
 		`SELECT seq, type, payload_json FROM events WHERE session_id = ? ORDER BY seq ASC;`,
 		sessionID,
 	)
@@ -232,8 +300,16 @@ func (s *Store) CompactSessionChunks(ctx context.Context, sessionID string) (int
 	}
 
 	for _, r := range all {
+		if r.seq <= maxProtectedSeq && protectedSeqs[r.seq] {
+			flushRun()
+			continue
+		}
 		kind, text, obj, ok := extractCompactableChunk(r.evType, r.payload)
-		if !ok {
+		if !ok || (preserveUserChunks && kind == "user_message_chunk") {
+			flushRun()
+			continue
+		}
+		if protectedSeqs[r.seq] {
 			flushRun()
 			continue
 		}
@@ -256,6 +332,13 @@ func (s *Store) CompactSessionChunks(ctx context.Context, sessionID string) (int
 		return 0, fmt.Errorf("begin compaction tx: %w", err)
 	}
 	defer tx.Rollback()
+
+	var curStatus string
+	if err := tx.QueryRowContext(ctx, `SELECT status FROM sessions WHERE session_id = ?;`, sessionID).Scan(&curStatus); err == nil {
+		if curStatus != StatusIdle && curStatus != StatusError {
+			return 0, nil
+		}
+	}
 
 	removed := 0
 	for _, op := range ops {

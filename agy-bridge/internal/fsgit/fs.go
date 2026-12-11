@@ -12,19 +12,71 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
+
+	"agy-bridge/internal/config"
 )
 
 // DefaultMaxFileBytes is the default 1 MiB read limit for ReadFile.
 const DefaultMaxFileBytes int64 = 1 << 20
 
 const (
-	DefaultFileIndexTimeout = 10 * time.Second
-	DefaultFileIndexLimit   = 500
-	MaxFileIndexLimit       = 2000
-	MaxFileIndexVisited     = 20000
+	DefaultFileIndexTimeout  = 10 * time.Second
+	DefaultFileIndexLimit    = 500
+	MaxFileIndexLimit        = 2000
+	MaxFileIndexVisited      = 20000
+	DefaultFileIndexCacheTTL = 5 * time.Second
+	maxFileIndexCacheEntries = 64
 )
+
+type cachedFileIndex struct {
+	files     []IndexedFile
+	truncated bool
+	expiresAt time.Time
+}
+
+var fileIndexCache = struct {
+	mu      sync.Mutex
+	entries map[string]cachedFileIndex
+}{
+	entries: make(map[string]cachedFileIndex),
+}
+
+func canonicalRootKey(root string) string {
+	cleaned := filepath.Clean(strings.TrimSpace(root))
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(cleaned)
+	}
+	return cleaned
+}
+
+// InvalidateFileIndexCache evicts cached ListFiles entries for projectRoot (both its symlink-resolved
+// canonical root when reachable and its cleaned raw path).
+func InvalidateFileIndexCache(projectRoot string) {
+	trimmed := strings.TrimSpace(projectRoot)
+	if trimmed == "" {
+		return
+	}
+	prefixes := []string{canonicalRootKey(trimmed) + "\x00"}
+	if abs, err := filepath.Abs(filepath.Clean(trimmed)); err == nil {
+		prefixes = append(prefixes, canonicalRootKey(abs)+"\x00")
+		if realRoot, rerr := filepath.EvalSymlinks(abs); rerr == nil {
+			prefixes = append(prefixes, canonicalRootKey(realRoot)+"\x00")
+		}
+	}
+	fileIndexCache.mu.Lock()
+	for k := range fileIndexCache.entries {
+		for _, pfx := range prefixes {
+			if strings.HasPrefix(k, pfx) {
+				delete(fileIndexCache.entries, k)
+				break
+			}
+		}
+	}
+	fileIndexCache.mu.Unlock()
+}
 
 const maxSymlinkHops = 40
 
@@ -86,13 +138,23 @@ func resolveRealRoot(projectRoot string) (string, error) {
 	if trimmed == "" || strings.ContainsRune(trimmed, 0) {
 		return "", fmt.Errorf("%w: empty project root", ErrPathOutOfBounds)
 	}
+	if config.IsGeminiPath(trimmed) || hasCredentialSegment(trimmed) || config.HasNonDriveColon(trimmed) {
+		return "", fmt.Errorf("%w: credential directory is forbidden", ErrPathOutOfBounds)
+	}
 	absRoot, err := filepath.Abs(filepath.Clean(trimmed))
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", ErrPathOutOfBounds, err)
 	}
+	if hasCredentialSegment(absRoot) || config.IsGeminiPath(absRoot) {
+		return "", fmt.Errorf("%w: credential directory is forbidden", ErrPathOutOfBounds)
+	}
 	realRoot, err := filepath.EvalSymlinks(absRoot)
 	if err != nil {
 		return "", fmt.Errorf("resolve project root: %w", err)
+	}
+	realRoot = filepath.Clean(realRoot)
+	if hasCredentialSegment(realRoot) || config.IsGeminiPath(realRoot) {
+		return "", fmt.Errorf("%w: credential directory is forbidden", ErrPathOutOfBounds)
 	}
 	info, err := os.Stat(realRoot)
 	if err != nil {
@@ -101,7 +163,7 @@ func resolveRealRoot(projectRoot string) (string, error) {
 	if !info.IsDir() {
 		return "", fmt.Errorf("%w: %s", ErrNotDirectory, realRoot)
 	}
-	return filepath.Clean(realRoot), nil
+	return realRoot, nil
 }
 
 // SafeResolvePath resolves relPath strictly within the symlink-resolved projectRoot.
@@ -154,8 +216,8 @@ func safeResolvePath(realRoot, relPath string, hops *int) (string, error) {
 		if seg == "" || seg == "." {
 			continue
 		}
-		if runtime.GOOS == "windows" && strings.ContainsRune(seg, ':') {
-			return "", fmt.Errorf("%w: invalid Windows path segment %q", ErrPathOutOfBounds, seg)
+		if strings.ContainsRune(seg, ':') {
+			return "", fmt.Errorf("%w: invalid path segment %q", ErrPathOutOfBounds, seg)
 		}
 		if seg == ".." {
 			if fsPathsEqual(cur, realRoot) {
@@ -263,12 +325,7 @@ func relativeLinkTarget(realRoot, parent, target string) (string, error) {
 }
 
 func hasCredentialSegment(p string) bool {
-	for _, part := range strings.Split(strings.ReplaceAll(p, `\`, "/"), "/") {
-		if strings.EqualFold(strings.TrimRight(part, ". "), ".gemini") {
-			return true
-		}
-	}
-	return false
+	return config.HasGeminiSegment(p)
 }
 
 func HasGeminiSegment(rel string) bool {
@@ -320,8 +377,14 @@ func hasWindowsDrivePrefix(p string) bool {
 	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
 }
 
-// ListFiles indexes regular files without following directory links or generated trees.
+// ListFiles indexes regular files without following directory links or generated trees,
+// serving results from a short-TTL per-canonical-root cache.
 func ListFiles(ctx context.Context, projectRoot, relPath, query string, limit int) (*FileIndexResult, error) {
+	return ListFilesWithOptions(ctx, projectRoot, relPath, query, limit, false)
+}
+
+// ListFilesWithOptions behaves like ListFiles, bypassing and repopulating the short-TTL cache when refresh is true.
+func ListFilesWithOptions(ctx context.Context, projectRoot, relPath, query string, limit int, refresh bool) (*FileIndexResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, DefaultFileIndexTimeout)
 	defer cancel()
 	realRoot, err := resolveRealRoot(projectRoot)
@@ -345,88 +408,152 @@ func ListFiles(ctx context.Context, projectRoot, relPath, query string, limit in
 	if limit > MaxFileIndexLimit {
 		limit = MaxFileIndexLimit
 	}
-	query = strings.ToLower(strings.TrimSpace(query))
-	res := &FileIndexResult{Files: []IndexedFile{}}
 	start := filepath.Join(realRoot, filepath.FromSlash(strings.ReplaceAll(strings.TrimSpace(relPath), `\`, "/")))
-	if info, err := os.Lstat(start); err == nil && isLinkOrJunction(info.Mode()) {
-		return res, ctx.Err()
+	if linfo, lerr := os.Lstat(start); lerr == nil && isLinkOrJunction(linfo.Mode()) {
+		return &FileIndexResult{Files: []IndexedFile{}}, ctx.Err()
 	}
-	visited := 0
-	stop := errors.New("file index visit limit reached")
-	err = filepath.WalkDir(dir, func(p string, entry os.DirEntry, walkErr error) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		visited++
-		if visited > MaxFileIndexVisited {
-			res.Truncated = true
-			return stop
-		}
-		if walkErr != nil {
-			return walkErr
-		}
-		if entry.IsDir() {
-			if p != realRoot && skipIndexDirectory(entry.Name()) {
-				return filepath.SkipDir
-			}
-			if isLinkOrJunction(entry.Type()) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		rel, err := filepath.Rel(realRoot, p)
-		if err != nil {
-			return err
-		}
-		if hasCredentialSegment(rel) {
-			return nil
-		}
-		var fi os.FileInfo
-		if isLinkOrJunction(entry.Type()) {
-			resolved, err := SafeResolvePath(realRoot, rel)
-			if err != nil {
-				return nil
-			}
-			fi, err = os.Stat(resolved)
-			if err != nil {
-				return nil
-			}
-		} else {
-			fi, err = entry.Info()
-			if err != nil {
-				return err
-			}
-		}
-		if !fi.Mode().IsRegular() {
-			return nil
-		}
-		rel = filepath.ToSlash(rel)
-		if !strings.Contains(strings.ToLower(rel), query) {
-			return nil
-		}
-		parent := filepath.ToSlash(filepath.Dir(rel))
-		if parent == "." {
-			parent = ""
-		}
-		res.Files = append(res.Files, IndexedFile{Path: rel, Name: filepath.Base(rel), Dir: parent})
-		return nil
-	})
-	if err != nil && !errors.Is(err, stop) {
+
+	relDir, err := filepath.Rel(realRoot, dir)
+	if err != nil {
 		return nil, err
 	}
-	sort.Slice(res.Files, func(i, j int) bool {
-		a, b := strings.ToLower(res.Files[i].Path), strings.ToLower(res.Files[j].Path)
-		if a != b {
-			return a < b
-		}
-		return res.Files[i].Path < res.Files[j].Path
-	})
-	res.Total = len(res.Files)
-	if res.Total > limit {
-		res.Files = res.Files[:limit]
-		res.Truncated = true
+	cleanRelDir := filepath.ToSlash(relDir)
+	if cleanRelDir == "." {
+		cleanRelDir = ""
 	}
-	return res, nil
+	cacheKey := canonicalRootKey(realRoot) + "\x00" + cleanRelDir
+	now := time.Now()
+
+	var entry cachedFileIndex
+	var hit bool
+	if !refresh {
+		fileIndexCache.mu.Lock()
+		if cached, ok := fileIndexCache.entries[cacheKey]; ok {
+			if now.Before(cached.expiresAt) {
+				entry = cached
+				hit = true
+			} else {
+				delete(fileIndexCache.entries, cacheKey)
+			}
+		}
+		fileIndexCache.mu.Unlock()
+	}
+
+	if !hit {
+		files := []IndexedFile{}
+		truncated := false
+		visited := 0
+		stop := errors.New("file index visit limit reached")
+		err = filepath.WalkDir(dir, func(p string, de os.DirEntry, walkErr error) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			visited++
+			if visited > MaxFileIndexVisited {
+				truncated = true
+				return stop
+			}
+			if walkErr != nil {
+				if p == dir {
+					return walkErr
+				}
+				return nil
+			}
+			modeType := de.Type()
+			if de.IsDir() {
+				if p != realRoot && skipIndexDirectory(de.Name()) {
+					return filepath.SkipDir
+				}
+				if isLinkOrJunction(modeType) {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			rel, err := filepath.Rel(realRoot, p)
+			if err != nil {
+				return nil
+			}
+			if hasCredentialSegment(rel) {
+				return nil
+			}
+			if isLinkOrJunction(modeType) {
+				resolved, err := SafeResolvePath(realRoot, rel)
+				if err != nil {
+					return nil
+				}
+				fi, err := os.Stat(resolved)
+				if err != nil || !fi.Mode().IsRegular() {
+					return nil
+				}
+			} else if !modeType.IsRegular() {
+				return nil
+			}
+			rel = filepath.ToSlash(rel)
+			parent := filepath.ToSlash(filepath.Dir(rel))
+			if parent == "." {
+				parent = ""
+			}
+			files = append(files, IndexedFile{Path: rel, Name: filepath.Base(rel), Dir: parent})
+			return nil
+		})
+		if err != nil && !errors.Is(err, stop) {
+			return nil, err
+		}
+		sort.Slice(files, func(i, j int) bool {
+			a, b := strings.ToLower(files[i].Path), strings.ToLower(files[j].Path)
+			if a != b {
+				return a < b
+			}
+			return files[i].Path < files[j].Path
+		})
+		entry = cachedFileIndex{
+			files:     files,
+			truncated: truncated,
+			expiresAt: time.Now().Add(DefaultFileIndexCacheTTL),
+		}
+		fileIndexCache.mu.Lock()
+		if len(fileIndexCache.entries) >= maxFileIndexCacheEntries {
+			cur := time.Now()
+			var oldestKey string
+			var oldestExp time.Time
+			for k, v := range fileIndexCache.entries {
+				if !cur.Before(v.expiresAt) {
+					delete(fileIndexCache.entries, k)
+					continue
+				}
+				if oldestKey == "" || v.expiresAt.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = v.expiresAt
+				}
+			}
+			if len(fileIndexCache.entries) >= maxFileIndexCacheEntries && oldestKey != "" {
+				delete(fileIndexCache.entries, oldestKey)
+			}
+		}
+		fileIndexCache.entries[cacheKey] = entry
+		fileIndexCache.mu.Unlock()
+	}
+
+	query = strings.ToLower(strings.TrimSpace(query))
+	matched := make([]IndexedFile, 0, min(len(entry.files), limit))
+	total := 0
+	for _, f := range entry.files {
+		if hasCredentialSegment(f.Path) {
+			continue
+		}
+		if query != "" && !strings.Contains(strings.ToLower(f.Path), query) {
+			continue
+		}
+		total++
+		if len(matched) < limit {
+			matched = append(matched, f)
+		}
+	}
+	return &FileIndexResult{
+		Files:     matched,
+		Total:     total,
+		Truncated: entry.truncated || total > limit,
+	}, nil
 }
 
 func skipIndexDirectory(name string) bool {

@@ -58,7 +58,7 @@ func (s *Store) ListNonChildSessionUsage(ctx context.Context) ([]SessionProjectU
 	if s == nil || s.db == nil {
 		return nil, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT project_id, cwd, updated_at FROM sessions WHERE COALESCE(TRIM(parent_session_id), '') = '' ORDER BY updated_at DESC, session_id ASC;`)
+	rows, err := s.readDB().QueryContext(ctx, `SELECT project_id, cwd, updated_at FROM sessions WHERE COALESCE(TRIM(parent_session_id), '') = '' ORDER BY updated_at DESC, session_id ASC;`)
 	if err != nil {
 		return nil, err
 	}
@@ -87,7 +87,7 @@ func (s *Store) RetireACPSession(ctx context.Context, acpID string) error {
 }
 
 func (s *Store) ListRetiredACPSessions(ctx context.Context) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT session_id FROM retired_acp_sessions;`)
+	rows, err := s.readDB().QueryContext(ctx, `SELECT session_id FROM retired_acp_sessions;`)
 	if err != nil {
 		return nil, err
 	}

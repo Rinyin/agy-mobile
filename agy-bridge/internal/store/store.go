@@ -2,11 +2,14 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -43,6 +46,7 @@ const (
 	prefRecentThinkingLevel       = "recent_thinking_level"
 	prefConfigTemplate            = "session_config_template"
 	prefAvailableCommandsTemplate = "session_available_commands_template"
+	prefDBEpoch                   = "db_epoch"
 )
 
 // RecentModelConfig holds the most recently used model and thinking intensity
@@ -140,10 +144,51 @@ type Session struct {
 	SubagentCount        int             `json:"subagent_count,omitempty"`
 	RunningSubagentCount int             `json:"running_subagent_count,omitempty"`
 	HasSwarm             bool            `json:"has_swarm,omitempty"`
-	SwarmWorkingCount    int             `json:"swarm_working_count,omitempty"`
-	SwarmMemberCount     int             `json:"swarm_member_count,omitempty"`
-	CreatedAt            time.Time       `json:"created_at"`
-	UpdatedAt            time.Time       `json:"updated_at"`
+	SwarmWorkingCount      int             `json:"swarm_working_count,omitempty"`
+	SwarmMemberCount       int             `json:"swarm_member_count,omitempty"`
+	LastReadSeq            int64           `json:"last_read_seq"`
+	LatestSeq              int64           `json:"latest_seq"`
+	HasUnread              bool            `json:"has_unread"`
+	PendingPermissionCount int             `json:"pending_permission_count"`
+	AttentionState         string          `json:"attention_state,omitempty"`
+	CreatedAt              time.Time       `json:"created_at"`
+	UpdatedAt              time.Time       `json:"updated_at"`
+}
+
+// SessionReadState is returned by POST /api/v1/sessions/{id}/read and broadcast in WS `session.read` events.
+type SessionReadState struct {
+	SessionID              string `json:"session_id"`
+	LastReadSeq            int64  `json:"last_read_seq"`
+	LatestSeq              int64  `json:"latest_seq"`
+	HasUnread              bool   `json:"has_unread"`
+	PendingPermissionCount int    `json:"pending_permission_count"`
+	AttentionState         string `json:"attention_state"`
+}
+
+// DiagnosticsStats holds redacted SQLite operational telemetry counts and file sizes.
+type DiagnosticsStats struct {
+	DBBytes            int64 `json:"db_bytes"`
+	WALBytes           int64 `json:"wal_bytes"`
+	SessionCount       int64 `json:"session_count"`
+	EventCount         int64 `json:"event_count"`
+	PendingPermissions int64 `json:"pending_permissions"`
+}
+
+// ComputeAttentionState derives the session attention indicator with strict precedence:
+// permission_pending > error > running > unread_done > idle.
+func ComputeAttentionState(status string, hasUnread bool, pendingPerms int) string {
+	switch {
+	case pendingPerms > 0 || status == StatusWaitingPermission:
+		return "permission_pending"
+	case status == StatusError:
+		return "error"
+	case status == StatusRunning:
+		return "running"
+	case hasUnread:
+		return "unread_done"
+	default:
+		return "idle"
+	}
 }
 
 // SessionMetaPatch updates only explicitly supplied session metadata.
@@ -189,13 +234,19 @@ type Attachment struct {
 }
 
 // Store wraps SQLite WAL persistence for sessions, monotonic events, permissions, and attachments.
+// File-backed databases use a dedicated single-writer pool paired with a bounded read-only pool so
+// concurrent transcript search and history reads do not stall live event writes.
 type Store struct {
-	db *sql.DB
+	db      *sql.DB
+	roDB    *sql.DB
+	dbPath  string
+	dbEpoch string
 }
 
 // Open opens (or creates) the SQLite WAL database at dbPath and applies migrations.
 func Open(dbPath string) (*Store, error) {
-	if dbPath != ":memory:" {
+	inMemory := isInMemorySQLiteDSN(dbPath)
+	if !inMemory {
 		if err := os.MkdirAll(filepath.Dir(dbPath), 0700); err != nil {
 			return nil, fmt.Errorf("create db directory: %w", err)
 		}
@@ -210,20 +261,94 @@ func Open(dbPath string) (*Store, error) {
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(0)
 
-	s := &Store{db: db}
+	s := &Store{db: db, dbPath: dbPath}
 	if err := s.init(); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
+	if !inMemory {
+		if roDB, rerr := openReadOnlySQLitePool(dbPath); rerr == nil {
+			s.roDB = roDB
+		} else {
+			s.roDB = db
+		}
+	} else {
+		s.roDB = db
+	}
 	return s, nil
 }
 
-// Close closes the underlying database connection.
+func isInMemorySQLiteDSN(dbPath string) bool {
+	p := strings.TrimSpace(dbPath)
+	lower := strings.ToLower(p)
+	return p == "" || p == ":memory:" || strings.HasPrefix(lower, "file:") || strings.Contains(lower, "mode=memory")
+}
+
+func openReadOnlySQLitePool(dbPath string) (*sql.DB, error) {
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	slashPath := filepath.ToSlash(absPath)
+	if strings.HasPrefix(slashPath, "//") {
+		return nil, errors.New("unc sqlite path uses shared pool")
+	}
+	if !strings.HasPrefix(slashPath, "/") {
+		slashPath = "/" + slashPath
+	}
+	dsn := (&url.URL{
+		Scheme:   "file",
+		Path:     slashPath,
+		RawQuery: "mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(ON)",
+	}).String()
+	ro, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	ro.SetMaxOpenConns(4)
+	ro.SetMaxIdleConns(2)
+	ro.SetConnMaxLifetime(0)
+	pingCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := ro.PingContext(pingCtx); err != nil {
+		_ = ro.Close()
+		return nil, err
+	}
+	return ro, nil
+}
+
+func (s *Store) readDB() *sql.DB {
+	if s.roDB != nil {
+		return s.roDB
+	}
+	return s.db
+}
+
+// DBEpoch returns the opaque random database identifier generated once per SQLite database file.
+func (s *Store) DBEpoch() string {
+	if s == nil {
+		return ""
+	}
+	return s.dbEpoch
+}
+
+// Close closes the underlying reader and writer database pools.
 func (s *Store) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil {
 		return nil
 	}
-	return s.db.Close()
+	var firstErr error
+	if s.roDB != nil && s.roDB != s.db {
+		if err := s.roDB.Close(); err != nil {
+			firstErr = err
+		}
+	}
+	if s.db != nil {
+		if err := s.db.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func (s *Store) init() error {
@@ -269,9 +394,12 @@ CREATE TABLE IF NOT EXISTS sessions (
     context_usage_json  TEXT NOT NULL DEFAULT '',
     metrics_json        TEXT NOT NULL DEFAULT '',
     agent_activity_json TEXT NOT NULL DEFAULT '',
+    last_read_seq       INTEGER NOT NULL DEFAULT 0,
     created_at          DATETIME NOT NULL,
     updated_at          DATETIME NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_sessions_project_archived_updated ON sessions(project_id, archived, pinned DESC, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_parent_branch ON sessions(parent_session_id, branch_from_seq);
 
 CREATE TABLE IF NOT EXISTS events (
     seq             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -282,6 +410,7 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq);
 CREATE INDEX IF NOT EXISTS idx_events_type_seq ON events(type, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_events_session_type_seq ON events(session_id, type, seq DESC);
 
 CREATE TABLE IF NOT EXISTS permissions (
     req_id          TEXT PRIMARY KEY,
@@ -327,6 +456,39 @@ CREATE TABLE IF NOT EXISTS retired_acp_sessions (
 	if err := s.migrateSessionsContextUsage(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureDBEpoch(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Store) ensureDBEpoch(ctx context.Context) error {
+	var existing string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM bridge_preferences WHERE key = ?;`, prefDBEpoch).Scan(&existing)
+	if err == nil && strings.TrimSpace(existing) != "" {
+		s.dbEpoch = strings.TrimSpace(existing)
+		return nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("read db_epoch: %w", err)
+	}
+	var buf [16]byte
+	if _, rerr := rand.Read(buf[:]); rerr != nil {
+		return fmt.Errorf("generate db_epoch: %w", rerr)
+	}
+	generated := hex.EncodeToString(buf[:])
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, ierr := s.db.ExecContext(ctx,
+		`INSERT OR IGNORE INTO bridge_preferences (key, value, updated_at) VALUES (?, ?, ?);`,
+		prefDBEpoch, generated, now,
+	); ierr != nil {
+		return fmt.Errorf("persist db_epoch: %w", ierr)
+	}
+	if serr := s.db.QueryRowContext(ctx, `SELECT value FROM bridge_preferences WHERE key = ?;`, prefDBEpoch).Scan(&existing); serr == nil && strings.TrimSpace(existing) != "" {
+		s.dbEpoch = strings.TrimSpace(existing)
+		return nil
+	}
+	s.dbEpoch = generated
 	return nil
 }
 
@@ -424,6 +586,11 @@ func (s *Store) migrateSessionsContextUsage(ctx context.Context) error {
 			return fmt.Errorf("migrate sessions add archived_at: %w", err)
 		}
 	}
+	if !cols["last_read_seq"] {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN last_read_seq INTEGER NOT NULL DEFAULT 0;`); err != nil {
+			return fmt.Errorf("migrate sessions add last_read_seq: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -472,8 +639,8 @@ INSERT INTO sessions (
     session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, auto_approve_all,
     parent_session_id, branch_from_seq, branch_label, acp_session_id, context_seed,
     context_usage_json, metrics_json, agent_activity_json, created_at, updated_at,
-    pinned, pinned_at, archived, archived_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    pinned, pinned_at, archived, archived_at, last_read_seq
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(session_id) DO UPDATE SET
     project_id          = excluded.project_id,
     cwd                 = excluded.cwd,
@@ -492,6 +659,7 @@ ON CONFLICT(session_id) DO UPDATE SET
     context_usage_json  = CASE WHEN excluded.context_usage_json != '' THEN excluded.context_usage_json ELSE sessions.context_usage_json END,
     metrics_json        = CASE WHEN excluded.metrics_json != '' THEN excluded.metrics_json ELSE sessions.metrics_json END,
     agent_activity_json = CASE WHEN excluded.agent_activity_json != '' THEN excluded.agent_activity_json ELSE sessions.agent_activity_json END,
+    last_read_seq       = MAX(sessions.last_read_seq, excluded.last_read_seq),
     updated_at          = excluded.updated_at;
 `
 	_, err := qer.ExecContext(ctx, q,
@@ -519,6 +687,7 @@ ON CONFLICT(session_id) DO UPDATE SET
 		sess.PinnedAt,
 		sess.Archived,
 		sess.ArchivedAt,
+		sess.LastReadSeq,
 	)
 	if err != nil {
 		return fmt.Errorf("upsert session %s: %w", sess.SessionID, err)
@@ -526,12 +695,15 @@ ON CONFLICT(session_id) DO UPDATE SET
 	return nil
 }
 
-const sessionSelectColumns = `session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, auto_approve_all, parent_session_id, branch_from_seq, branch_label, acp_session_id, context_seed, context_usage_json, metrics_json, agent_activity_json, created_at, updated_at, pinned, pinned_at, archived, archived_at`
+const sessionSelectColumns = `session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, auto_approve_all, parent_session_id, branch_from_seq, branch_label, acp_session_id, context_seed, context_usage_json, metrics_json, agent_activity_json, created_at, updated_at, pinned, pinned_at, archived, archived_at, last_read_seq`
+
+// sessionListSelectColumns omits heavyweight one-shot context_seed payloads during list scans.
+const sessionListSelectColumns = `session_id, project_id, cwd, pool, title, status, model, thinking_level, mode, auto_approve_all, parent_session_id, branch_from_seq, branch_label, acp_session_id, '' AS context_seed, context_usage_json, metrics_json, agent_activity_json, created_at, updated_at, pinned, pinned_at, archived, archived_at, last_read_seq`
 
 // GetSession fetches a single session by ID.
 func (s *Store) GetSession(ctx context.Context, sessionID string) (*Session, error) {
 	const q = `SELECT ` + sessionSelectColumns + ` FROM sessions WHERE session_id = ?;`
-	row := s.db.QueryRowContext(ctx, q, sessionID)
+	row := s.readDB().QueryRowContext(ctx, q, sessionID)
 	sess, err := scanSession(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -568,13 +740,13 @@ func (s *Store) ListSessionsFiltered(ctx context.Context, projectID string, incl
 	if !includeArchived {
 		filters = append(filters, "archived = 0")
 	}
-	q := `SELECT ` + sessionSelectColumns + ` FROM sessions`
+	q := `SELECT ` + sessionListSelectColumns + ` FROM sessions`
 	if len(filters) > 0 {
 		q += " WHERE " + strings.Join(filters, " AND ")
 	}
 	q += ` ORDER BY CASE status WHEN 'waiting_permission' THEN 0 WHEN 'running' THEN 1 ELSE 2 END ASC,
     pinned DESC, pinned_at DESC, updated_at DESC;`
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.readDB().QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list sessions: %w", err)
 	}
@@ -872,8 +1044,8 @@ func (s *Store) DeleteSessionEventsFromSeq(ctx context.Context, sessionID string
 
 // ListSessionEventsAll returns all events for sessionID ordered ascending by seq.
 func (s *Store) ListSessionEventsAll(ctx context.Context, sessionID string) ([]Event, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT seq, session_id, type, payload_json, created_at FROM events WHERE session_id = ? AND type NOT IN ('session.created', 'session.deleted') ORDER BY seq ASC;`,
+	rows, err := s.readDB().QueryContext(ctx,
+		`SELECT seq, session_id, type, payload_json, created_at FROM events WHERE session_id = ? AND type NOT IN ('session.created', 'session.deleted', 'session.read') ORDER BY seq ASC;`,
 		sessionID,
 	)
 	if err != nil {
@@ -888,8 +1060,8 @@ func (s *Store) ListSessionEventsUpTo(ctx context.Context, sessionID string, upT
 	if upToSeq <= 0 {
 		return s.ListSessionEventsAll(ctx, sessionID)
 	}
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT seq, session_id, type, payload_json, created_at FROM events WHERE session_id = ? AND seq <= ? AND type NOT IN ('session.created', 'session.deleted') ORDER BY seq ASC;`,
+	rows, err := s.readDB().QueryContext(ctx,
+		`SELECT seq, session_id, type, payload_json, created_at FROM events WHERE session_id = ? AND seq <= ? AND type NOT IN ('session.created', 'session.deleted', 'session.read') ORDER BY seq ASC;`,
 		sessionID, upToSeq,
 	)
 	if err != nil {
@@ -959,7 +1131,7 @@ func copySessionEvents(ctx context.Context, qer contextExecer, dstSessionID stri
 // LastUserMessage returns the latest user_message text recorded in turn.started or user_message_chunk
 // events for sessionID (or "" if none exists).
 func (s *Store) LastUserMessage(ctx context.Context, sessionID string) (string, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.readDB().QueryContext(ctx,
 		`SELECT type, payload_json FROM events WHERE session_id = ? AND type IN ('turn.started', 'session.update') ORDER BY seq DESC LIMIT 50;`,
 		sessionID,
 	)
@@ -1057,7 +1229,7 @@ func recordSessionTurnMetrics(ctx context.Context, tx *sql.Tx, sessionID string,
 // GetSessionAgentActivityJSON returns the raw stored agent_activity_json for a session.
 func (s *Store) GetSessionAgentActivityJSON(ctx context.Context, sessionID string) (string, error) {
 	var raw string
-	err := s.db.QueryRowContext(ctx, `SELECT agent_activity_json FROM sessions WHERE session_id = ?;`, sessionID).Scan(&raw)
+	err := s.readDB().QueryRowContext(ctx, `SELECT agent_activity_json FROM sessions WHERE session_id = ?;`, sessionID).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrNotFound
 	}
@@ -1095,16 +1267,16 @@ func (s *Store) DeleteSessionWithEvent(ctx context.Context, sessionID, acpID str
 }
 
 func (s *Store) deleteSession(ctx context.Context, sessionID string, publish bool, acpID string) (Event, error) {
-	atts, err := s.ListSessionAttachments(ctx, sessionID)
-	if err != nil {
-		return Event{}, err
-	}
-
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Event{}, fmt.Errorf("begin delete session tx: %w", err)
 	}
 	defer tx.Rollback()
+
+	atts, err := listSessionAttachments(ctx, tx, sessionID)
+	if err != nil {
+		return Event{}, err
+	}
 
 	res, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE session_id = ?;`, sessionID)
 	if err != nil {
@@ -1146,7 +1318,7 @@ func (s *Store) deleteSession(ctx context.Context, sessionID string, publish boo
 // CountActiveSessions returns the count of sessions currently running or waiting for permission.
 func (s *Store) CountActiveSessions(ctx context.Context) (int, error) {
 	var count int
-	err := s.db.QueryRowContext(ctx,
+	err := s.readDB().QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM sessions WHERE status IN ('running', 'waiting_permission');`,
 	).Scan(&count)
 	return count, err
@@ -1154,7 +1326,7 @@ func (s *Store) CountActiveSessions(ctx context.Context) (int, error) {
 
 // CountActiveSessionsByProject returns active session counts grouped by project_id.
 func (s *Store) CountActiveSessionsByProject(ctx context.Context) (map[string]int, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.readDB().QueryContext(ctx,
 		`SELECT project_id, COUNT(*) FROM sessions WHERE status IN ('running', 'waiting_permission') GROUP BY project_id;`,
 	)
 	if err != nil {
@@ -1290,7 +1462,7 @@ func (s *Store) ListEventsAfter(ctx context.Context, afterSeq int64, limit int) 
 	if limit <= 0 {
 		limit = 500
 	}
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.readDB().QueryContext(ctx,
 		`SELECT seq, session_id, type, payload_json, created_at FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?;`,
 		afterSeq, limit,
 	)
@@ -1306,8 +1478,8 @@ func (s *Store) ListSessionEvents(ctx context.Context, sessionID string, afterSe
 	if limit <= 0 {
 		limit = 200
 	}
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT seq, session_id, type, payload_json, created_at FROM events WHERE session_id = ? AND seq > ? AND type NOT IN ('session.created', 'session.deleted') ORDER BY seq ASC LIMIT ?;`,
+	rows, err := s.readDB().QueryContext(ctx,
+		`SELECT seq, session_id, type, payload_json, created_at FROM events WHERE session_id = ? AND seq > ? AND type NOT IN ('session.created', 'session.deleted', 'session.read') ORDER BY seq ASC LIMIT ?;`,
 		sessionID, afterSeq, limit,
 	)
 	if err != nil {
@@ -1319,12 +1491,13 @@ func (s *Store) ListSessionEvents(ctx context.Context, sessionID string, afterSe
 
 // LatestSeq returns the highest event sequence number issued so far.
 func (s *Store) LatestSeq(ctx context.Context) (int64, error) {
+	rdb := s.readDB()
 	var maxEvents int64
-	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM events;`).Scan(&maxEvents); err != nil {
+	if err := rdb.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM events;`).Scan(&maxEvents); err != nil {
 		return 0, err
 	}
 	var seqTable int64
-	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(seq, 0) FROM sqlite_sequence WHERE name = 'events';`).Scan(&seqTable)
+	_ = rdb.QueryRowContext(ctx, `SELECT COALESCE(seq, 0) FROM sqlite_sequence WHERE name = 'events';`).Scan(&seqTable)
 	if seqTable > maxEvents {
 		return seqTable, nil
 	}
@@ -1354,7 +1527,8 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(req_id) DO UPDATE SET
     status      = excluded.status,
     decision    = excluded.decision,
-    resolved_at = excluded.resolved_at;`
+    resolved_at = excluded.resolved_at
+WHERE permissions.status = 'pending';`
 	_, err := s.db.ExecContext(ctx, q,
 		rec.ReqID, rec.SessionID, rec.RPCID, rec.RiskLevel, rec.Summary, payload,
 		rec.Status, rec.Decision, rec.CreatedAt.UTC().Format(time.RFC3339Nano), resolvedAt,
@@ -1365,13 +1539,13 @@ ON CONFLICT(req_id) DO UPDATE SET
 	return nil
 }
 
-// ResolvePermission marks a permission record resolved or cancelled.
+// ResolvePermission marks a pending permission record resolved or cancelled.
 func (s *Store) ResolvePermission(ctx context.Context, reqID, status, decision string, resolvedAt time.Time) error {
 	if resolvedAt.IsZero() {
 		resolvedAt = time.Now().UTC()
 	}
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE permissions SET status = ?, decision = ?, resolved_at = ? WHERE req_id = ?;`,
+		`UPDATE permissions SET status = ?, decision = ?, resolved_at = ? WHERE req_id = ? AND status = 'pending';`,
 		status, decision, resolvedAt.UTC().Format(time.RFC3339Nano), reqID,
 	)
 	if err != nil {
@@ -1388,7 +1562,7 @@ func (s *Store) GetPermission(ctx context.Context, reqID string) (*PermissionRec
 	const q = `
 SELECT req_id, session_id, rpc_id, risk_level, summary, payload_json, status, decision, created_at, resolved_at
 FROM permissions WHERE req_id = ?;`
-	row := s.db.QueryRowContext(ctx, q, reqID)
+	row := s.readDB().QueryRowContext(ctx, q, reqID)
 	rec, err := scanPermission(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -1404,7 +1578,7 @@ func (s *Store) ListPendingPermissions(ctx context.Context) ([]PermissionRecord,
 	const q = `
 SELECT req_id, session_id, rpc_id, risk_level, summary, payload_json, status, decision, created_at, resolved_at
 FROM permissions WHERE status = 'pending' ORDER BY created_at ASC;`
-	rows, err := s.db.QueryContext(ctx, q)
+	rows, err := s.readDB().QueryContext(ctx, q)
 	if err != nil {
 		return nil, fmt.Errorf("list pending permissions: %w", err)
 	}
@@ -1459,12 +1633,43 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?);`
 	return nil
 }
 
+// SaveAttachmentIfSessionExists atomically verifies the owning session still exists before
+// inserting an attachment row, preventing orphaned rows/files when racing with DeleteSession.
+func (s *Store) SaveAttachmentIfSessionExists(ctx context.Context, att Attachment) error {
+	if att.CreatedAt.IsZero() {
+		att.CreatedAt = time.Now().UTC()
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin save attachment tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	var exists bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id = ?);`, att.SessionID).Scan(&exists); err != nil {
+		return fmt.Errorf("verify session %s for attachment: %w", att.SessionID, err)
+	}
+	if !exists {
+		return ErrNotFound
+	}
+	const q = `
+INSERT INTO attachments (attachment_id, session_id, kind, filename, mime_type, size_bytes, disk_path, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?);`
+	if _, err := tx.ExecContext(ctx, q,
+		att.AttachmentID, att.SessionID, att.Kind, att.Filename, att.MimeType, att.SizeBytes, att.DiskPath,
+		att.CreatedAt.UTC().Format(time.RFC3339Nano),
+	); err != nil {
+		return fmt.Errorf("save attachment %s: %w", att.AttachmentID, err)
+	}
+	return tx.Commit()
+}
+
 // GetAttachment fetches an attachment by ID.
 func (s *Store) GetAttachment(ctx context.Context, attachmentID string) (*Attachment, error) {
 	const q = `
 SELECT attachment_id, session_id, kind, filename, mime_type, size_bytes, disk_path, created_at
 FROM attachments WHERE attachment_id = ?;`
-	row := s.db.QueryRowContext(ctx, q, attachmentID)
+	row := s.readDB().QueryRowContext(ctx, q, attachmentID)
 	att, err := scanAttachment(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -1475,12 +1680,20 @@ FROM attachments WHERE attachment_id = ?;`
 	return &att, nil
 }
 
+type contextQuerier interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
 // ListSessionAttachments returns attachments uploaded for a session.
 func (s *Store) ListSessionAttachments(ctx context.Context, sessionID string) ([]Attachment, error) {
+	return listSessionAttachments(ctx, s.readDB(), sessionID)
+}
+
+func listSessionAttachments(ctx context.Context, qer contextQuerier, sessionID string) ([]Attachment, error) {
 	const q = `
 SELECT attachment_id, session_id, kind, filename, mime_type, size_bytes, disk_path, created_at
 FROM attachments WHERE session_id = ? ORDER BY created_at ASC;`
-	rows, err := s.db.QueryContext(ctx, q, sessionID)
+	rows, err := qer.QueryContext(ctx, q, sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -1515,7 +1728,7 @@ func scanSession(r rowScanner) (Session, error) {
 		&sess.Status, &sess.Model, &sess.ThinkingLevel, &sess.Mode, &autoApproveInt,
 		&sess.ParentSessionID, &sess.BranchFromSeq, &sess.BranchLabel, &sess.ACPSessionID, &sess.ContextSeed,
 		&usageJSON, &metricsJSON, &activityJSON, &createdStr, &updatedStr,
-		&sess.Pinned, &sess.PinnedAt, &sess.Archived, &sess.ArchivedAt,
+		&sess.Pinned, &sess.PinnedAt, &sess.Archived, &sess.ArchivedAt, &sess.LastReadSeq,
 	); err != nil {
 		return Session{}, err
 	}
@@ -1610,7 +1823,7 @@ func scanAttachment(r rowScanner) (Attachment, error) {
 
 // GetRecentModelConfig returns the persisted most recently used model and thinking intensity.
 func (s *Store) GetRecentModelConfig(ctx context.Context) (RecentModelConfig, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.readDB().QueryContext(ctx,
 		`SELECT key, value FROM bridge_preferences WHERE key IN (?, ?);`,
 		prefRecentModel, prefRecentThinkingLevel,
 	)
@@ -1677,7 +1890,7 @@ ON CONFLICT(key) DO UPDATE SET
 
 func (s *Store) GetConfigTemplate(ctx context.Context) (*acp.SessionConfigTemplate, error) {
 	var value string
-	err := s.db.QueryRowContext(ctx,
+	err := s.readDB().QueryRowContext(ctx,
 		`SELECT value FROM bridge_preferences WHERE key = ?;`, prefConfigTemplate,
 	).Scan(&value)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1725,7 +1938,7 @@ ON CONFLICT(key) DO UPDATE SET
 
 func (s *Store) GetAvailableCommandsTemplate(ctx context.Context) ([]acp.AvailableCommand, error) {
 	var value string
-	err := s.db.QueryRowContext(ctx,
+	err := s.readDB().QueryRowContext(ctx,
 		`SELECT value FROM bridge_preferences WHERE key = ?;`, prefAvailableCommandsTemplate,
 	).Scan(&value)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1765,6 +1978,189 @@ ON CONFLICT(key) DO UPDATE SET
 		return fmt.Errorf("save available commands template: %w", err)
 	}
 	return nil
+}
+
+// MarkSessionRead monotonically advances a session's last_read_seq without altering updated_at.
+// When requestedSeq <= 0, it advances to the session's current latest durable event seq.
+// If the stored last_read_seq is already ahead of the session's latest event seq (e.g. after rewind),
+// it resets to target.
+func (s *Store) MarkSessionRead(ctx context.Context, sessionID string, requestedSeq int64, pendingPerms int) (SessionReadState, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return SessionReadState{}, fmt.Errorf("begin mark session read tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	var (
+		status      string
+		curLastRead int64
+	)
+	err = tx.QueryRowContext(ctx, `SELECT status, last_read_seq FROM sessions WHERE session_id = ?;`, sessionID).Scan(&status, &curLastRead)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SessionReadState{}, ErrNotFound
+	}
+	if err != nil {
+		return SessionReadState{}, fmt.Errorf("read session %s read cursor: %w", sessionID, err)
+	}
+
+	var latestSeq int64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id = ? AND type NOT IN ('session.created', 'session.deleted', 'session.read');`,
+		sessionID,
+	).Scan(&latestSeq); err != nil {
+		return SessionReadState{}, fmt.Errorf("query session latest seq: %w", err)
+	}
+
+	var completionSeq int64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id = ? AND type IN ('turn.completed', 'turn.failed', 'turn.error');`,
+		sessionID,
+	).Scan(&completionSeq); err != nil {
+		return SessionReadState{}, fmt.Errorf("query session completion seq: %w", err)
+	}
+
+	target := requestedSeq
+	if target <= 0 {
+		target = latestSeq
+	}
+	nextSeq := target
+	if curLastRead <= latestSeq && curLastRead > nextSeq {
+		nextSeq = curLastRead
+	}
+	if nextSeq != curLastRead {
+		if _, err := tx.ExecContext(ctx, `UPDATE sessions SET last_read_seq = ? WHERE session_id = ?;`, nextSeq, sessionID); err != nil {
+			return SessionReadState{}, fmt.Errorf("update session last_read_seq: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return SessionReadState{}, fmt.Errorf("commit mark session read tx: %w", err)
+	}
+
+	hasUnread := sessionHasUnread(status, latestSeq, completionSeq, nextSeq)
+	return SessionReadState{
+		SessionID:              sessionID,
+		LastReadSeq:            nextSeq,
+		LatestSeq:              latestSeq,
+		HasUnread:              hasUnread,
+		PendingPermissionCount: pendingPerms,
+		AttentionState:         ComputeAttentionState(status, hasUnread, pendingPerms),
+	}, nil
+}
+
+func sessionHasUnread(status string, latestSeq, completionSeq, lastReadSeq int64) bool {
+	if latestSeq <= lastReadSeq {
+		return false
+	}
+	if completionSeq > lastReadSeq {
+		return true
+	}
+	return status == StatusError && latestSeq > lastReadSeq
+}
+
+// PopulateSessionAttention fills LatestSeq, HasUnread, PendingPermissionCount, and AttentionState
+// on each Session in slice using at most two lightweight aggregate read queries.
+func (s *Store) PopulateSessionAttention(ctx context.Context, sessions []Session, pendingBySession map[string]int) error {
+	if len(sessions) == 0 || s == nil || s.db == nil {
+		return nil
+	}
+	rdb := s.readDB()
+	latestBySession := make(map[string]int64, len(sessions))
+	completionBySession := make(map[string]int64, len(sessions))
+
+	if len(sessions) == 1 {
+		sid := sessions[0].SessionID
+		var latest, completed int64
+		if err := rdb.QueryRowContext(ctx,
+			`SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id = ? AND type NOT IN ('session.created', 'session.deleted', 'session.read');`,
+			sid,
+		).Scan(&latest); err != nil {
+			return err
+		}
+		if err := rdb.QueryRowContext(ctx,
+			`SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id = ? AND type IN ('turn.completed', 'turn.failed', 'turn.error');`,
+			sid,
+		).Scan(&completed); err != nil {
+			return err
+		}
+		latestBySession[sid] = latest
+		completionBySession[sid] = completed
+	} else {
+		rows, err := rdb.QueryContext(ctx,
+			`SELECT session_id, COALESCE(MAX(seq), 0) FROM events WHERE type NOT IN ('session.created', 'session.deleted', 'session.read') GROUP BY session_id;`,
+		)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var sid string
+			var seq int64
+			if serr := rows.Scan(&sid, &seq); serr != nil {
+				_ = rows.Close()
+				return serr
+			}
+			latestBySession[sid] = seq
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+
+		crows, err := rdb.QueryContext(ctx,
+			`SELECT session_id, COALESCE(MAX(seq), 0) FROM events WHERE type IN ('turn.completed', 'turn.failed', 'turn.error') GROUP BY session_id;`,
+		)
+		if err != nil {
+			return err
+		}
+		for crows.Next() {
+			var sid string
+			var seq int64
+			if serr := crows.Scan(&sid, &seq); serr != nil {
+				_ = crows.Close()
+				return serr
+			}
+			completionBySession[sid] = seq
+		}
+		if err := crows.Err(); err != nil {
+			_ = crows.Close()
+			return err
+		}
+		_ = crows.Close()
+	}
+
+	for i := range sessions {
+		sid := sessions[i].SessionID
+		latest := latestBySession[sid]
+		completed := completionBySession[sid]
+		pending := pendingBySession[sid]
+		hasUnread := sessionHasUnread(sessions[i].Status, latest, completed, sessions[i].LastReadSeq)
+		sessions[i].LatestSeq = latest
+		sessions[i].HasUnread = hasUnread
+		sessions[i].PendingPermissionCount = pending
+		sessions[i].AttentionState = ComputeAttentionState(sessions[i].Status, hasUnread, pending)
+	}
+	return nil
+}
+
+// DiagnosticsStats returns redacted SQLite database/WAL byte counts and row tallies.
+func (s *Store) DiagnosticsStats(ctx context.Context) DiagnosticsStats {
+	var stats DiagnosticsStats
+	if s == nil || s.db == nil {
+		return stats
+	}
+	if !isInMemorySQLiteDSN(s.dbPath) {
+		if info, err := os.Stat(s.dbPath); err == nil {
+			stats.DBBytes = info.Size()
+		}
+		if info, err := os.Stat(s.dbPath + "-wal"); err == nil {
+			stats.WALBytes = info.Size()
+		}
+	}
+	rdb := s.readDB()
+	_ = rdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions;`).Scan(&stats.SessionCount)
+	_ = rdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM events;`).Scan(&stats.EventCount)
+	_ = rdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM permissions WHERE status = 'pending';`).Scan(&stats.PendingPermissions)
+	return stats
 }
 
 func parseTime(s string) time.Time {

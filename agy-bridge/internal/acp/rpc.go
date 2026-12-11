@@ -14,16 +14,22 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"agy-bridge/internal/sysproxy"
 )
 
 const (
 	// CodeAuthRequired is the ACP JSON-RPC error code when `agy` is not logged in.
 	CodeAuthRequired = -32000
+
+	maxRPCStdoutLineBytes = 64 << 20 // 64 MiB cap per NDJSON frame on stdout
+	maxRPCStderrLineBytes = 16 << 10 // 16 KiB cap per logged stderr line
 )
 
 var (
 	ErrClientClosed       = errors.New("acp rpc client closed")
 	ErrAuthRequired       = errors.New("agy authentication required")
+	ErrFrameTooLarge      = errors.New("acp rpc stdout frame exceeds maximum size")
 	errDecodeResult       = errors.New("decode acp rpc result")
 	errAmbiguousStreamEnd = errors.New("acp rpc stream ended with request in flight")
 )
@@ -112,6 +118,7 @@ type RPCClient struct {
 	stdout io.ReadCloser
 	stderr io.ReadCloser
 	cmd    *exec.Cmd
+	proc   *procHandle
 	logger *slog.Logger
 	label  string
 
@@ -164,20 +171,26 @@ func StartProcessRPC(cmd *exec.Cmd, opts RPCOptions) (*RPCClient, error) {
 		return nil, fmt.Errorf("create stderr pipe: %w", err)
 	}
 
+	configureProcessGroup(cmd)
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start process %q: %w", cmd.Path, err)
 	}
+	proc := attachProcessTree(cmd)
 
-	c := newRPCClient(stdin, stdout, stderr, cmd, opts)
+	c := newRPCClientWithProc(stdin, stdout, stderr, cmd, proc, opts)
 	return c, nil
 }
 
 // NewPipeRPC constructs an RPCClient over arbitrary stdio streams (useful for unit tests with mock processes).
 func NewPipeRPC(stdin io.WriteCloser, stdout, stderr io.ReadCloser, opts RPCOptions) *RPCClient {
-	return newRPCClient(stdin, stdout, stderr, nil, opts)
+	return newRPCClientWithProc(stdin, stdout, stderr, nil, nil, opts)
 }
 
 func newRPCClient(stdin io.WriteCloser, stdout, stderr io.ReadCloser, cmd *exec.Cmd, opts RPCOptions) *RPCClient {
+	return newRPCClientWithProc(stdin, stdout, stderr, cmd, nil, opts)
+}
+
+func newRPCClientWithProc(stdin io.WriteCloser, stdout, stderr io.ReadCloser, cmd *exec.Cmd, proc *procHandle, opts RPCOptions) *RPCClient {
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -192,6 +205,7 @@ func newRPCClient(stdin io.WriteCloser, stdout, stderr io.ReadCloser, cmd *exec.
 		stdout:    stdout,
 		stderr:    stderr,
 		cmd:       cmd,
+		proc:      proc,
 		logger:    logger,
 		label:     label,
 		onNotify:  opts.OnNotify,
@@ -360,7 +374,7 @@ func (c *RPCClient) Close() error {
 		select {
 		case <-c.doneCh:
 		case <-time.After(3 * time.Second):
-			_ = c.cmd.Process.Kill()
+			c.killProcessTree()
 			select {
 			case <-c.doneCh:
 			case <-time.After(2 * time.Second):
@@ -390,7 +404,7 @@ func (c *RPCClient) abortWrite() {
 		// A partially written JSON-RPC frame invalidates the stream. Killing the worker also
 		// unblocks a synchronous OS pipe write on platforms without pipe write deadlines.
 		if c.cmd != nil && c.cmd.Process != nil {
-			_ = c.cmd.Process.Kill()
+			c.killProcessTree()
 		} else if c.stdout != nil {
 			_ = c.stdout.Close()
 		}
@@ -453,12 +467,12 @@ func (c *RPCClient) writeLoop() {
 			if !request.state.CompareAndSwap(writeWaiting, writeStarted) {
 				continue
 			}
-			if request.possibleSent != nil {
-				request.possibleSent.Store(true)
-			}
 			if c.closed.Load() || c.stdin == nil {
 				request.result <- ErrClientClosed
 				return
+			}
+			if request.possibleSent != nil {
+				request.possibleSent.Store(true)
 			}
 			n, err := c.stdin.Write(request.data)
 			if err == nil && n != len(request.data) {
@@ -477,13 +491,50 @@ func (c *RPCClient) writeLoop() {
 	}
 }
 
+func (c *RPCClient) killProcessTree() {
+	if c.cmd == nil {
+		return
+	}
+	c.proc.killTree(c.cmd)
+}
+
+func readBoundedLine(r *bufio.Reader, maxBytes int, drainOverflow bool) ([]byte, bool, error) {
+	var buf []byte
+	truncated := false
+	for {
+		frag, err := r.ReadSlice('\n')
+		if !truncated {
+			if len(buf)+len(frag) > maxBytes {
+				if !drainOverflow {
+					return nil, true, fmt.Errorf("%w (%d bytes)", ErrFrameTooLarge, maxBytes)
+				}
+				rem := maxBytes - len(buf)
+				if rem > 0 {
+					buf = append(buf, frag[:rem]...)
+				}
+				truncated = true
+			} else if len(frag) > 0 {
+				buf = append(buf, frag...)
+			}
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return buf, truncated, err
+	}
+}
+
 func (c *RPCClient) drainStderr() {
 	reader := bufio.NewReaderSize(c.stderr, 32*1024)
 	for {
-		line, err := reader.ReadString('\n')
-		trimmed := strings.TrimRight(line, "\r\n")
+		line, truncated, err := readBoundedLine(reader, maxRPCStderrLineBytes, true)
+		trimmed := strings.TrimRight(string(line), "\r\n")
 		if trimmed != "" {
-			c.logger.Info("acp stderr", "pool", c.label, "line", trimmed)
+			redacted := sysproxy.RedactText(trimmed)
+			if truncated {
+				redacted += "...(truncated)"
+			}
+			c.logger.Info("acp stderr", "pool", c.label, "line", redacted)
 		}
 		if err != nil {
 			return
@@ -498,10 +549,16 @@ func (c *RPCClient) readLoop() {
 		c.cancel()
 		c.closeStdin()
 		if c.cmd != nil {
+			if errors.Is(readErr, ErrFrameTooLarge) {
+				c.killProcessTree()
+			}
 			waitErr := c.cmd.Wait()
+			c.proc.release()
 			if readErr == nil && waitErr != nil {
 				readErr = waitErr
 			}
+		} else {
+			c.proc.release()
 		}
 		if readErr == nil {
 			readErr = ErrClientClosed
@@ -537,7 +594,7 @@ func (c *RPCClient) readLoop() {
 
 	reader := bufio.NewReaderSize(c.stdout, 256*1024)
 	for {
-		line, err := reader.ReadBytes('\n')
+		line, _, err := readBoundedLine(reader, maxRPCStdoutLineBytes, false)
 		if len(line) > 0 {
 			trimmed := bytes.TrimSpace(line)
 			if len(trimmed) > 0 {
@@ -546,6 +603,9 @@ func (c *RPCClient) readLoop() {
 		}
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
+				if errors.Is(err, ErrFrameTooLarge) {
+					c.logger.Error("acp stdout frame exceeded limit; terminating stream", "pool", c.label, "limit_bytes", maxRPCStdoutLineBytes)
+				}
 				readErr = err
 			}
 			return
@@ -556,13 +616,13 @@ func (c *RPCClient) readLoop() {
 func (c *RPCClient) handleLine(line []byte) {
 	// Pure NDJSON rule: ignore non-JSON stdout noise with a structured warning instead of crashing.
 	if line[0] != '{' {
-		c.logger.Warn("acp stdout non-json line ignored", "pool", c.label, "line", truncateLog(string(line), 256))
+		c.logger.Warn("acp stdout non-json line ignored", "pool", c.label, "line", truncateLog(sysproxy.RedactText(string(line)), 256))
 		return
 	}
 
 	var env rpcEnvelope
 	if err := json.Unmarshal(line, &env); err != nil {
-		c.logger.Warn("acp stdout malformed json line ignored", "pool", c.label, "err", err, "line", truncateLog(string(line), 256))
+		c.logger.Warn("acp stdout malformed json line ignored", "pool", c.label, "err", err, "line", truncateLog(sysproxy.RedactText(string(line)), 256))
 		return
 	}
 
@@ -614,7 +674,7 @@ func (c *RPCClient) handleLine(line []byte) {
 		}
 
 	default:
-		c.logger.Warn("acp stdout unrecognized json-rpc frame", "pool", c.label, "line", truncateLog(string(line), 256))
+		c.logger.Warn("acp stdout unrecognized json-rpc frame", "pool", c.label, "line", truncateLog(sysproxy.RedactText(string(line)), 256))
 	}
 }
 

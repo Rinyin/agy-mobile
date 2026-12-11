@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -294,8 +295,8 @@ func (s *Server) computePairingInfo(ctx context.Context) computedPairingInfo {
 		port = fmt.Sprintf("%d", config.DefaultListenPort)
 	}
 	ip := net.ParseIP(host)
-	isWildcardOrLoopback := host == "" || (ip != nil && (ip.IsUnspecified() || ip.IsLoopback()))
-	if isWildcardOrLoopback {
+	isWildcard := host == "" || (ip != nil && ip.IsUnspecified())
+	if isWildcard {
 		if tsIP != "" {
 			host = tsIP
 		} else if privIP != "" {
@@ -327,9 +328,9 @@ func (s *Server) computePairingInfo(ctx context.Context) computedPairingInfo {
 			addURL(fmt.Sprintf("http://%s", net.JoinHostPort(eh, ep)))
 		}
 	}
-	// When bound to wildcard/loopback or exposing all detected candidates on the same port,
-	// include every active non-virtual Tailscale & LAN IPv4 candidate for instant QR switching.
-	if isWildcardOrLoopback {
+	// Only append detected Tailscale & LAN IPv4 candidates when bound to a wildcard address;
+	// loopback-only listeners (127.0.0.1 / ::1) are unreachable over external interfaces.
+	if isWildcard {
 		for _, cand := range reachable {
 			addURL(fmt.Sprintf("http://%s", net.JoinHostPort(cand.IP, port)))
 		}
@@ -373,7 +374,10 @@ func validateAdditionalDirs(rawDirs []string) ([]string, int, string, string) {
 				return nil, http.StatusForbidden, CodeForbiddenPath, "additional_dirs symlink target inside ~/.gemini is strictly forbidden"
 			}
 		}
-		key := strings.ToLower(expanded)
+		key := expanded
+		if runtime.GOOS == "windows" {
+			key = strings.ToLower(expanded)
+		}
 		if _, dup := seen[key]; dup {
 			continue
 		}

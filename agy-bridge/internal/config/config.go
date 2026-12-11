@@ -131,15 +131,15 @@ func DefaultConfigPath() string {
 // CheckFilePermissions enforces strict 0600 permissions on Unix, and verifies regular
 // user-scoped readability (skipping POSIX 0600 mode-bit rejection) on Windows.
 func CheckFilePermissions(path string) error {
+	if IsGeminiPath(path) {
+		return fmt.Errorf("%w: config file must never reside under ~/.gemini", ErrForbiddenPath)
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return fmt.Errorf("stat config file: %w", err)
 	}
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("%w: %s is not a regular file", ErrInvalidConfig, path)
-	}
-	if IsGeminiPath(path) {
-		return fmt.Errorf("%w: config file must never reside under ~/.gemini", ErrForbiddenPath)
 	}
 	if runtime.GOOS == "windows" {
 		// Windows os.Stat reports synthetic 0666 mode bits; verify the current user can open it
@@ -160,6 +160,9 @@ func CheckFilePermissions(path string) error {
 
 // Load reads, parses, applies defaults, and validates a YAML config file.
 func Load(path string, opts LoadOptions) (*Config, error) {
+	if IsGeminiPath(path) {
+		return nil, fmt.Errorf("%w: config file must never reside under ~/.gemini", ErrForbiddenPath)
+	}
 	if !opts.SkipPermCheck {
 		if err := CheckFilePermissions(path); err != nil {
 			return nil, err
@@ -189,6 +192,9 @@ func Load(path string, opts LoadOptions) (*Config, error) {
 
 // Save atomically writes the config YAML to path with strict 0600 file permissions.
 func Save(path string, cfg *Config) error {
+	if IsGeminiPath(path) {
+		return fmt.Errorf("%w: config file must never reside under ~/.gemini", ErrForbiddenPath)
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("create config directory: %w", err)
@@ -385,8 +391,8 @@ func (c *Config) Validate(allowAllInterfaces bool) error {
 		return fmt.Errorf("%w: unsupported proxy.mode %q (expected system|env|manual|direct)", ErrInvalidConfig, c.Proxy.Mode)
 	}
 
-	if IsGeminiPath(c.Storage.DataDir) || IsGeminiPath(c.Storage.UploadDir) || IsGeminiPath(c.Agy.DefaultCwd) {
-		return fmt.Errorf("%w: storage or default_cwd path must never reside under ~/.gemini", ErrForbiddenPath)
+	if IsGeminiPath(c.Storage.DataDir) || IsGeminiPath(c.Storage.UploadDir) || IsGeminiPath(c.Agy.DefaultCwd) || IsGeminiPath(c.Agy.BinaryPath) {
+		return fmt.Errorf("%w: storage, binary_path, or default_cwd path must never reside under ~/.gemini", ErrForbiddenPath)
 	}
 	if c.Agy.DefaultCwd != "" && !filepath.IsAbs(c.Agy.DefaultCwd) {
 		return fmt.Errorf("%w: agy.default_cwd must be an absolute path", ErrInvalidConfig)
@@ -734,11 +740,20 @@ func ResolveAgyBinary(configured string) (string, error) {
 		(runtime.GOOS == "windows" && strings.EqualFold(trimmed, "agy.exe"))
 
 	if !isDefaultName {
+		if IsGeminiPath(trimmed) {
+			return "", ErrForbiddenPath
+		}
 		expanded := expandPath(trimmed)
+		if IsGeminiPath(expanded) {
+			return "", ErrForbiddenPath
+		}
 		if info, err := os.Stat(expanded); err == nil && !info.IsDir() {
 			return expanded, nil
 		}
 		if lp, err := exec.LookPath(expanded); err == nil {
+			if IsGeminiPath(lp) {
+				return "", ErrForbiddenPath
+			}
 			return lp, nil
 		}
 		return "", fmt.Errorf("configured agy binary not found at %q", expanded)
@@ -797,7 +812,7 @@ func isValidSHA256Hex(s string) bool {
 	return err == nil
 }
 
-// ExpandPath expands leading ~/, ~\, or ~ to the current user's home directory.
+// ExpandPath expands leading ~/, ~\, ~, or %USERPROFILE% to the user's home directory.
 func ExpandPath(p string) string {
 	return expandPath(p)
 }
@@ -812,7 +827,33 @@ func expandPath(p string) string {
 			if p == "~" {
 				return home
 			}
-			return filepath.Join(home, p[2:])
+			tail := p[2:]
+			if runtime.GOOS != "windows" {
+				tail = strings.ReplaceAll(tail, `\`, "/")
+			}
+			return filepath.Join(home, tail)
+		}
+	}
+	const userProfileVar = "%userprofile%"
+	if len(p) >= len(userProfileVar) && strings.EqualFold(p[:len(userProfileVar)], userProfileVar) {
+		rest := p[len(userProfileVar):]
+		if rest == "" || rest[0] == '/' || rest[0] == '\\' {
+			home := strings.TrimSpace(os.Getenv("USERPROFILE"))
+			if home == "" {
+				if h, err := os.UserHomeDir(); err == nil {
+					home = strings.TrimSpace(h)
+				}
+			}
+			if home != "" {
+				if rest == "" {
+					return home
+				}
+				tail := rest[1:]
+				if runtime.GOOS != "windows" {
+					tail = strings.ReplaceAll(tail, `\`, "/")
+				}
+				return filepath.Join(home, tail)
+			}
 		}
 	}
 	return p
@@ -832,8 +873,16 @@ func pathWithinRoot(candidate, root string) bool {
 	c := filepath.Clean(candidate)
 	r := filepath.Clean(root)
 	if runtime.GOOS == "windows" {
-		c = normalizeWindowsPathForMatch(c)
-		r = normalizeWindowsPathForMatch(r)
+		var err error
+		c, err = normalizeWindowsPathForMatch(c)
+		if err != nil {
+			// Fail closed when Windows namespace normalization rejects the candidate.
+			return true
+		}
+		r, err = normalizeWindowsPathForMatch(r)
+		if err != nil {
+			return true
+		}
 	}
 	if PathsEqual(c, r) {
 		return true
@@ -848,12 +897,13 @@ func pathWithinRoot(candidate, root string) bool {
 	return strings.HasPrefix(c, prefix)
 }
 
-// normalizeWindowsPathForMatch trims NTFS trailing dots/spaces from each path segment
-// so paths like `C:\Users\me\.gemini.` cannot bypass containment checks on Windows.
-func normalizeWindowsPathForMatch(p string) string {
+// normalizeWindowsPathForMatch strips NTFS Alternate Data Stream suffixes and trailing
+// dots/spaces from each path segment so paths like `C:\Users\me\.gemini.` or
+// `C:\Users\me\.gemini:$DATA` cannot bypass containment checks on Windows.
+func normalizeWindowsPathForMatch(p string) (string, error) {
 	normalized, err := normalizeWindowsNamespace(p)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	p = normalized
 	vol := filepath.VolumeName(p)
@@ -863,9 +913,9 @@ func normalizeWindowsPathForMatch(p string) string {
 		if seg == "" || seg == "." || seg == ".." {
 			continue
 		}
-		segs[i] = strings.TrimRight(seg, ". ")
+		segs[i] = StripWindowsADSAndTrailing(seg)
 	}
-	return filepath.Clean(vol + strings.Join(segs, `\`))
+	return filepath.Clean(vol + strings.Join(segs, `\`)), nil
 }
 
 func resolveBestEffort(p string) string {
@@ -886,6 +936,13 @@ func isGeminiPath(p string) bool {
 	trimmed := strings.TrimSpace(p)
 	if trimmed == "" {
 		return false
+	}
+	if strings.HasPrefix(strings.ToLower(trimmed), "file://") {
+		norm := NormalizeACPCwd(trimmed)
+		if norm == "" {
+			return true
+		}
+		return isGeminiPathSingle(norm)
 	}
 	if norm := NormalizeACPCwd(trimmed); norm != "" && norm != trimmed {
 		if isGeminiPathSingle(norm) {
@@ -926,10 +983,8 @@ func matchesResolvedGeminiRoot(candidates ...string) bool {
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
 		homes = append(homes, filepath.Clean(home))
 	}
-	if runtime.GOOS == "windows" {
-		if up := strings.TrimSpace(os.Getenv("USERPROFILE")); up != "" {
-			homes = append(homes, filepath.Clean(up))
-		}
+	if up := strings.TrimSpace(os.Getenv("USERPROFILE")); up != "" {
+		homes = append(homes, filepath.Clean(up))
 	}
 	for _, home := range homes {
 		geminiRoots := []string{filepath.Join(home, ".gemini")}
@@ -958,11 +1013,19 @@ func isGeminiPathSingle(trimmed string) bool {
 		return true
 	}
 	cleaned := expandPath(trimmed)
-	if abs, err := filepath.Abs(cleaned); err == nil {
-		cleaned = abs
+	if forbiddenWorkspaceLexical(cleaned) {
+		return true
 	}
+	abs, absErr := filepath.Abs(cleaned)
+	if absErr != nil {
+		return true
+	}
+	cleaned = abs
 	resolved, err := ResolveSafeWorkspacePath(cleaned)
 	if errors.Is(err, ErrForbiddenPath) {
+		return true
+	}
+	if err != nil && !errors.Is(err, ErrInvalidConfig) && !os.IsNotExist(err) {
 		return true
 	}
 	candidates := []string{filepath.Clean(cleaned)}
