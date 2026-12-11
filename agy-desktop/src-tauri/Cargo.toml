@@ -1,6 +1,6 @@
 [package]
 name = "agy-desktop"
-version = "0.6.1"
+version = "0.7.0"
 description = "Antigravity Desktop — Windows client & multi-device remote control hub for official agy acp"
 authors = ["Antigravity Desktop Contributors"]
 edition = "2021"
