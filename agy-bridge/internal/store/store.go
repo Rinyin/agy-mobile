@@ -41,6 +41,7 @@ const (
 
 	prefRecentModel         = "recent_model"
 	prefRecentThinkingLevel = "recent_thinking_level"
+	prefConfigTemplate      = "session_config_template"
 )
 
 // RecentModelConfig holds the most recently used model and thinking intensity
@@ -1669,6 +1670,54 @@ ON CONFLICT(key) DO UPDATE SET
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit save recent model config tx: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) GetConfigTemplate(ctx context.Context) (*acp.SessionConfigTemplate, error) {
+	var value string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT value FROM bridge_preferences WHERE key = ?;`, prefConfigTemplate,
+	).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get config template: %w", err)
+	}
+	var tpl acp.SessionConfigTemplate
+	if err := json.Unmarshal([]byte(value), &tpl); err != nil {
+		return nil, fmt.Errorf("unmarshal config template: %w", err)
+	}
+	if len(tpl.ConfigOptions) == 0 && len(tpl.Modes) == 0 {
+		return nil, nil
+	}
+	if tpl.ConfigOptions == nil {
+		tpl.ConfigOptions = []acp.ConfigOption{}
+	}
+	if tpl.Modes == nil {
+		tpl.Modes = []acp.ModeOption{}
+	}
+	return &tpl, nil
+}
+
+func (s *Store) SaveConfigTemplate(ctx context.Context, tpl *acp.SessionConfigTemplate) error {
+	if tpl == nil || (len(tpl.ConfigOptions) == 0 && len(tpl.Modes) == 0) {
+		return nil
+	}
+	value, err := json.Marshal(tpl.Clone())
+	if err != nil {
+		return fmt.Errorf("marshal config template: %w", err)
+	}
+	const q = `
+INSERT INTO bridge_preferences (key, value, updated_at)
+VALUES (?, ?, ?)
+ON CONFLICT(key) DO UPDATE SET
+    value      = excluded.value,
+    updated_at = excluded.updated_at;`
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := s.db.ExecContext(ctx, q, prefConfigTemplate, string(value), now); err != nil {
+		return fmt.Errorf("save config template: %w", err)
 	}
 	return nil
 }

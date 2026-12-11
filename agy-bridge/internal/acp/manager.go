@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -348,6 +349,22 @@ func (m *PoolManager) CachedSessionMeta(sessionID string) *SessionMeta {
 		}
 	}
 	return sm
+}
+
+func (m *PoolManager) CachedConfigTemplate() *SessionConfigTemplate {
+	m.metaMu.RLock()
+	defer m.metaMu.RUnlock()
+	ids := make([]string, 0, len(m.sessionMetas))
+	for id := range m.sessionMetas {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		if tpl := NewSessionConfigTemplate(m.sessionMetas[id]); tpl != nil {
+			return tpl
+		}
+	}
+	return nil
 }
 
 // CachedAvailableCommands returns a copy of the latest slash commands received via

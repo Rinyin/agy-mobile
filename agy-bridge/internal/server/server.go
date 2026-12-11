@@ -711,6 +711,7 @@ func (s *Server) onACPUpdate(pool string, upd *acp.NormalizedUpdate) {
 	}
 	if upd.HasConfigDelta && upd.SessionID != "" {
 		_ = s.store.UpdateSessionConfig(ctx, upd.SessionID, upd.ModelValue, upd.ThinkingValue, upd.CurrentModeID)
+		s.persistConfigTemplate(ctx, s.acpMgr.CachedSessionMeta(rawACPSessionID))
 	}
 	if upd.Usage != nil && upd.SessionID != "" {
 		patch := store.ContextUsage{
@@ -1223,6 +1224,40 @@ func (s *Server) onPermissionResolved(req *permission.Request, dec permission.De
 
 // --- REST Handlers ---
 
+func (s *Server) resolveConfigTemplate(ctx context.Context) *acp.SessionConfigTemplate {
+	if s.warmPool != nil {
+		if tpl := s.warmPool.ConfigTemplate(); tpl != nil {
+			return tpl
+		}
+	}
+	if s.acpMgr != nil {
+		if tpl := s.acpMgr.CachedConfigTemplate(); tpl != nil {
+			return tpl
+		}
+	}
+	tpl, err := s.store.GetConfigTemplate(ctx)
+	if err != nil {
+		s.logger.Warn("read config template failed", "err", err)
+		return nil
+	}
+	return tpl
+}
+
+func (s *Server) persistConfigTemplate(ctx context.Context, meta *acp.SessionMeta) {
+	tpl := acp.NewSessionConfigTemplate(meta)
+	if tpl == nil {
+		return
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+	}
+	if err := s.store.SaveConfigTemplate(ctx, tpl); err != nil {
+		s.logger.Warn("persist config template failed", "session_id", meta.SessionID, "err", err)
+	}
+}
+
 func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
@@ -1251,6 +1286,9 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	if recentCfg.Model != "" || recentCfg.ThinkingLevel != "" {
 		resp["recent_config"] = recentCfg
+	}
+	if tpl := s.resolveConfigTemplate(ctx); tpl != nil {
+		resp["config_template"] = tpl
 	}
 	if s.warmPool != nil {
 		resp["warm_pool"] = s.warmPool.Snapshot()
@@ -1999,6 +2037,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	committed = true
+	s.persistConfigTemplate(ctx, meta)
 	if s.warmPool != nil {
 		resumedSeed := s.warmPool.syncAuthFromManager()
 		if !useWorktree && !resumedSeed && !usedWarmClaim {
@@ -2183,6 +2222,7 @@ func (s *Server) handleActivateSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_ = s.store.UpdateSessionConfig(ctx, sessionID, meta.CurrentModel, meta.CurrentThinkingLevel, modeToSave)
+	s.persistConfigTemplate(ctx, meta)
 	if sess.Title == "" && req.Title != "" {
 		_ = s.store.UpdateSessionTitle(ctx, sessionID, req.Title)
 	}
@@ -3494,6 +3534,7 @@ func (s *Server) handlePatchSessionConfig(w http.ResponseWriter, r *http.Request
 	}
 
 	_ = s.store.UpdateSessionConfig(ctx, sessionID, meta.CurrentModel, meta.CurrentThinkingLevel, meta.CurrentModeID)
+	s.persistConfigTemplate(ctx, meta)
 
 	// Persist recently used model and/or thinking intensity for future new sessions.
 	var recentModelToSave, recentThinkingToSave string

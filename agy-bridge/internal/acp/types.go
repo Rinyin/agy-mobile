@@ -232,6 +232,12 @@ type SessionMeta struct {
 	AvailableCommands    []AvailableCommand `json:"available_commands,omitempty"`
 }
 
+type SessionConfigTemplate struct {
+	ConfigOptions []ConfigOption `json:"config_options"`
+	Modes         []ModeOption   `json:"modes"`
+	CurrentModeID string         `json:"current_mode_id,omitempty"`
+}
+
 func parseSessionMetaRaw(raw map[string]json.RawMessage) SessionMeta {
 	meta := SessionMeta{
 		SessionID:     extractString(raw, "sessionId", "session_id", "id"),

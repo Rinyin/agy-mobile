@@ -177,6 +177,23 @@ func (p *warmPool) Enabled() bool {
 	return p != nil && p.enabled
 }
 
+func (p *warmPool) ConfigTemplate() *acp.SessionConfigTemplate {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, sl := range p.slots {
+		if sl.claimed || sl.evicted || sl.state != warmStateReady || sl.meta == nil {
+			continue
+		}
+		if tpl := acp.NewSessionConfigTemplate(sl.meta); tpl != nil {
+			return tpl
+		}
+	}
+	return nil
+}
+
 func isManagedWarmPool(pool string) bool {
 	trimmed := strings.TrimSpace(pool)
 	return trimmed == "" || trimmed == acp.PoolStandard || trimmed == acp.PoolSandbox
