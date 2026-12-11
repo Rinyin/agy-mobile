@@ -84,12 +84,12 @@ export const PermissionBar = memo(function PermissionBar({
     }
   }
   const primaryAllowAllTarget: PendingAllowAllTarget | null = onAllowAllInSession
-    ? { mode: 'session', label: 'Allow All in Session' }
+    ? { mode: 'session', label: '本会话全部允许' }
     : sessionAllowOptions.length === 1
       ? {
           mode: 'option',
           optionId: sessionAllowOptions[0].option_id,
-          label: sessionAllowOptions[0].label || 'Allow All in Session',
+          label: sessionAllowOptions[0].label || '本会话全部允许',
         }
       : null;
   // Only expose secondary ACP allow_always choices on the right when no single merged handler owns them;
@@ -147,7 +147,7 @@ export const PermissionBar = memo(function PermissionBar({
   return (
     <div
       role="region"
-      aria-label="Permission approval required"
+      aria-label="需要权限审批"
       data-approval-stack=""
       data-session-id={sessionId || current.session_id}
       className={`mx-auto mb-2 w-full max-w-[780px] overflow-hidden rounded-2xl border bg-[var(--bg-surface)] shadow-[var(--shadow-composer)] ${
@@ -159,12 +159,12 @@ export const PermissionBar = memo(function PermissionBar({
           {isHigh ? (
             <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--warn-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--warn)]">
               <ShieldAlert className="h-3 w-3" />
-              High Risk
+              高风险
             </span>
           ) : (
             <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--ok-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--ok)]">
               <ShieldCheck className="h-3 w-3" />
-              Low Risk
+              低风险
             </span>
           )}
           <span className="truncate text-[13px] font-semibold text-[var(--ink-primary)]">
@@ -178,7 +178,7 @@ export const PermissionBar = memo(function PermissionBar({
           >
             <button
               type="button"
-              aria-label="Previous permission"
+              aria-label="上一条待审批请求"
               title="上一条待审批请求"
               onClick={() => stepPage(-1)}
               className="flex h-5 w-5 items-center justify-center rounded-full transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
@@ -190,7 +190,7 @@ export const PermissionBar = memo(function PermissionBar({
             </span>
             <button
               type="button"
-              aria-label="Next permission"
+              aria-label="下一条待审批请求"
               title="下一条待审批请求"
               onClick={() => stepPage(1)}
               className="flex h-5 w-5 items-center justify-center rounded-full transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
@@ -228,7 +228,7 @@ export const PermissionBar = memo(function PermissionBar({
               ) : (
                 <ChevronRight className="h-3.5 w-3.5" />
               )}
-              <span>{diffExpanded ? 'Hide diff preview' : 'Inspect diff preview'}</span>
+              <span>{diffExpanded ? '收起差异预览' : '查看差异预览'}</span>
             </button>
             {diffExpanded && <MiniDiffPreview diff={current.diff_preview} />}
           </div>
@@ -261,7 +261,7 @@ export const PermissionBar = memo(function PermissionBar({
                 onClick={() => setPendingConfirm(null)}
                 className="rounded-md bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] ring-1 ring-[var(--border-subtle)] transition hover:text-[var(--ink-primary)]"
               >
-                Cancel
+                取消
               </button>
               <button
                 type="button"
@@ -272,7 +272,7 @@ export const PermissionBar = memo(function PermissionBar({
                 onClick={() => void handleConfirmAllowAll()}
                 className="rounded-md bg-[var(--warn)] px-2 py-0.5 text-[11px] font-semibold text-white transition hover:brightness-95 disabled:opacity-50"
               >
-                Confirm Allow All
+                确认全部允许
               </button>
             </div>
           ) : primaryAllowAllTarget ? (
@@ -280,7 +280,7 @@ export const PermissionBar = memo(function PermissionBar({
               type="button"
               disabled={submittingId !== null}
               onClick={() => setPendingConfirm(primaryAllowAllTarget)}
-              title="Enable Allow All (Bypass) mode for this session after confirmation"
+              title="二次确认后为本会话开启全部允许（免审批）模式"
               className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-[var(--warn)]/35 bg-[var(--warn-soft)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--warn)] transition hover:brightness-95 disabled:opacity-50"
             >
               <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
@@ -300,7 +300,7 @@ export const PermissionBar = memo(function PermissionBar({
                   setPendingConfirm({
                     mode: 'option',
                     optionId: opt.option_id,
-                    label: opt.label || 'Allow All in Session',
+                    label: opt.label || '本会话全部允许',
                   })
                 }
                 title={opt.security_warning || '需要二次确认后启用'}

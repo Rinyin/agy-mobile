@@ -270,7 +270,7 @@ export function ConversationFindBar({
   return (
     <div
       role="search"
-      aria-label="Find in conversation"
+      aria-label="在当前对话中查找"
       data-testid="conversation-find-bar"
       data-find-ignore="true"
       onKeyDown={handleContainerKeyDown}
@@ -285,7 +285,7 @@ export function ConversationFindBar({
         onKeyDown={handleInputKeyDown}
         {...ime.compositionProps}
         placeholder="在当前对话中查找…"
-        aria-label="Find in conversation input"
+        aria-label="对话查找输入框"
         className="w-40 bg-transparent px-1 text-[12px] text-[var(--ink-primary)] placeholder:text-[var(--ink-faint)] focus:outline-none sm:w-52"
       />
       {counterLabel && (
@@ -303,7 +303,7 @@ export function ConversationFindBar({
         disabled={matchCount === 0}
         onClick={() => stepMatch(-1)}
         title="上一处 (Shift+Enter)"
-        aria-label="Previous match"
+        aria-label="上一处匹配"
         className="flex h-6 w-6 items-center justify-center rounded-full text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-35"
       >
         <ChevronUp className="h-3.5 w-3.5" />
@@ -313,7 +313,7 @@ export function ConversationFindBar({
         disabled={matchCount === 0}
         onClick={() => stepMatch(1)}
         title="下一处 (Enter)"
-        aria-label="Next match"
+        aria-label="下一处匹配"
         className="flex h-6 w-6 items-center justify-center rounded-full text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-35"
       >
         <ChevronDown className="h-3.5 w-3.5" />
@@ -322,7 +322,7 @@ export function ConversationFindBar({
         type="button"
         onClick={closeBar}
         title="关闭查找 (Esc)"
-        aria-label="Close find bar"
+        aria-label="关闭查找栏"
         className="flex h-6 w-6 items-center justify-center rounded-full text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
       >
         <X className="h-3.5 w-3.5" />

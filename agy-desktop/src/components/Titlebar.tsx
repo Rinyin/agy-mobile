@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import * as tauri from '../api/tauri';
+import { isImeComposing } from '../lib/ime';
 import { collectChildSessionIds } from '../state/childSessions';
 import { useAppStore } from '../state/useAppStore';
 import { GitBranchSwitcher } from './BranchSwitcher';
@@ -57,8 +58,19 @@ export function Titlebar() {
         setMissionControlOpen(false);
       }
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setMissionControlOpen(false);
+      }
+    };
     document.addEventListener('mousedown', onDocClick);
-    return () => document.removeEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKeyDown);
+    };
   }, [missionControlOpen, setMissionControlOpen]);
 
   const activeServer = useMemo(
@@ -81,10 +93,10 @@ export function Titlebar() {
           ? 'bg-[var(--ok)]'
           : 'bg-[var(--ink-faint)]';
     const parts = [
-      `预热池 (Warm Pool): 就绪 ${ready}`,
+      `预热池：就绪 ${ready}`,
       warming ? `预热中 ${warmPool.warming_count}` : null,
       `命中 ${warmPool.hits} / 未命中 ${warmPool.misses}`,
-      paused ? `已暂停 (${warmPool.paused_reason})` : null,
+      paused ? `已暂停（${warmPool.paused_reason}）` : null,
     ].filter(Boolean);
     return {
       ready,
@@ -116,7 +128,7 @@ export function Titlebar() {
           runningCount += 1;
           activeItems.push({
             serverId: srv.id,
-            serverName: srv.isLocal ? '此计算机' : srv.name,
+            serverName: srv.isLocal ? '此电脑（本地）' : srv.name,
             sessionId: sess.session_id,
             title: sess.title || `对话 ${sess.session_id.slice(0, 8)}`,
             status: sess.status,
@@ -142,7 +154,7 @@ export function Titlebar() {
           data-no-drag
           onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
           title={sidebarCollapsed ? '展开侧边栏 (Ctrl+B)' : '收起侧边栏 (Ctrl+B)'}
-          aria-label="Toggle sidebar"
+          aria-label="切换侧边栏"
           className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
         >
           <PanelLeft className="h-[15px] w-[15px]" strokeWidth={1.65} />
@@ -153,8 +165,8 @@ export function Titlebar() {
             type="button"
             data-no-drag
             onClick={() => startNewDraft()}
-            title="新聊天 (Ctrl+N)"
-            aria-label="New chat"
+            title="新建对话 (Ctrl+N)"
+            aria-label="新建对话"
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
           >
             <SquarePen className="h-[15px] w-[15px]" strokeWidth={1.65} />
@@ -179,7 +191,7 @@ export function Titlebar() {
               type="button"
               data-testid="live-activity-pill"
               onClick={() => setMissionControlOpen(!missionControlOpen)}
-              aria-label="Global Mission Control"
+              aria-label="全局任务总览"
               className={`flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[11.5px] font-medium transition ${
                 pendingPermissions.length > 0
                   ? 'bg-[var(--warn-soft)] text-[var(--warn)]'
@@ -213,7 +225,11 @@ export function Titlebar() {
             </button>
 
             {missionControlOpen && (
-              <div className="absolute left-1/2 top-9 z-50 w-[360px] -translate-x-1/2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 shadow-[var(--shadow-popover)]">
+              <div
+                role="dialog"
+                aria-label="全局任务总览"
+                className="absolute left-1/2 top-9 z-50 w-[360px] -translate-x-1/2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 shadow-[var(--shadow-popover)]"
+              >
                 <div className="mb-2 flex items-center justify-between px-1">
                   <span className="text-[11.5px] font-medium text-[var(--ink-muted)]">
                     任务总览 · 全部设备
@@ -251,7 +267,7 @@ export function Titlebar() {
                               </div>
                             </div>
                             <span className="shrink-0 rounded-md bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ink-secondary)]">
-                              {srv?.isLocal ? '此计算机' : srv?.name || perm.server_id}
+                              {srv?.isLocal ? '此电脑（本地）' : srv?.name || perm.server_id}
                             </span>
                           </button>
                         );
@@ -346,7 +362,7 @@ export function Titlebar() {
           type="button"
           onClick={() => setTerminalOpen(!terminalOpen)}
           title="切换终端 (Ctrl+`)"
-          aria-label="Toggle terminal"
+          aria-label="切换终端"
           className={`flex h-7 w-7 items-center justify-center rounded-lg transition ${
             terminalOpen
               ? 'bg-[var(--bg-surface-active)] text-[var(--ink-primary)]'
@@ -360,7 +376,7 @@ export function Titlebar() {
           type="button"
           onClick={() => setRightPaneOpen(!rightPaneOpen)}
           title="切换右侧检查器 (Diff / 文件与 Git / Swarm)"
-          aria-label="Toggle inspector pane"
+          aria-label="切换右侧检查器"
           className={`flex h-7 w-7 items-center justify-center rounded-lg transition ${
             rightPaneOpen
               ? 'bg-[var(--bg-surface-active)] text-[var(--ink-primary)]'
@@ -375,7 +391,7 @@ export function Titlebar() {
         <button
           type="button"
           onClick={() => void tauri.minimizeWindow()}
-          aria-label="Minimize window"
+          aria-label="最小化窗口"
           className="flex h-7 w-8 items-center justify-center rounded-lg text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
         >
           <Minus className="h-3.5 w-3.5" strokeWidth={1.7} />
@@ -383,7 +399,7 @@ export function Titlebar() {
         <button
           type="button"
           onClick={async () => setMaximized(await tauri.toggleMaximizeWindow())}
-          aria-label={maximized ? 'Restore window' : 'Maximize window'}
+          aria-label={maximized ? '还原窗口' : '最大化窗口'}
           className="flex h-7 w-8 items-center justify-center rounded-lg text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
         >
           {maximized ? (
@@ -395,7 +411,7 @@ export function Titlebar() {
         <button
           type="button"
           onClick={() => void tauri.closeWindow()}
-          aria-label="Close window"
+          aria-label="关闭窗口"
           className="flex h-7 w-8 items-center justify-center rounded-lg text-[var(--ink-muted)] transition hover:bg-[var(--danger)] hover:text-white"
         >
           <X className="h-3.5 w-3.5" strokeWidth={1.7} />

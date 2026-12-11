@@ -332,7 +332,7 @@ export function normalizePermission(
   const reqId = String(raw.req_id ?? raw.reqId ?? raw.id ?? '');
   const sessionId = String(raw.session_id ?? raw.sessionId ?? fallbackSessionId);
   const toolName = String(raw.tool_name ?? raw.toolName ?? '');
-  const title = String(raw.title ?? '') || toolName || 'Permission Request';
+  const title = String(raw.title ?? '') || toolName || '权限请求';
   const rawRisk = String(raw.risk_level ?? raw.riskLevel ?? 'high').toLowerCase();
   const risk_level = rawRisk === 'low' ? 'low' : 'high'; // Fail-closed to HIGH
 
@@ -351,8 +351,8 @@ export function normalizePermission(
           };
         })
       : [
-          { option_id: 'allow_once', label: 'Allow Once', kind: 'allow_once' },
-          { option_id: 'reject_once', label: 'Reject', kind: 'reject_once' },
+          { option_id: 'allow_once', label: '仅允许本次', kind: 'allow_once' },
+          { option_id: 'reject_once', label: '拒绝', kind: 'reject_once' },
         ];
 
   return {

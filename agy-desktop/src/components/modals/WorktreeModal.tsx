@@ -236,11 +236,11 @@ export function WorktreeModal({ open, projectId, onClose }: WorktreeModalProps) 
 
   return (
     <ModalShell
-      title="Git Worktrees"
+      title="Git Worktree"
       subtitle={
         project
           ? `${project.name} · .worktrees/<slug> 隔离工作区`
-          : '在独立 Git worktree 中并行隔离对话与改动'
+          : '在独立 Git Worktree 中并行隔离对话与改动'
       }
       onClose={onClose}
       maxWidth="max-w-xl"
@@ -249,7 +249,7 @@ export function WorktreeModal({ open, projectId, onClose }: WorktreeModalProps) 
           type="button"
           disabled={loading}
           onClick={() => void refresh()}
-          aria-label="Refresh worktrees"
+          aria-label="刷新 Worktree 列表"
           className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-50"
         >
           <RefreshCw className={`h-3 w-3 shrink-0 ${loading ? 'animate-spin' : ''}`} />
@@ -265,10 +265,10 @@ export function WorktreeModal({ open, projectId, onClose }: WorktreeModalProps) 
           >
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
             <div>
-              <div className="font-semibold">当前服务端不支持 Git Worktrees</div>
+              <div className="font-semibold">当前服务端不支持 Git Worktree</div>
               <p className="mt-0.5 mb-0 opacity-90">
                 连接的 <code className="font-mono">agy-bridge</code> 版本较旧（未提供{' '}
-                <code className="font-mono">/worktrees</code> 接口），升级后即可创建和管理隔离工作树。
+                <code className="font-mono">/worktrees</code> 接口），升级后即可创建和管理隔离 Worktree。
               </p>
             </div>
           </div>
@@ -276,19 +276,19 @@ export function WorktreeModal({ open, projectId, onClose }: WorktreeModalProps) 
           <>
             {/* Worktree list */}
             <div className="space-y-2">
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-faint)]">
-                工作树列表 ({worktrees.length})
+              <div className="text-[11px] font-semibold tracking-wider text-[var(--ink-faint)]">
+                Worktree 列表 ({worktrees.length})
               </div>
               {loading && worktrees.length === 0 ? (
                 <div className="flex items-center justify-center gap-2 rounded-xl border border-[var(--border-subtle)] py-8 text-[12px] text-[var(--ink-muted)]">
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>正在读取 worktrees…</span>
+                  <span>正在读取 Worktree…</span>
                 </div>
               ) : worktrees.length === 0 ? (
                 <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]/50 px-4 py-6 text-center text-[12px] text-[var(--ink-muted)]">
                   {demoMode
-                    ? 'Demo 模式下暂无模拟 Worktree，连接真实 agy-bridge 后可在此管理。'
-                    : '未发现已注册的 Git worktree。'}
+                    ? '演示模式下暂无模拟 Worktree，连接真实 agy-bridge 后可在此管理。'
+                    : '未发现已注册的 Git Worktree。'}
                 </div>
               ) : (
                 worktrees.map((wt) => {
@@ -299,11 +299,11 @@ export function WorktreeModal({ open, projectId, onClose }: WorktreeModalProps) 
                   const removeDisabledReason = wt.is_main
                     ? '不能移除主工作区'
                     : !wt.managed
-                      ? '仅允许移除 Tern 在 .worktrees/ 下创建的工作树'
+                      ? '仅允许移除 Tern 在 .worktrees/ 下创建的 Worktree'
                       : wt.locked
-                        ? '该 worktree 已锁定，请先解除锁定'
+                        ? '该 Worktree 已锁定，请先解除锁定'
                         : demoMode
-                          ? 'Demo 模式仅只读'
+                          ? '演示模式仅只读'
                           : undefined;
 
                   const derivedSlug = formatWorktreeSlug(wt.path);
@@ -333,27 +333,27 @@ export function WorktreeModal({ open, projectId, onClose }: WorktreeModalProps) 
                             </span>
                             {wt.is_main && (
                               <span className="shrink-0 whitespace-nowrap rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-semibold text-[var(--accent-ink)]">
-                                Main
+                                主工作区
                               </span>
                             )}
                             {!wt.is_main && !wt.managed && (
                               <span className="shrink-0 whitespace-nowrap rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--ink-faint)]">
-                                External
+                                外部
                               </span>
                             )}
                             {wt.locked && (
                               <span className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded-full bg-[var(--warn-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--warn)]">
                                 <Lock className="h-2.5 w-2.5 shrink-0" />
-                                Locked
+                                已锁定
                               </span>
                             )}
                             {wt.dirty ? (
                               <span className="shrink-0 whitespace-nowrap rounded-full bg-[var(--warn-soft)] px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-[var(--warn)]">
-                                Dirty{wt.dirty_count > 0 ? ` (${wt.dirty_count})` : ''}
+                                有改动{wt.dirty_count > 0 ? ` (${wt.dirty_count})` : ''}
                               </span>
                             ) : (
                               <span className="shrink-0 whitespace-nowrap rounded-full bg-[var(--ok-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ok)]">
-                                Clean
+                                干净
                               </span>
                             )}
                           </div>
@@ -361,7 +361,7 @@ export function WorktreeModal({ open, projectId, onClose }: WorktreeModalProps) 
                           <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[var(--ink-secondary)]">
                             <span className="inline-flex min-w-0 items-center gap-1 font-mono">
                               <GitBranch className="h-3 w-3 shrink-0 text-[var(--ink-faint)]" />
-                              <span className="truncate">{wt.branch || 'detached HEAD'}</span>
+                              <span className="truncate">{wt.branch || '分离 HEAD'}</span>
                             </span>
                             {wt.head && (
                               <span className="shrink-0 whitespace-nowrap rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--ink-muted)] ring-1 ring-[var(--border-subtle)]">
@@ -378,13 +378,13 @@ export function WorktreeModal({ open, projectId, onClose }: WorktreeModalProps) 
                             onClick={() => handleNewThread(wt)}
                             title={
                               canBindThread
-                                ? '在此工作树新建草稿对话'
-                                : '仅主工作区或 .worktrees/ 托管工作树可直接启动会话'
+                                ? '在此 Worktree 新建草稿对话'
+                                : '仅主工作区或 .worktrees/ 托管 Worktree 可直接启动对话'
                             }
                             className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--ink-primary)] transition hover:border-[var(--accent)]/50 hover:bg-[var(--accent-soft)] hover:text-[var(--accent-ink)] disabled:cursor-not-allowed disabled:opacity-45"
                           >
                             <MessageSquarePlus className="h-3.5 w-3.5 shrink-0" />
-                            <span>在此新建会话</span>
+                            <span>在此新建对话</span>
                           </button>
                           <button
                             type="button"
@@ -394,8 +394,8 @@ export function WorktreeModal({ open, projectId, onClose }: WorktreeModalProps) 
                               setForceRemove(false);
                               setDeleteBranch(false);
                             }}
-                            title={removeDisabledReason ?? '移除此 worktree'}
-                            aria-label={`Remove worktree ${wt.slug || wt.path}`}
+                            title={removeDisabledReason ?? '移除此 Worktree'}
+                            aria-label={`移除 Worktree ${wt.slug || wt.path}`}
                             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--ink-muted)] transition hover:border-[var(--danger)]/40 hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] disabled:cursor-not-allowed disabled:opacity-35"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
@@ -414,8 +414,8 @@ export function WorktreeModal({ open, projectId, onClose }: WorktreeModalProps) 
                         <div className="mt-2.5 space-y-2 rounded-lg border border-[var(--danger)]/35 bg-[var(--danger-soft)] p-2.5 text-[11.5px]">
                           <div className="font-medium text-[var(--danger)]">
                             {wt.dirty
-                              ? `该 worktree 仍有未提交变更${wt.dirty_count > 0 ? `（${wt.dirty_count} 项）` : ''}，移除后工作目录改动将被永久删除。`
-                              : `确认移除 worktree "${wt.slug}"？关联目录将被删除。`}
+                              ? `该 Worktree 仍有未提交变更${wt.dirty_count > 0 ? `（${wt.dirty_count} 项）` : ''}，移除后工作目录改动将被永久删除。`
+                              : `确认移除 Worktree “${wt.slug}”？关联目录将被删除。`}
                           </div>
                           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[var(--ink-primary)]">
                             <label className="inline-flex cursor-pointer items-center gap-1.5">
@@ -424,7 +424,7 @@ export function WorktreeModal({ open, projectId, onClose }: WorktreeModalProps) 
                                 checked={forceRemove}
                                 onChange={(e) => setForceRemove(e.target.checked)}
                               />
-                              <span>Force remove（忽略未提交变更）</span>
+                              <span>强制移除（忽略未提交变更）</span>
                             </label>
                             {wt.branch && (
                               <label className="inline-flex cursor-pointer items-center gap-1.5">
@@ -528,7 +528,7 @@ export function WorktreeModal({ open, projectId, onClose }: WorktreeModalProps) 
 
                   {createBranch && (
                     <label className="block text-[11px] font-medium text-[var(--ink-secondary)]">
-                      基于引用 Base ref（可选）
+                      基于引用（可选）
                       <input
                         value={baseRef}
                         list={branches?.length ? datalistId : undefined}

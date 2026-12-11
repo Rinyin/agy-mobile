@@ -1389,7 +1389,7 @@ export function Composer() {
   };
 
   const handleBrowseExtraDir = async () => {
-    const picked = await tauri.pickFolderDialog('Add Additional Directory');
+    const picked = await tauri.pickFolderDialog('添加附加目录');
     if (picked) {
       addDraftAdditionalDir(picked);
     }
@@ -1434,7 +1434,7 @@ export function Composer() {
             <button
               type="button"
               onClick={() => dismissBtwCard(activeServerId, activeSessionId)}
-              aria-label="Dismiss BTW answer"
+              aria-label="关闭侧边提问回答"
               className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[var(--ink-faint)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
             >
               <X className="h-3.5 w-3.5" />
@@ -1531,7 +1531,7 @@ export function Composer() {
           </div>
           <button
             type="button"
-            aria-label="Dismiss security warning"
+            aria-label="关闭安全警告"
             onClick={() => dismissSessionSecurityWarning(activeServerId, activeSessionId)}
             className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full opacity-75 transition hover:opacity-100"
           >
@@ -1571,7 +1571,7 @@ export function Composer() {
         {showSlashPopover && (
           <div
             role="listbox"
-            aria-label="Slash commands"
+            aria-label="斜杠命令列表"
             className="absolute bottom-full -left-1 -right-1 z-30 mb-2 max-h-64 overflow-y-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 shadow-2xl ring-1 ring-[var(--border-strong)]/50"
           >
             {showEmptySlashHint && (
@@ -1624,7 +1624,7 @@ export function Composer() {
               <div className={slashMatches.length > 0 ? 'mt-1.5 border-t border-[var(--border-subtle)] pt-1.5' : ''}>
                 <div className="mb-1 flex items-center gap-1.5 px-2.5 text-[11px] font-medium text-[var(--ink-faint)]">
                   <Sparkles className="h-3 w-3" />
-                  <span>片段 · Snippets</span>
+                  <span>常用片段</span>
                 </div>
                 {snippetMatches.map((snip, sIdx) => {
                   const flatIdx = slashMatches.length + sIdx;
@@ -1670,7 +1670,7 @@ export function Composer() {
         {showMentionPopover && (
           <div
             role="listbox"
-            aria-label="Workspace file mentions"
+            aria-label="工作区文件引用列表"
             aria-busy={mentionSearch.isSearching}
             className="absolute bottom-full -left-1 -right-1 z-30 mb-2 max-h-60 overflow-y-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 shadow-2xl ring-1 ring-[var(--border-strong)]/50"
           >
@@ -1849,7 +1849,7 @@ export function Composer() {
                     <button
                       type="button"
                       onClick={() => removeDraftAdditionalDir(dir)}
-                      aria-label={`Remove additional directory ${dir}`}
+                      aria-label={`移除附加目录 ${dir}`}
                       className="rounded-full p-0.5 text-[var(--ink-faint)] hover:text-[var(--danger)]"
                     >
                       <X className="h-3 w-3" />
@@ -1887,7 +1887,7 @@ export function Composer() {
                         />
                         {att.uploadState === 'uploading' && (
                           <span
-                            aria-label="Uploading attachment"
+                            aria-label="正在上传附件"
                             className="absolute inset-0 flex items-center justify-center bg-black/45"
                           >
                             <Loader2 className="h-3.5 w-3.5 animate-spin text-white" />
@@ -1916,7 +1916,7 @@ export function Composer() {
                   </button>
                   <button
                     type="button"
-                    aria-label={`Remove ${att.filename}`}
+                    aria-label={`移除附件 ${att.filename}`}
                     onClick={() => removeStagedAttachment(att.localId)}
                     className="rounded-full p-0.5 text-[var(--ink-faint)] hover:text-[var(--danger)]"
                   >
@@ -1933,7 +1933,7 @@ export function Composer() {
               ref={textareaRef}
               rows={1}
               data-testid="composer-prompt-input"
-              aria-label="Prompt input"
+              aria-label="提示词输入框"
               value={text}
               onChange={(e) => {
                 historyNavRef.current = INITIAL_HISTORY_NAV;
@@ -1985,7 +1985,7 @@ export function Composer() {
               <div className="relative" ref={plusRef}>
                 <button
                   type="button"
-                  aria-label="Composer actions"
+                  aria-label="更多输入操作"
                   aria-expanded={plusMenuOpen}
                   onClick={() => {
                     setModeMenuOpen(false);
@@ -2128,7 +2128,7 @@ export function Composer() {
                             <button
                               type="button"
                               onClick={handleAddExtraDir}
-                              aria-label="Add directory"
+                              aria-label="添加目录"
                               className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--bg-surface)] text-[var(--ink-primary)] ring-1 ring-[var(--border-subtle)] hover:bg-[var(--bg-surface-hover)]"
                             >
                               <Plus className="h-3.5 w-3.5" />
@@ -2146,7 +2146,7 @@ export function Composer() {
                   <button
                     type="button"
                     data-testid={isBypassActive ? 'allow-all-pill' : 'execution-mode-trigger'}
-                    aria-label="Execution mode"
+                    aria-label="执行模式"
                     aria-expanded={modeMenuOpen}
                     onClick={() => {
                       setPlusMenuOpen(false);
@@ -2272,7 +2272,7 @@ export function Composer() {
                   <button
                     type="button"
                     data-testid="model-thinking-trigger"
-                    aria-label="Model and thinking level"
+                    aria-label="模型与思考强度"
                     aria-expanded={modelMenuOpen}
                     onClick={() => {
                       setPlusMenuOpen(false);
@@ -2287,7 +2287,7 @@ export function Composer() {
                         (modelOption && modelOption.options.length > 0
                           ? modelOption.options[0].label
                           : recentModelConfig?.model) ||
-                        'Model'}
+                        '模型'}
                     </span>
                     {activeThinkingChoice && (
                       <span className="shrink-0 text-[var(--ink-faint)]">
@@ -2440,7 +2440,7 @@ export function Composer() {
                     void cancelActiveTurn({ restoreToDraft: e.shiftKey });
                   }}
                   title="停止生成（双击 Esc，Shift+点击停止并撤回输入）"
-                  aria-label="Stop generation"
+                  aria-label="停止生成"
                   className="flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-full bg-[var(--ink-primary)] text-[var(--bg-surface)] transition hover:opacity-90"
                 >
                   <Square className="h-3 w-3 fill-current" />
@@ -2471,7 +2471,7 @@ export function Composer() {
                         void cancelActiveTurn({ restoreToDraft: e.shiftKey });
                       }}
                       title="停止当前生成（双击 Esc）"
-                      aria-label="Stop generation"
+                      aria-label="停止生成"
                       className="flex h-[32px] w-[32px] shrink-0 items-center justify-center rounded-full bg-[var(--bg-surface-subtle)] text-[var(--ink-secondary)] transition hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
                     >
                       <Square className="h-3 w-3 fill-current" />
@@ -2490,7 +2490,7 @@ export function Composer() {
                             ? '发送 (Enter)'
                             : '开始对话并发送 (Enter)'
                     }
-                    aria-label={editQueueStash ? 'Save queued prompt' : 'Send prompt'}
+                    aria-label={editQueueStash ? '保存排队消息' : '发送提示词'}
                     className={`flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-full transition ${
                       (editQueueStash ? Boolean(text.trim()) : canSend)
                         ? 'bg-[var(--ink-primary)] text-[var(--bg-surface)] hover:opacity-90'
@@ -2560,7 +2560,7 @@ export function Composer() {
               <div className="relative" ref={contextRef}>
                 <button
                   type="button"
-                  aria-label="Context and performance analytics"
+                  aria-label="上下文窗口与性能统计"
                   onClick={() => setContextPopoverOpen((v) => !v)}
                   title={
                     isContextUsageStale
@@ -2725,7 +2725,7 @@ function ContextPopover({
         <div>
           <div className="mb-2 flex items-center justify-between">
             <span className="text-[12px] font-semibold text-[var(--ink-primary)]">
-              Context Window
+              上下文窗口
             </span>
             <span className="font-mono text-[11px] text-[var(--ink-muted)]">
               {formatTokenCount(usage.used_tokens)} / {formatTokenCount(cap)}
@@ -2739,19 +2739,19 @@ function ContextPopover({
           </div>
           <div className="space-y-1 text-[11.5px] text-[var(--ink-muted)]">
             <div className="flex justify-between">
-              <span>Input tokens</span>
+              <span>输入 Token</span>
               <span className="font-mono text-[var(--ink-secondary)]">
                 {formatTokenCount(usage.input_tokens)}
               </span>
             </div>
             <div className="flex justify-between">
-              <span>Cached read</span>
+              <span>缓存读取</span>
               <span className="font-mono text-[var(--ink-secondary)]">
                 {formatTokenCount(usage.cached_read_tokens)}
               </span>
             </div>
             <div className="flex justify-between">
-              <span>Output &amp; thinking</span>
+              <span>输出与思考</span>
               <span className="font-mono text-[var(--ink-secondary)]">
                 {formatTokenCount(usage.output_tokens + usage.thought_tokens)}
               </span>
@@ -2769,11 +2769,11 @@ function ContextPopover({
           <div className="mb-2 flex items-center justify-between">
             <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[var(--ink-primary)]">
               <Zap className="h-3.5 w-3.5 text-[var(--accent)]" />
-              Performance &amp; Cache
+              性能与缓存
             </span>
             {metrics && metrics.turn_count > 0 && (
               <span className="font-mono text-[10.5px] text-[var(--ink-faint)]">
-                {metrics.turn_count} {metrics.turn_count === 1 ? 'turn' : 'turns'}
+                {metrics.turn_count} 轮
               </span>
             )}
           </div>
@@ -2781,16 +2781,16 @@ function ContextPopover({
           {metrics && (primaryLastTps > 0 || primaryAvgTps > 0 || metrics.last_ttft_ms > 0) && (
             <div className="mb-2.5 grid grid-cols-3 gap-1.5 rounded-xl bg-[var(--bg-surface-subtle)] p-2 text-center">
               <div>
-                <div className="text-[9.5px] uppercase tracking-wider text-[var(--ink-faint)]">
-                  Last TPS
+                <div className="text-[9.5px] tracking-wider text-[var(--ink-faint)]">
+                  最近 TPS
                 </div>
                 <div className="font-mono text-[11.5px] font-semibold text-[var(--ink-primary)]">
                   {primaryLastTps > 0 ? primaryLastTps.toFixed(1) : '—'}
                 </div>
               </div>
               <div>
-                <div className="text-[9.5px] uppercase tracking-wider text-[var(--ink-faint)]">
-                  Avg TPS
+                <div className="text-[9.5px] tracking-wider text-[var(--ink-faint)]">
+                  平均 TPS
                 </div>
                 <div className="font-mono text-[11.5px] font-semibold text-[var(--ink-primary)]">
                   {primaryAvgTps > 0 ? primaryAvgTps.toFixed(1) : '—'}
@@ -2808,7 +2808,7 @@ function ContextPopover({
           )}
 
           <div className="mb-1 flex items-center justify-between text-[11.5px]">
-            <span className="text-[var(--ink-muted)]">Cache hit rate</span>
+            <span className="text-[var(--ink-muted)]">缓存命中率</span>
             <span className="font-mono font-medium text-[var(--ok)]">
               {formatPercent1(cacheHitPercent)}
             </span>
@@ -2822,35 +2822,35 @@ function ContextPopover({
 
           <div className="space-y-1 text-[11px] text-[var(--ink-muted)]">
             <div className="flex justify-between">
-              <span>Cached read</span>
+              <span>缓存读取</span>
               <span className="font-mono text-[var(--ink-secondary)]">
                 {formatTokenCount(cachedReadTokens)}
               </span>
             </div>
             <div className="flex justify-between">
-              <span>Cached write</span>
+              <span>缓存写入</span>
               <span className="font-mono text-[var(--ink-secondary)]">
                 {formatTokenCount(cachedWriteTokens)}
               </span>
             </div>
             <div className="flex justify-between">
-              <span>Uncached input</span>
+              <span>未缓存输入</span>
               <span className="font-mono text-[var(--ink-secondary)]">
                 {formatTokenCount(uncachedInputTokens)}
               </span>
             </div>
             {metrics && (metrics.last_tps > 0 || metrics.avg_tps > 0) && (
               <div className="flex justify-between">
-                <span>Overall TPS</span>
+                <span>综合 TPS</span>
                 <span className="font-mono text-[var(--ink-secondary)]">
                   {metrics.last_tps > 0 ? formatTps(metrics.last_tps) : '—'}
-                  {metrics.avg_tps > 0 ? ` (avg ${metrics.avg_tps.toFixed(1)})` : ''}
+                  {metrics.avg_tps > 0 ? `（均值 ${metrics.avg_tps.toFixed(1)}）` : ''}
                 </span>
               </div>
             )}
             {metrics && metrics.total_tokens > 0 && (
               <div className="flex justify-between border-t border-[var(--border-subtle)]/70 pt-1">
-                <span>Session total</span>
+                <span>会话总计</span>
                 <span className="font-mono text-[var(--ink-primary)]">
                   {formatTokenCount(metrics.total_tokens)}
                 </span>
@@ -2863,7 +2863,7 @@ function ContextPopover({
       {usage && (
         <>
           <p className="mt-2.5 text-[10.5px] text-[var(--ink-faint)]">
-            Normalized to Antigravity&apos;s 512K effective compaction limit.
+            已按 Antigravity 的 512K 有效压缩上限归一化显示。
           </p>
           <button
             type="button"
@@ -2871,7 +2871,7 @@ function ContextPopover({
             className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-subtle)] py-1.5 text-[12px] font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-surface-hover)]"
           >
             <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
-            <span>Run /compact now</span>
+            <span>立即执行 /compact</span>
           </button>
         </>
       )}

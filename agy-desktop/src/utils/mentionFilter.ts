@@ -2,10 +2,10 @@ import type { SlashCommandItem } from '../types/models';
 
 export const BUILTIN_SLASH_COMMANDS: SlashCommandItem[] = [
   { name: 'btw', description: '临时侧边提问（不打断主任务、不污染主对话上下文）', source: 'builtin' },
-  { name: 'compact', description: 'Compact conversation history to free context window', source: 'builtin' },
-  { name: 'plan', description: 'Draft a step-by-step plan before modifying files', source: 'builtin' },
-  { name: 'goal', description: 'Run an autonomous multi-step goal until verified complete', source: 'builtin' },
-  { name: 'swarm', description: 'Coordinate parallel worker agents on a shared board', source: 'builtin' },
+  { name: 'compact', description: '压缩对话历史以释放上下文窗口', source: 'builtin' },
+  { name: 'plan', description: '修改文件前先起草分步实现计划', source: 'builtin' },
+  { name: 'goal', description: '自主执行多步骤目标直至验证完成', source: 'builtin' },
+  { name: 'swarm', description: '在共享消息板上协作调度并行代理', source: 'builtin' },
 ];
 
 export interface SlashTrigger {

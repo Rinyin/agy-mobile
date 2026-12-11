@@ -1056,7 +1056,7 @@ export class IncrementalChatAccumulator {
                   seq: env.seq,
                   timestamp: env.ts,
                   toolCallId: toolId,
-                  toolName: toolName || title || 'Tool',
+                  toolName: toolName || title || '工具',
                   title: title || toolName,
                   status: initialStatus,
                   inputSummary,
@@ -1266,7 +1266,7 @@ export class IncrementalChatAccumulator {
             id: `cancel_${env.seq}`,
             seq: env.seq,
             timestamp: env.ts,
-            message: 'Generation stopped.',
+            message: '已停止生成。',
           });
         }
         break;
@@ -1276,7 +1276,7 @@ export class IncrementalChatAccumulator {
         this.finalizeStreamingItems();
         const errorCode = strField(payload, 'error_code', 'errorCode', 'code') ?? '';
         const message =
-          strField(payload, 'message', 'error') ?? `Execution failed (${errorCode || 'unknown'})`;
+          strField(payload, 'message', 'error') ?? `执行失败（${errorCode || '未知错误'}）`;
         const isCancelled =
           errorCode.toLowerCase() === 'cancelled' ||
           errorCode.toLowerCase() === 'canceled' ||
@@ -1388,7 +1388,7 @@ export function formatOperationSummary(
     const done = items[0].steps.filter((s) =>
       ['completed', 'done', 'finished', 'success'].includes(s.status.trim().toLowerCase())
     ).length;
-    return total > 0 ? `Completed plan (${done}/${total})` : 'Completed plan';
+    return total > 0 ? `已完成计划 (${done}/${total})` : '已完成计划';
   }
 
   let thoughts = 0;
@@ -1404,36 +1404,34 @@ export function formatOperationSummary(
     } else if (it.kind === 'plan_card') plans++;
   }
 
-  const semanticLabels: [SemanticToolKind, string, string][] = [
-    ['read', '1 read', 'reads'],
-    ['search', '1 search', 'searches'],
-    ['edit', '1 edit', 'edits'],
-    ['write', '1 write', 'writes'],
-    ['shell', '1 cmd', 'cmds'],
-    ['web', '1 web', 'web'],
-    ['agent', '1 agent', 'agents'],
+  const semanticLabels: [SemanticToolKind, string][] = [
+    ['read', '次读取'],
+    ['search', '次搜索'],
+    ['edit', '次编辑'],
+    ['write', '次写入'],
+    ['shell', '次命令'],
+    ['web', '次联网'],
+    ['agent', '个子代理'],
   ];
   const parts: string[] = [];
-  if (thoughts === 1) parts.push('Thought');
-  else if (thoughts > 1) parts.push(`${thoughts} thoughts`);
-  for (const [kind, singular, plural] of semanticLabels) {
+  if (thoughts === 1) parts.push('思考');
+  else if (thoughts > 1) parts.push(`${thoughts} 次思考`);
+  for (const [kind, unit] of semanticLabels) {
     const count = kindCounts[kind] ?? 0;
-    if (count === 1) parts.push(singular);
-    else if (count > 1) parts.push(`${count} ${plural}`);
+    if (count > 0) parts.push(`${count} ${unit}`);
   }
-  if (tools === 1) parts.push('1 tool call');
-  else if (tools > 1) parts.push(`${tools} tool calls`);
-  if (plans > 0) parts.push('plan');
+  if (tools > 0) parts.push(`${tools} 次工具调用`);
+  if (plans > 0) parts.push('计划');
 
   const prefix = isActive
-    ? `Working through ${items.length} steps`
+    ? `正在执行 ${items.length} 个步骤`
     : isParked
-      ? `等待子代理响应 · ${items.length} steps`
+      ? `等待子代理响应 · ${items.length} 个步骤`
       : hasFailure
-        ? `Ran ${items.length} steps · with errors`
-        : `Explored ${items.length} steps`;
+        ? `已执行 ${items.length} 个步骤 · 存在错误`
+        : `已探索 ${items.length} 个步骤`;
 
   const durationMs = !isActive ? getOperationGroupDurationMs(items) : null;
   const durationSuffix = durationMs !== null && durationMs >= 100 ? ` · ${formatDurationMs(durationMs)}` : '';
-  return parts.length > 0 ? `${prefix} (${parts.join(' · ')})${durationSuffix}` : `${prefix}${durationSuffix}`;
+  return parts.length > 0 ? `${prefix}（${parts.join(' · ')}）${durationSuffix}` : `${prefix}${durationSuffix}`;
 }

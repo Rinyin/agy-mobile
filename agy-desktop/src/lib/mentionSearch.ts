@@ -59,7 +59,7 @@ export const VIRTUAL_MENTION_OPTIONS: readonly VirtualMentionOption[] = [
     kind: 'staged',
     trigger: 'staged',
     label: '@staged',
-    description: '插入当前已暂存 (staged) 变更',
+    description: '插入当前已暂存变更',
   },
 ];
 

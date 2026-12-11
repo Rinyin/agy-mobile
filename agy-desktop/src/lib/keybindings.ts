@@ -49,6 +49,7 @@ export interface ShortcutDescriptor {
   label: string;
   labelZh: string;
   description?: string;
+  descriptionZh?: string;
   displayOnly?: boolean;
 }
 
@@ -437,6 +438,7 @@ export const SHORTCUTS: readonly ShortcutDescriptor[] = [
     label: 'Command Palette',
     labelZh: '命令面板',
     description: 'Search commands, threads, workspaces, and files',
+    descriptionZh: '搜索命令、对话、工作区与文件',
   },
   {
     id: 'palette.quickOpen',
@@ -446,6 +448,7 @@ export const SHORTCUTS: readonly ShortcutDescriptor[] = [
     label: 'Quick Open File',
     labelZh: '快速打开文件',
     description: 'Fuzzy-find and preview any file in the active workspace',
+    descriptionZh: '模糊查找并预览当前工作区中的任意文件',
   },
   {
     id: 'conversation.find',
@@ -455,6 +458,7 @@ export const SHORTCUTS: readonly ShortcutDescriptor[] = [
     label: 'Find in Conversation',
     labelZh: '在当前对话中查找',
     description: 'Search messages and tool output inside the active thread',
+    descriptionZh: '搜索当前对话中的消息正文与工具输出',
   },
   {
     id: 'sidebar.toggle',
@@ -464,6 +468,7 @@ export const SHORTCUTS: readonly ShortcutDescriptor[] = [
     label: 'Toggle Sidebar',
     labelZh: '折叠 / 展开侧边栏',
     description: 'Show or hide the threads & workspaces sidebar',
+    descriptionZh: '显示或隐藏左侧对话与工作区栏',
   },
   {
     id: 'sidebar.filter',
@@ -473,6 +478,7 @@ export const SHORTCUTS: readonly ShortcutDescriptor[] = [
     label: 'Filter Sidebar Threads',
     labelZh: '筛选侧边栏对话',
     description: 'Focus the thread filter search input in the sidebar',
+    descriptionZh: '聚焦侧边栏的对话搜索筛选框',
   },
   {
     id: 'composer.focus',
@@ -482,6 +488,7 @@ export const SHORTCUTS: readonly ShortcutDescriptor[] = [
     label: 'Focus Composer',
     labelZh: '聚焦提示词输入框',
     description: 'Jump cursor straight into the prompt composer',
+    descriptionZh: '将光标快速定位到提示词输入框',
   },
   {
     id: 'session.next',
@@ -491,6 +498,7 @@ export const SHORTCUTS: readonly ShortcutDescriptor[] = [
     label: 'Next Thread',
     labelZh: '切换到下一个对话',
     description: 'Select the next visible thread in the current machine',
+    descriptionZh: '选中当前设备下的下一条可见对话',
   },
   {
     id: 'session.prev',
@@ -500,14 +508,16 @@ export const SHORTCUTS: readonly ShortcutDescriptor[] = [
     label: 'Previous Thread',
     labelZh: '切换到上一个对话',
     description: 'Select the previous visible thread in the current machine',
+    descriptionZh: '选中当前设备下的上一条可见对话',
   },
   {
     id: 'session.jumpRange',
     category: 'navigation',
     chord: 'Alt+1–9',
     label: 'Jump to Threads 1–9',
-    labelZh: '快速切换前 9 个会话',
+    labelZh: '快速切换前 9 个对话',
     description: 'Hold Alt for 200ms to preview badges, press Alt+1..9 to switch',
+    descriptionZh: '长按 Alt 200ms 预览序号，按 Alt+1–9 快速切换',
     displayOnly: true,
   },
   {
@@ -518,6 +528,7 @@ export const SHORTCUTS: readonly ShortcutDescriptor[] = [
     label: 'Open Settings',
     labelZh: '打开设置与代理',
     description: 'Open appearance, proxy, and bridge preferences',
+    descriptionZh: '打开外观主题、Proxy 与 Bridge 偏好设置',
   },
   {
     id: 'shortcuts.open',
@@ -528,6 +539,7 @@ export const SHORTCUTS: readonly ShortcutDescriptor[] = [
     label: 'Keyboard Shortcuts',
     labelZh: '快捷键速查表',
     description: 'Show or hide this keyboard shortcuts cheatsheet',
+    descriptionZh: '显示或隐藏快捷键速查表',
   },
 
   // Session
@@ -539,6 +551,7 @@ export const SHORTCUTS: readonly ShortcutDescriptor[] = [
     label: 'New Thread',
     labelZh: '新建对话',
     description: 'Start a fresh draft thread in the active workspace',
+    descriptionZh: '在当前工作区创建一条新草稿对话',
   },
   {
     id: 'modal.close',
@@ -548,6 +561,7 @@ export const SHORTCUTS: readonly ShortcutDescriptor[] = [
     label: 'Close Active Dialog',
     labelZh: '关闭当前弹窗',
     description: 'Dismiss the currently open modal or palette',
+    descriptionZh: '关闭当前打开的弹窗或命令面板',
   },
 
   // Inspector & Terminal
@@ -560,6 +574,7 @@ export const SHORTCUTS: readonly ShortcutDescriptor[] = [
     label: 'Toggle Terminal Drawer',
     labelZh: '切换交互式终端',
     description: 'Show or hide the ConPTY terminal without closing running shells',
+    descriptionZh: '显示或隐藏 ConPTY Terminal，不会关闭正在运行的会话',
   },
   {
     id: 'inspector.toggle',
@@ -569,6 +584,7 @@ export const SHORTCUTS: readonly ShortcutDescriptor[] = [
     label: 'Toggle Right Inspector',
     labelZh: '切换右侧检查器',
     description: 'Show or hide the Diff / Files & Git / Swarm inspector pane',
+    descriptionZh: '显示或隐藏 Diff / 文件与 Git / Swarm 面板',
   },
   {
     id: 'inspector.diff',
@@ -578,6 +594,7 @@ export const SHORTCUTS: readonly ShortcutDescriptor[] = [
     label: 'Diff Inspector',
     labelZh: '打开 Diff 变更视图',
     description: 'Open or switch the inspector pane to Git Diff',
+    descriptionZh: '打开或切换到 Git Diff 视图',
   },
   {
     id: 'inspector.files',
@@ -587,6 +604,7 @@ export const SHORTCUTS: readonly ShortcutDescriptor[] = [
     label: 'Files Inspector',
     labelZh: '打开工作区文件视图',
     description: 'Open or switch the inspector pane to Workspace Files',
+    descriptionZh: '打开或切换到工作区文件视图',
   },
   {
     id: 'inspector.git',
@@ -596,6 +614,7 @@ export const SHORTCUTS: readonly ShortcutDescriptor[] = [
     label: 'Git History & Status',
     labelZh: '打开 Git 状态与历史',
     description: 'Open the Files & Git inspector tab',
+    descriptionZh: '打开文件与 Git 状态及提交历史标签页',
   },
   {
     id: 'inspector.swarm',
@@ -605,6 +624,7 @@ export const SHORTCUTS: readonly ShortcutDescriptor[] = [
     label: 'Swarm & Subagents',
     labelZh: '打开 Swarm 协作面板',
     description: 'Open or switch the inspector pane to Swarm activity',
+    descriptionZh: '打开或切换到 Swarm 协作与子代理面板',
   },
 
   // Composer (display-only documentation rendered in ShortcutCheatsheetModal)
@@ -615,6 +635,7 @@ export const SHORTCUTS: readonly ShortcutDescriptor[] = [
     label: 'Send or Steer Prompt',
     labelZh: '发送 / 实时引导',
     description: 'Send a prompt, or steer an active running turn',
+    descriptionZh: '发送提示词，或在生成过程中实时引导当前轮次',
     displayOnly: true,
   },
   {
@@ -624,6 +645,7 @@ export const SHORTCUTS: readonly ShortcutDescriptor[] = [
     label: 'Insert Newline',
     labelZh: '输入框内换行',
     description: 'Add a line break without submitting',
+    descriptionZh: '插入换行符而不发送',
     displayOnly: true,
   },
   {
@@ -633,6 +655,7 @@ export const SHORTCUTS: readonly ShortcutDescriptor[] = [
     label: 'Queue Follow-up Prompt',
     labelZh: '加入待发送队列',
     description: 'Append prompt to the queued runs tray while busy',
+    descriptionZh: '在忙碌时将后续消息排入待发送队列',
     displayOnly: true,
   },
   {
@@ -642,6 +665,7 @@ export const SHORTCUTS: readonly ShortcutDescriptor[] = [
     label: 'Edit Latest Queued Prompt',
     labelZh: '编辑最近一条队列消息',
     description: 'When composer is empty, pull the latest queued prompt back to edit',
+    descriptionZh: '输入框为空时，拉回最近一条排队消息继续编辑',
     displayOnly: true,
   },
   {
@@ -651,6 +675,7 @@ export const SHORTCUTS: readonly ShortcutDescriptor[] = [
     label: 'Stop Active Turn',
     labelZh: '双击 Esc 停止生成',
     description: 'Press Escape twice within 1.5s to cancel a running response',
+    descriptionZh: '1.5 秒内连续按两次 Esc 停止当前响应',
     displayOnly: true,
   },
   {
@@ -660,6 +685,7 @@ export const SHORTCUTS: readonly ShortcutDescriptor[] = [
     label: 'Mention Workspace File',
     labelZh: '引用工作区文件',
     description: 'Search and attach a relative file path reference in the composer',
+    descriptionZh: '搜索并在输入框中插入相对文件路径引用',
     displayOnly: true,
   },
   {
@@ -669,6 +695,7 @@ export const SHORTCUTS: readonly ShortcutDescriptor[] = [
     label: 'Slash Command Menu',
     labelZh: '斜杠命令菜单',
     description: 'Open /btw, /compact, and official agy slash commands',
+    descriptionZh: '打开 /btw、/compact 与官方 agy 斜杠命令菜单',
     displayOnly: true,
   },
 ];

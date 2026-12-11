@@ -120,7 +120,7 @@ export function DiffInspector() {
   const insertComposerReference = useAppStore((s) => s.insertComposerReference);
   const pushToast = useAppStore((s) => s.pushToast);
   const openProjectFile = useAppStore((s) => s.openProjectFile);
-  const setRightPaneTab = useAppStore((s) => s.setRightPaneTab);
+  const setRightPaneFilesSubTab = useAppStore((s) => s.setRightPaneFilesSubTab);
   const gitStage = useAppStore((s) => s.gitStage);
   const gitUnstage = useAppStore((s) => s.gitUnstage);
   const gitDiscard = useAppStore((s) => s.gitDiscard);
@@ -366,10 +366,10 @@ export function DiffInspector() {
 
   const handleOpenFile = useCallback(
     (path: string) => {
-      setRightPaneTab('files');
+      setRightPaneFilesSubTab('files', { openPane: true });
       void openProjectFile(path);
     },
-    [openProjectFile, setRightPaneTab]
+    [openProjectFile, setRightPaneFilesSubTab]
   );
 
   const runFileGitAction = useCallback(
@@ -503,14 +503,14 @@ export function DiffInspector() {
               onChange={(e) => setTreeFilter(e.target.value)}
               {...filterIme.compositionProps}
               placeholder="筛选文件…"
-              aria-label="Filter changed files"
+              aria-label="筛选变更文件"
               className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1 pr-6 pl-6 text-[11px] text-[var(--ink-primary)] placeholder:text-[var(--ink-faint)] focus:border-[var(--border-focus)] focus:outline-none"
             />
             {treeFilter && (
               <button
                 type="button"
                 onClick={() => setTreeFilter('')}
-                aria-label="Clear file filter"
+                aria-label="清除文件筛选"
                 className="absolute right-1.5 text-[var(--ink-faint)] hover:text-[var(--ink-primary)]"
               >
                 <X className="h-3 w-3" />
@@ -544,7 +544,7 @@ export function DiffInspector() {
           <button
             type="button"
             onClick={() => setTreeToggleOverride(!treeVisible)}
-            aria-label="Toggle changed files tree"
+            aria-label="切换变更文件树"
             aria-pressed={treeVisible}
             title={treeVisible ? '隐藏变更文件树' : '显示变更文件树'}
             className={`flex h-6 w-6 items-center justify-center rounded-md transition ${
@@ -566,7 +566,7 @@ export function DiffInspector() {
                   : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
               }`}
             >
-              Unstaged{unstagedCount > 0 ? ` (${unstagedCount})` : ''}
+              未暂存{unstagedCount > 0 ? ` (${unstagedCount})` : ''}
             </button>
             <button
               type="button"
@@ -577,7 +577,7 @@ export function DiffInspector() {
                   : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
               }`}
             >
-              Staged{stagedCount > 0 ? ` (${stagedCount})` : ''}
+              已暂存{stagedCount > 0 ? ` (${stagedCount})` : ''}
             </button>
           </div>
         </div>
@@ -596,8 +596,8 @@ export function DiffInspector() {
               type="button"
               disabled={hunks.length === 0}
               onClick={() => stepHunk(-1)}
-              aria-label="Prev hunk"
-              title="Prev hunk ([)"
+              aria-label="上一处改动"
+              title="上一处改动 ([)"
               className="flex h-6 w-5 items-center justify-center rounded text-[var(--ink-muted)] transition hover:text-[var(--ink-primary)] disabled:opacity-35"
             >
               <ChevronUp className="h-3.5 w-3.5" />
@@ -609,8 +609,8 @@ export function DiffInspector() {
               type="button"
               disabled={hunks.length === 0}
               onClick={() => stepHunk(1)}
-              aria-label="Next hunk"
-              title="Next hunk (])"
+              aria-label="下一处改动"
+              title="下一处改动 (])"
               className="flex h-6 w-5 items-center justify-center rounded text-[var(--ink-muted)] transition hover:text-[var(--ink-primary)] disabled:opacity-35"
             >
               <ChevronDown className="h-3.5 w-3.5" />
@@ -620,7 +620,7 @@ export function DiffInspector() {
           <button
             type="button"
             onClick={() => setWrap((prev) => !prev)}
-            aria-label="Toggle line wrap"
+            aria-label="切换自动换行"
             aria-pressed={wrap}
             title={wrap ? '取消自动换行' : '开启自动换行'}
             className={`flex h-6 w-6 items-center justify-center rounded-md transition ${
@@ -636,7 +636,7 @@ export function DiffInspector() {
             <button
               type="button"
               onClick={toggleAllFiles}
-              aria-label={allCollapsed ? 'Expand all files' : 'Collapse all files'}
+              aria-label={allCollapsed ? '展开全部文件' : '折叠全部文件'}
               title={allCollapsed ? '展开全部文件' : '折叠全部文件'}
               className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
             >
@@ -662,9 +662,9 @@ export function DiffInspector() {
             <button
               type="button"
               onClick={() => setDiffViewMode('unified')}
-              aria-label="Unified diff"
+              aria-label="单栏视图"
               aria-pressed={diffViewMode === 'unified'}
-              title="Unified diff"
+              title="单栏视图"
               className={`rounded p-0.5 transition ${
                 diffViewMode === 'unified'
                   ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-[var(--shadow-card)]'
@@ -676,12 +676,12 @@ export function DiffInspector() {
             <button
               type="button"
               onClick={() => setDiffViewMode('split')}
-              aria-label="Split diff"
+              aria-label="双栏对比"
               aria-pressed={diffViewMode === 'split'}
               title={
                 isAutoUnified
-                  ? `加宽右侧栏（≥${SPLIT_DIFF_MIN_WIDTH_PX}px）以启用分栏对比`
-                  : 'Side-by-side split diff'
+                  ? `加宽右侧栏（≥${SPLIT_DIFF_MIN_WIDTH_PX}px）以启用双栏对比`
+                  : '双栏对比'
               }
               className={`rounded p-0.5 transition ${
                 diffViewMode === 'split'
@@ -703,7 +703,7 @@ export function DiffInspector() {
           className="flex shrink-0 items-center gap-2 border-b border-[var(--warn)]/30 bg-[var(--warn-soft)] px-3 py-1.5 text-[11px] text-[var(--warn)]"
         >
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-          <span>差异内容过大已被截断（git diff truncated），部分文件或变更行未完整显示。</span>
+          <span>差异内容过大已被截断，部分文件或变更行未完整显示。</span>
         </div>
       )}
 
@@ -711,9 +711,9 @@ export function DiffInspector() {
       {displayFiles.length === 0 ? (
         <div className="flex flex-1 flex-col items-center justify-center px-6 text-center text-[12.5px] text-[var(--ink-muted)]">
           <FileDiff className="mb-2 h-7 w-7 text-[var(--ink-faint)]" strokeWidth={1.5} />
-          <p className="m-0 font-medium text-[var(--ink-secondary)]">工作区干净</p>
+          <p className="m-0 font-medium text-[var(--ink-secondary)]">暂无改动</p>
           <p className="mt-1 text-[11.5px] text-[var(--ink-faint)]">
-            当前没有{diffStaged ? '已暂存（Staged）' : '未暂存（Unstaged）'}变更。
+            当前没有{diffStaged ? '已暂存' : '未暂存'}改动。
           </p>
         </div>
       ) : (

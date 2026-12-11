@@ -12,6 +12,7 @@ import {
   PROJECT_FILTER_NONE,
   useAppStore,
 } from '../state/useAppStore';
+import { isImeComposing } from '../lib/ime';
 import type { ProjectSummary, SessionSummary } from '../types/models';
 
 const EMPTY_PROJECTS: ProjectSummary[] = [];
@@ -54,7 +55,11 @@ export function WorkspaceTargetPicker({
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
+      if (isImeComposing(e)) return;
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setOpen(false);
+      }
     };
     document.addEventListener('mousedown', onMouseDown);
     document.addEventListener('keydown', onKeyDown);
@@ -88,7 +93,7 @@ export function WorkspaceTargetPicker({
         {isProjectless ? (
           <>
             <MessageSquare className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" strokeWidth={1.65} />
-            <span className="truncate">No Project</span>
+            <span className="truncate">无项目</span>
           </>
         ) : (
           <>
@@ -121,7 +126,7 @@ export function WorkspaceTargetPicker({
     <div className="relative" ref={containerRef}>
       <button
         type="button"
-        aria-label="Workspace target"
+        aria-label="工作区目标"
         aria-haspopup="listbox"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
@@ -139,7 +144,7 @@ export function WorkspaceTargetPicker({
         {isNoProject ? (
           <>
             <MessageSquare className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" strokeWidth={1.65} />
-            <span className="truncate">No Project</span>
+            <span className="truncate">无项目</span>
           </>
         ) : (
           <>
@@ -159,7 +164,7 @@ export function WorkspaceTargetPicker({
       {open && (
         <div
           role="listbox"
-          aria-label="Select workspace target"
+          aria-label="选择工作区目标"
           className={`absolute left-0 z-40 w-[300px] overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-popover)] ${
             placement === 'up' ? 'bottom-full mb-2' : 'top-full mt-2'
           }`}
@@ -185,7 +190,7 @@ export function WorkspaceTargetPicker({
             <div className="flex min-w-0 items-center gap-2">
               <MessageSquare className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" strokeWidth={1.7} />
               <div className="min-w-0">
-                <div className="truncate text-[12.5px] font-medium leading-tight">No Project</div>
+                <div className="truncate text-[12.5px] font-medium leading-tight">无项目</div>
                 <div className="truncate text-[10.5px] text-[var(--ink-faint)]">
                   不绑定项目目录的通用对话
                 </div>
@@ -258,7 +263,7 @@ export function WorkspaceTargetPicker({
                 className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-[12px] font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-surface-hover)]"
               >
                 <FolderPlus className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" strokeWidth={1.75} />
-                <span>+ Open Local Folder…</span>
+                <span>+ 打开本地文件夹…</span>
               </button>
             </>
           )}

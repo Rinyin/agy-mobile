@@ -101,7 +101,7 @@ export const TurnOutlineRail = memo(function TurnOutlineRail({
 
   return (
     <nav
-      aria-label="Conversation turn outline"
+      aria-label="对话轮次大纲"
       data-testid="turn-outline-rail"
       data-find-ignore="true"
       className="absolute top-1/2 right-1.5 z-10 flex max-h-[60%] -translate-y-1/2 flex-col items-end"
@@ -153,7 +153,7 @@ export const TurnOutlineRail = memo(function TurnOutlineRail({
             <button
               key={turn.turnKey}
               type="button"
-              aria-label={`Jump to turn ${idx + 1}: ${turn.label}`}
+              aria-label={`跳转到第 ${idx + 1} 轮：${turn.label}`}
               aria-current={isActive ? 'true' : undefined}
               data-testid={`turn-outline-tick-${idx}`}
               onClick={() => jumpToTurn(turn.turnKey, idx)}

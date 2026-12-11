@@ -235,7 +235,7 @@ export function QueuedRunsTray({
                       onPointerDown={(e) => e.preventDefault()}
                       onClick={() => onReorderLocal(localIdx, localIdx - 1)}
                       title="上移"
-                      aria-label="Move queued prompt up"
+                      aria-label="上移排队消息"
                       className="flex h-5 w-5 items-center justify-center rounded-md text-[var(--ink-faint)] transition hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] disabled:opacity-30"
                     >
                       <ChevronUp className="h-3 w-3" />
@@ -246,7 +246,7 @@ export function QueuedRunsTray({
                       onPointerDown={(e) => e.preventDefault()}
                       onClick={() => onReorderLocal(localIdx, localIdx + 1)}
                       title="下移"
-                      aria-label="Move queued prompt down"
+                      aria-label="下移排队消息"
                       className="flex h-5 w-5 items-center justify-center rounded-md text-[var(--ink-faint)] transition hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] disabled:opacity-30"
                     >
                       <ChevronDown className="h-3 w-3" />
@@ -259,7 +259,7 @@ export function QueuedRunsTray({
                   onPointerDown={(e) => e.preventDefault()}
                   onClick={() => onEdit(item)}
                   title="编辑排队消息"
-                  aria-label="Edit queued prompt"
+                  aria-label="编辑排队消息"
                   className="flex h-6 w-6 items-center justify-center rounded-full text-[var(--ink-faint)] opacity-0 transition hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] group-focus-within:opacity-100 group-hover:opacity-100"
                 >
                   <Pencil className="h-3 w-3" />
@@ -299,7 +299,7 @@ export function QueuedRunsTray({
                   onPointerDown={(e) => e.preventDefault()}
                   onClick={() => onRemove(item)}
                   title="取消排队消息"
-                  aria-label="Cancel queued prompt"
+                  aria-label="取消排队消息"
                   className="flex h-6 w-6 items-center justify-center rounded-full text-[var(--ink-faint)] transition hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
                 >
                   <X className="h-3.5 w-3.5" />

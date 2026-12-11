@@ -104,7 +104,7 @@ export const MarkdownBlock = memo(function MarkdownBlock({
             {...props}
             href="#file-preview"
             data-file-href={classified.href}
-            title={title || `Open in Files Inspector: ${classified.href}`}
+            title={title || `在文件面板中打开：${classified.href}`}
             onClick={handleActivate}
             onAuxClick={(e) => {
               e.preventDefault();
@@ -205,7 +205,7 @@ export const CodeBlock = memo(function CodeBlock({
             <button
               type="button"
               aria-pressed={showLineNumbers}
-              aria-label="Toggle line numbers"
+              aria-label="切换行号"
               title="切换行号"
               onClick={() => setShowLineNumbers((v) => !v)}
               className={`flex items-center rounded px-1.5 py-0.5 text-[11px] transition ${
@@ -220,7 +220,7 @@ export const CodeBlock = memo(function CodeBlock({
           <button
             type="button"
             aria-pressed={wrapLines}
-            aria-label="Toggle line wrap"
+            aria-label="切换自动换行"
             title="切换自动换行"
             onClick={() => setWrapLines((v) => !v)}
             className={`flex items-center rounded px-1.5 py-0.5 text-[11px] transition ${
@@ -239,12 +239,12 @@ export const CodeBlock = memo(function CodeBlock({
             {copied ? (
               <>
                 <Check className="h-3 w-3 text-[var(--ok)]" />
-                <span>Copied</span>
+                <span>已复制</span>
               </>
             ) : (
               <>
                 <Copy className="h-3 w-3" />
-                <span>Copy</span>
+                <span>复制</span>
               </>
             )}
           </button>

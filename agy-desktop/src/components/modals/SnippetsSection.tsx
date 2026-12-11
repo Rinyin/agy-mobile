@@ -125,7 +125,7 @@ export function SnippetsSection() {
         <div>
           <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--ink-primary)]">
             <Sparkles className="h-4 w-4 text-[var(--accent)]" />
-            <span>Prompt 常用片段 (Snippets)</span>
+            <span>常用片段</span>
           </div>
           <p className="mt-0.5 mb-0 text-[11px] text-[var(--ink-muted)]">
             在输入框输入 <code className="font-mono">/</code> 或在命令面板快速插入，支持模板变量自动展开
@@ -181,12 +181,12 @@ export function SnippetsSection() {
         >
           <div className="flex items-center justify-between">
             <span className="text-[12px] font-semibold text-[var(--ink-primary)]">
-              {editingId ? '编辑片段' : '新建 Prompt 片段'}
+              {editingId ? '编辑片段' : '新建常用片段'}
             </span>
             <button
               type="button"
               onClick={closeForm}
-              aria-label="Close snippet form"
+              aria-label="关闭片段表单"
               className="rounded p-0.5 text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
             >
               <X className="h-3.5 w-3.5" />
@@ -198,7 +198,7 @@ export function SnippetsSection() {
               触发词 (不含前导 /)
               <input
                 type="text"
-                aria-label="Snippet trigger"
+                aria-label="片段触发词"
                 value={trigger}
                 onChange={(e) => {
                   setTrigger(e.target.value);
@@ -220,7 +220,7 @@ export function SnippetsSection() {
               名称
               <input
                 type="text"
-                aria-label="Snippet title"
+                aria-label="片段名称"
                 value={title}
                 onChange={(e) => {
                   setTitle(e.target.value);
@@ -245,7 +245,7 @@ export function SnippetsSection() {
             <textarea
               ref={bodyRef}
               rows={3}
-              aria-label="Snippet body"
+              aria-label="片段正文"
               value={body}
               onChange={(e) => {
                 setBody(e.target.value);
@@ -334,7 +334,7 @@ export function SnippetsSection() {
                 <button
                   type="button"
                   onClick={() => openEdit(snippet)}
-                  aria-label={`Edit snippet ${snippet.trigger}`}
+                  aria-label={`编辑片段 ${snippet.trigger}`}
                   title="编辑片段"
                   className="rounded-lg p-1.5 text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
                 >
@@ -343,7 +343,7 @@ export function SnippetsSection() {
                 <button
                   type="button"
                   onClick={() => handleDelete(snippet.id)}
-                  aria-label={`Delete snippet ${snippet.trigger}`}
+                  aria-label={`删除片段 ${snippet.trigger}`}
                   title="删除片段"
                   className="rounded-lg p-1.5 text-[var(--ink-muted)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
                 >

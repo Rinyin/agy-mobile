@@ -251,7 +251,7 @@ export function TerminalDrawer() {
         ptyToTabRef.current.delete(pty_id);
         xtermRefs.current
           .get(tabId)
-          ?.term.writeln(`\r\n\x1b[90m[process exited with code ${code ?? 0}]\x1b[0m`);
+          ?.term.writeln(`\r\n\x1b[90m[进程已退出，退出码 ${code ?? 0}]\x1b[0m`);
         setTabs((prev) =>
           prev.map((t) =>
             t.id === tabId && t.ptyId === pty_id ? { ...t, exited: true, ptyId: null } : t
@@ -384,7 +384,7 @@ export function TerminalDrawer() {
         .catch((err) => {
           if (unmountedRef.current) return;
           const msg = (err as Error)?.message || String(err);
-          xtermRefs.current.get(tabId)?.term.writeln(`\x1b[31mFailed to spawn terminal: ${msg}\x1b[0m`);
+          xtermRefs.current.get(tabId)?.term.writeln(`\x1b[31m启动终端失败：${msg}\x1b[0m`);
           setTabs((prev) =>
             prev.map((t) => (t.id === tabId ? { ...t, exited: true, ptyId: null } : t))
           );
@@ -417,8 +417,8 @@ export function TerminalDrawer() {
     if (tabs.length >= MAX_PTY_SESSIONS) {
       pushToast({
         kind: 'warning',
-        title: `Terminal limit reached (${MAX_PTY_SESSIONS})`,
-        detail: 'Close an existing terminal tab before opening a new one.',
+        title: `已达到终端数量上限（${MAX_PTY_SESSIONS}）`,
+        detail: '请先关闭现有终端标签页，再新建终端。',
       });
       return;
     }
@@ -610,7 +610,7 @@ export function TerminalDrawer() {
   return (
     <section
       style={{ height: terminalHeight }}
-      aria-label="Interactive Terminal Drawer"
+      aria-label="交互式终端抽屉"
       aria-hidden={!terminalOpen}
       inert={!terminalOpen ? true : undefined}
       className={`${terminalOpen ? 'flex' : 'hidden'} shrink-0 flex-col border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]`}
@@ -638,7 +638,7 @@ export function TerminalDrawer() {
                     <input
                       autoFocus
                       type="text"
-                      aria-label="Rename terminal tab"
+                      aria-label="重命名终端标签"
                       value={renameDraft}
                       onFocus={(e) => e.currentTarget.select()}
                       onChange={(e) => setRenameDraft(e.target.value)}
@@ -677,8 +677,8 @@ export function TerminalDrawer() {
                   <button
                     type="button"
                     onClick={() => handleCloseTab(tab)}
-                    aria-label="Close terminal tab"
-                    title="Kill and close tab"
+                    aria-label="关闭终端标签"
+                    title="结束进程并关闭标签页"
                     className="rounded p-0.5 text-[var(--ink-faint)] hover:text-[var(--ink-primary)]"
                   >
                     <X className="h-2.5 w-2.5" />
@@ -692,11 +692,11 @@ export function TerminalDrawer() {
               type="button"
               disabled={atSessionLimit}
               onClick={() => handleNewTab(activeTab?.shell || 'powershell')}
-              aria-label="New terminal tab"
+              aria-label="新建终端标签"
               title={
                 atSessionLimit
-                  ? `Maximum ${MAX_PTY_SESSIONS} terminal tabs reached`
-                  : 'New terminal tab'
+                  ? `最多可同时打开 ${MAX_PTY_SESSIONS} 个终端标签页`
+                  : '新建终端标签'
               }
               className="rounded p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)] disabled:cursor-not-allowed disabled:opacity-40"
             >
@@ -726,12 +726,12 @@ export function TerminalDrawer() {
                 <button
                   type="button"
                   onClick={handleSyncFolder}
-                  title={`Sync terminal directory to ${cwd}`}
-                  aria-label="Sync folder"
+                  title={`将终端目录同步到 ${cwd}`}
+                  aria-label="同步目录"
                   className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--accent-soft)] px-2 text-[11px] font-medium text-[var(--accent-ink)] transition hover:opacity-90"
                 >
                   <FolderSync className="h-3 w-3" />
-                  <span>Sync folder</span>
+                  <span>同步目录</span>
                 </button>
               )}
 
@@ -741,7 +741,7 @@ export function TerminalDrawer() {
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={handleSendToComposer}
                 title="发送选中文本或最近 40 行终端输出到输入框"
-                aria-label="Send terminal output to composer"
+                aria-label="发送终端输出到输入框"
                 className="inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
               >
                 {sentFeedback ? (
@@ -753,7 +753,7 @@ export function TerminalDrawer() {
               </button>
 
               <select
-                aria-label="Shell"
+                aria-label="切换 Shell"
                 value={activeTab.shell}
                 onChange={(e) => void handleSwitchShell(e.target.value as 'powershell' | 'cmd')}
                 className="h-6 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 text-[11px] text-[var(--ink-secondary)] focus:outline-none"
@@ -764,8 +764,8 @@ export function TerminalDrawer() {
               <button
                 type="button"
                 onClick={() => xtermRefs.current.get(activeTab.id)?.term.clear()}
-                title="Clear terminal"
-                aria-label="Clear terminal"
+                title="清空终端"
+                aria-label="清空终端"
                 className="rounded p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
               >
                 <Eraser className="h-3.5 w-3.5" />
@@ -773,8 +773,8 @@ export function TerminalDrawer() {
               <button
                 type="button"
                 onClick={() => void handleRestartActive()}
-                title="Restart shell"
-                aria-label="Restart shell"
+                title="重启 Shell"
+                aria-label="重启 Shell"
                 className="rounded p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
               >
                 <RotateCw className="h-3.5 w-3.5" />
@@ -783,12 +783,12 @@ export function TerminalDrawer() {
                 <button
                   type="button"
                   onClick={handleKillAllTabs}
-                  title="Kill all terminal tabs"
-                  aria-label="Kill all terminal tabs"
+                  title="结束并关闭全部终端标签"
+                  aria-label="结束并关闭全部终端标签"
                   className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-[var(--danger)] transition hover:bg-[var(--danger-soft)]"
                 >
                   <Trash2 className="h-3 w-3" />
-                  <span className="hidden sm:inline">Kill all</span>
+                  <span className="hidden sm:inline">全部关闭</span>
                 </button>
               )}
             </>
@@ -796,8 +796,8 @@ export function TerminalDrawer() {
           <button
             type="button"
             onClick={() => setTerminalOpen(false)}
-            title="Hide terminal (shells stay alive)"
-            aria-label="Hide terminal"
+            title="隐藏终端（后台会话保持运行）"
+            aria-label="隐藏终端"
             className="rounded p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
           >
             <X className="h-3.5 w-3.5" />
@@ -810,10 +810,10 @@ export function TerminalDrawer() {
         <div className="flex flex-1 flex-col items-center justify-center gap-1.5 px-4 text-center text-[12.5px] text-[var(--ink-muted)]">
           <Server className="h-5 w-5 text-[var(--ink-faint)]" />
           <span>
-            Interactive ConPTY terminal is available for <strong>This PC (Local)</strong> workspaces.
+            交互式 ConPTY Terminal 仅支持<strong>此电脑（本地）</strong>工作区。
           </span>
           <span className="text-[11.5px] text-[var(--ink-faint)]">
-            Commands on remote bridge <code>{activeServer?.name}</code> execute safely via official agy tool calls.
+            远端节点 <code>{activeServer?.name}</code> 上的命令会通过官方 agy 工具调用安全执行。
           </span>
         </div>
       ) : (

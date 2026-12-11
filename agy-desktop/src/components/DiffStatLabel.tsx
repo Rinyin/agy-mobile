@@ -33,8 +33,8 @@ export const DiffStatLabel = memo(function DiffStatLabel({
   const safeDel = Math.max(0, Math.round(deletions || 0));
   const hasFiles = typeof filesChanged === 'number' && filesChanged >= 0;
   const ariaLabel = hasFiles
-    ? `+${safeAdd} additions, -${safeDel} deletions across ${filesChanged} ${filesChanged === 1 ? 'file' : 'files'}`
-    : `+${safeAdd} additions, -${safeDel} deletions`;
+    ? `新增 ${safeAdd} 行，删除 ${safeDel} 行，涉及 ${filesChanged} 个文件`
+    : `新增 ${safeAdd} 行，删除 ${safeDel} 行`;
 
   return (
     <span

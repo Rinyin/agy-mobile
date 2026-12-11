@@ -47,7 +47,7 @@ export function ToastHost() {
             </div>
             <button
               type="button"
-              aria-label="Dismiss notification"
+              aria-label="关闭通知"
               onClick={(e) => {
                 e.stopPropagation();
                 dismissToast(t.id);

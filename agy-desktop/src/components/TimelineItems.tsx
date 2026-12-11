@@ -317,7 +317,7 @@ const UserMessageRow = memo(function UserMessageRow({
           <div className="min-w-[280px] space-y-2">
             <textarea
               autoFocus
-              aria-label="Edit message"
+              aria-label="编辑消息"
               rows={Math.min(8, Math.max(2, editDraft.split('\n').length))}
               value={editDraft}
               onChange={(e) => setEditDraft(e.target.value)}
@@ -376,7 +376,7 @@ const UserMessageRow = memo(function UserMessageRow({
                       {isImg && att.local_preview_url ? (
                         <img
                           src={att.local_preview_url}
-                          alt={att.filename || 'Image attachment'}
+                          alt={att.filename || '图片附件'}
                           className="h-9 w-9 shrink-0 rounded-lg border border-[var(--border-subtle)] object-cover"
                         />
                       ) : isImg ? (
@@ -384,7 +384,7 @@ const UserMessageRow = memo(function UserMessageRow({
                       ) : (
                         <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
                       )}
-                      <span className="max-w-[160px] truncate">{att.filename || 'Attachment'}</span>
+                      <span className="max-w-[160px] truncate">{att.filename || '附件'}</span>
                       {att.size > 0 && (
                         <span className="text-[10.5px] text-[var(--ink-faint)]">
                           {formatBytes(att.size)}
@@ -620,7 +620,7 @@ export const CheckpointInlinePanel = memo(function CheckpointInlinePanel({
                   className="inline-flex items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   <RotateCcw className="h-3 w-3" />
-                  <span>Restore files to this checkpoint</span>
+                  <span>将文件恢复到此检查点</span>
                 </button>
               ))}
           </div>
@@ -680,26 +680,26 @@ function buildTurnMetricsTooltip(m: TurnMetrics): string {
   const hasGenTps = m.generation_ms >= MIN_GENERATION_DURATION_MS && m.generation_tps > 0;
   if (hasGenTps || m.tps > 0) {
     const speedParts: string[] = [];
-    if (hasGenTps) speedParts.push(`${formatTps(m.generation_tps)} (gen)`);
-    if (m.tps > 0) speedParts.push(`${formatTps(m.tps)} (overall)`);
-    lines.push(`Speed: ${speedParts.join(' · ')}`);
+    if (hasGenTps) speedParts.push(`${formatTps(m.generation_tps)}（生成）`);
+    if (m.tps > 0) speedParts.push(`${formatTps(m.tps)}（综合）`);
+    lines.push(`速度：${speedParts.join(' · ')}`);
   }
   if (m.duration_ms > 0 || m.ttft_ms > 0) {
     const parts: string[] = [];
     if (m.ttft_ms > 0) parts.push(`TTFT ${formatDurationMs(m.ttft_ms)}`);
-    if (m.generation_ms > 0) parts.push(`Gen ${formatDurationMs(m.generation_ms)}`);
-    if (m.duration_ms > 0) parts.push(`Total ${formatDurationMs(m.duration_ms)}`);
-    lines.push(`Timing: ${parts.join(' · ')}`);
+    if (m.generation_ms > 0) parts.push(`生成 ${formatDurationMs(m.generation_ms)}`);
+    if (m.duration_ms > 0) parts.push(`总耗时 ${formatDurationMs(m.duration_ms)}`);
+    lines.push(`耗时：${parts.join(' · ')}`);
   }
   if (m.cached_read_tokens > 0 || m.cached_write_tokens > 0 || m.cache_hit_percent > 0) {
     lines.push(
-      `Cache: ${formatPercent1(m.cache_hit_percent)} hit (${formatTokenCount(m.cached_read_tokens)} read, ${formatTokenCount(m.cached_write_tokens)} write, ${formatTokenCount(m.uncached_input_tokens)} uncached)`
+      `缓存：命中 ${formatPercent1(m.cache_hit_percent)}（读取 ${formatTokenCount(m.cached_read_tokens)}，写入 ${formatTokenCount(m.cached_write_tokens)}，未缓存 ${formatTokenCount(m.uncached_input_tokens)}）`
     );
   }
   if (m.input_tokens > 0 || m.output_tokens > 0 || m.thought_tokens > 0) {
     lines.push(
-      `Tokens: ${formatTokenCount(m.input_tokens)} in · ${formatTokenCount(m.output_tokens)} out` +
-        (m.thought_tokens > 0 ? ` (${formatTokenCount(m.thought_tokens)} thought)` : '')
+      `Tokens：输入 ${formatTokenCount(m.input_tokens)} · 输出 ${formatTokenCount(m.output_tokens)}` +
+        (m.thought_tokens > 0 ? `（思考 ${formatTokenCount(m.thought_tokens)}）` : '')
     );
   }
   return lines.join('\n');
@@ -758,8 +758,8 @@ const AgentMessageRow = memo(function AgentMessageRow({
     }
     if (tm.cached_read_tokens > 0 || tm.cache_hit_percent > 0) {
       const readLabel =
-        tm.cached_read_tokens > 0 ? ` (${formatTokenCount(tm.cached_read_tokens)} read)` : '';
-      footerParts.push(`Cache ${formatPercent1(tm.cache_hit_percent)}${readLabel}`);
+        tm.cached_read_tokens > 0 ? `（读取 ${formatTokenCount(tm.cached_read_tokens)}）` : '';
+      footerParts.push(`缓存 ${formatPercent1(tm.cache_hit_percent)}${readLabel}`);
     }
     if (tm.duration_ms > 0) {
       footerParts.push(formatDurationMs(tm.duration_ms));
@@ -778,7 +778,7 @@ const AgentMessageRow = memo(function AgentMessageRow({
       {item.isStreaming && (
         <div className="mt-1.5 flex items-center gap-2">
           <span
-            aria-label="Streaming"
+            aria-label="正在生成"
             className="inline-block h-3.5 w-1.5 rounded-sm bg-[var(--accent)] agy-pulse"
           />
           {liveTps !== null && (
@@ -892,7 +892,7 @@ const OperationGroupRow = memo(function OperationGroupRow({
       <button
         type="button"
         aria-expanded={expanded}
-        aria-label={hasFailure ? `${summary}, tool call failed` : summary}
+        aria-label={hasFailure ? `${summary}，存在失败的工具调用` : summary}
         onClick={() => setUserToggled(!expanded)}
         className="flex h-8 w-full items-center gap-2 rounded-xl px-2 text-left text-[13px] transition hover:bg-[var(--bg-surface-subtle)]"
       >
@@ -1122,7 +1122,7 @@ const ToolCallRow = memo(function ToolCallRow({
             type="button"
             onClick={() => void onOpenFileLink(filePath)}
             title={`在右侧检查器中打开 ${filePath}`}
-            aria-label={`Open ${filePath}`}
+            aria-label={`打开 ${filePath}`}
             className="hidden max-w-[160px] shrink-0 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--accent-ink)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-hover)] md:inline-flex"
           >
             <span className="truncate">{formatCompactFileLabel(filePath)}</span>
@@ -1147,11 +1147,11 @@ const ToolCallRow = memo(function ToolCallRow({
           {item.inputSummary && (
             <div>
               <div className="mb-0.5 flex items-center justify-between font-sans text-[10.5px] font-medium uppercase tracking-wider text-[var(--ink-faint)]">
-                <span>Input</span>
+                <span>输入</span>
                 <button
                   type="button"
                   onClick={() => inputCopy.copy(item.inputSummary)}
-                  aria-label="Copy input"
+                  aria-label="复制输入"
                   className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 normal-case tracking-normal text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
                 >
                   {inputCopy.copied ? (
@@ -1162,7 +1162,7 @@ const ToolCallRow = memo(function ToolCallRow({
                   ) : (
                     <>
                       <Copy className="h-3 w-3" />
-                      <span>Copy Input</span>
+                      <span>复制输入</span>
                     </>
                   )}
                 </button>
@@ -1175,11 +1175,11 @@ const ToolCallRow = memo(function ToolCallRow({
           {item.output && (
             <div>
               <div className="mb-0.5 flex items-center justify-between font-sans text-[10.5px] font-medium uppercase tracking-wider text-[var(--ink-faint)]">
-                <span>Output</span>
+                <span>输出</span>
                 <button
                   type="button"
                   onClick={() => outputCopy.copy(item.output)}
-                  aria-label="Copy output"
+                  aria-label="复制输出"
                   className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 normal-case tracking-normal text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
                 >
                   {outputCopy.copied ? (
@@ -1190,7 +1190,7 @@ const ToolCallRow = memo(function ToolCallRow({
                   ) : (
                     <>
                       <Copy className="h-3 w-3" />
-                      <span>Copy Output</span>
+                      <span>复制输出</span>
                     </>
                   )}
                 </button>
@@ -1202,8 +1202,8 @@ const ToolCallRow = memo(function ToolCallRow({
           )}
           {item.diffPreview && (
             <div>
-              <div className="mb-0.5 font-sans text-[10.5px] font-medium uppercase tracking-wider text-[var(--ink-faint)]">
-                Diff Preview
+              <div className="mb-0.5 font-sans text-[10.5px] font-medium tracking-wider text-[var(--ink-faint)]">
+                Diff 预览
               </div>
               <MiniDiffPreview diff={item.diffPreview} />
             </div>
@@ -1236,10 +1236,10 @@ const PlanCardRow = memo(function PlanCardRow({
       <div className="mb-1.5 flex items-center justify-between text-[12px]">
         <span className="flex items-center gap-1.5 font-medium text-[var(--ink-primary)]">
           <ListChecks className="h-3.5 w-3.5 text-[var(--accent)]" />
-          Execution Plan
+          执行计划
         </span>
         <span className="text-[11px] tabular-nums text-[var(--ink-muted)]">
-          {doneCount}/{item.steps.length} done
+          已完成 {doneCount}/{item.steps.length}
         </span>
       </div>
       <ul className="space-y-1 text-[12.5px]">
@@ -1292,7 +1292,7 @@ const DiffSnippetRow = memo(function DiffSnippetRow({
             <ExternalLink className="h-2.5 w-2.5 shrink-0 opacity-70" />
           </button>
         ) : (
-          <span className="font-mono text-[11.5px]">{item.path || 'Patch'}</span>
+          <span className="font-mono text-[11.5px]">{item.path || '补丁'}</span>
         )}
       </div>
       <MiniDiffPreview diff={item.unifiedDiff} />

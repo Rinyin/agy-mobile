@@ -491,7 +491,7 @@ export const DiffFileViewer = memo(function DiffFileViewer({
       confirmingDiscard && onDiscardFile ? (
         <span
           role="group"
-          aria-label={`Confirm discard ${file.path}`}
+          aria-label={`确认丢弃 ${file.path} 的改动`}
           onClick={(e) => e.stopPropagation()}
           onKeyDown={(e) => {
             if (e.key === 'Escape') {
@@ -501,12 +501,12 @@ export const DiffFileViewer = memo(function DiffFileViewer({
           }}
           className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--danger)]/35 bg-[var(--danger-soft)] px-1.5 py-0.5 text-[10px]"
         >
-          <span className="font-medium text-[var(--danger)]">放弃?</span>
+          <span className="font-medium text-[var(--danger)]">丢弃改动？</span>
           <button
             type="button"
             disabled={actionBusy}
             onClick={(e) => void handleConfirmDiscard(e)}
-            title="确认放弃文件变更"
+            title="确认丢弃文件改动"
             className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded bg-[var(--danger)] px-1.5 py-0.5 font-medium text-white transition hover:opacity-90 disabled:opacity-50"
           >
             {actionBusy && <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin" />}
@@ -520,7 +520,7 @@ export const DiffFileViewer = memo(function DiffFileViewer({
               e.stopPropagation();
               setConfirmingDiscard(false);
             }}
-            title="取消放弃"
+            title="取消"
             className="shrink-0 whitespace-nowrap rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-medium text-[var(--ink-secondary)] ring-1 ring-[var(--border-subtle)] transition hover:text-[var(--ink-primary)] disabled:opacity-50"
           >
             取消
@@ -539,8 +539,8 @@ export const DiffFileViewer = memo(function DiffFileViewer({
                 e.stopPropagation();
                 void onUnstageFile(file.path);
               }}
-              title="取消暂存 (Unstage)"
-              aria-label={`Unstage ${file.path}`}
+              title="取消暂存"
+              aria-label={`取消暂存 ${file.path}`}
               className={
                 isNarrowHeader
                   ? 'flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-40'
@@ -563,8 +563,8 @@ export const DiffFileViewer = memo(function DiffFileViewer({
                 e.stopPropagation();
                 void onStageFile(file.path);
               }}
-              title="暂存文件 (Stage)"
-              aria-label={`Stage ${file.path}`}
+              title="暂存"
+              aria-label={`暂存 ${file.path}`}
               className={
                 isNarrowHeader
                   ? 'flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] transition hover:bg-[var(--ok-soft)] hover:text-[var(--ok)] disabled:opacity-40'
@@ -587,8 +587,8 @@ export const DiffFileViewer = memo(function DiffFileViewer({
                 e.stopPropagation();
                 setConfirmingDiscard(true);
               }}
-              title="放弃文件变更 (Discard)"
-              aria-label={`Discard ${file.path}`}
+              title="丢弃改动"
+              aria-label={`丢弃改动 ${file.path}`}
               className={
                 isNarrowHeader
                   ? 'flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] transition hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] disabled:opacity-40'
@@ -596,7 +596,7 @@ export const DiffFileViewer = memo(function DiffFileViewer({
               }
             >
               <Undo2 className="h-3 w-3 shrink-0" />
-              {!isNarrowHeader && <span>放弃</span>}
+              {!isNarrowHeader && <span>丢弃改动</span>}
             </button>
           )}
         </div>
@@ -625,7 +625,7 @@ export const DiffFileViewer = memo(function DiffFileViewer({
               type="button"
               onClick={toggleCollapse}
               aria-expanded={!collapsed}
-              aria-label={`Toggle diff for ${file.path}`}
+              aria-label={`折叠或展开 ${file.path} 的差异`}
               title={fullPathTitle}
               className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
             >
@@ -658,10 +658,10 @@ export const DiffFileViewer = memo(function DiffFileViewer({
             {untracked && (
               <span
                 data-testid="untracked-badge"
-                title="Untracked new file"
+                title="未跟踪的新文件"
                 className="shrink-0 whitespace-nowrap rounded-full border border-[var(--ok)]/30 bg-[var(--ok-soft)] px-1.5 py-0.5 text-[9.5px] font-semibold leading-none text-[var(--ok)]"
               >
-                {isNarrowHeader ? '新' : 'Untracked'}
+                {isNarrowHeader ? '新' : '未跟踪'}
               </span>
             )}
           </div>
@@ -687,9 +687,9 @@ export const DiffFileViewer = memo(function DiffFileViewer({
                 <button
                   type="button"
                   onClick={() => onModeChange('unified')}
-                  aria-label="Unified diff"
+                  aria-label="单栏视图"
                   aria-pressed={mode === 'unified'}
-                  title="Unified"
+                  title="单栏视图"
                   className={`rounded p-0.5 transition ${
                     mode === 'unified'
                       ? 'bg-[var(--bg-surface-active)] text-[var(--ink-primary)]'
@@ -701,9 +701,9 @@ export const DiffFileViewer = memo(function DiffFileViewer({
                 <button
                   type="button"
                   onClick={() => onModeChange('split')}
-                  aria-label="Split diff"
+                  aria-label="双栏对比"
                   aria-pressed={mode === 'split'}
-                  title={autoUnified ? `加宽右侧栏（≥${SPLIT_DIFF_MIN_WIDTH_PX}px）以启用分栏对比` : 'Split'}
+                  title={autoUnified ? `加宽右侧栏（≥${SPLIT_DIFF_MIN_WIDTH_PX}px）以启用双栏对比` : '双栏对比'}
                   className={`rounded p-0.5 transition ${
                     mode === 'split'
                       ? 'bg-[var(--bg-surface-active)] text-[var(--ink-primary)]'
@@ -719,7 +719,7 @@ export const DiffFileViewer = memo(function DiffFileViewer({
             <button
               type="button"
               onClick={() => void handleCopyPath()}
-              aria-label={`Copy path ${file.path}`}
+              aria-label={`复制路径 ${file.path}`}
               title={copiedPath ? '已复制路径' : '复制路径'}
               className={`h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)] ${
                 isNarrowHeader
@@ -737,8 +737,8 @@ export const DiffFileViewer = memo(function DiffFileViewer({
               <button
                 type="button"
                 onClick={() => onOpenFile(file.path)}
-                aria-label={`Open ${file.path}`}
-                title="在 Files 中打开预览"
+                aria-label={`打开预览 ${file.path}`}
+                title="在文件面板中打开预览"
                 className={`h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)] ${
                   isNarrowHeader
                     ? 'hidden group-hover/card-header:flex group-focus-within/card-header:flex'
@@ -828,8 +828,8 @@ export const DiffFileViewer = memo(function DiffFileViewer({
                                 leftNum === null
                                   ? ''
                                   : row.left?.type === 'delete'
-                                    ? `Reference ${file.path} line ${leftNum}`
-                                    : `Reference ${file.path} old line ${leftNum}`;
+                                    ? `引用行号 ${file.path}:${leftNum}`
+                                    : `引用旧行号 ${file.path}:${leftNum}`;
                               return (
                                 <div
                                   key={rIdx}
@@ -874,7 +874,7 @@ export const DiffFileViewer = memo(function DiffFileViewer({
                                   >
                                     {renderLineGutterButton(
                                       rightNum,
-                                      rightNum !== null ? `Reference ${file.path} line ${rightNum}` : ''
+                                      rightNum !== null ? `引用行号 ${file.path}:${rightNum}` : ''
                                     )}
                                     <span className="min-w-0 flex-1 whitespace-pre-wrap break-all py-0.5 leading-[1.52]">
                                       {row.right ? (
@@ -965,7 +965,7 @@ export const DiffFileViewer = memo(function DiffFileViewer({
                                   >
                                     {renderLineGutterButton(
                                       rightNum,
-                                      rightNum !== null ? `Reference ${file.path} line ${rightNum}` : ''
+                                      rightNum !== null ? `引用行号 ${file.path}:${rightNum}` : ''
                                     )}
                                     <span className="whitespace-pre">
                                       {row.right ? (
@@ -1040,7 +1040,7 @@ export const DiffFileViewer = memo(function DiffFileViewer({
                               {renderLineGutterButton(
                                 line.oldLineNumber,
                                 line.oldLineNumber !== null
-                                  ? `Reference ${file.path} deleted line ${line.oldLineNumber}`
+                                  ? `引用已删除行号 ${file.path}:${line.oldLineNumber}`
                                   : '',
                                 'w-9'
                               )}
@@ -1059,7 +1059,7 @@ export const DiffFileViewer = memo(function DiffFileViewer({
                               </span>
                               {renderLineGutterButton(
                                 refLine,
-                                refLine !== null ? `Reference ${file.path} line ${refLine}` : '',
+                                refLine !== null ? `引用行号 ${file.path}:${refLine}` : '',
                                 'w-9'
                               )}
                             </>
@@ -1095,7 +1095,7 @@ export const DiffFileViewer = memo(function DiffFileViewer({
                 onClick={() => setShowAllLines(true)}
                 className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-surface-hover)]"
               >
-                Show all {totalLines} lines（已折叠 {totalLines - maxInitialLines} 行）
+                展开全部 {totalLines} 行（已折叠 {totalLines - maxInitialLines} 行）
               </button>
             </div>
           )}

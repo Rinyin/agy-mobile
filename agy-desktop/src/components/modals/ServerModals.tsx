@@ -68,17 +68,17 @@ export function AddRemoteServerModal() {
       canvas.width = bitmap.width;
       canvas.height = bitmap.height;
       const ctx = canvas.getContext('2d');
-      if (!ctx) throw new Error('Canvas unavailable');
+      if (!ctx) throw new Error('画布初始化失败');
       ctx.drawImage(bitmap, 0, 0);
       const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
       const decoded = jsQR(imgData.data, imgData.width, imgData.height);
       if (!decoded?.data) {
-        setError('Could not detect a valid QR code in the uploaded image.');
+        setError('未能从上传的图片中识别出有效的 QR 二维码。');
         return;
       }
       applyPairingText(decoded.data);
     } catch (err) {
-      setError(`Failed to read QR image: ${(err as Error).message}`);
+      setError(`读取 QR 图片失败：${(err as Error).message}`);
     }
   };
 
@@ -89,7 +89,7 @@ export function AddRemoteServerModal() {
       return;
     }
     if (!token.trim()) {
-      setError('Bearer token is required.');
+      setError('请填写 Bearer 令牌。');
       return;
     }
     setSubmitting(true);
@@ -109,17 +109,17 @@ export function AddRemoteServerModal() {
 
   return (
     <ModalShell
-      title="Add Remote Machine"
-      subtitle="Connect Tern to any Linux, macOS, or Windows agy-bridge over Tailscale or private LAN"
+      title="添加远端设备"
+      subtitle="通过 Tailscale 或私有 LAN 将 Tern 连接到 Linux、macOS 或 Windows 上的 agy-bridge"
       onClose={() => setActiveModal(null)}
       maxWidth="max-w-lg"
     >
       <div className="space-y-4">
         {/* Quick Pairing URI or QR Image Upload */}
         <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3.5">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="text-[12px] font-semibold text-[var(--ink-primary)]">
-              Paste Pairing URI or Upload QR Image
+              粘贴配对 URI 或上传 QR 图片
             </span>
             <input
               ref={fileInputRef}
@@ -135,16 +135,17 @@ export function AddRemoteServerModal() {
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-surface-hover)]"
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-surface-hover)]"
             >
               <Upload className="h-3 w-3" />
-              Upload QR PNG
+              上传 QR 图片
             </button>
           </div>
           <input
             value={pairingUri}
             onChange={(e) => applyPairingText(e.target.value)}
             placeholder="agybridge://v1/pair?name=ubuntu-gpu&url=http%3A%2F%2F100.64.0.10%3A8787&token=..."
+            aria-label="配对 URI"
             className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--ink-primary)] focus:border-[var(--border-focus)] focus:outline-none"
           />
         </div>
@@ -152,7 +153,7 @@ export function AddRemoteServerModal() {
         {/* Manual Fields */}
         <div className="space-y-2.5">
           <label className="block text-[11.5px] font-medium text-[var(--ink-secondary)]">
-            Display Name
+            显示名称
             <input
               value={name}
               onChange={(e) => setName(e.target.value)}
@@ -170,7 +171,7 @@ export function AddRemoteServerModal() {
             />
           </label>
           <label className="block text-[11.5px] font-medium text-[var(--ink-secondary)]">
-            Bearer Token
+            Bearer 令牌
             <input
               type="password"
               value={token}
@@ -180,17 +181,17 @@ export function AddRemoteServerModal() {
             />
           </label>
 
-          <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2">
-            <div>
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2">
+            <div className="min-w-0">
               <div className="text-[12px] font-medium text-[var(--ink-primary)]">
-                Direct · No Proxy (Enforced)
+                直连 · 不走系统代理（强制）
               </div>
-              <div className="text-[11px] text-[var(--ink-muted)]">
-                Remote control HTTP &amp; WebSocket always connects directly over LAN / Tailscale without Windows System Proxy interception
+              <div className="text-[11px] leading-snug text-[var(--ink-muted)]">
+                远端控制 HTTP 与 WebSocket 始终经由 LAN / Tailscale 直连，不受 Windows 系统 Proxy 拦截
               </div>
             </div>
             <span className="shrink-0 rounded-full border border-[var(--ok)]/30 bg-[var(--ok)]/10 px-2 py-0.5 text-[10.5px] font-medium text-[var(--ok)]">
-              Direct
+              直连
             </span>
           </div>
         </div>
@@ -207,7 +208,7 @@ export function AddRemoteServerModal() {
             onClick={() => setActiveModal(null)}
             className="rounded-lg px-3 py-1.5 text-[12.5px] text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)]"
           >
-            Cancel
+            取消
           </button>
           <button
             type="button"
@@ -215,7 +216,7 @@ export function AddRemoteServerModal() {
             onClick={() => void handleSave()}
             className="rounded-lg bg-[var(--ink-primary)] px-4 py-1.5 text-[12.5px] font-medium text-[var(--bg-surface)] hover:opacity-90 disabled:opacity-50"
           >
-            {submitting ? 'Connecting…' : 'Connect Machine'}
+            {submitting ? '正在连接…' : '连接设备'}
           </button>
         </div>
       </div>
@@ -251,7 +252,9 @@ export function PairingQrModal() {
   const activeEndpoint = selectedUrl || localServer?.remoteUrl || '';
   const serverDisplayName =
     localServer?.info?.server_name ||
-    localServer?.name.replace(/^This PC \((.+)\)$/, '$1') ||
+    localServer?.name
+      .replace(/^This PC \((.+)\)$/, '$1')
+      .replace(/^此电脑（(.+)）$/, '$1') ||
     'Tern-PC';
   const uri =
     activeEndpoint && localServer?.token
@@ -261,6 +264,15 @@ export function PairingQrModal() {
   const [svgMarkup, setSvgMarkup] = useState('');
   const [copied, setCopied] = useState(false);
   const [rotating, setRotating] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!uri) {
@@ -281,7 +293,10 @@ export function PairingQrModal() {
     try {
       await navigator.clipboard.writeText(uri);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
     } catch {
       // ignore
     }
@@ -298,18 +313,18 @@ export function PairingQrModal() {
 
   return (
     <ModalShell
-      title="Mobile Pairing QR"
-      subtitle="Scan with Tern for Android on the same Wi-Fi LAN or Tailscale network (direct connect, no proxy)"
+      title="手机配对 QR"
+      subtitle="使用同一 Wi-Fi LAN 或 Tailscale 网络下的 Tern Android 端扫码连接（直连，不走代理）"
       onClose={() => setActiveModal(null)}
       maxWidth="max-w-md"
     >
       <div className="flex flex-col items-center space-y-4 text-center">
         {candidateUrls.length > 1 && (
           <div className="w-full space-y-1.5 text-left">
-            <div className="flex items-center justify-between text-[10.5px] uppercase tracking-wider text-[var(--ink-faint)]">
-              <span>Select Direct Network Endpoint</span>
-              <span className="rounded-full bg-[var(--ok)]/10 px-1.5 py-0.5 text-[10px] font-medium normal-case text-[var(--ok)]">
-                Direct · No Proxy
+            <div className="flex items-center justify-between text-[11px] text-[var(--ink-faint)]">
+              <span>选择直连网络地址</span>
+              <span className="rounded-full bg-[var(--ok)]/10 px-1.5 py-0.5 text-[10px] font-medium text-[var(--ok)]">
+                直连 · NO_PROXY
               </span>
             </div>
             <div className="flex flex-wrap gap-1.5">
@@ -324,7 +339,7 @@ export function PairingQrModal() {
                     onClick={() => setSelectedUrl(cand)}
                     className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11.5px] transition ${
                       isSelected
-                        ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)] font-medium text-[var(--accent-ink)]'
                         : 'border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)]'
                     }`}
                   >
@@ -346,25 +361,25 @@ export function PairingQrModal() {
               dangerouslySetInnerHTML={{ __html: svgMarkup }}
             />
           ) : (
-            <QrCode className="h-12 w-12 text-[#9B968E]" />
+            <QrCode className="h-12 w-12 text-[var(--ink-faint)]" />
           )}
         </div>
 
         <div className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3 text-left text-[11.5px]">
-          <div className="flex items-center justify-between">
-            <span className="text-[10.5px] uppercase tracking-wider text-[var(--ink-faint)]">
-              Endpoint ({classifyEndpointKind(activeEndpoint)})
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] text-[var(--ink-faint)]">
+              连接地址（{classifyEndpointKind(activeEndpoint)}）
             </span>
-            <span className="text-[10px] font-medium text-[var(--ok)]">Direct · No Proxy</span>
+            <span className="shrink-0 text-[10px] font-medium text-[var(--ok)]">
+              直连 · NO_PROXY
+            </span>
           </div>
-          <div className="mt-0.5 font-mono text-[12px] text-[var(--ink-primary)]">
-            {activeEndpoint || 'Not available'}
+          <div className="mt-0.5 break-all font-mono text-[12px] text-[var(--ink-primary)]">
+            {activeEndpoint || '暂不可用'}
           </div>
-          <div className="mt-2 text-[10.5px] uppercase tracking-wider text-[var(--ink-faint)]">
-            Pairing URI
-          </div>
+          <div className="mt-2 text-[11px] text-[var(--ink-faint)]">配对 URI</div>
           <div className="mt-0.5 break-all font-mono text-[11px] text-[var(--ink-muted)]">
-            {uri || 'Bridge unavailable'}
+            {uri || 'Bridge 暂不可用'}
           </div>
         </div>
 
@@ -376,16 +391,16 @@ export function PairingQrModal() {
             className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[var(--ink-primary)] py-2 text-[12px] font-medium text-[var(--bg-surface)] hover:opacity-90 disabled:opacity-40"
           >
             {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-            {copied ? 'Copied URI' : 'Copy Pairing URI'}
+            {copied ? '已复制 URI' : '复制配对 URI'}
           </button>
           <button
             type="button"
             disabled={rotating}
             onClick={() => void handleRotate()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-50"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-50"
           >
             <RotateCw className={`h-3.5 w-3.5 ${rotating ? 'animate-spin' : ''}`} />
-            Rotate Token
+            轮换令牌
           </button>
         </div>
       </div>
@@ -451,7 +466,7 @@ export function NewSessionModal() {
   };
 
   const handlePickNewProjectDir = async () => {
-    const picked = await tauri.pickFolderDialog('Select Workspace Folder');
+    const picked = await tauri.pickFolderDialog('选择项目目录');
     if (picked) {
       setNewProjectPath(picked);
       setProjectError(null);
@@ -465,7 +480,7 @@ export function NewSessionModal() {
       return;
     }
     if (isForbiddenGeminiPath(cleanPath)) {
-      setProjectError('Blocked: .gemini directories cannot be added.');
+      setProjectError('已拦截：不允许添加 .gemini 目录。');
       return;
     }
     setAddingProject(true);
@@ -495,7 +510,7 @@ export function NewSessionModal() {
     const clean = raw.trim();
     if (!clean) return;
     if (isForbiddenGeminiPath(clean)) {
-      setError('Blocked: .gemini directories cannot be added.');
+      setError('已拦截：不允许添加 .gemini 目录。');
       return;
     }
     setError(null);
@@ -506,7 +521,7 @@ export function NewSessionModal() {
   };
 
   const handlePickExtraDir = async () => {
-    const picked = await tauri.pickFolderDialog('Add Additional Directory');
+    const picked = await tauri.pickFolderDialog('添加附加目录');
     if (picked) addDir(picked);
   };
 
@@ -522,8 +537,8 @@ export function NewSessionModal() {
 
   return (
     <ModalShell
-      title="New Thread"
-      subtitle="Configure workspace, optional worktree or sandbox isolation, and multi-directory scope"
+      title="新建对话"
+      subtitle="配置主工作区、可选 Git Worktree 或 Sandbox 隔离与多目录范围"
       onClose={() => setActiveModal(null)}
       maxWidth="max-w-lg"
     >
@@ -534,7 +549,7 @@ export function NewSessionModal() {
               htmlFor="new-session-primary-workspace"
               className="text-[12px] font-medium text-[var(--ink-secondary)]"
             >
-              Primary Workspace
+              主工作区
             </label>
             <button
               type="button"
@@ -545,7 +560,7 @@ export function NewSessionModal() {
               className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] font-medium text-[var(--accent-ink)] transition hover:bg-[var(--accent-soft)]"
             >
               <FolderPlus className="h-3.5 w-3.5" />
-              <span>+ Project</span>
+              <span>+ 添加项目</span>
             </button>
           </div>
           <select
@@ -557,7 +572,7 @@ export function NewSessionModal() {
             }}
             className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2 text-[12.5px] text-[var(--ink-primary)] focus:outline-none"
           >
-            <option value="">No Project (General / projectless conversation)</option>
+            <option value="">无项目（通用 / 不关联项目）</option>
             {projects.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.name} ({p.path})
@@ -578,7 +593,7 @@ export function NewSessionModal() {
                     className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-soft)]"
                   >
                     <FolderPlus className="h-3 w-3" />
-                    Browse…
+                    浏览…
                   </button>
                 )}
               </div>
@@ -597,7 +612,7 @@ export function NewSessionModal() {
                   }
                 }}
                 placeholder={activeServer?.isLocal ? 'C:\\Projects\\my-repo' : '/home/dev/my-repo'}
-                aria-label="New project path"
+                aria-label="新项目路径"
                 className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--ink-primary)] focus:border-[var(--border-focus)] focus:outline-none"
               />
               <div className="flex items-center gap-1.5">
@@ -613,7 +628,7 @@ export function NewSessionModal() {
                     }
                   }}
                   placeholder="显示名称（可选）"
-                  aria-label="New project name"
+                  aria-label="新项目名称"
                   className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11.5px] text-[var(--ink-primary)] focus:border-[var(--border-focus)] focus:outline-none"
                 />
                 <button
@@ -647,7 +662,7 @@ export function NewSessionModal() {
                   className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-soft)] disabled:opacity-50"
                 >
                   {loadingWorktrees && <Loader2 className="h-3 w-3 animate-spin" />}
-                  <span>{worktrees.length > 0 ? '刷新列表' : '加载 worktrees'}</span>
+                  <span>{worktrees.length > 0 ? '刷新列表' : '加载 Worktree'}</span>
                 </button>
               </div>
               {(managedWorktrees.length > 0 || worktreePath) && (
@@ -657,7 +672,7 @@ export function NewSessionModal() {
                   onChange={(e) => setWorktreePath(e.target.value)}
                   className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1.5 font-mono text-[11.5px] text-[var(--ink-primary)] focus:outline-none"
                 >
-                  <option value="">主工作区 (Main repository)</option>
+                  <option value="">主工作区</option>
                   {worktreePath && !managedWorktrees.some((w) => w.path === worktreePath) && (
                     <option value={worktreePath}>{worktreePath}</option>
                   )}
@@ -673,36 +688,36 @@ export function NewSessionModal() {
         </div>
 
         <label className="block text-[12px] font-medium text-[var(--ink-secondary)]">
-          Optional Title
+          对话标题（可选）
           <input
             value={title}
             onChange={(e) => setTitle(e.target.value)}
             {...ime.compositionProps}
-            placeholder="e.g. Refactor auth middleware"
+            placeholder="例如：重构鉴权中间件"
             className="mt-1 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1.5 text-[12.5px] text-[var(--ink-primary)] focus:border-[var(--border-focus)] focus:outline-none"
           />
         </label>
 
-        <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3.5 py-2.5">
-          <div className="flex items-center gap-2.5">
-            <Shield className="h-4 w-4 text-[var(--ok)]" />
-            <div>
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3.5 py-2.5">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <Shield className="h-4 w-4 shrink-0 text-[var(--ok)]" />
+            <div className="min-w-0">
               <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">
-                Sandbox Mode (<code className="font-mono text-[11px]">--sandbox</code>)
+                Sandbox 模式（<code className="font-mono text-[11px]">--sandbox</code>）
               </div>
               <div className="text-[11px] text-[var(--ink-muted)]">
-                Runs inside isolated agy sandbox pool
+                在隔离的官方 agy Sandbox 进程池中运行
               </div>
             </div>
           </div>
-          <ToggleSwitch checked={sandbox} label="Sandbox mode" onChange={setSandbox} />
+          <ToggleSwitch checked={sandbox} label="Sandbox 模式" onChange={setSandbox} />
         </div>
 
         {/* Multi-directory additional_dirs */}
         <div className="space-y-2">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="text-[12px] font-medium text-[var(--ink-secondary)]">
-              Additional Directories (<code className="font-mono text-[11px]">additional_dirs</code>)
+              附加目录（<code className="font-mono text-[11px]">additional_dirs</code>）
             </span>
             {activeServer?.isLocal && (
               <button
@@ -711,7 +726,7 @@ export function NewSessionModal() {
                 className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-soft)]"
               >
                 <FolderPlus className="h-3.5 w-3.5" />
-                Browse…
+                浏览…
               </button>
             )}
           </div>
@@ -727,12 +742,14 @@ export function NewSessionModal() {
                   addDir(dirInput);
                 }
               }}
-              placeholder="Add extra repository path…"
-              className="flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1.5 font-mono text-[11.5px] focus:outline-none"
+              placeholder="输入其他仓库绝对路径…"
+              aria-label="附加目录路径"
+              className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--ink-primary)] focus:outline-none"
             />
             <button
               type="button"
               onClick={() => addDir(dirInput)}
+              aria-label="添加附加目录"
               className="rounded-lg border border-[var(--border-strong)] px-2.5 py-1.5 text-[12px] hover:bg-[var(--bg-surface-hover)]"
             >
               <Plus className="h-3.5 w-3.5" />
@@ -743,13 +760,14 @@ export function NewSessionModal() {
               {additionalDirs.map((d) => (
                 <span
                   key={d}
-                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]"
+                  className="inline-flex max-w-full items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]"
                 >
-                  {d}
+                  <span className="truncate">{d}</span>
                   <button
                     type="button"
+                    aria-label={`移除目录 ${d}`}
                     onClick={() => setAdditionalDirs((prev) => prev.filter((x) => x !== d))}
-                    className="text-[var(--ink-faint)] hover:text-[var(--danger)]"
+                    className="shrink-0 text-[var(--ink-faint)] hover:text-[var(--danger)]"
                   >
                     <X className="h-3 w-3" />
                   </button>
@@ -766,14 +784,14 @@ export function NewSessionModal() {
             onClick={() => setActiveModal(null)}
             className="rounded-lg px-3 py-1.5 text-[12.5px] text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)]"
           >
-            Cancel
+            取消
           </button>
           <button
             type="button"
             onClick={() => void handleCreate()}
             className="rounded-lg bg-[var(--ink-primary)] px-4 py-1.5 text-[12.5px] font-medium text-[var(--bg-surface)] hover:opacity-90"
           >
-            Create Thread
+            创建对话
           </button>
         </div>
       </div>

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown, GitBranch, Loader2, Plus, Search, X } from 'lucide-react';
 import { fuzzyMatch } from '../lib/fuzzy';
-import { useImeComposition } from '../lib/ime';
+import { isImeComposing, useImeComposition } from '../lib/ime';
 import { formatWorktreeSlug, resolveEffectiveWorktreePath } from '../lib/worktreePath';
 import {
   computeLocalBranches,
@@ -47,7 +47,11 @@ export function BranchSwitcher({ placement = 'down' }: { placement?: 'up' | 'dow
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
+      if (isImeComposing(e)) return;
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setOpen(false);
+      }
     };
     document.addEventListener('mousedown', onDown);
     document.addEventListener('keydown', onKey);
@@ -66,7 +70,7 @@ export function BranchSwitcher({ placement = 'down' }: { placement?: 'up' | 'dow
       <button
         type="button"
         data-testid="branch-switcher-trigger"
-        aria-label="Switch conversation branch"
+        aria-label="切换对话分支"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
         className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-surface)] px-2.5 py-0.5 text-[11.5px] font-medium text-[var(--ink-secondary)] ring-1 ring-[var(--border-subtle)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
@@ -219,9 +223,11 @@ export function GitBranchSwitcher() {
     if (!open || !activeProject) return;
     setBranchError(null);
     setLoading(true);
-    void loadGitBranches(activeProject.id, worktreePath ? { worktreePath } : undefined).finally(() => {
-      setLoading(false);
-    });
+    void loadGitBranches(activeProject.id, worktreePath ? { worktreePath } : undefined)
+      .catch(() => {})
+      .finally(() => {
+        setLoading(false);
+      });
     const rafId = requestAnimationFrame(() => filterInputRef.current?.focus());
     return () => cancelAnimationFrame(rafId);
   }, [open, activeProject?.id, worktreePath, loadGitBranches]);
@@ -234,6 +240,7 @@ export function GitBranchSwitcher() {
       }
     };
     const onKey = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === 'Escape') {
         e.stopPropagation();
         setOpen(false);
@@ -307,7 +314,7 @@ export function GitBranchSwitcher() {
       <button
         type="button"
         data-testid="git-branch-switcher-trigger"
-        aria-label="Switch Git branch"
+        aria-label="切换 Git 分支"
         aria-expanded={open}
         title={`${activeProject.name}${worktreeLabel ? ` (${worktreeLabel})` : ''} · 分支 ${currentBranch}`}
         onClick={() => setOpen((v) => !v)}
@@ -335,7 +342,7 @@ export function GitBranchSwitcher() {
                 {activeProject.name}
               </div>
               <div className="truncate font-mono text-[10.5px] text-[var(--ink-faint)]">
-                {worktreeLabel ? `worktree: ${worktreeLabel}` : currentBranch}
+                {worktreeLabel ? `Worktree：${worktreeLabel}` : currentBranch}
               </div>
             </div>
             {loading && <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--ink-faint)]" />}
@@ -357,7 +364,7 @@ export function GitBranchSwitcher() {
                 <input
                   ref={filterInputRef}
                   type="text"
-                  aria-label="Filter git branches"
+                  aria-label="筛选 Git 分支"
                   value={filterQuery}
                   onChange={(e) => setFilterQuery(e.target.value)}
                   {...filterIme.compositionProps}
@@ -374,7 +381,7 @@ export function GitBranchSwitcher() {
                 {filterQuery && (
                   <button
                     type="button"
-                    aria-label="Clear branch filter"
+                    aria-label="清除分支筛选"
                     onClick={() => setFilterQuery('')}
                     className="rounded p-0.5 text-[var(--ink-faint)] hover:text-[var(--ink-primary)]"
                   >
@@ -439,7 +446,7 @@ export function GitBranchSwitcher() {
                 <div className="flex items-center gap-1.5">
                   <input
                     type="text"
-                    aria-label="New git branch name"
+                    aria-label="新建 Git 分支名"
                     value={newBranchName}
                     onChange={(e) => {
                       setNewBranchName(e.target.value);

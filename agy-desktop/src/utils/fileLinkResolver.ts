@@ -100,10 +100,10 @@ export function markdownUrlTransform(
 export function classifyMarkdownHref(rawHref: string | undefined | null): LinkClassification {
   const trimmed = (rawHref ?? '').trim();
   if (!trimmed) {
-    return { kind: 'unsafe', href: '', reason: 'Empty link' };
+    return { kind: 'unsafe', href: '', reason: '链接为空' };
   }
   if (CONTROL_CHARS.test(trimmed)) {
-    return { kind: 'unsafe', href: trimmed, reason: 'Blocked control characters in link' };
+    return { kind: 'unsafe', href: trimmed, reason: '已拦截包含控制字符的链接' };
   }
   if (trimmed.startsWith('#')) {
     return { kind: 'anchor', href: trimmed };
@@ -131,7 +131,7 @@ export function classifyMarkdownHref(rawHref: string | undefined | null): LinkCl
     return {
       kind: 'unsafe',
       href: trimmed,
-      reason: `Unsupported URL scheme "${scheme}:" is blocked`,
+      reason: `已拦截不支持的 URL 协议 "${scheme}:"`,
     };
   }
 
@@ -139,7 +139,7 @@ export function classifyMarkdownHref(rawHref: string | undefined | null): LinkCl
     return {
       kind: 'unsafe',
       href: trimmed,
-      reason: 'Protocol-relative links are not supported',
+      reason: '不支持省略协议头的链接',
     };
   }
 
@@ -328,7 +328,7 @@ function extractLocalPathFromFileUri(uriWithoutQueryAndHash: string): ExtractedF
       ok: false,
       kind: 'blocked',
       reason: 'invalid_uri',
-      message: 'Malformed file:// URI with empty path.',
+      message: '无效的 file:// URI：路径为空。',
       targetPath: uriWithoutQueryAndHash,
     };
   }
@@ -350,7 +350,7 @@ function extractLocalPathFromFileUri(uriWithoutQueryAndHash: string): ExtractedF
       ok: false,
       kind: 'outside_workspace',
       reason: 'not_in_registered_projects',
-      message: 'Remote host file:// URIs are outside authorized workspaces.',
+      message: '远端主机 file:// URI 超出已授权工作区范围。',
       targetPath: decoded,
     };
   } else if (afterScheme.startsWith('/')) {
@@ -361,7 +361,7 @@ function extractLocalPathFromFileUri(uriWithoutQueryAndHash: string): ExtractedF
       ok: false,
       kind: 'blocked',
       reason: 'invalid_uri',
-      message: 'Malformed file:// URI.',
+      message: '无效的 file:// URI。',
       targetPath: uriWithoutQueryAndHash,
     };
   }
@@ -372,7 +372,7 @@ function extractLocalPathFromFileUri(uriWithoutQueryAndHash: string): ExtractedF
       ok: false,
       kind: 'blocked',
       reason: 'invalid_uri',
-      message: 'Malformed percent-encoding in file:// URI.',
+      message: 'file:// URI 中的百分号编码无效。',
       targetPath: rawPath,
     };
   }
@@ -493,7 +493,7 @@ export function resolveFileLink(
     return {
       kind: 'blocked',
       reason: 'invalid_uri',
-      message: 'File link is empty or contains invalid characters.',
+      message: '文件链接为空或包含无效字符。',
       rawHref,
     };
   }
@@ -514,7 +514,7 @@ export function resolveFileLink(
       return {
         kind: 'blocked',
         reason: 'forbidden_gemini',
-        message: 'Access to .gemini directories is strictly prohibited for Google Antigravity ToS compliance.',
+        message: '根据 Google Antigravity 服务条款，严格禁止访问 .gemini 目录。',
         rawHref,
       };
     }
@@ -533,7 +533,7 @@ export function resolveFileLink(
         return {
           kind: 'blocked',
           reason: 'forbidden_gemini',
-          message: 'Access to .gemini directories is strictly prohibited for Google Antigravity ToS compliance.',
+          message: '根据 Google Antigravity 服务条款，严格禁止访问 .gemini 目录。',
           rawHref,
         };
       }
@@ -541,7 +541,7 @@ export function resolveFileLink(
         return {
           kind: 'blocked',
           reason: 'path_traversal',
-          message: 'Relative parent traversal ("..") is blocked for workspace security.',
+          message: '出于工作区安全限制，已拦截上级目录穿越（".."）。',
           rawHref,
         };
       }
@@ -562,7 +562,7 @@ export function resolveFileLink(
       return {
         kind: 'blocked',
         reason: 'forbidden_gemini',
-        message: 'Access to .gemini directories is strictly prohibited for Google Antigravity ToS compliance.',
+        message: '根据 Google Antigravity 服务条款，严格禁止访问 .gemini 目录。',
         rawHref,
       };
     }
@@ -572,7 +572,7 @@ export function resolveFileLink(
         return {
           kind: 'blocked',
           reason: 'path_traversal',
-          message: 'Relative parent traversal ("..") is blocked for workspace security.',
+          message: '出于工作区安全限制，已拦截上级目录穿越（".."）。',
           rawHref,
         };
       }
@@ -580,7 +580,7 @@ export function resolveFileLink(
         kind: 'outside_workspace',
         reason: 'not_in_registered_projects',
         targetPath: withoutQuery,
-        message: `Path "${withoutQuery}" is outside authorized workspaces.`,
+        message: `路径 "${withoutQuery}" 超出已授权工作区范围。`,
         rawHref,
       };
     }
@@ -589,7 +589,7 @@ export function resolveFileLink(
       return {
         kind: 'blocked',
         reason: 'invalid_uri',
-        message: 'Malformed percent-encoding in file link.',
+        message: '文件链接中的百分号编码无效。',
         rawHref,
       };
     }
@@ -602,7 +602,7 @@ export function resolveFileLink(
     return {
       kind: 'blocked',
       reason: 'forbidden_gemini',
-      message: 'Access to .gemini directories is strictly prohibited for Google Antigravity ToS compliance.',
+      message: '根据 Google Antigravity 服务条款，严格禁止访问 .gemini 目录。',
       rawHref,
     };
   }
@@ -625,7 +625,7 @@ export function resolveFileLink(
     return {
       kind: 'blocked',
       reason: 'path_traversal',
-      message: 'Relative parent traversal ("..") is blocked for workspace security.',
+      message: '出于工作区安全限制，已拦截上级目录穿越（".."）。',
       rawHref,
     };
   }
@@ -633,7 +633,7 @@ export function resolveFileLink(
     return {
       kind: 'blocked',
       reason: 'invalid_uri',
-      message: 'Invalid or unsupported characters in file path.',
+      message: '文件路径包含无效或不受支持的字符。',
       rawHref,
     };
   }
@@ -644,7 +644,7 @@ export function resolveFileLink(
       kind: 'outside_workspace',
       reason: 'not_in_registered_projects',
       targetPath: decodedPath,
-      message: `Path "${decodedPath}" is outside authorized workspaces.`,
+      message: `路径 "${decodedPath}" 超出已授权工作区范围。`,
       rawHref,
     };
   }
@@ -657,7 +657,7 @@ export function resolveFileLink(
         kind: 'outside_workspace',
         reason: 'not_in_registered_projects',
         targetPath: decodedPath,
-        message: `Path "${decodedPath}" is outside authorized workspaces.`,
+        message: `路径 "${decodedPath}" 超出已授权工作区范围。`,
         rawHref,
       };
     }
@@ -668,7 +668,7 @@ export function resolveFileLink(
         kind: 'outside_workspace',
         reason: 'not_in_registered_projects',
         targetPath: decodedPath,
-        message: `"${decodedPath}" is outside registered workspaces on this server.`,
+        message: `"${decodedPath}" 超出当前节点已注册的工作区范围。`,
         rawHref,
       };
     }
@@ -678,7 +678,7 @@ export function resolveFileLink(
         kind: 'outside_workspace',
         reason: 'directory_path',
         targetPath: decodedPath,
-        message: `"${match.project.name}" is a workspace root directory, not a file.`,
+        message: `"${match.project.name}" 是工作区根目录，而非文件。`,
         rawHref,
       };
     }
@@ -700,7 +700,7 @@ export function resolveFileLink(
       kind: 'outside_workspace',
       reason: 'directory_path',
       targetPath: decodedPath,
-      message: 'Link points to a directory rather than a file.',
+      message: '该链接指向目录而非文件。',
       rawHref,
     };
   }
@@ -714,7 +714,7 @@ export function resolveFileLink(
       kind: 'outside_workspace',
       reason: 'no_active_project',
       targetPath: relSegments.join('/'),
-      message: `Select a workspace to open relative file link "${relSegments.join('/')}".`,
+      message: `请先选择工作区，再打开相对文件链接 "${relSegments.join('/')}"。`,
       rawHref,
     };
   }
@@ -723,7 +723,7 @@ export function resolveFileLink(
     return {
       kind: 'blocked',
       reason: 'forbidden_gemini',
-      message: 'Access to .gemini directories is strictly prohibited for Google Antigravity ToS compliance.',
+      message: '根据 Google Antigravity 服务条款，严格禁止访问 .gemini 目录。',
       rawHref,
     };
   }

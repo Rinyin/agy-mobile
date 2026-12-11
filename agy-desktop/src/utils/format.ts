@@ -135,12 +135,12 @@ export function formatRelativeTime(iso: string): string {
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return '';
   const diffSec = Math.floor((Date.now() - ts) / 1000);
-  if (diffSec < 45) return 'just now';
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  if (diffSec < 45) return '刚刚';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
   const days = Math.floor(diffSec / 86400);
-  if (days < 7) return `${days}d ago`;
-  return new Date(ts).toLocaleDateString();
+  if (days < 7) return `${days} 天前`;
+  return new Date(ts).toLocaleDateString('zh-CN');
 }
 
 export function formatCountdown(iso: string): string {
@@ -148,23 +148,23 @@ export function formatCountdown(iso: string): string {
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return iso;
   const diffMs = ts - Date.now();
-  if (diffMs <= 0) return 'now';
+  if (diffMs <= 0) return '即将';
   const totalMin = Math.floor(diffMs / 60000);
   const days = Math.floor(totalMin / (60 * 24));
   const hours = Math.floor((totalMin % (60 * 24)) / 60);
   const mins = totalMin % 60;
-  if (days > 0) return `${days}d ${hours}h`;
-  if (hours > 0) return `${hours}h ${mins}m`;
-  return `${mins}m`;
+  if (days > 0) return `${days}天 ${hours}小时`;
+  if (hours > 0) return `${hours}小时 ${mins}分钟`;
+  return `${mins}分钟`;
 }
 
 export function exportSessionAsMarkdown(session: SessionSummary, items: ChatItem[]): string {
   const lines: string[] = [
-    `# ${session.title || `Session ${session.session_id.slice(0, 8)}`}`,
+    `# ${session.title || `对话 ${session.session_id.slice(0, 8)}`}`,
     '',
-    `- **Session ID**: \`${session.session_id}\``,
-    `- **Workspace**: \`${session.cwd || 'No Project'}\``,
-    `- **Model**: \`${session.model || 'default'}\``,
+    `- **会话 ID**: \`${session.session_id}\``,
+    `- **工作区**: \`${session.cwd || '无项目'}\``,
+    `- **模型**: \`${session.model || '默认'}\``,
     '',
     '---',
     '',
@@ -173,22 +173,22 @@ export function exportSessionAsMarkdown(session: SessionSummary, items: ChatItem
   for (const item of items) {
     switch (item.kind) {
       case 'user_message':
-        lines.push('## User', '', item.text, '');
+        lines.push('## 用户', '', item.text, '');
         break;
       case 'agent_message':
         lines.push('## Antigravity', '', item.text, '');
         break;
       case 'thought_block':
-        lines.push('<details><summary>Thinking</summary>', '', item.text, '', '</details>', '');
+        lines.push('<details><summary>思考过程</summary>', '', item.text, '', '</details>', '');
         break;
       case 'tool_call':
         lines.push(
-          `> **Tool**: \`${item.toolName}\` (${item.status}) — ${item.title || item.inputSummary}`,
+          `> **工具**: \`${item.toolName}\` (${item.status}) — ${item.title || item.inputSummary}`,
           ''
         );
         break;
       case 'plan_card':
-        lines.push('### Plan', '');
+        lines.push('### 执行计划', '');
         for (const s of item.steps) {
           const check = ['completed', 'done', 'finished'].includes(s.status.toLowerCase()) ? 'x' : ' ';
           lines.push(`- [${check}] ${s.title}`);
@@ -199,7 +199,7 @@ export function exportSessionAsMarkdown(session: SessionSummary, items: ChatItem
         lines.push(`### Diff: \`${item.path}\``, '', '```diff', item.unifiedDiff, '```', '');
         break;
       case 'error_notice':
-        lines.push(`> **Error (${item.errorCode})**: ${item.message}`, '');
+        lines.push(`> **错误 (${item.errorCode})**: ${item.message}`, '');
         break;
       case 'system_notice':
         lines.push(`*${item.message}*`, '');
