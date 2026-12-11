@@ -17,6 +17,7 @@ import {
   Folder,
   Info,
   KeyRound,
+  Loader2,
   MessageSquare,
   RefreshCw,
   Shield,
@@ -549,14 +550,45 @@ export function ChatCanvas() {
     [measureApprovalVisible]
   );
 
+  const postScrollRafRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (postScrollRafRef.current !== null) {
+        cancelAnimationFrame(postScrollRafRef.current);
+        postScrollRafRef.current = null;
+      }
+    },
+    []
+  );
+
+  const scheduleApprovalMeasure = useCallback(() => {
+    if (typeof requestAnimationFrame === 'undefined') {
+      setApprovalPinnedVisible(measureApprovalVisible());
+      return;
+    }
+    if (postScrollRafRef.current !== null) return;
+    postScrollRafRef.current = requestAnimationFrame(() => {
+      postScrollRafRef.current = null;
+      setApprovalPinnedVisible(measureApprovalVisible());
+    });
+  }, [measureApprovalVisible]);
+
   const applyBottomScrollInstant = useCallback(
     (el: HTMLDivElement, forcePin: boolean) => {
+      // Read geometry before writing scrollTop; avoid an immediate post-write reflow read.
       const before = readScrollMetrics(el);
       const needsWrite = getDistanceFromBottom(before) > SCROLL_POSITION_EPSILON_PX;
       if (needsWrite) {
-        el.scrollTop = el.scrollHeight;
+        el.scrollTop = before.scrollHeight;
       }
-      const after = readScrollMetrics(el);
+      const after = needsWrite
+        ? {
+            scrollTop: Math.max(0, before.scrollHeight - before.clientHeight),
+            scrollHeight: before.scrollHeight,
+            clientHeight: before.clientHeight,
+          }
+        : before;
       stickyStateRef.current = recordProgrammaticBottomScroll(
         stickyStateRef.current,
         after,
@@ -571,9 +603,9 @@ export function ChatCanvas() {
       setUnseenUpdates(0);
       const nextH = Math.round(after.clientHeight);
       setScrollClientHeight((prev) => (prev === nextH ? prev : nextH));
-      setApprovalPinnedVisible(measureApprovalVisible());
+      scheduleApprovalMeasure();
     },
-    [measureApprovalVisible]
+    [scheduleApprovalMeasure]
   );
 
   // Hydrate recorded checkpoints for live sessions (graceful no-op on 404/405 legacy bridges)
@@ -628,15 +660,43 @@ export function ChatCanvas() {
     const contentEl = scrollContentRef.current;
     if (!mainEl || !dockEl) return;
     const syncLayout = () => {
-      mainEl.style.setProperty('--composer-height', `${Math.round(dockEl.getBoundingClientRect().height)}px`);
-      if (hostEl) {
-        const nextWidth = Math.round(hostEl.getBoundingClientRect().width);
+      // Batch DOM reads before writing `--composer-height` / `scrollTop`.
+      const dockHeight = Math.round(dockEl.getBoundingClientRect().height);
+      const nextWidth = hostEl ? Math.round(hostEl.getBoundingClientRect().width) : null;
+      const scroller = scrollRef.current;
+      const shouldStick = Boolean(
+        scroller && stickyStateRef.current.isPinned && pendingInitialScrollKeyRef.current === null
+      );
+      const preMetrics = scroller && shouldStick ? readScrollMetrics(scroller) : null;
+      mainEl.style.setProperty('--composer-height', `${dockHeight}px`);
+      if (nextWidth !== null) {
         setViewportWidth((prev) => (prev === nextWidth ? prev : nextWidth));
       }
-      const scroller = scrollRef.current;
       if (!scroller) return;
-      if (stickyStateRef.current.isPinned && pendingInitialScrollKeyRef.current === null) {
-        applyBottomScrollInstant(scroller, false);
+      if (shouldStick && preMetrics) {
+        const needsWrite = getDistanceFromBottom(preMetrics) > SCROLL_POSITION_EPSILON_PX;
+        if (needsWrite) {
+          scroller.scrollTop = preMetrics.scrollHeight;
+        }
+        const after = needsWrite
+          ? {
+              scrollTop: Math.max(0, preMetrics.scrollHeight - preMetrics.clientHeight),
+              scrollHeight: preMetrics.scrollHeight,
+              clientHeight: preMetrics.clientHeight,
+            }
+          : preMetrics;
+        stickyStateRef.current = recordProgrammaticBottomScroll(
+          stickyStateRef.current,
+          after,
+          needsWrite,
+          false,
+          getNowMs()
+        );
+        setFarFromBottom(false);
+        setUnseenUpdates(0);
+        const nextH = Math.round(after.clientHeight);
+        setScrollClientHeight((prev) => (prev === nextH ? prev : nextH));
+        scheduleApprovalMeasure();
       } else {
         syncScrollMetrics(pendingInitialScrollKeyRef.current === null);
       }
@@ -649,7 +709,7 @@ export function ChatCanvas() {
     if (scrollEl) ro.observe(scrollEl);
     if (contentEl) ro.observe(contentEl);
     return () => ro.disconnect();
-  }, [applyBottomScrollInstant, syncScrollMetrics, hasTimelineContent]);
+  }, [scheduleApprovalMeasure, syncScrollMetrics, hasTimelineContent]);
 
   useEffect(() => {
     setApprovalPinnedVisible(measureApprovalVisible());
@@ -957,6 +1017,10 @@ export function ChatCanvas() {
   );
 
   const needsAuth = activeServer?.info?.auth_status === 'unauthenticated';
+  const agyStarting =
+    activeServer?.connectionState === 'connected' && activeServer?.info?.agy_ready === false;
+  const remoteAuthError =
+    activeServer?.connectionState === 'auth_error' && !activeServer.isLocal;
   const proxyPendingReload = Boolean(activeServer?.proxyStatus?.reload_pending);
   const hasPendingApproval = activeSessionPerms.length > 0;
   const showApprovalJump = hasPendingApproval && !approvalPinnedVisible;
@@ -1031,6 +1095,32 @@ export function ChatCanvas() {
                 </>
               )}
             </span>
+          </div>
+        </div>
+      )}
+
+      {/* Non-blocking ACP cold-start banner (agy_ready === false) */}
+      {agyStarting && (
+        <div
+          role="status"
+          data-testid="agy-starting-banner"
+          className="flex items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-5 py-2 text-[12px] text-[var(--ink-secondary)]"
+        >
+          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
+          <span>正在连接 agy 运行时…</span>
+        </div>
+      )}
+
+      {/* Remote Bridge Token Rotation / Auth Error Banner */}
+      {remoteAuthError && (
+        <div
+          role="alert"
+          data-testid="remote-auth-error-banner"
+          className="flex items-center justify-between gap-3 border-b border-[var(--warn)]/25 bg-[var(--warn-soft)] px-5 py-2 text-[12.5px] text-[var(--ink-primary)]"
+        >
+          <div className="flex items-center gap-2">
+            <KeyRound className="h-4 w-4 shrink-0 text-[var(--warn)]" />
+            <span>{activeServer?.error || '认证令牌已轮换，请重新配对'}</span>
           </div>
         </div>
       )}

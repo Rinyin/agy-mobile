@@ -26,6 +26,7 @@ import {
   Monitor,
   Paperclip,
   Plus,
+  RotateCw,
   Server,
   Shield,
   ShieldCheck,
@@ -85,6 +86,7 @@ import {
   applyRecentConfigToTemplate,
   findModelConfigOption,
   findThinkingConfigOption,
+  getLastDraftSendSessionId,
   gitBranchCacheKey,
   sessionKey,
   useAppStore,
@@ -133,13 +135,9 @@ function formatModeLabel(modeId: string, fallbackName: string): string {
   return fallbackName || modeId;
 }
 
+/** Thinking intensity levels are displayed verbatim as returned by `agy acp` configOptions. */
 function formatThinkingShortLabel(value: string, label: string): string {
-  const low = (value || label).toLowerCase();
-  if (low === 'low' || low === 'minimal' || low === 'light') return '轻度';
-  if (low === 'medium' || low === 'med' || low === 'normal') return '中度';
-  if (low === 'high') return '深度';
-  if (low === 'extra' || low === 'xhigh' || low === 'max' || low === 'extra_high') return '极高';
-  return label || value;
+  return (label || value).trim();
 }
 
 export function Composer() {
@@ -214,8 +212,16 @@ export function Composer() {
   const searchWorkspaceFiles = useAppStore((s) => s.searchWorkspaceFiles);
   const setPreviewAttachment = useAppStore((s) => s.setPreviewAttachment);
   const dismissBtwCard = useAppStore((s) => s.dismissBtwCard);
+  const retryBtwCard = useAppStore((s) => s.retryBtwCard);
   const sendBtwToMain = useAppStore((s) => s.sendBtwToMain);
   const pushToast = useAppStore((s) => s.pushToast);
+
+  const activeBtwCard =
+    btwCard &&
+    (btwCard.serverId ?? activeServerId) === activeServerId &&
+    btwCard.sessionId === (activeSessionId ?? '')
+      ? btwCard
+      : null;
 
   const activeServer = useMemo(
     () => servers.find((s) => s.id === activeServerId) ?? null,
@@ -1005,9 +1011,16 @@ export function Composer() {
     );
     if (!trimmed && !hasReadyAttachment) return;
     const toSend = text;
+    const submitServerId = activeServerId;
+    const submitSessionId = activeSessionId;
     const submitThreadKey = threadKey;
     const submitDraftMode = draftMode;
     const submitDraftAutoApproveAll = draftAutoApproveAll;
+    const prevSessionIds = !submitSessionId
+      ? new Set(
+          (useAppStore.getState().sessionsByServer[submitServerId] ?? []).map((s) => s.session_id)
+        )
+      : null;
     if (isBtw) {
       const ok = await sendPrompt(toSend, 'auto');
       if (ok) {
@@ -1044,7 +1057,16 @@ export function Composer() {
       }
       return;
     }
-    if (liveDraftRef.current.threadKey === submitThreadKey) {
+    const lastCreatedSid = !submitSessionId ? getLastDraftSendSessionId(submitServerId) : null;
+    const createdSessionId =
+      lastCreatedSid && prevSessionIds && !prevSessionIds.has(lastCreatedSid)
+        ? lastCreatedSid
+        : null;
+    const restoreThreadKey = createdSessionId
+      ? composerThreadKey(submitServerId, createdSessionId)
+      : submitThreadKey;
+    const restoreIsUnsavedDraft = restoreThreadKey.endsWith('::__draft__');
+    if (liveDraftRef.current.threadKey === restoreThreadKey) {
       if (!liveDraftRef.current.text) {
         liveDraftRef.current.text = toSend;
         setText(toSend);
@@ -1053,13 +1075,22 @@ export function Composer() {
           textareaRef.current?.setSelectionRange(toSend.length, toSend.length);
         });
       }
-    } else {
-      const existingStored = loadComposerDraft(submitThreadKey);
-      const otherExisting = existingStored?.text ?? '';
-      const wasUnsavedDraft = submitThreadKey.endsWith('::__draft__');
       saveComposerDraftImmediate(
-        submitThreadKey,
-        wasUnsavedDraft
+        restoreThreadKey,
+        restoreIsUnsavedDraft
+          ? {
+              text: liveDraftRef.current.text || toSend,
+              mode: submitDraftMode,
+              autoApproveAll: submitDraftAutoApproveAll,
+            }
+          : { text: liveDraftRef.current.text || toSend }
+      );
+    } else {
+      const existingStored = loadComposerDraft(restoreThreadKey);
+      const otherExisting = existingStored?.text ?? '';
+      saveComposerDraftImmediate(
+        restoreThreadKey,
+        restoreIsUnsavedDraft
           ? {
               text: otherExisting || toSend,
               mode: existingStored?.mode ?? submitDraftMode,
@@ -1365,9 +1396,9 @@ export function Composer() {
   };
 
   const handleCopyBtw = async () => {
-    if (!btwCard?.answer) return;
+    if (!activeBtwCard?.answer) return;
     try {
-      await navigator.clipboard.writeText(btwCard.answer);
+      await navigator.clipboard.writeText(activeBtwCard.answer);
       setBtwCopied(true);
       setTimeout(() => setBtwCopied(false), 1800);
     } catch {
@@ -1379,8 +1410,8 @@ export function Composer() {
 
   return (
     <div className="mx-auto w-full max-w-[740px] px-5 pb-4 pt-1">
-      {/* Floating Dismissible /btw Side-Question Answer Card */}
-      {btwCard && (
+      {/* Floating Dismissible /btw Side-Question Answer Card (scoped per server::session) */}
+      {activeBtwCard && (
         <div
           data-testid="btw-card"
           className="mb-2.5 overflow-hidden rounded-2xl border border-[var(--border-card)] bg-[var(--bg-surface)] shadow-[var(--shadow-popover)]"
@@ -1392,17 +1423,17 @@ export function Composer() {
                 <span>/btw</span>
               </span>
               <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
-                {btwCard.question}
+                {activeBtwCard.question}
               </span>
-              {btwCard.durationMs ? (
+              {activeBtwCard.durationMs ? (
                 <span className="shrink-0 font-mono text-[10.5px] text-[var(--ink-faint)]">
-                  {formatDurationMs(btwCard.durationMs)}
+                  {formatDurationMs(activeBtwCard.durationMs)}
                 </span>
               ) : null}
             </div>
             <button
               type="button"
-              onClick={dismissBtwCard}
+              onClick={() => dismissBtwCard(activeServerId, activeSessionId)}
               aria-label="Dismiss BTW answer"
               className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[var(--ink-faint)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
             >
@@ -1411,19 +1442,49 @@ export function Composer() {
           </div>
 
           <div className="max-h-56 overflow-y-auto px-4 py-3 text-[13.5px]">
-            {btwCard.status === 'loading' ? (
+            {activeBtwCard.status === 'loading' ? (
               <div className="flex items-center gap-2 text-[12.5px] text-[var(--ink-muted)]">
                 <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
                 <span>正在独立思考，不打断主任务、不污染主对话上下文…</span>
               </div>
-            ) : btwCard.status === 'error' ? (
-              <div className="text-[12.5px] text-[var(--danger)]">{btwCard.error}</div>
+            ) : activeBtwCard.status === 'error' ? (
+              <div className="text-[12.5px] text-[var(--danger)]">{activeBtwCard.error}</div>
             ) : (
-              <MarkdownBlock text={btwCard.answer} />
+              <MarkdownBlock text={activeBtwCard.answer} />
             )}
           </div>
 
-          {btwCard.status === 'done' && (
+          {activeBtwCard.status === 'error' && (
+            <div className="flex items-center justify-end gap-1.5 border-t border-[var(--border-subtle)] px-3 py-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  const restored = `/btw ${activeBtwCard.question}`;
+                  liveDraftRef.current.text = restored;
+                  setText(restored);
+                  setCursorPos(restored.length);
+                  dismissBtwCard(activeServerId, activeSessionId);
+                  requestAnimationFrame(() => {
+                    textareaRef.current?.focus();
+                    textareaRef.current?.setSelectionRange(restored.length, restored.length);
+                  });
+                }}
+                className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] text-[var(--ink-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
+              >
+                <span>放回输入框</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void retryBtwCard()}
+                className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface-subtle)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-surface-hover)]"
+              >
+                <RotateCw className="h-3 w-3" />
+                <span>重试</span>
+              </button>
+            </div>
+          )}
+
+          {activeBtwCard.status === 'done' && (
             <div className="flex items-center justify-end gap-1.5 border-t border-[var(--border-subtle)] px-3 py-1.5">
               <button
                 type="button"
@@ -1871,6 +1932,7 @@ export function Composer() {
             <textarea
               ref={textareaRef}
               rows={1}
+              data-testid="composer-prompt-input"
               aria-label="Prompt input"
               value={text}
               onChange={(e) => {
@@ -2217,7 +2279,7 @@ export function Composer() {
                       setModeMenuOpen(false);
                       setModelMenuOpen((v) => !v);
                     }}
-                    className="flex h-8 max-w-[230px] items-center gap-1.5 rounded-xl px-2.5 text-[13px] transition hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+                    className="flex h-8 max-w-[260px] items-center gap-1.5 rounded-xl px-2.5 text-[13px] transition hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
                   >
                     <span className="truncate font-normal text-[var(--ink-secondary)]">
                       {activeModelChoice?.label ||
@@ -2353,7 +2415,7 @@ export function Composer() {
                   <span
                     data-testid="draft-recent-model-badge"
                     title="新对话将默认使用最近使用的模型与思考强度"
-                    className="flex h-8 max-w-[230px] items-center gap-1.5 rounded-xl px-2.5 text-[13px] text-[var(--ink-secondary)]"
+                    className="flex h-8 max-w-[260px] items-center gap-1.5 rounded-xl px-2.5 text-[13px] text-[var(--ink-secondary)]"
                   >
                     {recentModelConfig.model && (
                       <span className="truncate">{recentModelConfig.model}</span>

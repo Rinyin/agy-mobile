@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
+import '@xterm/xterm/css/xterm.css';
 import {
   ArrowUpRight,
   Check,
@@ -437,28 +438,30 @@ export function TerminalDrawer() {
     xtermRefs.current.delete(tab.id);
     containerRefs.current.delete(tab.id);
 
-    setTabs((prev) => {
-      const next = prev.filter((t) => t.id !== tab.id);
-      if (next.length === 0) {
-        const freshId = makeTabId();
-        setActiveTabId(freshId);
-        setTerminalOpen(false);
-        return [
-          {
-            id: freshId,
-            label: 'PowerShell',
-            shell: 'powershell',
-            ptyId: null,
-            cwd: null,
-            exited: false,
-          },
-        ];
-      }
-      if (activeTabId === tab.id) {
-        setActiveTabId(next[next.length - 1].id);
-      }
-      return next;
-    });
+    const next = tabsRef.current.filter((t) => t.id !== tab.id);
+    if (next.length === 0) {
+      const freshId = makeTabId();
+      const freshTabs: TermTab[] = [
+        {
+          id: freshId,
+          label: 'PowerShell',
+          shell: 'powershell',
+          ptyId: null,
+          cwd: null,
+          exited: false,
+        },
+      ];
+      tabsRef.current = freshTabs;
+      setTabs(freshTabs);
+      setActiveTabId(freshId);
+      setTerminalOpen(false);
+      return;
+    }
+    tabsRef.current = next;
+    setTabs(next);
+    if (activeTabId === tab.id) {
+      setActiveTabId(next[next.length - 1].id);
+    }
   };
 
   const handleKillAllTabs = () => {

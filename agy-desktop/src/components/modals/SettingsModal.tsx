@@ -53,27 +53,40 @@ export function SettingsModal() {
   const [manualNoProxy, setManualNoProxy] = useState(
     proxy?.manual_no_proxy ?? proxy?.no_proxy ?? 'localhost,127.0.0.1,::1'
   );
+  const [manualUrlDirty, setManualUrlDirty] = useState(false);
   const [savingProxy, setSavingProxy] = useState(false);
   const [confirmAutoApprove, setConfirmAutoApprove] = useState(false);
   const [togglingAutoApprove, setTogglingAutoApprove] = useState(false);
+  const manualHasCredentials = Boolean(proxy?.manual_has_credentials);
 
   useEffect(() => {
     if (proxy) {
       setProxyMode(proxy.mode);
-      if (proxy.manual_url) setManualUrl(proxy.manual_url);
-      if (proxy.manual_no_proxy) setManualNoProxy(proxy.manual_no_proxy);
+      if (proxy.manual_url !== undefined && (proxy.manual_url || proxy.manual_has_credentials)) {
+        setManualUrl(proxy.manual_url);
+        setManualUrlDirty(false);
+      }
+      if (proxy.manual_no_proxy !== undefined) setManualNoProxy(proxy.manual_no_proxy);
     }
   }, [proxy]);
 
   const handleSaveProxy = async () => {
     setSavingProxy(true);
     try {
+      const trimmedUrl = manualUrl.trim();
+      const effectiveManualUrl =
+        proxyMode === 'manual'
+          ? !manualUrlDirty && manualHasCredentials && proxy?.manual_url
+            ? proxy.manual_url
+            : trimmedUrl
+          : undefined;
       await updateProxyConfig({
         mode: proxyMode,
-        manual_url: proxyMode === 'manual' ? manualUrl.trim() : undefined,
+        manual_url: effectiveManualUrl,
         manual_no_proxy: proxyMode === 'manual' ? manualNoProxy.trim() : undefined,
         apply_now: true,
       });
+      setManualUrlDirty(false);
     } finally {
       setSavingProxy(false);
     }
@@ -161,10 +174,21 @@ export function SettingsModal() {
                   代理地址 (Proxy URL)
                   <input
                     value={manualUrl}
-                    onChange={(e) => setManualUrl(e.target.value)}
+                    onChange={(e) => {
+                      setManualUrl(e.target.value);
+                      setManualUrlDirty(true);
+                    }}
                     placeholder="http://127.0.0.1:7897"
                     className="mt-1 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--ink-primary)] focus:border-[var(--border-focus)] focus:outline-none"
                   />
+                  {manualHasCredentials && (
+                    <span
+                      data-testid="proxy-credentials-hint"
+                      className="mt-1 block text-[10.5px] leading-snug text-[var(--ink-faint)]"
+                    >
+                      密码已隐藏，留空修改或保持不变即可保留原凭据
+                    </span>
+                  )}
                 </label>
                 <label className="block text-[11.5px] text-[var(--ink-muted)]">
                   NO_PROXY 绕过列表

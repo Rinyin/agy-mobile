@@ -70,6 +70,7 @@ export interface WindowsProxyStatus {
   resolved_https: string;
   resolved_no_proxy: string;
   source: string;
+  manual_has_credentials?: boolean;
 }
 
 export interface AppPreferences {
@@ -172,6 +173,7 @@ export interface ProxyStatus {
   no_proxy: string;
   manual_url?: string;
   manual_no_proxy?: string;
+  manual_has_credentials?: boolean;
   auto_config_url?: string;
   reload_pending: boolean;
   active_turns?: number;
@@ -229,6 +231,7 @@ export interface ServerInfo {
   agy_version: string;
   auth_status: string;
   agy_ready: boolean;
+  db_epoch?: string;
   latest_seq: number;
   active_task_count: number;
   pending_permission_count: number;
@@ -369,6 +372,44 @@ export interface AgentActivity {
   updated_at: string;
 }
 
+export type AttentionState =
+  | 'permission_pending'
+  | 'error'
+  | 'running'
+  | 'unread_done'
+  | 'idle';
+
+export interface SessionReadResponse {
+  session_id: string;
+  last_read_seq: number;
+  latest_seq: number;
+  has_unread: boolean;
+  pending_permission_count: number;
+  attention_state: AttentionState;
+}
+
+export interface DiagnosticsSqliteStats {
+  db_bytes: number;
+  wal_bytes: number;
+  session_count: number;
+  event_count: number;
+  pending_permissions: number;
+}
+
+export interface DiagnosticsSnapshot {
+  bridge_version: string;
+  db_epoch: string;
+  uptime_sec: number;
+  go_version: string;
+  os: string;
+  arch: string;
+  agy_ready: boolean;
+  warm_pool?: WarmPoolStatus | Record<string, unknown> | null;
+  proxy?: ProxyStatus | null;
+  sqlite?: DiagnosticsSqliteStats;
+  ws_clients: number;
+}
+
 export interface SessionSummary {
   session_id: string;
   project_id: string;
@@ -397,6 +438,11 @@ export interface SessionSummary {
   swarm_working_count: number;
   swarm_member_count: number;
   agent_activity?: AgentActivity | null;
+  last_read_seq?: number;
+  latest_seq?: number;
+  has_unread?: boolean;
+  pending_permission_count?: number;
+  attention_state?: AttentionState;
   created_at: string;
   updated_at: string;
 }
@@ -455,6 +501,7 @@ export interface BtwResponse {
 
 export interface BtwCardState {
   id: string;
+  serverId?: string;
   sessionId: string;
   question: string;
   answer: string;
@@ -667,6 +714,7 @@ export interface SyncTruncatedPayload {
   replayed_count: number;
   last_replayed_seq: number;
   latest_seq: number;
+  db_epoch?: string;
   reason: string;
 }
 

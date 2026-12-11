@@ -6,6 +6,7 @@ import { useAppStore } from '../../state/useAppStore';
 describe('CommandPalette & ShortcutCheatsheetModal integration', () => {
   beforeEach(() => {
     useAppStore.getState().dispose();
+    useAppStore.setState({ activeModal: null });
     window.localStorage.clear();
     window.history.replaceState({}, '', '/?demo=1&theme=light');
   });
@@ -18,6 +19,7 @@ describe('CommandPalette & ShortcutCheatsheetModal integration', () => {
     render(<App />);
     await waitFor(() => {
       expect(screen.getByTestId('workspace-sheet')).toBeInTheDocument();
+      expect(useAppStore.getState().activeSessionId).toBeTruthy();
     });
 
     // Seed 30 workspace files to prove the old 18-item cap is gone
@@ -26,9 +28,9 @@ describe('CommandPalette & ShortcutCheatsheetModal integration', () => {
       useAppStore.setState({ workspaceFileIndex: manyFiles });
     });
 
-    // Ctrl+P opens Command Palette directly in Files scope
+    // Ctrl+P opens Command Palette directly in Files scope (lazy-loaded chunk)
     fireEvent.keyDown(window, { key: 'p', code: 'KeyP', ctrlKey: true });
-    const dialog = screen.getByRole('dialog', { name: 'Command Palette' });
+    const dialog = await screen.findByRole('dialog', { name: 'Command Palette' });
     expect(dialog).toBeInTheDocument();
 
     const filesTab = within(dialog).getByRole('tab', { name: /Files/i });
@@ -49,18 +51,19 @@ describe('CommandPalette & ShortcutCheatsheetModal integration', () => {
     // Pressing Enter (non-IME) runs "Open Keyboard Shortcuts Cheatsheet"
     fireEvent.keyDown(searchInput, { key: 'Enter' });
     expect(screen.queryByRole('dialog', { name: 'Command Palette' })).not.toBeInTheDocument();
-    expect(screen.getByRole('dialog', { name: 'Keyboard Shortcuts' })).toBeInTheDocument();
+    expect(await screen.findByRole('dialog', { name: 'Keyboard Shortcuts' })).toBeInTheDocument();
   });
 
   it('opens ShortcutCheatsheetModal with "?" outside inputs, filters shortcuts, and closes cleanly on Esc', async () => {
     render(<App />);
     await waitFor(() => {
       expect(screen.getByTestId('workspace-sheet')).toBeInTheDocument();
+      expect(useAppStore.getState().activeSessionId).toBeTruthy();
     });
 
     // '?' when focus is on body opens shortcuts modal
     fireEvent.keyDown(document.body, { key: '?', code: 'Slash', shiftKey: true });
-    const modal = screen.getByRole('dialog', { name: 'Keyboard Shortcuts' });
+    const modal = await screen.findByRole('dialog', { name: 'Keyboard Shortcuts' });
     expect(modal).toBeInTheDocument();
 
     const filterInput = within(modal).getByLabelText('Filter keyboard shortcuts');
@@ -132,7 +135,7 @@ describe('CommandPalette & ShortcutCheatsheetModal integration', () => {
 
     // CommandPalette hides archived thread when query is empty, surfaces it when searched
     fireEvent.keyDown(window, { key: 'k', code: 'KeyK', ctrlKey: true });
-    const palette = screen.getByRole('dialog', { name: 'Command Palette' });
+    const palette = await screen.findByRole('dialog', { name: 'Command Palette' });
     expect(within(palette).queryByText('Archived Secret Thread')).not.toBeInTheDocument();
 
     const input = within(palette).getByLabelText('Command palette search');
@@ -198,6 +201,7 @@ describe('CommandPalette & ShortcutCheatsheetModal integration', () => {
     render(<App />);
     await waitFor(() => {
       expect(screen.getByTestId('workspace-sheet')).toBeInTheDocument();
+      expect(useAppStore.getState().activeSessionId).toBeTruthy();
     });
 
     const signals: AbortSignal[] = [];
@@ -239,11 +243,12 @@ describe('CommandPalette & ShortcutCheatsheetModal integration', () => {
       useAppStore.setState({ searchSessions: searchMock, selectSession: selectSpy });
     });
 
+    fireEvent.keyDown(window, { key: 'k', code: 'KeyK', ctrlKey: true });
+    const dialog = await screen.findByRole('dialog', { name: 'Command Palette' });
+    const input = within(dialog).getByLabelText('Command palette search');
+
     vi.useFakeTimers();
     try {
-      fireEvent.keyDown(window, { key: 'k', code: 'KeyK', ctrlKey: true });
-      const dialog = screen.getByRole('dialog', { name: 'Command Palette' });
-      const input = within(dialog).getByLabelText('Command palette search');
 
       // 1-char query must NOT invoke searchSessions
       fireEvent.change(input, { target: { value: 'o' } });

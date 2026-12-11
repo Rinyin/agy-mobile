@@ -47,8 +47,10 @@ import {
   orderSessionsWithBranches,
   resolveThreadActivity,
   saveSidebarSortMode,
+  THREAD_ACTIVITY_RANK,
   type SidebarSortMode,
   type ThreadActivityContext,
+  type ThreadActivityKind,
 } from '../lib/threadStatus';
 import { deriveSessionWorktreePath, formatWorktreeSlug } from '../lib/worktreePath';
 import { collectChildSessionIds } from '../state/childSessions';
@@ -63,6 +65,35 @@ import { AnchoredMenu, MenuItem, MenuLabel, MenuSeparator } from './Menu';
 import { ConfirmDialog } from './modals/ConfirmDialog';
 
 const MAX_COLLAPSED_THREADS = 5;
+
+/** localStorage key for collapsed sidebar project groups (scoped by `${serverId}:${groupId}`). */
+export const COLLAPSED_PROJECTS_STORAGE_KEY = 'tern.sidebar.collapsedProjects';
+
+function loadCollapsedProjects(): Record<string, boolean> {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return {};
+    const raw = window.localStorage.getItem(COLLAPSED_PROJECTS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (v === true) out[k] = true;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveCollapsedProjects(map: Record<string, boolean>): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(COLLAPSED_PROJECTS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore quota / privacy-mode failures
+  }
+}
 
 /** Codex-style compact age label ("now", "5m", "3h", "2d", "4w"). */
 function compactAge(iso?: string): string {
@@ -102,7 +133,6 @@ export function Sidebar({
   const sessionsByServer = useAppStore((s) => s.sessionsByServer);
   const activeSessionId = useAppStore((s) => s.activeSessionId);
   const sessionSearchQuery = useAppStore((s) => s.sessionSearchQuery);
-  const chatItemsBySession = useAppStore((s) => s.chatItemsBySession);
   const parkedBySession = useAppStore((s) => s.parkedBySession);
   const unreadBySession = useAppStore((s) => s.unreadBySession);
   const pendingPermissions = useAppStore((s) => s.pendingPermissions);
@@ -133,6 +163,7 @@ export function Sidebar({
   const [attentionOnly, setAttentionOnly] = useState(false);
   const [sortMode, setSortMode] = useState<SidebarSortMode>(() => loadSidebarSortMode());
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>(loadCollapsedProjects);
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
@@ -304,6 +335,76 @@ export function Sidebar({
     attentionOnly,
   ]);
 
+  const isGroupFolded = useCallback(
+    (groupId: string) =>
+      !searchQuery && !attentionOnly && Boolean(collapsedProjects[`${activeServerId}:${groupId}`]),
+    [activeServerId, attentionOnly, collapsedProjects, searchQuery]
+  );
+
+  const toggleGroupFolded = (groupId: string) => {
+    const key = `${activeServerId}:${groupId}`;
+    setCollapsedProjects((prev) => {
+      const next = { ...prev };
+      if (next[key]) delete next[key];
+      else next[key] = true;
+      saveCollapsedProjects(next);
+      return next;
+    });
+  };
+
+  const resolveFoldedGroupActivity = (threads: SessionSummary[]) => {
+    let bestKind: ThreadActivityKind = 'idle';
+    let bestRank = THREAD_ACTIVITY_RANK.idle;
+    let attentionCount = 0;
+    for (const sess of threads) {
+      const kind = resolveThreadActivity(sess, activityContext);
+      if (kind === 'idle') continue;
+      attentionCount += 1;
+      const rank = THREAD_ACTIVITY_RANK[kind];
+      if (rank < bestRank) {
+        bestRank = rank;
+        bestKind = kind;
+      }
+    }
+    if (bestKind === 'idle') return null;
+    return { kind: bestKind, style: getThreadActivityStyle(bestKind), attentionCount };
+  };
+
+  const renderFoldIcon = (
+    groupId: string,
+    label: string,
+    Icon: typeof Folder,
+    iconClass: string
+  ) => {
+    const folded = isGroupFolded(groupId);
+    return (
+      <button
+        type="button"
+        data-testid={`toggle-project-group-${groupId}`}
+        onClick={(e) => {
+          e.stopPropagation();
+          toggleGroupFolded(groupId);
+        }}
+        aria-expanded={!folded}
+        aria-label={folded ? `展开项目组 ${label}` : `收起项目组 ${label}`}
+        title={folded ? '展开' : '收起'}
+        className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
+      >
+        {folded ? (
+          <ChevronRight className="h-3.5 w-3.5 text-[var(--ink-secondary)]" strokeWidth={1.8} />
+        ) : (
+          <>
+            <Icon className={`h-[15px] w-[15px] group-hover:hidden ${iconClass}`} strokeWidth={1.6} />
+            <ChevronDown
+              className="hidden h-3.5 w-3.5 text-[var(--ink-secondary)] group-hover:block"
+              strokeWidth={1.8}
+            />
+          </>
+        )}
+      </button>
+    );
+  };
+
   // Compute exact top 9 visible non-archived session IDs matching rendered Sidebar order for Alt+1..9
   const visibleJumpIds = useMemo(() => {
     const ids: string[] = [];
@@ -312,16 +413,19 @@ export function Sidebar({
     };
     for (const sess of pinnedSessions) pushIfRoom(sess);
     for (const proj of projects) {
+      if (isGroupFolded(proj.id)) continue;
       const threads = sessionsByProject[proj.id] ?? [];
       const isExpanded = Boolean(expandedGroups[proj.id] || searchQuery || attentionOnly);
       const visible = isExpanded ? threads : threads.slice(0, MAX_COLLAPSED_THREADS);
       for (const sess of visible) pushIfRoom(sess);
     }
-    const noneExpanded = Boolean(expandedGroups['__none__'] || searchQuery || attentionOnly);
-    const visibleNone = noneExpanded
-      ? projectlessSessions
-      : projectlessSessions.slice(0, MAX_COLLAPSED_THREADS);
-    for (const sess of visibleNone) pushIfRoom(sess);
+    if (!isGroupFolded('__none__')) {
+      const noneExpanded = Boolean(expandedGroups['__none__'] || searchQuery || attentionOnly);
+      const visibleNone = noneExpanded
+        ? projectlessSessions
+        : projectlessSessions.slice(0, MAX_COLLAPSED_THREADS);
+      for (const sess of visibleNone) pushIfRoom(sess);
+    }
     return ids;
   }, [
     pinnedSessions,
@@ -329,6 +433,7 @@ export function Sidebar({
     sessionsByProject,
     projectlessSessions,
     expandedGroups,
+    isGroupFolded,
     searchQuery,
     attentionOnly,
   ]);
@@ -364,7 +469,7 @@ export function Sidebar({
 
   const handleExportSession = async (sess: SessionSummary, format: 'md' | 'json') => {
     const sk = sessionKey(activeServerId, sess.session_id);
-    let items = chatItemsBySession[sk] ?? [];
+    let items = useAppStore.getState().chatItemsBySession[sk] ?? [];
     if (items.length === 0) {
       pushToast({ kind: 'info', title: '正在加载完整对话记录…' });
       items = await fetchSessionItemsForExport(activeServerId, sess.session_id);
@@ -595,7 +700,7 @@ export function Sidebar({
             展开显示 ({hiddenCount})
           </button>
         )}
-        {isExpanded && !searchQuery && threads.length > MAX_COLLAPSED_THREADS && (
+        {isExpanded && !searchQuery && !attentionOnly && threads.length > MAX_COLLAPSED_THREADS && (
           <button
             type="button"
             onClick={() => toggleGroupExpanded(groupId)}
@@ -745,6 +850,7 @@ export function Sidebar({
             <input
               ref={searchInputRef}
               type="text"
+              data-testid="sidebar-search-input"
               data-sidebar-filter="true"
               aria-label="Search threads input"
               value={sessionSearchQuery}
@@ -779,6 +885,7 @@ export function Sidebar({
         ) : (
           <button
             type="button"
+            data-testid="sidebar-search-trigger"
             onClick={() => setSearchOpen(true)}
             aria-label="Search threads"
             title="筛选对话 (Ctrl+Shift+F)"
@@ -986,16 +1093,25 @@ export function Sidebar({
               (!activeSession && draftProjectId === proj.id) ||
               selectedProjectFilter === proj.id;
             const menuOpenHere = rowMenu?.kind === 'project' && rowMenu.id === proj.id;
+            const folded = isGroupFolded(proj.id);
+            const foldedActivity = folded ? resolveFoldedGroupActivity(projThreads) : null;
+            const hideBranchForFolded = Boolean(folded && projThreads.length > 0 && foldedActivity);
 
             return (
               <div key={proj.id} data-testid={`project-group-${proj.id}`}>
                 <div
-                  className={`group flex h-[32px] items-center justify-between gap-1 rounded-[10px] pl-2.5 pr-1 transition ${
+                  className={`group flex h-[32px] items-center justify-between gap-1 rounded-[10px] pl-2 pr-1 transition ${
                     isProjectSelected
                       ? 'font-medium text-[var(--ink-primary)]'
                       : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
                   } hover:bg-[var(--bg-surface-hover)] ${menuOpenHere ? 'bg-[var(--bg-surface-hover)]' : ''}`}
                 >
+                  {renderFoldIcon(
+                    proj.id,
+                    proj.name,
+                    isProjectSelected ? FolderOpen : Folder,
+                    isProjectSelected ? 'text-[var(--ink-secondary)]' : 'text-[var(--ink-muted)]'
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -1007,13 +1123,8 @@ export function Sidebar({
                     title={proj.git_branch ? `${proj.path} (${proj.git_branch})` : proj.path}
                     className="flex min-w-0 flex-1 items-center gap-2 text-left"
                   >
-                    {isProjectSelected ? (
-                      <FolderOpen className="h-[15px] w-[15px] shrink-0 text-[var(--ink-secondary)]" strokeWidth={1.6} />
-                    ) : (
-                      <Folder className="h-[15px] w-[15px] shrink-0 text-[var(--ink-muted)]" strokeWidth={1.6} />
-                    )}
                     <span className="min-w-0 truncate text-[13.5px] leading-[18px]">{proj.name}</span>
-                    {proj.git_branch && (
+                    {proj.git_branch && !hideBranchForFolded && (
                       <span
                         data-testid={`project-branch-${proj.id}`}
                         className="inline-flex max-w-[74px] shrink-0 items-center gap-0.5 rounded-md bg-[var(--bg-surface-subtle)] px-1.5 py-0.2 font-mono text-[10px] font-normal text-[var(--ink-faint)] ring-1 ring-[var(--border-subtle)] group-hover:hidden"
@@ -1027,6 +1138,27 @@ export function Sidebar({
                         title={`${proj.dirty_count} 个未提交变更`}
                         className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--warn)]"
                       />
+                    )}
+                    {foldedActivity && (
+                      <span
+                        data-testid={`project-group-activity-${proj.id}`}
+                        data-activity-kind={foldedActivity.kind}
+                        title={
+                          foldedActivity.attentionCount > 1
+                            ? `${foldedActivity.style.labelZh}（${foldedActivity.attentionCount} 项需关注）`
+                            : foldedActivity.style.labelZh
+                        }
+                        aria-label={foldedActivity.style.labelZh}
+                        className={`h-2 w-2 shrink-0 rounded-full ${foldedActivity.style.dotClass}`}
+                      />
+                    )}
+                    {folded && projThreads.length > 0 && (
+                      <span
+                        data-testid={`project-group-count-${proj.id}`}
+                        className="shrink-0 text-[11px] font-normal tabular-nums text-[var(--ink-faint)]"
+                      >
+                        {projThreads.length}
+                      </span>
                     )}
                   </button>
 
@@ -1062,54 +1194,81 @@ export function Sidebar({
                   </div>
                 </div>
 
-                {renderGroupThreads(proj.id, projThreads)}
+                {!folded && renderGroupThreads(proj.id, projThreads)}
               </div>
             );
           })}
 
           {/* Dedicated No Project Group */}
-          {(!attentionOnly || projectlessSessions.length > 0) && (
-            <div data-testid="project-group-none">
-              <div
-                className={`group flex h-[32px] items-center justify-between gap-1 rounded-[10px] pl-2.5 pr-1 transition hover:bg-[var(--bg-surface-hover)] ${
-                  noProjectSelected
-                    ? 'font-medium text-[var(--ink-primary)]'
-                    : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
-                }`}
-              >
-                <button
-                  type="button"
-                  aria-label="No Project"
-                  onClick={() => {
-                    setProjectFilter(PROJECT_FILTER_NONE);
-                    if (!activeSessionId) {
-                      startNewDraft({ projectId: PROJECT_FILTER_NONE, focusComposer: false });
-                    }
-                  }}
-                  className="flex min-w-0 flex-1 items-center gap-2 text-left"
+          {(!attentionOnly || projectlessSessions.length > 0) && (() => {
+            const noneFolded = isGroupFolded('__none__');
+            const noneFoldedActivity = noneFolded
+              ? resolveFoldedGroupActivity(projectlessSessions)
+              : null;
+            return (
+              <div data-testid="project-group-none">
+                <div
+                  className={`group flex h-[32px] items-center justify-between gap-1 rounded-[10px] pl-2 pr-1 transition hover:bg-[var(--bg-surface-hover)] ${
+                    noProjectSelected
+                      ? 'font-medium text-[var(--ink-primary)]'
+                      : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+                  }`}
                 >
-                  <MessageSquare className="h-[15px] w-[15px] shrink-0 text-[var(--ink-muted)]" strokeWidth={1.6} />
-                  <span className="truncate text-[13.5px] leading-[18px]">对话</span>
-                  <span className="truncate text-[11px] font-normal text-[var(--ink-faint)]">无项目</span>
-                </button>
-                <div className="hidden shrink-0 items-center group-hover:flex">
+                  {renderFoldIcon('__none__', '无项目', MessageSquare, 'text-[var(--ink-muted)]')}
                   <button
                     type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      startNewDraft({ projectId: PROJECT_FILTER_NONE });
+                    aria-label="No Project"
+                    onClick={() => {
+                      setProjectFilter(PROJECT_FILTER_NONE);
+                      if (!activeSessionId) {
+                        startNewDraft({ projectId: PROJECT_FILTER_NONE, focusComposer: false });
+                      }
                     }}
-                    title="新建无项目对话"
-                    aria-label="New chat without project"
-                    className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
+                    className="flex min-w-0 flex-1 items-center gap-2 text-left"
                   >
-                    <SquarePen className="h-3.5 w-3.5" strokeWidth={1.7} />
+                    <span className="truncate text-[13.5px] leading-[18px]">对话</span>
+                    <span className="truncate text-[11px] font-normal text-[var(--ink-faint)]">无项目</span>
+                    {noneFoldedActivity && (
+                      <span
+                        data-testid="project-group-activity-__none__"
+                        data-activity-kind={noneFoldedActivity.kind}
+                        title={
+                          noneFoldedActivity.attentionCount > 1
+                            ? `${noneFoldedActivity.style.labelZh}（${noneFoldedActivity.attentionCount} 项需关注）`
+                            : noneFoldedActivity.style.labelZh
+                        }
+                        aria-label={noneFoldedActivity.style.labelZh}
+                        className={`h-2 w-2 shrink-0 rounded-full ${noneFoldedActivity.style.dotClass}`}
+                      />
+                    )}
+                    {noneFolded && projectlessSessions.length > 0 && (
+                      <span
+                        data-testid="project-group-count-__none__"
+                        className="shrink-0 text-[11px] font-normal tabular-nums text-[var(--ink-faint)]"
+                      >
+                        {projectlessSessions.length}
+                      </span>
+                    )}
                   </button>
+                  <div className="hidden shrink-0 items-center group-hover:flex">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        startNewDraft({ projectId: PROJECT_FILTER_NONE });
+                      }}
+                      title="新建无项目对话"
+                      aria-label="New chat without project"
+                      className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
+                    >
+                      <SquarePen className="h-3.5 w-3.5" strokeWidth={1.7} />
+                    </button>
+                  </div>
                 </div>
+                {!noneFolded && renderGroupThreads('__none__', projectlessSessions)}
               </div>
-              {renderGroupThreads('__none__', projectlessSessions)}
-            </div>
-          )}
+            );
+          })()}
 
           {attentionOnly &&
             pinnedSessions.length === 0 &&

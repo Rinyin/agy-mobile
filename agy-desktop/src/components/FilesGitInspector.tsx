@@ -118,9 +118,7 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
   const openProjectFile = useAppStore((s) => s.openProjectFile);
   const insertComposerReference = useAppStore((s) => s.insertComposerReference);
   const pushToast = useAppStore((s) => s.pushToast);
-  const setRightPaneTab = useAppStore((s) => s.setRightPaneTab);
-  const setDiffStaged = useAppStore((s) => s.setDiffStaged);
-  const selectDiffPath = useAppStore((s) => s.selectDiffPath);
+  const openFileInDiffStore = useAppStore((s) => s.openFileInDiff);
   const loadCommitDiff = useAppStore((s) => s.loadCommitDiff);
   const clearCommitDiff = useAppStore((s) => s.clearCommitDiff);
   const loadGitBranches = useAppStore((s) => s.loadGitBranches);
@@ -372,11 +370,9 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
 
   const openFileInDiff = useCallback(
     (path: string, staged: boolean) => {
-      selectDiffPath(path);
-      setRightPaneTab('diff');
-      void setDiffStaged(staged);
+      void openFileInDiffStore(path, staged);
     },
-    [selectDiffPath, setDiffStaged, setRightPaneTab]
+    [openFileInDiffStore]
   );
 
   const runGitAction = useCallback(

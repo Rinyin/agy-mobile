@@ -36,9 +36,9 @@ import {
   Users,
 } from 'lucide-react';
 import { fuzzyMatch } from '../../lib/fuzzy';
+import { useImeComposition } from '../../lib/ime';
 import {
   formatChordTokens,
-  isImeComposing,
   isMacPlatform,
   SHORTCUT_BY_ID,
   type ShortcutId,
@@ -191,17 +191,20 @@ export function CommandPalette({
   const draftWorktreePath = useAppStore((s) => s.draftWorktreePath);
   const selectedProjectFilter = useAppStore((s) => s.selectedProjectFilter);
   const gitBranchesByProject = useAppStore((s) => s.gitBranchesByProject);
-  const chatItemsBySession = useAppStore((s) => s.chatItemsBySession);
   const pendingPermissions = useAppStore((s) => s.pendingPermissions);
   const sidebarCollapsed = useAppStore((s) => s.sidebarCollapsed);
   const rightPaneOpen = useAppStore((s) => s.rightPaneOpen);
   const terminalOpen = useAppStore((s) => s.terminalOpen);
   const draftSandbox = useAppStore((s) => s.draftSandbox);
   const workspaceFileIndex = useAppStore((s) => s.workspaceFileIndex);
-  const unsupportedSessionSearch = useAppStore(
-    (s) => Boolean(s.unsupportedCapabilitiesByServer[s.activeServerId]?.sessionSearch)
-  );
-  const demoMode = useAppStore((s) => s.demoMode);
+  const activeServerSearchReady = useAppStore((s) => {
+    const srv = s.servers.find((item) => item.id === s.activeServerId);
+    return Boolean(
+      s.activeServerId &&
+        !s.unsupportedCapabilitiesByServer[s.activeServerId]?.sessionSearch &&
+        (s.demoMode || !srv || srv.connectionState === 'connected')
+    );
+  });
 
   const setActiveModal = useAppStore((s) => s.setActiveModal);
   const selectServer = useAppStore((s) => s.selectServer);
@@ -222,7 +225,6 @@ export function CommandPalette({
   const cancelActiveTurn = useAppStore((s) => s.cancelActiveTurn);
   const forkSession = useAppStore((s) => s.forkSession);
   const sendPrompt = useAppStore((s) => s.sendPrompt);
-  const injectComposerDraft = useAppStore((s) => s.injectComposerDraft);
   const insertComposerReference = useAppStore((s) => s.insertComposerReference);
   const focusComposer = useAppStore((s) => s.focusComposer);
   const pushToast = useAppStore((s) => s.pushToast);
@@ -238,6 +240,7 @@ export function CommandPalette({
   const inputRef = useRef<HTMLInputElement>(null);
   const itemRefs = useRef(new Map<number, HTMLButtonElement>());
   const navOriginRef = useRef<'keyboard' | 'pointer'>('keyboard');
+  const paletteIme = useImeComposition();
   const isMac = useMemo(() => isMacPlatform(), []);
 
   useEffect(() => {
@@ -259,14 +262,8 @@ export function CommandPalette({
   // Debounced cross-session transcript search (200ms, AbortController, hold-prior-rows)
   useEffect(() => {
     const scopeEligible = effectiveMode === 'all' || effectiveMode === 'sessions';
-    const activeSrv = servers.find((s) => s.id === activeServerId);
-    const serverReady = Boolean(
-      activeServerId &&
-        !unsupportedSessionSearch &&
-        (demoMode || !activeSrv || activeSrv.connectionState === 'connected')
-    );
 
-    if (!scopeEligible || !serverReady || searchQuery.length < 2) {
+    if (!scopeEligible || !activeServerSearchReady || searchQuery.length < 2) {
       remoteSearchAttemptRef.current += 1;
       setRemoteHits([]);
       setRemoteSearching(false);
@@ -305,7 +302,7 @@ export function CommandPalette({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [activeServerId, effectiveMode, searchQuery, unsupportedSessionSearch, servers, demoMode]);
+  }, [activeServerId, effectiveMode, searchQuery, activeServerSearchReady]);
 
   const activeSession = useMemo(() => {
     if (!activeSessionId) return null;
@@ -377,7 +374,7 @@ export function CommandPalette({
               onFocusComposer();
             } else {
               const el = document.querySelector<HTMLTextAreaElement>(
-                'textarea[aria-label="Prompt input"]'
+                'textarea[data-testid="composer-prompt-input"]'
               );
               el?.focus();
             }
@@ -470,7 +467,7 @@ export function CommandPalette({
           icon: ClipboardCopy,
           run: () => {
             const key = sessionKey(activeServerId, activeSession.session_id);
-            const items = chatItemsBySession[key] ?? [];
+            const items = useAppStore.getState().chatItemsBySession[key] ?? [];
             const md = exportSessionAsMarkdown(activeSession, items);
             setActiveModal(null);
             if (navigator.clipboard?.writeText) {
@@ -901,7 +898,7 @@ export function CommandPalette({
           run: () => {
             setActiveModal(null);
             const mention = /\s/.test(filePath) ? `@\`${filePath}\` ` : `@${filePath} `;
-            injectComposerDraft(mention);
+            insertComposerReference(mention);
           },
         },
       });
@@ -917,7 +914,6 @@ export function CommandPalette({
     draftWorktreePath,
     selectedProjectFilter,
     gitBranchesByProject,
-    chatItemsBySession,
     draftSandbox,
     sidebarCollapsed,
     terminalOpen,
@@ -951,7 +947,6 @@ export function CommandPalette({
     selectServer,
     setProjectFilter,
     openProjectFile,
-    injectComposerDraft,
     insertComposerReference,
     focusComposer,
   ]);
@@ -1094,7 +1089,9 @@ export function CommandPalette({
         });
       }
 
-      const combined = [...localEntries, ...remoteEntries].slice(0, MAX_PALETTE_RESULTS);
+      const reservedRemote = remoteEntries.slice(0, Math.min(remoteEntries.length, 20));
+      const localBudget = Math.max(0, MAX_PALETTE_RESULTS - reservedRemote.length);
+      const combined = [...localEntries.slice(0, localBudget), ...reservedRemote];
       return {
         rankedItems: combined,
         totalMatched: scored.length + remoteEntries.length,
@@ -1163,8 +1160,9 @@ export function CommandPalette({
             aria-label="Command palette search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            {...paletteIme.compositionProps}
             onKeyDown={(e) => {
-              if (isImeComposing(e)) return;
+              if (paletteIme.isComposing(e)) return;
               if (e.key === 'Tab') {
                 e.preventDefault();
                 cycleMode(e.shiftKey ? -1 : 1);

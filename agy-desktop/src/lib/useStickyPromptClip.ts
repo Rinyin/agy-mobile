@@ -76,19 +76,53 @@ export function useStickyPromptClip(
         return;
       }
 
+      // Pass 1: batch all DOM geometry reads before any style/dataset mutation to prevent layout thrash.
       const sections = container.querySelectorAll<HTMLElement>('[data-turn-section]');
+      const writes: Array<{
+        promptEl: HTMLElement;
+        bodyEl: HTMLElement;
+        clipStr: string;
+        edgeStr: string;
+        stuckStr: string;
+      }> = [];
+      let pastViewportBottom = false;
       for (const section of sections) {
         const promptEl = section.querySelector<HTMLElement>('[data-sticky-prompt]');
         const bodyEl = section.querySelector<HTMLElement>('[data-sticky-body]');
         if (!promptEl || !bodyEl) continue;
-        const { clipPx, showEdge } = computeStickyClipMetrics(
-          containerRect,
-          promptEl.getBoundingClientRect(),
-          bodyEl.getBoundingClientRect()
-        );
-        bodyEl.style.setProperty('--sticky-prompt-clip', String(clipPx));
-        bodyEl.style.setProperty('--sticky-prompt-edge', showEdge ? '1' : '0');
-        promptEl.dataset.stuck = clipPx > 0 ? 'true' : 'false';
+        if (pastViewportBottom) {
+          if (promptEl.dataset.stuck === 'true') {
+            writes.push({ promptEl, bodyEl, clipStr: '0', edgeStr: '0', stuckStr: 'false' });
+          }
+          continue;
+        }
+        const promptRect = promptEl.getBoundingClientRect();
+        if (containerRect.height > 0 && promptRect.top > containerRect.bottom) {
+          pastViewportBottom = true;
+          if (promptEl.dataset.stuck === 'true') {
+            writes.push({ promptEl, bodyEl, clipStr: '0', edgeStr: '0', stuckStr: 'false' });
+          }
+          continue;
+        }
+        const bodyRect = bodyEl.getBoundingClientRect();
+        const { clipPx, showEdge } = computeStickyClipMetrics(containerRect, promptRect, bodyRect);
+        const clipStr = String(clipPx);
+        const edgeStr = showEdge ? '1' : '0';
+        const stuckStr = clipPx > 0 ? 'true' : 'false';
+        if (
+          promptEl.dataset.stuck !== stuckStr ||
+          bodyEl.style.getPropertyValue('--sticky-prompt-clip') !== clipStr ||
+          bodyEl.style.getPropertyValue('--sticky-prompt-edge') !== edgeStr
+        ) {
+          writes.push({ promptEl, bodyEl, clipStr, edgeStr, stuckStr });
+        }
+      }
+
+      // Pass 2: flush all pending CSS custom property and data-attribute writes together.
+      for (const w of writes) {
+        w.bodyEl.style.setProperty('--sticky-prompt-clip', w.clipStr);
+        w.bodyEl.style.setProperty('--sticky-prompt-edge', w.edgeStr);
+        w.promptEl.dataset.stuck = w.stuckStr;
       }
     };
 

@@ -53,7 +53,7 @@ describe('Desktop UI Components & Store Transitions', () => {
 
     // Open Command Palette via Ctrl+K
     fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
-    expect(screen.getByRole('dialog', { name: 'Command Palette' })).toBeInTheDocument();
+    expect(await screen.findByRole('dialog', { name: 'Command Palette' })).toBeInTheDocument();
   });
 
   it('renders PermissionBar with graded risk badge, diff preview toggle, and dynamic ACP options', async () => {
@@ -331,8 +331,10 @@ describe('Desktop UI Components & Store Transitions', () => {
     // 4. Switch back to sess_proxy_01, open Swarm tab, and click historical KILLED member card!
     await act(async () => {
       await useAppStore.getState().selectSession('local', 'sess_proxy_01');
+      useAppStore.getState().setRightPaneOpen(true);
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Swarm' }));
+    const swarmTab = await screen.findByRole('button', { name: 'Swarm' });
+    fireEvent.click(swarmTab);
     const killedCard = await screen.findByTestId('swarm-member-proxy-audit');
     expect(within(killedCard).getByText('killed')).toBeInTheDocument();
     fireEvent.click(killedCard);
@@ -521,7 +523,8 @@ describe('Desktop UI Components & Store Transitions', () => {
     });
     const draftTrigger = screen.getByTestId('model-thinking-trigger');
     expect(draftTrigger).toHaveTextContent('Gemini 2.5 Pro');
-    expect(draftTrigger).toHaveTextContent('深度');
+    expect(draftTrigger).toHaveTextContent('High');
+    expect(draftTrigger).not.toHaveTextContent('深度');
 
     // 3. Adjust thinking in draft canvas to Low and send a message -> new session inherits Gemini 2.5 Pro + Low
     fireEvent.click(draftTrigger);
