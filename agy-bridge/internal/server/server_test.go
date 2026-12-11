@@ -1028,8 +1028,11 @@ func TestPatchSessionMetadataContract(t *testing.T) {
 			t.Fatalf("patch %d changed timestamps unexpectedly: %+v", i, got.Session)
 		}
 		persisted, err := srv.store.GetSession(ctx, id)
+		if err == nil {
+			srv.enrichSessionAttention(ctx, persisted)
+		}
 		if err != nil || !reflect.DeepEqual(*persisted, got.Session) {
-			t.Fatalf("patch not persisted: %+v (%v)", persisted, err)
+			t.Fatalf("patch not persisted: persisted=%+v got=%+v (%v)", persisted, got.Session, err)
 		}
 		ev := waitForLifecyclePeerEvent(t, ctx, peer, "session.updated", id)
 		var payload struct {
