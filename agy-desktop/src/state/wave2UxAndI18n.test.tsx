@@ -7,6 +7,7 @@ import { FilesGitInspector } from '../components/FilesGitInspector';
 import { Sidebar } from '../components/Sidebar';
 import { AttachmentPreviewModal } from '../components/modals/AttachmentPreviewModal';
 import { CommandPalette } from '../components/modals/CommandPalette';
+import { ConfirmDialog } from '../components/modals/ConfirmDialog';
 import { EcosystemModal, ModalShell } from '../components/modals/EcosystemModal';
 import { QuotaModal } from '../components/modals/QuotaModal';
 import { SettingsModal } from '../components/modals/SettingsModal';
@@ -618,6 +619,73 @@ describe('Wave 2 Desktop UX, Chinese Unification & Sync Features', () => {
     unmount();
     expect(document.activeElement).toBe(trigger);
     trigger.remove();
+  });
+
+  it('(f2) nested focus traps keep Tab cycling inside the topmost dialog without parent ModalShell stealing focus', () => {
+    const onParentClose = vi.fn();
+    const onCancel = vi.fn();
+    const onConfirm = vi.fn();
+
+    const { rerender, unmount } = render(
+      <>
+        <ModalShell title="父级弹窗" onClose={onParentClose}>
+          <button type="button">父操作一</button>
+          <button type="button">父操作二</button>
+        </ModalShell>
+        <ConfirmDialog
+          open={true}
+          title="二次确认"
+          description="确认继续吗？"
+          confirmLabel="确认执行"
+          cancelLabel="取消"
+          onCancel={onCancel}
+          onConfirm={onConfirm}
+        />
+      </>
+    );
+
+    const parentBtn2 = screen.getByRole('button', { name: '父操作二' });
+    const confirmDialog = screen.getByRole('alertdialog');
+    const confirmCancel = within(confirmDialog).getByRole('button', { name: '取消' });
+    const confirmOk = within(confirmDialog).getByRole('button', { name: '确认执行' });
+
+    // Tab from the last button in nested ConfirmDialog wraps inside ConfirmDialog (not parent ModalShell)
+    confirmOk.focus();
+    fireEvent.keyDown(document, { key: 'Tab', shiftKey: false });
+    expect(confirmDialog.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(parentBtn2);
+
+    // Shift+Tab from first button inside ConfirmDialog wraps to confirmOk inside ConfirmDialog
+    const nestedButtons = within(confirmDialog).getAllByRole('button');
+    nestedButtons[0].focus();
+    fireEvent.keyDown(document, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(confirmOk);
+
+    // Once nested ConfirmDialog closes, parent ModalShell resumes trapping Tab cleanly
+    rerender(
+      <>
+        <ModalShell title="父级弹窗" onClose={onParentClose}>
+          <button type="button">父操作一</button>
+          <button type="button">父操作二</button>
+        </ModalShell>
+        <ConfirmDialog
+          open={false}
+          title="二次确认"
+          confirmLabel="确认执行"
+          cancelLabel="取消"
+          onCancel={onCancel}
+          onConfirm={onConfirm}
+        />
+      </>
+    );
+
+    expect(confirmCancel).not.toBeInTheDocument();
+    const parentClose = screen.getByRole('button', { name: '关闭弹窗' });
+    parentBtn2.focus();
+    fireEvent.keyDown(document, { key: 'Tab', shiftKey: false });
+    expect(document.activeElement).toBe(parentClose);
+
+    unmount();
   });
 
   it('(g) preserves dynamic ACP thinking intensity labels strictly verbatim in Composer', () => {

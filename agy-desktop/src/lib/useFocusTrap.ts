@@ -1,5 +1,7 @@
 import { useEffect, type RefObject } from 'react';
 
+const activeTrapStack: HTMLElement[] = [];
+
 const FOCUSABLE_SELECTOR = [
   'a[href]',
   'area[href]',
@@ -40,6 +42,8 @@ export function useFocusTrap(containerRef: RefObject<HTMLElement | null>, active
     const container = containerRef.current;
     if (!container) return;
 
+    activeTrapStack.push(container);
+
     const previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
@@ -57,6 +61,7 @@ export function useFocusTrap(containerRef: RefObject<HTMLElement | null>, active
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.key !== 'Tab') return;
+      if (activeTrapStack[activeTrapStack.length - 1] !== container) return;
       const focusables = getFocusableElements(container);
       if (focusables.length === 0) {
         e.preventDefault();
@@ -81,6 +86,8 @@ export function useFocusTrap(containerRef: RefObject<HTMLElement | null>, active
     document.addEventListener('keydown', onKeyDown, false);
     return () => {
       document.removeEventListener('keydown', onKeyDown, false);
+      const idx = activeTrapStack.lastIndexOf(container);
+      if (idx !== -1) activeTrapStack.splice(idx, 1);
       if (previouslyFocused && previouslyFocused.isConnected) {
         previouslyFocused.focus({ preventScroll: true });
       }

@@ -164,7 +164,7 @@ export function SettingsModal() {
         setDiagLoading(false);
       }
     }
-  }, [activeServer?.baseUrl, activeServer?.token, demoMode]);
+  }, [activeServer?.id, activeServer?.baseUrl, activeServer?.token, activeServer?.bypassProxy, demoMode]);
 
   useEffect(() => {
     void loadDiagnostics();

@@ -135,6 +135,11 @@ func TestReadCursorAttentionAndCompactionGuards(t *testing.T) {
 	if err != nil || rs2.LastReadSeq != doneEv.Seq {
 		t.Fatalf("expected monotonic last_read_seq=%d, got %+v err=%v", doneEv.Seq, rs2, err)
 	}
+	// Clamped: requested seq above latestSeq does not overshoot past actual conversation events.
+	rs3, err := st.MarkSessionRead(ctx, "parent", doneEv.Seq+500, 0)
+	if err != nil || rs3.LastReadSeq != doneEv.Seq || rs3.HasUnread {
+		t.Fatalf("expected clamped last_read_seq=%d, got %+v err=%v", doneEv.Seq, rs3, err)
+	}
 
 	if got := ComputeAttentionState(StatusError, true, 1); got != "permission_pending" {
 		t.Fatalf("expected permission_pending highest precedence, got %q", got)

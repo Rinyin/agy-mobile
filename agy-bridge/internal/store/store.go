@@ -2042,6 +2042,8 @@ func (s *Store) MarkSessionRead(ctx context.Context, sessionID string, requested
 	target := requestedSeq
 	if target <= 0 {
 		target = latestSeq
+	} else if latestSeq > 0 && target > latestSeq {
+		target = latestSeq
 	}
 	nextSeq := target
 	if curLastRead <= latestSeq && curLastRead > nextSeq {
