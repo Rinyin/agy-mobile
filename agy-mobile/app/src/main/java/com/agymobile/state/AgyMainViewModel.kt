@@ -316,7 +316,7 @@ class AgyMainViewModel(
                 draftModelManuallySelected = false,
                 childInspector = null,
                 childSessionRegistry = repository.childSessionRegistry.value[serverId].orEmpty(),
-                availableCommands = emptyList(),
+                availableCommands = repository.observeServerDraftCommands(serverId).value,
                 quotaSnapshot = null,
                 isLoadingQuota = false,
                 quotaError = null,
@@ -369,6 +369,7 @@ class AgyMainViewModel(
                 systemPermissionsUnsupported = false
             )
         }
+        bindDraftCommands(serverId)
 
         projectsJob = viewModelScope.launch {
             repository.observeProjects(serverId).collectLatest { projects ->
@@ -458,7 +459,7 @@ class AgyMainViewModel(
                     _uiState.update {
                         it.copy(
                             chatItems = emptyList(),
-                            availableCommands = emptyList(),
+                            availableCommands = repository.observeServerDraftCommands(serverId).value,
                             activeAgentActivity = null,
                             queuedPrompts = emptyList(),
                             draftMode = if (currentSession != null) null else it.draftMode,
@@ -467,6 +468,7 @@ class AgyMainViewModel(
                         )
                     }
                     bindDraftConfig(serverId)
+                    bindDraftCommands(serverId)
                     val after = _uiState.value
                     if (!after.isSendingPrompt &&
                         inFlightCreateCount == 0 &&
@@ -496,6 +498,17 @@ class AgyMainViewModel(
         configJob = viewModelScope.launch {
             draftFlow.collectLatest { cfg ->
                 _uiState.update { it.copy(activeSessionConfig = cfg) }
+            }
+        }
+    }
+
+    private fun bindDraftCommands(serverId: String) {
+        commandsJob?.cancel()
+        val draftFlow = repository.observeServerDraftCommands(serverId)
+        _uiState.update { it.copy(availableCommands = draftFlow.value) }
+        commandsJob = viewModelScope.launch {
+            draftFlow.collectLatest { cmds ->
+                _uiState.update { it.copy(availableCommands = cmds) }
             }
         }
     }
@@ -658,6 +671,9 @@ class AgyMainViewModel(
             subagentOpenJob?.cancel()
             subagentOpenJob = null
         }
+        val sessionCommandsFlow = repository.observeSessionCommands(serverId, sessionId)
+        val draftCommandsFlow = repository.observeServerDraftCommands(serverId)
+        val initialCommands = sessionCommandsFlow.value.ifEmpty { draftCommandsFlow.value }
         _uiState.update {
             it.copy(
                 attachmentPreview = null,
@@ -665,7 +681,7 @@ class AgyMainViewModel(
                 draftMode = null,
                 draftAutoApproveAll = false,
                 draftModelManuallySelected = false,
-                availableCommands = emptyList(),
+                availableCommands = initialCommands,
                 sessionBranches = emptyList(),
                 rootBranchSessionId = "",
                 btwCard = null,
@@ -709,8 +725,18 @@ class AgyMainViewModel(
             }
         }
 
+        var hasAuthoritativeSessionCommands = sessionCommandsFlow.value.isNotEmpty()
         commandsJob = viewModelScope.launch {
-            repository.observeSessionCommands(serverId, sessionId).collectLatest { cmds ->
+            combine(sessionCommandsFlow, draftCommandsFlow) { sessionCmds, draftCmds ->
+                when {
+                    sessionCmds.isNotEmpty() -> {
+                        hasAuthoritativeSessionCommands = true
+                        sessionCmds
+                    }
+                    hasAuthoritativeSessionCommands -> sessionCmds
+                    else -> draftCmds
+                }
+            }.collectLatest { cmds ->
                 _uiState.update { it.copy(availableCommands = cmds) }
             }
         }
@@ -824,7 +850,7 @@ class AgyMainViewModel(
                 draftMode = null,
                 draftAutoApproveAll = false,
                 draftModelManuallySelected = false,
-                availableCommands = emptyList(),
+                availableCommands = repository.observeServerDraftCommands(serverId).value,
                 parentSessionBreadcrumb = null,
                 sessionBranches = emptyList(),
                 rootBranchSessionId = "",
@@ -912,6 +938,7 @@ class AgyMainViewModel(
                             activeServerId = profile.id,
                             activeSessionConfig = repository.observeServerDraftConfig(profile.id).value,
                             recentSessionConfig = repository.recentSessionConfigs.value[profile.id],
+                            availableCommands = repository.observeServerDraftCommands(profile.id).value,
                             snackbarMessage = "已配对服务器：${profile.name}"
                         )
                     }
@@ -943,6 +970,7 @@ class AgyMainViewModel(
                             activeServerId = profile.id,
                             activeSessionConfig = repository.observeServerDraftConfig(profile.id).value,
                             recentSessionConfig = repository.recentSessionConfigs.value[profile.id],
+                            availableCommands = repository.observeServerDraftCommands(profile.id).value,
                             snackbarMessage = "已添加服务器：${profile.name}"
                         )
                     }
@@ -997,8 +1025,12 @@ class AgyMainViewModel(
     }
 
     fun refreshServerData() {
-        val serverId = _uiState.value.activeServerId ?: return
+        val state = _uiState.value
+        val serverId = state.activeServerId ?: return
         failedThumbnailIds.clear()
+        if (state.activeSessionId == null && !state.isSendingPrompt && inFlightCreateCount == 0) {
+            scheduleDraftPrewarm(state.effectiveDraftProjectId, sandbox = false)
+        }
         viewModelScope.launch {
             repository.refreshServer(serverId)
         }
@@ -1127,7 +1159,7 @@ class AgyMainViewModel(
                 draftAutoApproveAll = false,
                 draftModelManuallySelected = false,
                 chatItems = emptyList(),
-                availableCommands = emptyList(),
+                availableCommands = serverId?.let { repository.observeServerDraftCommands(it).value }.orEmpty(),
                 activeAgentActivity = null,
                 queuedPrompts = emptyList(),
                 fileLinkPreview = null,
@@ -1147,6 +1179,7 @@ class AgyMainViewModel(
         val activeServerId = _uiState.value.activeServerId
         if (activeServerId != null) {
             bindDraftConfig(activeServerId)
+            bindDraftCommands(activeServerId)
             scheduleDraftPrewarm(_uiState.value.effectiveDraftProjectId, sandbox = false)
         }
     }
@@ -2388,12 +2421,19 @@ class AgyMainViewModel(
         if (attachments.isEmpty()) {
             val btwQuestion = SlashCommandMatcher.parseBtwQuestion(cleanText)
             if (btwQuestion != null) {
-                if (btwQuestion.isBlank()) {
-                    _uiState.update {
-                        it.copy(snackbarMessage = "请输入侧边提问内容，例如：/btw 这段代码做什么？")
-                    }
-                } else {
-                    askSessionBtw(btwQuestion)
+                val originKey = sessionDraftKey(serverId, state.activeSessionId)
+                when {
+                    btwQuestion.isBlank() -> restoreRejectedSlashInput(
+                        targetKey = originKey,
+                        text = text,
+                        snackbarMessage = "请输入侧边提问内容，例如：/btw 这段代码做什么？"
+                    )
+                    state.activeSessionId.isNullOrBlank() -> restoreRejectedSlashInput(
+                        targetKey = originKey,
+                        text = text,
+                        snackbarMessage = "请先在已有会话中使用 /btw 侧边提问"
+                    )
+                    else -> askSessionBtw(btwQuestion)
                 }
                 return
             }
@@ -2745,6 +2785,35 @@ class AgyMainViewModel(
         }
     }
 
+    private fun restoreRejectedSlashInput(
+        targetKey: String?,
+        text: String,
+        snackbarMessage: String
+    ) {
+        if (text.isBlank()) {
+            _uiState.update { it.copy(snackbarMessage = snackbarMessage) }
+            return
+        }
+        if (targetKey == null || currentDraftKey() == targetKey) {
+            _uiState.update {
+                it.copy(
+                    composerText = text,
+                    snackbarMessage = snackbarMessage
+                )
+            }
+        } else {
+            val existing = draftsBySessionKey[targetKey] ?: SessionDraft()
+            persistDraftForKey(
+                targetKey,
+                SessionDraft(
+                    composerText = existing.composerText.ifBlank { text },
+                    stagedAttachments = existing.stagedAttachments
+                )
+            )
+            _uiState.update { it.copy(snackbarMessage = snackbarMessage) }
+        }
+    }
+
     private fun restoreDraftFailure(
         targetKey: String?,
         text: String,
@@ -2990,7 +3059,11 @@ class AgyMainViewModel(
         val serverId = state.activeServerId ?: return
         val sessionId = state.activeSessionId
         if (sessionId.isNullOrBlank()) {
-            _uiState.update { it.copy(snackbarMessage = "请先在已有会话中使用 /btw 侧边提问") }
+            restoreRejectedSlashInput(
+                targetKey = sessionDraftKey(serverId, null),
+                text = "/btw $cleanQuestion",
+                snackbarMessage = "请先在已有会话中使用 /btw 侧边提问"
+            )
             return
         }
         btwJob?.cancel()

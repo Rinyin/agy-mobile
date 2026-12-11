@@ -73,6 +73,9 @@ private val EMPTY_CHILD_SESSION_REGISTRY: StateFlow<Map<String, Map<String, Stri
 private val EMPTY_WARM_POOL_STATUSES: StateFlow<Map<String, WarmPoolStatus?>> =
     MutableStateFlow<Map<String, WarmPoolStatus?>>(emptyMap()).asStateFlow()
 
+private val EMPTY_SLASH_COMMANDS: StateFlow<List<SlashCommandItem>> =
+    MutableStateFlow<List<SlashCommandItem>>(emptyList()).asStateFlow()
+
 /**
  * Contract between ViewModel/Service layer and the data/network/storage orchestration layer.
  */
@@ -113,6 +116,8 @@ interface AgyRepositoryContract {
     fun observeChatItems(serverId: String, sessionId: String): Flow<List<ChatItem>>
     fun observeSessionConfig(serverId: String, sessionId: String): StateFlow<SessionConfigOptions>
     fun observeServerDraftConfig(serverId: String): StateFlow<SessionConfigOptions>
+    fun observeServerDraftCommands(serverId: String): StateFlow<List<SlashCommandItem>> =
+        EMPTY_SLASH_COMMANDS
     fun observeSessionCommands(serverId: String, sessionId: String): StateFlow<List<SlashCommandItem>>
     fun observeAgentActivity(serverId: String, sessionId: String): Flow<AgentActivity?>
     fun observeQueuedPrompts(serverId: String, sessionId: String): StateFlow<List<QueuedPromptItem>>

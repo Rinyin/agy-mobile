@@ -20,6 +20,7 @@ import androidx.compose.foundation.content.ReceiveContentListener
 import androidx.compose.foundation.content.consume
 import androidx.compose.foundation.content.contentReceiver
 import androidx.compose.foundation.content.hasMediaType
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -92,18 +93,25 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
@@ -148,6 +156,7 @@ import com.agymobile.state.FileMentionState
 import com.agymobile.state.PROJECT_FILTER_NONE
 import com.agymobile.state.WorkspaceTab
 import com.agymobile.ui.components.AgentActivityChip
+import com.agymobile.ui.components.COLD_DRAFT_SLASH_EMPTY_HINT
 import com.agymobile.ui.components.ChatTimelineEntry
 import com.agymobile.ui.components.ComposerPlusMenuPage
 import com.agymobile.ui.components.ComposerPlusMenuPopup
@@ -173,7 +182,9 @@ import com.agymobile.ui.theme.AgyTheme
 import java.io.File
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -284,53 +295,133 @@ fun ChatScreen(
         }
     }
 
-    // Scroll to bottom ONLY on: (1) initial session open (at most once, aborted if user dragged),
-    // (2) explicit local send action, and (3) jump FAB tap. Never auto-scroll during streaming.
-    var didInitialScroll by remember(sessionKey) { mutableStateOf(false) }
-    var userScrolledBeforeInitialScroll by remember(sessionKey) { mutableStateOf(false) }
-    var pendingSendScroll by remember(sessionKey) { mutableStateOf(false) }
+    // Sticky-bottom auto-follow: stay pinned to the tail while the user is already at the bottom
+    // (including new items, streaming chunks, and tall single-frame height jumps), unpin immediately
+    // on genuine upward user scroll intent so reading earlier messages is never interrupted, and
+    // re-pin when scrolling back within the bottom tolerance, tapping Jump-to-Bottom, or sending.
+    var stickyScrollState by remember(sessionKey) { mutableStateOf(StickyBottomScrollState()) }
+    var programmaticScrollDepth by remember(sessionKey) { mutableIntStateOf(0) }
+    var followScrollJob by remember(sessionKey) { mutableStateOf<Job?>(null) }
+    val latestEntriesCount by rememberUpdatedState(timelineEntries.size)
+    var lastObservedAnchor by remember(sessionKey) { mutableStateOf<ScrollAnchorPosition?>(null) }
 
-    LaunchedEffect(listState.isScrollInProgress, sessionKey) {
-        if (listState.isScrollInProgress) {
-            userScrolledBeforeInitialScroll = true
-            didInitialScroll = true
+    DisposableEffect(sessionKey) {
+        onDispose {
+            followScrollJob?.cancel()
+            followScrollJob = null
         }
     }
 
-    LaunchedEffect(sessionKey, timelineEntries.size, uiState.isLoadingHistory) {
-        if (timelineEntries.isEmpty() || didInitialScroll || userScrolledBeforeInitialScroll) {
-            return@LaunchedEffect
-        }
-        if (listState.isScrollInProgress) {
-            userScrolledBeforeInitialScroll = true
-            didInitialScroll = true
-            return@LaunchedEffect
-        }
-        listState.scrollToItem(timelineEntries.size)
-        didInitialScroll = true
-    }
-
-    val lastUserMessageId = remember(uiState.chatItems) {
-        uiState.chatItems.lastOrNull { it is ChatItem.UserMessage }?.id
-    }
-    var seenLastUserMessageId by remember(sessionKey) { mutableStateOf<String?>(null) }
-
-    LaunchedEffect(lastUserMessageId, pendingSendScroll, sessionKey) {
-        val isNewUserMessage = lastUserMessageId != null && lastUserMessageId != seenLastUserMessageId
-        if (isNewUserMessage) {
-            seenLastUserMessageId = lastUserMessageId
-            if (pendingSendScroll && timelineEntries.isNotEmpty()) {
-                pendingSendScroll = false
-                listState.scrollToItem(timelineEntries.size)
+    val triggerProgrammaticScrollToBottom = remember(sessionKey, listState, coroutineScope) {
+        { fallbackLastIndex: Int ->
+            followScrollJob?.cancel()
+            followScrollJob = coroutineScope.launch {
+                programmaticScrollDepth += 1
+                try {
+                    stickyScrollState = stickyScrollState.onInitialScrollSettled()
+                    listState.scrollToTailBottom(fallbackLastIndex)
+                } finally {
+                    lastObservedAnchor = ScrollAnchorPosition(
+                        firstVisibleItemIndex = listState.firstVisibleItemIndex,
+                        firstVisibleItemScrollOffset = listState.firstVisibleItemScrollOffset
+                    )
+                    programmaticScrollDepth = (programmaticScrollDepth - 1).coerceAtLeast(0)
+                }
             }
         }
     }
 
-    LaunchedEffect(pendingSendScroll, uiState.isSendingPrompt, sessionKey) {
-        if (pendingSendScroll && !uiState.isSendingPrompt) {
-            delay(400)
-            pendingSendScroll = false
+    val timelineNestedScrollConnection = remember(sessionKey, listState) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput) {
+                    // In a standard top-to-bottom LazyColumn, positive Y drag moves content down
+                    // to reveal earlier messages above; negative Y scrolls forward toward the tail.
+                    if (available.y > 0f && listState.canScrollBackward) {
+                        followScrollJob?.cancel()
+                        followScrollJob = null
+                        stickyScrollState = stickyScrollState.onUserScrollAway()
+                    } else if (available.y < 0f) {
+                        stickyScrollState = stickyScrollState.onUserScrollTowardBottom()
+                    }
+                }
+                return Offset.Zero
+            }
         }
+    }
+
+    LaunchedEffect(sessionKey, listState) {
+        snapshotFlow {
+            ScrollPositionSample(
+                anchor = ScrollAnchorPosition(
+                    firstVisibleItemIndex = listState.firstVisibleItemIndex,
+                    firstVisibleItemScrollOffset = listState.firstVisibleItemScrollOffset
+                ),
+                hasOverflow = canScrollToBottom,
+                isScrollInProgress = listState.isScrollInProgress,
+                canScrollBackward = listState.canScrollBackward,
+                isProgrammatic = programmaticScrollDepth > 0
+            )
+        }
+            .distinctUntilChanged()
+            .collect { sample ->
+                val prev = lastObservedAnchor
+                lastObservedAnchor = sample.anchor
+                if (sample.isProgrammatic) return@collect
+                var next = stickyScrollState
+                if (sample.isScrollInProgress && prev != null) {
+                    val delta = sample.anchor.compareTo(prev)
+                    if (delta < 0 && (sample.canScrollBackward || sample.hasOverflow)) {
+                        followScrollJob?.cancel()
+                        followScrollJob = null
+                        next = next.onUserScrollAway()
+                    } else if (delta > 0) {
+                        next = next.onUserScrollTowardBottom()
+                    }
+                }
+                next = next.onScrollPositionSample(
+                    hasOverflow = sample.hasOverflow,
+                    isScrollInProgress = sample.isScrollInProgress,
+                    canScrollBackward = sample.canScrollBackward
+                )
+                if (next != stickyScrollState) {
+                    stickyScrollState = next
+                }
+            }
+    }
+
+    LaunchedEffect(sessionKey, listState) {
+        snapshotFlow {
+            val layout = listState.layoutInfo
+            val lastVisible = layout.visibleItemsInfo.lastOrNull()
+            ScrollFollowSignal(
+                isPinned = stickyScrollState.isPinnedToBottom,
+                hasCompletedInitial = stickyScrollState.hasCompletedInitialScroll,
+                entriesCount = latestEntriesCount,
+                totalItemsCount = layout.totalItemsCount,
+                lastVisibleIndex = lastVisible?.index ?: -1,
+                lastVisibleBottomPx = lastVisible?.let { it.offset + it.size } ?: 0,
+                viewportEndOffsetPx = layout.viewportEndOffset,
+                afterContentPaddingPx = layout.afterContentPadding,
+                canScrollForward = listState.canScrollForward,
+                isUserScrollInProgress = listState.isScrollInProgress && programmaticScrollDepth == 0
+            )
+        }
+            .distinctUntilChanged()
+            .collect { signal ->
+                when {
+                    shouldFollowTailOnSignal(signal) -> {
+                        triggerProgrammaticScrollToBottom(signal.entriesCount)
+                    }
+                    signal.entriesCount > 0 &&
+                        signal.totalItemsCount > 0 &&
+                        signal.isPinned &&
+                        !signal.hasCompletedInitial &&
+                        !signal.isUserScrollInProgress -> {
+                        stickyScrollState = stickyScrollState.onInitialScrollSettled()
+                    }
+                }
+            }
     }
 
     val imagePickerLauncher = rememberLauncherForActivityResult(
@@ -405,6 +496,7 @@ fun ChatScreen(
                 ChatTimelineList(
                     entries = timelineEntries,
                     listState = listState,
+                    modifier = Modifier.nestedScroll(timelineNestedScrollConnection),
                     isTurnActive = isTurnActive,
                     isMutatingSessionBranch = uiState.isMutatingSessionBranch,
                     topContentPadding = topContentPadding,
@@ -423,7 +515,7 @@ fun ChatScreen(
                 )
 
                 val pendingPermissions = uiState.activeSessionPendingPermissions
-                if (canScrollToBottom) {
+                if (shouldShowJumpToBottom(stickyScrollState, canScrollToBottom)) {
                     if (pendingPermissions.isNotEmpty()) {
                         val agyColors = AgyTheme.colors
                         Surface(
@@ -437,10 +529,9 @@ fun ChatScreen(
                                 .clip(RoundedCornerShape(999.dp))
                                 .clickable {
                                     val targetPermission = pendingPermissions.first()
-                                    coroutineScope.launch {
-                                        if (timelineEntries.isNotEmpty()) {
-                                            listState.scrollToItem(timelineEntries.size)
-                                        }
+                                    stickyScrollState = stickyScrollState.onJumpToBottom()
+                                    if (timelineEntries.isNotEmpty()) {
+                                        triggerProgrammaticScrollToBottom(timelineEntries.size)
                                     }
                                     onOpenPermissionSheet(targetPermission)
                                 }
@@ -466,10 +557,9 @@ fun ChatScreen(
                     } else {
                         SmallFloatingActionButton(
                             onClick = {
-                                coroutineScope.launch {
-                                    if (timelineEntries.isNotEmpty()) {
-                                        listState.scrollToItem(timelineEntries.size)
-                                    }
+                                stickyScrollState = stickyScrollState.onJumpToBottom()
+                                if (timelineEntries.isNotEmpty()) {
+                                    triggerProgrammaticScrollToBottom(timelineEntries.size)
                                 }
                             },
                             containerColor = MaterialTheme.colorScheme.surface,
@@ -548,8 +638,10 @@ fun ChatScreen(
             QueuedPromptsStrip(
                 queuedPrompts = uiState.queuedPrompts,
                 onSendQueuedNow = { item ->
-                    pendingSendScroll = true
-                    didInitialScroll = true
+                    stickyScrollState = stickyScrollState.onUserSendPrompt()
+                    if (timelineEntries.isNotEmpty()) {
+                        triggerProgrammaticScrollToBottom(timelineEntries.size)
+                    }
                     onSendQueuedPromptNow(item.queueId)
                 },
                 onCancelQueued = onCancelQueuedPrompt,
@@ -662,19 +754,17 @@ fun ChatScreen(
                     SlashCommandMatcher.parseBtwQuestion(text.trim()) != null
                 onSendPrompt(text, mode)
                 if (!isBtwCommand) {
-                    pendingSendScroll = true
-                    didInitialScroll = true
+                    stickyScrollState = stickyScrollState.onUserSendPrompt()
                     if (timelineEntries.isNotEmpty()) {
-                        coroutineScope.launch { listState.scrollToItem(timelineEntries.size) }
+                        triggerProgrammaticScrollToBottom(timelineEntries.size)
                     }
                 }
             },
             onInterruptAndSend = { text ->
                 onInterruptAndSend(text)
-                pendingSendScroll = true
-                didInitialScroll = true
+                stickyScrollState = stickyScrollState.onUserSendPrompt()
                 if (timelineEntries.isNotEmpty()) {
-                    coroutineScope.launch { listState.scrollToItem(timelineEntries.size) }
+                    triggerProgrammaticScrollToBottom(timelineEntries.size)
                 }
             },
             onCancel = onCancelTurn
@@ -707,8 +797,10 @@ fun ChatScreen(
             initialText = editingMsg.text,
             onConfirm = { newText ->
                 editingUserMessage = null
-                pendingSendScroll = true
-                didInitialScroll = true
+                stickyScrollState = stickyScrollState.onUserSendPrompt()
+                if (timelineEntries.isNotEmpty()) {
+                    triggerProgrammaticScrollToBottom(timelineEntries.size)
+                }
                 onRewindAndEdit(editingMsg.seq, newText)
             },
             onDismiss = { editingUserMessage = null }
@@ -736,7 +828,8 @@ private fun ChatTimelineList(
     onLinkClick: (String) -> Unit,
     onRequestEditMessage: (ChatItem.UserMessage) -> Unit,
     onRewindToInput: (Long) -> Unit,
-    onForkFromSeq: (Long) -> Unit
+    onForkFromSeq: (Long) -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val lastActiveBoundary = remember(entries) {
         entries.indexOfLast { entry ->
@@ -747,7 +840,7 @@ private fun ChatTimelineList(
 
     LazyColumn(
         state = listState,
-        modifier = Modifier.fillMaxSize(),
+        modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(
             start = 18.dp,
             end = 18.dp,
@@ -1866,25 +1959,31 @@ private fun ChatComposerBar(
         }
     }
 
-    val mergedSlashCommands = remember(availableCommands) {
-        SlashCommandMatcher.withBuiltins(availableCommands)
-    }
+    val canCompose = hasSession || hasServer
 
-    val matchedSlashCommands = remember(mergedSlashCommands, draftText, hasSession, slashPopoverDismissedForText) {
-        if (!hasSession || slashPopoverDismissedForText == draftText) {
-            emptyList()
-        } else {
-            SlashCommandMatcher.filter(mergedSlashCommands, draftText)
-        }
+    val slashPopoverState = remember(
+        availableCommands,
+        draftText,
+        canCompose,
+        hasSession,
+        slashPopoverDismissedForText
+    ) {
+        resolveComposerSlashPopoverState(
+            availableCommands = availableCommands,
+            draftText = draftText,
+            canCompose = canCompose,
+            hasSession = hasSession,
+            dismissedForText = slashPopoverDismissedForText
+        )
     }
 
     val mentionTrigger = remember(
         draftText,
         cursorIndex,
         mentionContextProjectId,
-        matchedSlashCommands
+        slashPopoverState.isVisible
     ) {
-        if (mentionContextProjectId.isNullOrBlank() || matchedSlashCommands.isNotEmpty()) {
+        if (mentionContextProjectId.isNullOrBlank() || slashPopoverState.isVisible) {
             null
         } else {
             FileMentionMatcher.detectMentionTrigger(draftText, cursorIndex)
@@ -1898,8 +1997,6 @@ private fun ChatComposerBar(
             mentionPopoverDismissedForToken = null
         }
     }
-
-    val canCompose = hasSession || hasServer
 
     LaunchedEffect(
         mentionContextProjectId,
@@ -2004,14 +2101,24 @@ private fun ChatComposerBar(
             .padding(start = 14.dp, end = 14.dp, top = 6.dp, bottom = 12.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        if (matchedSlashCommands.isNotEmpty()) {
+        if (slashPopoverState.isVisible) {
             SlashCommandPopover(
-                commands = matchedSlashCommands,
+                commands = slashPopoverState.commands,
                 onSelect = { cmd ->
                     draftState.setTextAndPlaceCursorAtEnd(cmd.insertText)
                     slashPopoverDismissedForText = null
                 },
-                onDismiss = { slashPopoverDismissedForText = draftText }
+                onDismiss = { slashPopoverDismissedForText = draftText },
+                emptyHint = if (slashPopoverState.showColdDraftEmptyHint) {
+                    COLD_DRAFT_SLASH_EMPTY_HINT
+                } else {
+                    null
+                },
+                onRefresh = if (slashPopoverState.showColdDraftEmptyHint) {
+                    onRefreshConfig
+                } else {
+                    null
+                }
             )
         }
 
@@ -2169,8 +2276,8 @@ private fun ChatComposerBar(
                         Text(
                             text = when {
                                 !canCompose -> "请先连接服务器"
-                                !hasSession && !draftProjectName.isNullOrBlank() -> "在 $draftProjectName 中输入消息直接开始…"
-                                !hasSession -> "无项目 (No Project) · 输入消息直接开始…"
+                                !hasSession && !draftProjectName.isNullOrBlank() -> "在 $draftProjectName 中输入消息或 / 命令…"
+                                !hasSession -> "无项目 · 输入消息或 / 命令直接开始…"
                                 isRunning -> "运行中，输入以插话或补充指令…"
                                 else -> "向 Agent 发送指令…"
                             },
@@ -2376,6 +2483,7 @@ private fun ChatComposerBar(
                     initialPage = plusMenuPage,
                     hasSession = hasSession,
                     canAttach = canCompose,
+                    canInsertSlashCommand = canCompose,
                     activeSession = activeSession,
                     sessionConfig = sessionConfig,
                     draftMode = draftMode,
@@ -2387,6 +2495,11 @@ private fun ChatComposerBar(
                     onSelectMode = onSelectMode,
                     onRefreshOptions = onRefreshConfig,
                     onOpenQuota = onOpenQuota,
+                    onInsertSlashCommand = {
+                        val nextText = buildSlashTriggerDraftText(draftState.text.toString())
+                        draftState.setTextAndPlaceCursorAtEnd(nextText)
+                        slashPopoverDismissedForText = null
+                    },
                     hasProject = hasProject,
                     dirtyCount = dirtyCount,
                     hasBranches = hasBranches,
@@ -2767,6 +2880,178 @@ private fun EmptyConversationPlaceholder(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
+        }
+    }
+}
+
+internal data class ComposerSlashPopoverState(
+    val commands: List<SlashCommandItem> = emptyList(),
+    val showColdDraftEmptyHint: Boolean = false
+) {
+    val isVisible: Boolean
+        get() = commands.isNotEmpty() || showColdDraftEmptyHint
+}
+
+internal fun resolveComposerSlashPopoverState(
+    availableCommands: List<SlashCommandItem>,
+    draftText: String,
+    canCompose: Boolean,
+    hasSession: Boolean,
+    dismissedForText: String?
+): ComposerSlashPopoverState {
+    if (!canCompose || dismissedForText == draftText) {
+        return ComposerSlashPopoverState()
+    }
+    val prefix = SlashCommandMatcher.extractPrefix(draftText)
+        ?: return ComposerSlashPopoverState()
+    val candidates = if (hasSession) {
+        SlashCommandMatcher.withBuiltins(availableCommands)
+    } else {
+        availableCommands.filterNot { it.bareName.equals("btw", ignoreCase = true) }
+    }
+    val matched = SlashCommandMatcher.filter(candidates, draftText)
+    val showEmptyHint = !hasSession && prefix.isEmpty() && matched.isEmpty()
+    return ComposerSlashPopoverState(
+        commands = matched,
+        showColdDraftEmptyHint = showEmptyHint
+    )
+}
+
+internal fun buildSlashTriggerDraftText(currentText: String): String {
+    if (currentText.isBlank()) return "/"
+    if (SlashCommandMatcher.extractPrefix(currentText) != null) return currentText
+    val trimmed = currentText.trim()
+    return "/${trimmed.removePrefix("/")}"
+}
+
+internal enum class UserScrollDirection {
+    NONE,
+    TOWARD_TOP,
+    TOWARD_BOTTOM
+}
+
+internal data class ScrollAnchorPosition(
+    val firstVisibleItemIndex: Int,
+    val firstVisibleItemScrollOffset: Int
+) : Comparable<ScrollAnchorPosition> {
+    override fun compareTo(other: ScrollAnchorPosition): Int {
+        val indexDiff = firstVisibleItemIndex.compareTo(other.firstVisibleItemIndex)
+        return if (indexDiff != 0) {
+            indexDiff
+        } else {
+            firstVisibleItemScrollOffset.compareTo(other.firstVisibleItemScrollOffset)
+        }
+    }
+}
+
+private data class ScrollPositionSample(
+    val anchor: ScrollAnchorPosition,
+    val hasOverflow: Boolean,
+    val isScrollInProgress: Boolean,
+    val canScrollBackward: Boolean,
+    val isProgrammatic: Boolean
+)
+
+internal data class StickyBottomScrollState(
+    val isPinnedToBottom: Boolean = true,
+    val hasCompletedInitialScroll: Boolean = false,
+    val lastUserScrollDirection: UserScrollDirection = UserScrollDirection.NONE
+) {
+    fun onInitialScrollSettled(): StickyBottomScrollState =
+        if (hasCompletedInitialScroll) this else copy(hasCompletedInitialScroll = true)
+
+    fun onUserScrollAway(): StickyBottomScrollState = copy(
+        isPinnedToBottom = false,
+        hasCompletedInitialScroll = true,
+        lastUserScrollDirection = UserScrollDirection.TOWARD_TOP
+    )
+
+    fun onUserScrollTowardBottom(): StickyBottomScrollState =
+        if (lastUserScrollDirection == UserScrollDirection.TOWARD_BOTTOM) {
+            this
+        } else {
+            copy(lastUserScrollDirection = UserScrollDirection.TOWARD_BOTTOM)
+        }
+
+    fun onScrollPositionSample(
+        hasOverflow: Boolean,
+        isScrollInProgress: Boolean,
+        canScrollBackward: Boolean
+    ): StickyBottomScrollState {
+        // Never unpin from tail overflow growth alone so tall single-frame streaming bursts stay
+        // pinned unless the user genuinely scrolled upward toward earlier messages.
+        if (isPinnedToBottom) return this
+        if (hasOverflow) {
+            return if (!isScrollInProgress && lastUserScrollDirection != UserScrollDirection.NONE) {
+                copy(lastUserScrollDirection = UserScrollDirection.NONE)
+            } else {
+                this
+            }
+        }
+        val shouldRepin = !canScrollBackward ||
+            lastUserScrollDirection == UserScrollDirection.TOWARD_BOTTOM ||
+            !isScrollInProgress
+        return if (shouldRepin) {
+            copy(
+                isPinnedToBottom = true,
+                lastUserScrollDirection = UserScrollDirection.NONE
+            )
+        } else {
+            this
+        }
+    }
+
+    fun onJumpToBottom(): StickyBottomScrollState = copy(
+        isPinnedToBottom = true,
+        hasCompletedInitialScroll = true,
+        lastUserScrollDirection = UserScrollDirection.NONE
+    )
+
+    fun onUserSendPrompt(): StickyBottomScrollState = onJumpToBottom()
+}
+
+internal data class ScrollFollowSignal(
+    val isPinned: Boolean,
+    val hasCompletedInitial: Boolean,
+    val entriesCount: Int,
+    val totalItemsCount: Int,
+    val lastVisibleIndex: Int,
+    val lastVisibleBottomPx: Int,
+    val viewportEndOffsetPx: Int,
+    val afterContentPaddingPx: Int,
+    val canScrollForward: Boolean,
+    val isUserScrollInProgress: Boolean
+)
+
+internal fun shouldFollowTailOnSignal(signal: ScrollFollowSignal): Boolean {
+    if (signal.entriesCount <= 0 || signal.totalItemsCount <= 0) return false
+    if (!signal.isPinned || signal.isUserScrollInProgress) return false
+    if (!signal.hasCompletedInitial) {
+        return signal.canScrollForward || signal.lastVisibleIndex < signal.totalItemsCount - 1
+    }
+    if (!signal.canScrollForward) return false
+    if (signal.lastVisibleIndex < signal.totalItemsCount - 1) return true
+    val contentEndPx = signal.viewportEndOffsetPx - signal.afterContentPaddingPx
+    return signal.lastVisibleBottomPx - contentEndPx > 1
+}
+
+internal fun shouldShowJumpToBottom(
+    state: StickyBottomScrollState,
+    hasOverflow: Boolean
+): Boolean = !state.isPinnedToBottom && hasOverflow
+
+private suspend fun LazyListState.scrollToTailBottom(fallbackLastIndex: Int) {
+    val total = layoutInfo.totalItemsCount
+    val targetIndex = if (total > 0) total - 1 else fallbackLastIndex
+    if (targetIndex < 0) return
+    scrollToItem(index = targetIndex, scrollOffset = 0)
+    val after = layoutInfo
+    val lastVisible = after.visibleItemsInfo.lastOrNull() ?: return
+    if (after.totalItemsCount > 0 && canScrollForward) {
+        val contentEndPx = after.viewportEndOffset - after.afterContentPadding
+        val remainingPx = (lastVisible.offset + lastVisible.size) - contentEndPx
+        if (remainingPx > 0) {
+            scrollBy(remainingPx.toFloat())
         }
     }
 }

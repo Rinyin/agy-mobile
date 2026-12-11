@@ -122,7 +122,10 @@ data class ServerInfo(
     val warmPool: WarmPoolStatus? = null,
     @SerialName("config_template")
     @JsonNames("configTemplate")
-    val configTemplate: SessionConfigTemplate? = null
+    val configTemplate: SessionConfigTemplate? = null,
+    @SerialName("available_commands")
+    @JsonNames("availableCommands")
+    val availableCommands: List<SlashCommandItem> = emptyList()
 )
 
 /**

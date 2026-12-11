@@ -121,6 +121,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -173,6 +174,10 @@ class AgyRepository(
     )
     private val serverDraftConfigs = ConcurrentHashMap<String, MutableStateFlow<SessionConfigOptions>>()
     private val draftManuallySelectedServers = ConcurrentHashMap.newKeySet<String>()
+    private val serverCommandTemplates = ConcurrentHashMap<String, List<SlashCommandItem>>(
+        loadCommandTemplatesFromPrefs(appPrefs)
+    )
+    private val serverDraftCommands = ConcurrentHashMap<String, MutableStateFlow<List<SlashCommandItem>>>()
     private val sessionCommands = ConcurrentHashMap<String, MutableStateFlow<List<SlashCommandItem>>>()
     private val sessionStreams = ConcurrentHashMap<String, SessionStreamController>()
     private val notifiedPermissionIds = ConcurrentHashMap.newKeySet<String>()
@@ -300,6 +305,16 @@ class AgyRepository(
             MutableStateFlow(RecentSessionConfigHelper.buildDraftConfig(template, pref))
         }.asStateFlow()
 
+    override fun observeServerDraftCommands(serverId: String): StateFlow<List<SlashCommandItem>> {
+        val cleanServerId = serverId.trim()
+        if (cleanServerId.isEmpty()) {
+            return MutableStateFlow<List<SlashCommandItem>>(emptyList()).asStateFlow()
+        }
+        return serverDraftCommands.computeIfAbsent(cleanServerId) {
+            MutableStateFlow(serverCommandTemplates[cleanServerId].orEmpty())
+        }.asStateFlow()
+    }
+
     override fun observeSessionCommands(serverId: String, sessionId: String): StateFlow<List<SlashCommandItem>> =
         commandsFlowFor(serverId, sessionId).asStateFlow()
 
@@ -420,6 +435,18 @@ class AgyRepository(
         refreshDraftConfigFlow(cleanServerId)
     }
 
+    private fun recordServerCommandTemplate(serverId: String, commands: List<SlashCommandItem>) {
+        val cleanServerId = serverId.trim()
+        if (cleanServerId.isEmpty()) return
+        val normalized = normalizeCommandTemplate(commands)
+        if (normalized.isEmpty()) return
+        val existing = serverCommandTemplates[cleanServerId]
+        if (normalized == existing) return
+        serverCommandTemplates[cleanServerId] = normalized
+        persistCommandTemplateToPrefs(appPrefs, cleanServerId, normalized)
+        serverDraftCommands[cleanServerId]?.value = normalized
+    }
+
     override fun markDraftConfigManuallySelected(serverId: String, selected: Boolean) {
         val clean = serverId.trim()
         if (clean.isEmpty()) return
@@ -475,15 +502,26 @@ class AgyRepository(
     }
 
     private fun clearRecentSessionConfig(serverId: String) {
+        val cleanServerId = serverId.trim()
         _recentSessionConfigs.update { it - serverId }
         serverConfigTemplates.remove(serverId)
         serverDraftConfigs.remove(serverId)
+        serverCommandTemplates.remove(serverId)
+        serverDraftCommands.remove(serverId)?.value = emptyList()
+        if (cleanServerId.isNotEmpty() && cleanServerId != serverId) {
+            serverCommandTemplates.remove(cleanServerId)
+            serverDraftCommands.remove(cleanServerId)?.value = emptyList()
+        }
         draftManuallySelectedServers.remove(serverId)
-        appPrefs.edit()
-            .remove("$KEY_RECENT_MODEL_PREFIX$serverId")
-            .remove("$KEY_RECENT_THINKING_PREFIX$serverId")
-            .remove("$KEY_CONFIG_TEMPLATE_PREFIX$serverId")
-            .apply()
+        appPrefs.edit().apply {
+            remove("$KEY_RECENT_MODEL_PREFIX$serverId")
+            remove("$KEY_RECENT_THINKING_PREFIX$serverId")
+            remove("$KEY_CONFIG_TEMPLATE_PREFIX$serverId")
+            remove("$KEY_COMMAND_TEMPLATE_PREFIX$serverId")
+            if (cleanServerId.isNotEmpty() && cleanServerId != serverId) {
+                remove("$KEY_COMMAND_TEMPLATE_PREFIX$cleanServerId")
+            }
+        }.apply()
     }
 
     // -------------------------------------------------------------------------
@@ -537,9 +575,12 @@ class AgyRepository(
                         }
                     }
                     snap.latestAvailableCommands?.let { cmds ->
-                        val cmdFlow = commandsFlowFor(serverId, sessionId)
-                        if (cmdFlow.value.isEmpty() && cmds.isNotEmpty()) {
-                            cmdFlow.value = cmds
+                        if (cmds.isNotEmpty()) {
+                            val cmdFlow = commandsFlowFor(serverId, sessionId)
+                            if (cmdFlow.value.isEmpty()) {
+                                cmdFlow.value = cmds
+                            }
+                            recordServerCommandTemplate(serverId, cmds)
                         }
                     }
                     val cachedActivity = sessionRow?.let { SessionEntity.decodeAgentActivity(it.agentActivityJson) }
@@ -813,6 +854,7 @@ class AgyRepository(
                     info = info,
                     manuallySelectedServers = draftManuallySelectedServers,
                     onRecordTemplate = { cfg -> recordServerConfigTemplate(serverId, cfg) },
+                    onRecordCommands = { cmds -> recordServerCommandTemplate(serverId, cmds) },
                     onSaveRecentConfig = { model, thinking ->
                         saveRecentSessionConfig(
                             serverId = serverId,
@@ -916,6 +958,7 @@ class AgyRepository(
             info = info,
             manuallySelectedServers = draftManuallySelectedServers,
             onRecordTemplate = { cfg -> recordServerConfigTemplate(serverId, cfg) },
+            onRecordCommands = { cmds -> recordServerCommandTemplate(serverId, cmds) },
             onSaveRecentConfig = { model, thinking ->
                 saveRecentSessionConfig(
                     serverId = serverId,
@@ -1013,6 +1056,7 @@ class AgyRepository(
         val sid = resp.resolvedSessionId()
         require(sid.isNotBlank()) { "服务端未返回有效 session_id" }
         val initialCfg = resp.toSessionConfigOptions()
+        var patchedCommands = emptyList<SlashCommandItem>()
         val applied = RecentSessionConfigHelper.applyRecentConfigToNewSession(
             initialConfig = initialCfg,
             initialSummary = resp.session,
@@ -1028,6 +1072,9 @@ class AgyRepository(
                             thinkingLevel = desiredThinking
                         )
                     )
+                    if (patchResp.availableCommands.isNotEmpty()) {
+                        patchedCommands = patchResp.availableCommands
+                    }
                     patchResp.toSessionConfigOptions() to patchResp.session
                 }
             }
@@ -1035,8 +1082,10 @@ class AgyRepository(
         val cfg = applied.config
         configFlowFor(serverId, sid).value = cfg
         recordServerConfigTemplate(serverId, cfg)
-        if (resp.availableCommands.isNotEmpty()) {
-            commandsFlowFor(serverId, sid).value = resp.availableCommands
+        val initialCommands = patchedCommands.ifEmpty { resp.availableCommands }
+        if (initialCommands.isNotEmpty()) {
+            commandsFlowFor(serverId, sid).value = initialCommands
+            recordServerCommandTemplate(serverId, initialCommands)
         }
 
         val summary = applied.summary ?: SessionSummary(
@@ -1072,12 +1121,16 @@ class AgyRepository(
             if (creds == null) {
                 true
             } else {
-                restClient.prewarmSession(
+                val result = restClient.prewarmSessionWithResult(
                     baseUrl = creds.first.baseUrl,
                     token = creds.second,
                     projectId = effectiveProjectId,
                     sandbox = sandbox
                 )
+                if (result.availableCommands.isNotEmpty()) {
+                    recordServerCommandTemplate(cleanServerId, result.availableCommands)
+                }
+                result.supported
             }
         }
     }
@@ -1093,6 +1146,7 @@ class AgyRepository(
         recordServerConfigTemplate(serverId, cfg)
         if (resp.availableCommands.isNotEmpty()) {
             commandsFlowFor(serverId, sessionId).value = resp.availableCommands
+            recordServerCommandTemplate(serverId, resp.availableCommands)
         }
         resp.session?.let { incomingSession ->
             val merged = mergeSessionsWithCachedMetadata(serverId, listOf(incomingSession)).first()
@@ -1123,6 +1177,7 @@ class AgyRepository(
         recordServerConfigTemplate(serverId, cfg)
         if (resp.availableCommands.isNotEmpty()) {
             commandsFlowFor(serverId, childSessionId).value = resp.availableCommands
+            recordServerCommandTemplate(serverId, resp.availableCommands)
         }
 
         val parentRow = sessionDao.getById(serverId, parentSessionId)
@@ -1214,6 +1269,7 @@ class AgyRepository(
             acc.latestAvailableCommands?.let { cmds ->
                 if (cmds.isNotEmpty()) {
                     commandsFlowFor(serverId, sessionId).value = cmds
+                    recordServerCommandTemplate(serverId, cmds)
                 }
             }
             acc.latestAgentActivity?.let { rawActivity ->
@@ -1358,6 +1414,10 @@ class AgyRepository(
         if (cfg.configOptions.isNotEmpty() || cfg.modes.isNotEmpty() || cfg.currentModeId != null) {
             configFlowFor(serverId, sessionId).value = cfg
             recordServerConfigTemplate(serverId, cfg)
+        }
+        if (resp.availableCommands.isNotEmpty()) {
+            commandsFlowFor(serverId, sessionId).value = resp.availableCommands
+            recordServerCommandTemplate(serverId, resp.availableCommands)
         }
         val requestedModel = model?.trim()?.ifBlank { null }
         val requestedThinking = thinkingLevel?.trim()?.ifBlank { null }
@@ -2251,7 +2311,10 @@ class AgyRepository(
         val (server, token) = requireServerCredentials(serverId)
         val resp = restClient.getSessionCommands(server.baseUrl, token, sessionId)
         val flow = commandsFlowFor(serverId, sessionId)
-        if (resp.commands.isNotEmpty() || flow.value.isEmpty()) {
+        if (resp.commands.isNotEmpty()) {
+            flow.value = resp.commands
+            recordServerCommandTemplate(serverId, resp.commands)
+        } else if (flow.value.isEmpty()) {
             flow.value = resp.commands
         }
         flow.value
@@ -2789,6 +2852,9 @@ class AgyRepository(
                     ?: ChatEventAccumulator.extractAvailableCommands(envelope.payload)
                 if (commands != null) {
                     commandsFlowFor(serverId, envelope.sessionId).value = commands
+                    if (commands.isNotEmpty()) {
+                        recordServerCommandTemplate(serverId, commands)
+                    }
                 }
             }
 
@@ -3043,6 +3109,7 @@ class AgyRepository(
         private const val KEY_RECENT_MODEL_PREFIX = "recent_model_"
         private const val KEY_RECENT_THINKING_PREFIX = "recent_thinking_"
         private const val KEY_CONFIG_TEMPLATE_PREFIX = "config_template_v1_"
+        private const val KEY_COMMAND_TEMPLATE_PREFIX = "command_template_v1_"
         private const val KEY_CHILD_SESSION_REGISTRY = "child_session_registry_v1"
         private const val CHILD_REGISTRY_SEPARATOR = "\u001F"
         private const val ATTACHMENT_PREVIEW_CACHE_DIR = "attachment_previews"
@@ -3167,6 +3234,67 @@ class AgyRepository(
             prefs.edit().remove("$KEY_CONFIG_TEMPLATE_PREFIX$cleanServerId").apply()
         }
 
+        internal fun normalizeCommandTemplate(commands: List<SlashCommandItem>): List<SlashCommandItem> {
+            if (commands.isEmpty()) return emptyList()
+            val seen = HashSet<String>(commands.size)
+            val normalized = ArrayList<SlashCommandItem>(commands.size)
+            for (cmd in commands) {
+                val bare = cmd.bareName
+                if (bare.isEmpty()) continue
+                if (seen.add(bare.lowercase())) {
+                    normalized.add(
+                        SlashCommandItem(
+                            name = bare,
+                            description = cmd.description.trim(),
+                            inputHint = cmd.inputHint.trim()
+                        )
+                    )
+                }
+            }
+            return normalized
+        }
+
+        internal fun loadCommandTemplatesFromPrefs(prefs: SharedPreferences): Map<String, List<SlashCommandItem>> {
+            val all = runCatching { prefs.all }.getOrNull().orEmpty()
+            if (all.isEmpty()) return emptyMap()
+            return buildMap {
+                for ((key, value) in all) {
+                    if (!key.startsWith(KEY_COMMAND_TEMPLATE_PREFIX)) continue
+                    val serverId = key.removePrefix(KEY_COMMAND_TEMPLATE_PREFIX).trim()
+                    if (serverId.isEmpty()) continue
+                    val rawJson = value as? String ?: continue
+                    val decoded = runCatching {
+                        AgyJson.decodeFromString(ListSerializer(SlashCommandItem.serializer()), rawJson)
+                    }.getOrNull() ?: continue
+                    val normalized = normalizeCommandTemplate(decoded)
+                    if (normalized.isNotEmpty()) {
+                        put(serverId, normalized)
+                    }
+                }
+            }
+        }
+
+        internal fun persistCommandTemplateToPrefs(
+            prefs: SharedPreferences,
+            serverId: String,
+            commands: List<SlashCommandItem>
+        ) {
+            val cleanServerId = serverId.trim()
+            if (cleanServerId.isEmpty()) return
+            val normalized = normalizeCommandTemplate(commands)
+            if (normalized.isEmpty()) return
+            val encoded = runCatching {
+                AgyJson.encodeToString(ListSerializer(SlashCommandItem.serializer()), normalized)
+            }.getOrNull() ?: return
+            prefs.edit().putString("$KEY_COMMAND_TEMPLATE_PREFIX$cleanServerId", encoded).apply()
+        }
+
+        internal fun removeCommandTemplateFromPrefs(prefs: SharedPreferences, serverId: String) {
+            val cleanServerId = serverId.trim()
+            if (cleanServerId.isEmpty()) return
+            prefs.edit().remove("$KEY_COMMAND_TEMPLATE_PREFIX$cleanServerId").apply()
+        }
+
         internal fun shouldSyncRecentConfigFromServer(
             serverId: String,
             manuallySelectedServers: Set<String>
@@ -3177,10 +3305,15 @@ class AgyRepository(
             info: ServerInfo,
             manuallySelectedServers: Set<String>,
             onRecordTemplate: (SessionConfigOptions) -> Unit,
-            onSaveRecentConfig: (model: String?, thinkingLevel: String?) -> Unit
+            onSaveRecentConfig: (model: String?, thinkingLevel: String?) -> Unit,
+            onRecordCommands: (List<SlashCommandItem>) -> Unit = {}
         ) {
             info.configTemplate?.takeIf { it.hasAnyOptions }?.let { template ->
                 onRecordTemplate(template.toSessionConfigOptions())
+            }
+            val normalizedCommands = normalizeCommandTemplate(info.availableCommands)
+            if (normalizedCommands.isNotEmpty()) {
+                onRecordCommands(normalizedCommands)
             }
             info.recentConfig?.takeIf { it.hasAny }?.let { serverRecent ->
                 if (shouldSyncRecentConfigFromServer(serverId, manuallySelectedServers)) {

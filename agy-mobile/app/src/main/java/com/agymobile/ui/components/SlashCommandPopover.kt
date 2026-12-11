@@ -14,6 +14,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -31,6 +32,8 @@ import androidx.compose.ui.unit.dp
 import com.agymobile.model.SlashCommandItem
 import com.agymobile.ui.theme.AgyTheme
 
+internal const val COLD_DRAFT_SLASH_EMPTY_HINT = "暂无可用斜杠命令，请点击右上角刷新或发送首条消息同步。"
+
 /**
  * Sleek monochrome floating popover displayed directly above the chat composer when the user
  * types `/` at the start of the input. Renders inline inside the composer column so it never
@@ -41,9 +44,11 @@ fun SlashCommandPopover(
     commands: List<SlashCommandItem>,
     onSelect: (SlashCommandItem) -> Unit,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    emptyHint: String? = null,
+    onRefresh: (() -> Unit)? = null
 ) {
-    if (commands.isEmpty()) return
+    if (commands.isEmpty() && emptyHint.isNullOrBlank()) return
 
     val agyColors = AgyTheme.colors
 
@@ -70,11 +75,24 @@ fun SlashCommandPopover(
                     tint = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    text = "斜杠命令（${commands.size}）",
+                    text = if (commands.isNotEmpty()) "斜杠命令（${commands.size}）" else "斜杠命令",
                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f)
                 )
+                if (commands.isEmpty() && onRefresh != null) {
+                    IconButton(
+                        onClick = onRefresh,
+                        modifier = Modifier.size(24.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Refresh,
+                            contentDescription = "刷新斜杠命令",
+                            modifier = Modifier.size(14.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
                 IconButton(
                     onClick = onDismiss,
                     modifier = Modifier.size(24.dp)
@@ -93,19 +111,28 @@ fun SlashCommandPopover(
                 color = MaterialTheme.colorScheme.outlineVariant
             )
 
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 220.dp)
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 6.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                commands.forEach { cmd ->
-                    SlashCommandRow(
-                        command = cmd,
-                        onClick = { onSelect(cmd) }
-                    )
+            if (commands.isEmpty()) {
+                Text(
+                    text = emptyHint.orEmpty(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                )
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 220.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    commands.forEach { cmd ->
+                        SlashCommandRow(
+                            command = cmd,
+                            onClick = { onSelect(cmd) }
+                        )
+                    }
                 }
             }
         }

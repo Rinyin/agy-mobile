@@ -29,6 +29,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.AutoAwesome
@@ -209,6 +210,7 @@ fun ComposerPlusMenuPopup(
     initialPage: ComposerPlusMenuPage = ComposerPlusMenuPage.ROOT,
     hasSession: Boolean,
     canAttach: Boolean = hasSession,
+    canInsertSlashCommand: Boolean = canAttach,
     activeSession: SessionSummary?,
     sessionConfig: SessionConfigOptions,
     draftMode: String? = null,
@@ -220,6 +222,7 @@ fun ComposerPlusMenuPopup(
     onSelectMode: (String) -> Unit,
     onRefreshOptions: () -> Unit,
     onOpenQuota: () -> Unit = {},
+    onInsertSlashCommand: (() -> Unit)? = null,
     hasProject: Boolean = false,
     dirtyCount: Int = 0,
     hasBranches: Boolean = false,
@@ -385,6 +388,19 @@ fun ComposerPlusMenuPopup(
                                 enabled = true,
                                 onClick = { page = ComposerPlusMenuPage.MODE }
                             )
+                            if (onInsertSlashCommand != null) {
+                                PlusMenuRootRow(
+                                    icon = Icons.Filled.Terminal,
+                                    label = "斜杠命令",
+                                    trailingValue = "/",
+                                    showChevron = false,
+                                    enabled = canInsertSlashCommand,
+                                    onClick = {
+                                        onDismiss()
+                                        onInsertSlashCommand()
+                                    }
+                                )
+                            }
 
                             // Secondary session & workspace utilities (only rendered when applicable)
                             val showDiff = hasProject && onOpenDiff != null

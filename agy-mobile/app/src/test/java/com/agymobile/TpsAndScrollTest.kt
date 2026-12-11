@@ -8,7 +8,11 @@ import com.agymobile.model.EventEnvelope
 import com.agymobile.model.EventType
 import com.agymobile.model.SessionMetrics
 import com.agymobile.model.TurnMetrics
+import com.agymobile.ui.screens.ScrollFollowSignal
+import com.agymobile.ui.screens.StickyBottomScrollState
 import com.agymobile.ui.screens.hasScrollableTailOverflow
+import com.agymobile.ui.screens.shouldFollowTailOnSignal
+import com.agymobile.ui.screens.shouldShowJumpToBottom
 import kotlinx.serialization.json.JsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -273,5 +277,164 @@ class TpsAndScrollTest {
                 thresholdPx = thresholdPx
             )
         )
+    }
+
+    @Test
+    fun `sticky bottom state stays pinned on new messages, tail height growth, and tall single-frame bursts`() {
+        val viewportEnd = 2000
+        val afterPadding = 42
+        val contentEnd = viewportEnd - afterPadding // 1958
+
+        var state = StickyBottomScrollState()
+        assertTrue(state.isPinnedToBottom)
+
+        // Short list fitting completely inside viewport stays pinned without forcing a redundant scroll.
+        assertFalse(
+            shouldFollowTailOnSignal(
+                ScrollFollowSignal(
+                    isPinned = state.isPinnedToBottom,
+                    hasCompletedInitial = state.hasCompletedInitialScroll,
+                    entriesCount = 2,
+                    totalItemsCount = 3,
+                    lastVisibleIndex = 2,
+                    lastVisibleBottomPx = 900,
+                    viewportEndOffsetPx = viewportEnd,
+                    afterContentPaddingPx = afterPadding,
+                    canScrollForward = false,
+                    isUserScrollInProgress = false
+                )
+            )
+        )
+        state = state.onInitialScrollSettled()
+        assertTrue(state.isPinnedToBottom)
+
+        // Incremental streaming growth on the tail pushes bottom_spacer past contentEnd -> follow immediately.
+        assertTrue(
+            shouldFollowTailOnSignal(
+                ScrollFollowSignal(
+                    isPinned = state.isPinnedToBottom,
+                    hasCompletedInitial = state.hasCompletedInitialScroll,
+                    entriesCount = 2,
+                    totalItemsCount = 3,
+                    lastVisibleIndex = 2,
+                    lastVisibleBottomPx = contentEnd + 48,
+                    viewportEndOffsetPx = viewportEnd,
+                    afterContentPaddingPx = afterPadding,
+                    canScrollForward = true,
+                    isUserScrollInProgress = false
+                )
+            )
+        )
+
+        // Tall single-frame burst pushing bottom_spacer completely offscreen must NOT unpin when user did not scroll up.
+        state = state.onScrollPositionSample(
+            hasOverflow = true,
+            isScrollInProgress = false,
+            canScrollBackward = true
+        )
+        assertTrue(state.isPinnedToBottom)
+        assertFalse(shouldShowJumpToBottom(state, hasOverflow = true))
+        assertTrue(
+            shouldFollowTailOnSignal(
+                ScrollFollowSignal(
+                    isPinned = state.isPinnedToBottom,
+                    hasCompletedInitial = state.hasCompletedInitialScroll,
+                    entriesCount = 3,
+                    totalItemsCount = 4,
+                    lastVisibleIndex = 2, // bottom_spacer pushed offscreen by large chunk/new item
+                    lastVisibleBottomPx = contentEnd + 1200,
+                    viewportEndOffsetPx = viewportEnd,
+                    afterContentPaddingPx = afterPadding,
+                    canScrollForward = true,
+                    isUserScrollInProgress = false
+                )
+            )
+        )
+    }
+
+    @Test
+    fun `sticky bottom state unpins immediately on upward user drag, ignores streaming while unpinned, and re-pins at bottom or jump`() {
+        var state = StickyBottomScrollState().onInitialScrollSettled()
+
+        // First pixel of upward drag (still inside bottom threshold where hasOverflow is momentarily false)
+        // must immediately unpin and stay unpinned while the upward drag is active.
+        state = state.onUserScrollAway()
+        assertFalse(state.isPinnedToBottom)
+        state = state.onScrollPositionSample(
+            hasOverflow = false,
+            isScrollInProgress = true,
+            canScrollBackward = true
+        )
+        assertFalse(state.isPinnedToBottom)
+
+        // User stops scrolling further up above the threshold -> remains unpinned and exposes jump button.
+        state = state.onScrollPositionSample(
+            hasOverflow = true,
+            isScrollInProgress = false,
+            canScrollBackward = true
+        )
+        assertFalse(state.isPinnedToBottom)
+        assertTrue(shouldShowJumpToBottom(state, hasOverflow = true))
+
+        // Incoming items or streaming height growth while unpinned must NOT trigger auto-scroll.
+        assertFalse(
+            shouldFollowTailOnSignal(
+                ScrollFollowSignal(
+                    isPinned = state.isPinnedToBottom,
+                    hasCompletedInitial = state.hasCompletedInitialScroll,
+                    entriesCount = 10,
+                    totalItemsCount = 11,
+                    lastVisibleIndex = 6,
+                    lastVisibleBottomPx = 1958,
+                    viewportEndOffsetPx = 2000,
+                    afterContentPaddingPx = 42,
+                    canScrollForward = true,
+                    isUserScrollInProgress = false
+                )
+            )
+        )
+
+        // Manually scrolling back down within bottom tolerance re-pins immediately.
+        state = state.onUserScrollTowardBottom()
+        state = state.onScrollPositionSample(
+            hasOverflow = false,
+            isScrollInProgress = true,
+            canScrollBackward = true
+        )
+        assertTrue(state.isPinnedToBottom)
+        assertFalse(shouldShowJumpToBottom(state, hasOverflow = false))
+
+        // Active drag still suppresses programmatic scroll on the exact frame the finger is down.
+        assertFalse(
+            shouldFollowTailOnSignal(
+                ScrollFollowSignal(
+                    isPinned = true,
+                    hasCompletedInitial = true,
+                    entriesCount = 10,
+                    totalItemsCount = 11,
+                    lastVisibleIndex = 10,
+                    lastVisibleBottomPx = 1990,
+                    viewportEndOffsetPx = 2000,
+                    afterContentPaddingPx = 42,
+                    canScrollForward = true,
+                    isUserScrollInProgress = true
+                )
+            )
+        )
+
+        // Explicit jump-to-bottom and send-prompt both re-pin.
+        state = state.onUserScrollAway().onJumpToBottom()
+        assertTrue(state.isPinnedToBottom)
+
+        state = state.onUserScrollAway().onUserSendPrompt()
+        assertTrue(state.isPinnedToBottom)
+
+        // Collapsing content so nothing remains above or below also re-pins cleanly.
+        state = state.onUserScrollAway().onScrollPositionSample(
+            hasOverflow = false,
+            isScrollInProgress = true,
+            canScrollBackward = false
+        )
+        assertTrue(state.isPinnedToBottom)
     }
 }

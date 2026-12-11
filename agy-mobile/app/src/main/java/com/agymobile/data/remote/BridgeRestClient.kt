@@ -49,6 +49,7 @@ import com.agymobile.model.PendingPermissionWire
 import com.agymobile.model.PendingPermissionsResponse
 import com.agymobile.model.PluginListResponse
 import com.agymobile.model.PrewarmSessionRequest
+import com.agymobile.model.PrewarmSessionResponse
 import com.agymobile.model.ProjectFilesResponse
 import com.agymobile.model.ProjectSummary
 import com.agymobile.model.ProjectsListResponse
@@ -260,7 +261,23 @@ class BridgeRestClient(
         token: String,
         projectId: String,
         sandbox: Boolean = false
-    ): Boolean {
+    ): Boolean = prewarmSessionWithResult(
+        baseUrl = baseUrl,
+        token = token,
+        projectId = projectId,
+        sandbox = sandbox
+    ).supported
+
+    /**
+     * Same best-effort warm-pool hint as [prewarmSession], additionally parsing the optional
+     * top-level `available_commands` array when returned by newer `agy-bridge` versions.
+     */
+    internal suspend fun prewarmSessionWithResult(
+        baseUrl: String,
+        token: String,
+        projectId: String,
+        sandbox: Boolean = false
+    ): PrewarmSessionResult {
         val url = buildUrl(baseUrl, "api", "v1", "sessions", "prewarm")
         val payload = AgyJson.encodeToString(
             PrewarmSessionRequest.serializer(),
@@ -270,18 +287,21 @@ class BridgeRestClient(
             )
         )
         return try {
-            executeJsonRequest(
+            val body = executeJsonRequest(
                 Request.Builder()
                     .url(url)
                     .post(payload.toRequestBody(JSON_MEDIA_TYPE))
                     .bearer(token)
                     .build()
             )
-            true
+            PrewarmSessionResult(
+                supported = true,
+                availableCommands = parsePrewarmAvailableCommands(body)
+            )
         } catch (e: BridgeApiException) {
-            e.httpStatus != 404 && e.httpStatus != 405
+            PrewarmSessionResult(supported = e.httpStatus != 404 && e.httpStatus != 405)
         } catch (ignored: IOException) {
-            true
+            PrewarmSessionResult(supported = true)
         }
     }
 
@@ -1409,5 +1429,18 @@ class BridgeRestClient(
             .writeTimeout(30, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
+
+        internal fun parsePrewarmAvailableCommands(rawBody: String): List<SlashCommandItem> {
+            val trimmed = rawBody.trim()
+            if (!trimmed.startsWith("{")) return emptyList()
+            return runCatching {
+                AgyJson.decodeFromString(PrewarmSessionResponse.serializer(), trimmed).availableCommands
+            }.getOrDefault(emptyList())
+        }
     }
 }
+
+internal data class PrewarmSessionResult(
+    val supported: Boolean,
+    val availableCommands: List<SlashCommandItem> = emptyList()
+)

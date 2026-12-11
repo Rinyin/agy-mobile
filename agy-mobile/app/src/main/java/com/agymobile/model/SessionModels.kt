@@ -1213,6 +1213,13 @@ data class PrewarmSessionRequest(
 )
 
 @Serializable
+data class PrewarmSessionResponse(
+    @SerialName("available_commands")
+    @JsonNames("availableCommands", "commands")
+    val availableCommands: List<SlashCommandItem> = emptyList()
+)
+
+@Serializable
 data class CreateSessionResponse(
     @SerialName("session")
     val session: SessionSummary? = null,
