@@ -250,7 +250,7 @@ pub fn show_native_notification(
 
     app.notification()
         .builder()
-        .title(if title.is_empty() { "Antigravity" } else { title })
+        .title(if title.is_empty() { "Tern" } else { title })
         .body(body)
         .show()
         .map_err(|e| format!("Failed to display notification: {e}"))

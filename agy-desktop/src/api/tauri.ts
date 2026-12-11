@@ -386,7 +386,7 @@ export async function showNativeNotification(payload: NativeNotificationPayload)
     return;
   }
   if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-    new Notification(payload.title, { body: payload.body, tag: payload.tag });
+    new Notification(payload.title, { body: payload.body, tag: payload.tag, icon: '/tern.svg' });
   }
 }
 

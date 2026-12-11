@@ -7,7 +7,7 @@ use tauri::{AppHandle, Emitter, Manager, Wry};
 
 use crate::AppState;
 
-const TRAY_ID: &str = "antigravity-tray";
+const TRAY_ID: &str = "tern-tray";
 const MENU_SHOW_HIDE: &str = "tray_show_hide";
 const MENU_STATUS: &str = "tray_status";
 const MENU_PAIRING: &str = "tray_open_pairing";
@@ -43,7 +43,7 @@ impl TrayState {
 
     pub fn update_badge(&self, payload: &TrayBadgePayload) -> Result<(), String> {
         let label = format_tray_status(payload.running_count, payload.pending_permissions);
-        let tooltip = format!("Antigravity — {label}");
+        let tooltip = format!("Tern — {label}");
         let guard = self.inner.lock().map_err(|_| "Tray state lock poisoned")?;
         if let Some(ref ctrl) = *guard {
             let _ = ctrl.status_item.set_text(&label);
@@ -65,7 +65,7 @@ pub fn format_tray_status(running_count: u32, pending_permissions: u32) -> Strin
 }
 
 pub fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
-    let show_hide = MenuItem::with_id(app, MENU_SHOW_HIDE, "Show / Hide Antigravity", true, None::<&str>)
+    let show_hide = MenuItem::with_id(app, MENU_SHOW_HIDE, "Show / Hide Tern", true, None::<&str>)
         .map_err(|e| format!("Tray show/hide item: {e}"))?;
     let status_item = MenuItem::with_id(app, MENU_STATUS, "Idle", false, None::<&str>)
         .map_err(|e| format!("Tray status item: {e}"))?;
@@ -73,7 +73,7 @@ pub fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
     let open_pairing = MenuItem::with_id(app, MENU_PAIRING, "Open Local Pairing QR", true, None::<&str>)
         .map_err(|e| format!("Tray pairing item: {e}"))?;
     let sep2 = PredefinedMenuItem::separator(app).map_err(|e| format!("Tray sep2: {e}"))?;
-    let quit = MenuItem::with_id(app, MENU_QUIT, "Quit Antigravity", true, None::<&str>)
+    let quit = MenuItem::with_id(app, MENU_QUIT, "Quit Tern", true, None::<&str>)
         .map_err(|e| format!("Tray quit item: {e}"))?;
 
     let menu = MenuBuilder::new(app)
@@ -86,7 +86,7 @@ pub fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
 
     let tray = TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
-        .tooltip("Antigravity — Idle")
+        .tooltip("Tern — Idle")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {

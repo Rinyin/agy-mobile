@@ -173,7 +173,7 @@ object NotificationHelper {
         }
 
         return NotificationCompat.Builder(context, PermissionNotificationPolicy.CHANNEL_MONITOR)
-            .setSmallIcon(R.drawable.ic_notification)
+            .setSmallIcon(R.drawable.ic_stat_tern)
             .setContentTitle("Tern 远程任务监控")
             .setContentText(contentText)
             .setOngoing(true)
@@ -199,14 +199,14 @@ object NotificationHelper {
         val openReviewIntent = createOpenPermissionPendingIntent(context, permission, notifId)
 
         val publicFallback = NotificationCompat.Builder(context, plan.channelId)
-            .setSmallIcon(R.drawable.ic_notification)
+            .setSmallIcon(R.drawable.ic_stat_tern)
             .setContentTitle(if (plan.isHighRisk) "Tern 高危操作待审阅" else "Tern 权限待审批")
             .setContentText("解锁手机以查看详情并审批")
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .build()
 
         val builder = NotificationCompat.Builder(context, plan.channelId)
-            .setSmallIcon(R.drawable.ic_notification)
+            .setSmallIcon(R.drawable.ic_stat_tern)
             .setContentTitle(plan.title)
             .setContentText(plan.body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(plan.body))
@@ -257,7 +257,7 @@ object NotificationHelper {
         val openReviewIntent = createOpenPermissionPendingIntent(context, permission, notifId)
 
         val notification = NotificationCompat.Builder(context, PermissionNotificationPolicy.CHANNEL_PERM_HIGH)
-            .setSmallIcon(R.drawable.ic_notification)
+            .setSmallIcon(R.drawable.ic_stat_tern)
             .setContentTitle("快捷审批失败，请打开 App 处理")
             .setContentText("${permission.title}：$errorMessage")
             .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -300,7 +300,7 @@ object NotificationHelper {
 
         val title = if (failed) "任务异常结束：$sessionTitle" else "任务已完成：$sessionTitle"
         val notification = NotificationCompat.Builder(context, PermissionNotificationPolicy.CHANNEL_TASK_DONE)
-            .setSmallIcon(R.drawable.ic_notification)
+            .setSmallIcon(R.drawable.ic_stat_tern)
             .setContentTitle(title)
             .setContentText(detail.ifBlank { if (failed) "请打开 App 查看详情" else "Agent 已完成本轮回复" })
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
