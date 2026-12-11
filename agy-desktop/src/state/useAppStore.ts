@@ -972,6 +972,8 @@ const initialStreamSeqByServer = new Map<string, number>();
 const snapshotSeqByServer = new Map<string, number>();
 const lastAckedSeqByServer = new Map<string, number>();
 const dbEpochByServer = new Map<string, string>();
+const serverEpochGenerationByServer = new Map<string, object>();
+const serverRefreshLoads = new Map<string, object>();
 let dbEpochHydrated = false;
 const wsPendingConnByServer = new Map<string, { baseUrl: string; token: string }>();
 const wsConnectedByServer = new Map<string, { baseUrl: string; token: string }>();
@@ -982,6 +984,7 @@ const MARK_READ_DEBOUNCE_MS = 400;
 const markReadTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const lastSentReadSeqBySession = new Map<string, number>();
 const sessionReadUnsupportedServers = new Set<string>();
+const readCursorGenerationByServer = new Map<string, object>();
 const lastDraftSendSessionByServer = new Map<string, string | null>();
 const legacySessionRefreshes = new Map<string, Promise<void>>();
 const asyncReqSeq = {
@@ -1053,12 +1056,14 @@ export function getServerDbEpoch(serverId: string): string {
 
 export function resetServerDbEpoch(serverId?: string, opts?: { persist?: boolean }): void {
   if (serverId !== undefined) {
+    serverEpochGenerationByServer.delete(serverId);
     hydrateDbEpochs();
     dbEpochByServer.delete(serverId);
     if (opts?.persist !== false) saveDbEpochs();
     return;
   }
   dbEpochByServer.clear();
+  serverEpochGenerationByServer.clear();
   dbEpochHydrated = false;
   if (opts?.persist) {
     try {
@@ -1077,6 +1082,7 @@ export function getLastDraftSendSessionId(serverId: string): string | null {
 /** Clears debounced read-cursor timers and dedup cache (used on reset/logout/tests). */
 export function resetReadCursorTracking(serverId?: string): void {
   if (serverId !== undefined) {
+    readCursorGenerationByServer.delete(serverId);
     const prefix = `${serverId}::`;
     for (const [k, timer] of Array.from(markReadTimers.entries())) {
       if (k.startsWith(prefix)) {
@@ -1094,31 +1100,45 @@ export function resetReadCursorTracking(serverId?: string): void {
   markReadTimers.clear();
   lastSentReadSeqBySession.clear();
   sessionReadUnsupportedServers.clear();
+  readCursorGenerationByServer.clear();
 }
 
-function applySessionReadFields(
-  list: SessionSummary[],
-  sessionId: string,
-  fields: {
-    last_read_seq?: number;
-    latest_seq?: number;
-    has_unread?: boolean;
-    pending_permission_count?: number;
-    attention_state?: AttentionState;
-  }
-): SessionSummary[] {
-  const idx = list.findIndex((item) => item.session_id === sessionId);
-  if (idx < 0) return list;
-  const cur = list[idx];
-  const nextLastRead = fields.last_read_seq !== undefined ? fields.last_read_seq : cur.last_read_seq;
-  const nextLatest = fields.latest_seq !== undefined ? fields.latest_seq : cur.latest_seq;
-  const nextHasUnread = fields.has_unread !== undefined ? fields.has_unread : cur.has_unread;
+type SessionReadFields = Pick<
+  SessionSummary,
+  'last_read_seq' | 'latest_seq' | 'has_unread' | 'pending_permission_count' | 'attention_state'
+>;
+
+/** Merge read snapshots within one database epoch, regardless of response ordering. */
+export function mergeSessionReadFields(cur: SessionSummary, fields: SessionReadFields): SessionSummary {
+  const nextLastRead =
+    fields.last_read_seq !== undefined || cur.last_read_seq !== undefined
+      ? Math.max(cur.last_read_seq ?? 0, fields.last_read_seq ?? 0)
+      : undefined;
+  const nextLatest =
+    fields.latest_seq !== undefined || cur.latest_seq !== undefined
+      ? Math.max(cur.latest_seq ?? 0, fields.latest_seq ?? 0)
+      : undefined;
+  const nextHasUnread =
+    nextLatest !== undefined
+      ? nextLatest > (nextLastRead ?? 0)
+      : fields.has_unread ?? cur.has_unread;
   const nextPermCount =
     fields.pending_permission_count !== undefined
       ? fields.pending_permission_count
       : cur.pending_permission_count;
-  const nextAttention =
-    fields.attention_state !== undefined ? fields.attention_state : cur.attention_state;
+  const attention = fields.attention_state ?? cur.attention_state;
+  const nextAttention: AttentionState | undefined =
+    (nextPermCount ?? 0) > 0 || cur.attention_state === 'permission_pending' || attention === 'permission_pending'
+      ? 'permission_pending'
+      : cur.status === 'error' || cur.attention_state === 'error' || attention === 'error'
+        ? 'error'
+        : cur.status === 'running' || cur.attention_state === 'running' || attention === 'running'
+          ? 'running'
+          : nextHasUnread === true
+            ? 'unread_done'
+            : nextHasUnread === false || attention === 'unread_done'
+              ? 'idle'
+              : attention;
   if (
     cur.last_read_seq === nextLastRead &&
     cur.latest_seq === nextLatest &&
@@ -1126,10 +1146,9 @@ function applySessionReadFields(
     cur.pending_permission_count === nextPermCount &&
     cur.attention_state === nextAttention
   ) {
-    return list;
+    return cur;
   }
-  const next = [...list];
-  next[idx] = {
+  return {
     ...cur,
     ...(nextLastRead !== undefined ? { last_read_seq: nextLastRead } : {}),
     ...(nextLatest !== undefined ? { latest_seq: nextLatest } : {}),
@@ -1137,10 +1156,24 @@ function applySessionReadFields(
     ...(nextPermCount !== undefined ? { pending_permission_count: nextPermCount } : {}),
     ...(nextAttention !== undefined ? { attention_state: nextAttention } : {}),
   };
+}
+
+function applySessionReadFields(
+  list: SessionSummary[],
+  sessionId: string,
+  fields: SessionReadFields
+): SessionSummary[] {
+  const idx = list.findIndex((item) => item.session_id === sessionId);
+  if (idx < 0) return list;
+  const merged = mergeSessionReadFields(list[idx], fields);
+  if (merged === list[idx]) return list;
+  const next = [...list];
+  next[idx] = merged;
   return next;
 }
 
 function clearServerModuleCaches(serverId: string): void {
+  serverEpochGenerationByServer.delete(serverId);
   const prefix = `${serverId}::`;
   for (const k of Array.from(accumulators.keys())) {
     if (k.startsWith(prefix)) accumulators.delete(k);
@@ -1154,6 +1187,12 @@ function clearServerModuleCaches(serverId: string): void {
   resetReadCursorTracking(serverId);
 }
 
+function getServerEpochGeneration(serverId: string): object {
+  const generation = serverEpochGenerationByServer.get(serverId) ?? {};
+  serverEpochGenerationByServer.set(serverId, generation);
+  return generation;
+}
+
 function reconcileServerEpochAndSeq(
   serverId: string,
   incomingEpoch: unknown,
@@ -1165,10 +1204,13 @@ function reconcileServerEpochAndSeq(
   const epochChanged = Boolean(cleanEpoch && prevEpoch && cleanEpoch !== prevEpoch);
   const currentAck = getServerLastAckedSeq(serverId);
   const numLatest = typeof latestSeq === 'number' ? latestSeq : Number.NaN;
+  // A REST snapshot may lag live WS events; matching epochs are authoritative.
   const seqRegressed =
+    !(cleanEpoch && prevEpoch) &&
     Number.isSafeInteger(numLatest) && numLatest >= 0 && currentAck > 0 && numLatest < currentAck;
 
   if (cleanEpoch && cleanEpoch !== prevEpoch) {
+    serverEpochGenerationByServer.delete(serverId);
     dbEpochByServer.set(serverId, cleanEpoch);
     saveDbEpochs();
   }
@@ -2781,47 +2823,23 @@ export const useAppStore = create<AppState>((set, get) => {
         continue;
       }
 
-      if (envelope.type === 'session.read') {
+      if (envelope.type === 'session.read' || envelope.type === 'session.read_updated') {
         const targetSid = String(payload.session_id ?? sid);
         if (targetSid) {
           const targetKey = sessionKey(serverId, targetSid);
           const list = sessionsByServer[serverId] ?? [];
-          const idx = list.findIndex((item) => item.session_id === targetSid);
-          if (idx >= 0) {
-            const cur = list[idx];
-            const nextLastRead =
-              typeof payload.last_read_seq === 'number' ? payload.last_read_seq : cur.last_read_seq;
-            const nextLatest =
-              typeof payload.latest_seq === 'number' ? payload.latest_seq : cur.latest_seq;
-            const nextHasUnread =
-              typeof payload.has_unread === 'boolean' ? payload.has_unread : cur.has_unread;
-            const nextPermCount =
-              typeof payload.pending_permission_count === 'number'
-                ? payload.pending_permission_count
-                : cur.pending_permission_count;
-            const nextAttention =
-              typeof payload.attention_state === 'string'
-                ? (payload.attention_state as AttentionState)
-                : cur.attention_state;
-            if (
-              cur.last_read_seq !== nextLastRead ||
-              cur.latest_seq !== nextLatest ||
-              cur.has_unread !== nextHasUnread ||
-              cur.pending_permission_count !== nextPermCount ||
-              cur.attention_state !== nextAttention
-            ) {
-              const nextList = [...list];
-              nextList[idx] = {
-                ...cur,
-                ...(nextLastRead !== undefined ? { last_read_seq: nextLastRead } : {}),
-                ...(nextLatest !== undefined ? { latest_seq: nextLatest } : {}),
-                ...(nextHasUnread !== undefined ? { has_unread: nextHasUnread } : {}),
-                ...(nextPermCount !== undefined ? { pending_permission_count: nextPermCount } : {}),
-                ...(nextAttention !== undefined ? { attention_state: nextAttention } : {}),
-              };
-              sessionsByServer = { ...sessionsByServer, [serverId]: nextList };
-              sessionsChanged = true;
-            }
+          const nextList = applySessionReadFields(list, targetSid, {
+            last_read_seq: typeof payload.last_read_seq === 'number' ? payload.last_read_seq : undefined,
+            latest_seq: typeof payload.latest_seq === 'number' ? payload.latest_seq : undefined,
+            has_unread: typeof payload.has_unread === 'boolean' ? payload.has_unread : undefined,
+            pending_permission_count:
+              typeof payload.pending_permission_count === 'number' ? payload.pending_permission_count : undefined,
+            attention_state:
+              typeof payload.attention_state === 'string' ? (payload.attention_state as AttentionState) : undefined,
+          });
+          if (nextList !== list) {
+            sessionsByServer = { ...sessionsByServer, [serverId]: nextList };
+            sessionsChanged = true;
           }
           if (
             typeof payload.last_read_seq === 'number' &&
@@ -2829,7 +2847,8 @@ export const useAppStore = create<AppState>((set, get) => {
           ) {
             lastSentReadSeqBySession.set(targetKey, payload.last_read_seq);
           }
-          if (payload.has_unread === false && unreadBySession[targetKey]) {
+          const mergedSession = nextList.find((item) => item.session_id === targetSid);
+          if (mergedSession?.has_unread === false && unreadBySession[targetKey]) {
             if (unreadBySession === state.unreadBySession) {
               unreadBySession = { ...unreadBySession };
             }
@@ -4083,6 +4102,8 @@ export const useAppStore = create<AppState>((set, get) => {
       snapshotSeqByServer.clear();
       lastAckedSeqByServer.clear();
       dbEpochByServer.clear();
+      serverEpochGenerationByServer.clear();
+      serverRefreshLoads.clear();
       dbEpochHydrated = false;
       wsPendingConnByServer.clear();
       wsConnectedByServer.clear();
@@ -4364,6 +4385,8 @@ export const useAppStore = create<AppState>((set, get) => {
         );
         const alreadySent = lastSentReadSeqBySession.get(key) ?? -1;
         if (!opts?.force && seqToSend > 0 && seqToSend <= alreadySent) return;
+        const readGeneration = readCursorGenerationByServer.get(serverId) ?? {};
+        readCursorGenerationByServer.set(serverId, readGeneration);
         lastSentReadSeqBySession.set(key, seqToSend);
         try {
           const res = await bridgeClient.markSessionRead(
@@ -4371,6 +4394,7 @@ export const useAppStore = create<AppState>((set, get) => {
             sessionId,
             seqToSend > 0 ? seqToSend : undefined
           );
+          if (readCursorGenerationByServer.get(serverId) !== readGeneration) return;
           if (
             typeof res.last_read_seq === 'number' &&
             res.last_read_seq > (lastSentReadSeqBySession.get(key) ?? -1)
@@ -4386,7 +4410,8 @@ export const useAppStore = create<AppState>((set, get) => {
               pending_permission_count: res.pending_permission_count,
               attention_state: res.attention_state,
             });
-            const clearFlag = res.has_unread === false && Boolean(s.unreadBySession[key]);
+            const mergedSession = nextList.find((item) => item.session_id === sessionId);
+            const clearFlag = mergedSession?.has_unread === false && Boolean(s.unreadBySession[key]);
             if (nextList === prevList && !clearFlag) return {};
             const nextUnread = clearFlag ? { ...s.unreadBySession } : s.unreadBySession;
             if (clearFlag) delete nextUnread[key];
@@ -4398,6 +4423,7 @@ export const useAppStore = create<AppState>((set, get) => {
             };
           });
         } catch (err) {
+          if (readCursorGenerationByServer.get(serverId) !== readGeneration) return;
           const status =
             err instanceof BridgeApiError
               ? err.status
@@ -4533,6 +4559,17 @@ export const useAppStore = create<AppState>((set, get) => {
       if (before.demoMode) return;
       const target = getTarget(before.servers, serverId);
       if (!target) return;
+      let epochGeneration = getServerEpochGeneration(serverId);
+      const refreshIdentity = {};
+      serverRefreshLoads.set(serverId, refreshIdentity);
+      const isCurrentRefresh = () => {
+        const currentTarget = getTarget(get().servers, serverId);
+        return (
+          serverRefreshLoads.get(serverId) === refreshIdentity &&
+          serverEpochGenerationByServer.get(serverId) === epochGeneration &&
+          currentTarget?.baseUrl === target.baseUrl && currentTarget?.token === target.token
+        );
+      };
 
       try {
         // Fetch info, sessions, and permissions first so bridge ACP session/list auto-discovery
@@ -4542,12 +4579,11 @@ export const useAppStore = create<AppState>((set, get) => {
           bridgeClient.listSessions(target),
           bridgeClient.listPendingPermissions(target),
         ]);
+        // Ignore requests superseded by another refresh, epoch change, or target replacement.
+        if (!isCurrentRefresh()) return;
         if (infoRes.status === 'rejected') {
           throw infoRes.reason;
         }
-        // Abort cleanly if the server was removed mid-flight (prevents zombie resurrection).
-        if (!get().servers.some((srv) => srv.id === serverId)) return;
-
         const { info, latencyMs } = infoRes.value;
         const fetchedSessions = sessionsRes.status === 'fulfilled' ? sessionsRes.value : null;
         const fetchedPerms = permsRes.status === 'fulfilled' ? permsRes.value : null;
@@ -4555,15 +4591,17 @@ export const useAppStore = create<AppState>((set, get) => {
           (value) => ({ ok: true as const, value }),
           () => ({ ok: false as const })
         );
-        if (!get().servers.some((srv) => srv.id === serverId)) return;
+        if (!isCurrentRefresh()) return;
         const proxyStatus =
           info.proxy ??
           (await bridgeClient
             .getSystemProxy(target)
             .catch(() => get().servers.find((srv) => srv.id === serverId)?.proxyStatus ?? null));
-        if (!get().servers.some((srv) => srv.id === serverId)) return;
+        if (!isCurrentRefresh()) return;
 
         const epochReset = reconcileServerEpochAndSeq(serverId, info.db_epoch, info.latest_seq);
+        // An accepted response may itself reset the epoch and invalidate earlier requests.
+        epochGeneration = getServerEpochGeneration(serverId);
 
         if (info.agy_ready === false) {
           scheduleAgyReadyPoll(serverId);
@@ -4702,7 +4740,7 @@ export const useAppStore = create<AppState>((set, get) => {
           { force: epochReset }
         );
       } catch (err) {
-        if (!get().servers.some((srv) => srv.id === serverId)) return;
+        if (!isCurrentRefresh()) return;
         wsConnectedByServer.delete(serverId);
         clearAgyReadyPoll(serverId);
         const message = (err as Error).message;
@@ -4730,6 +4768,8 @@ export const useAppStore = create<AppState>((set, get) => {
         if (!isAuth) {
           scheduleReconnect(serverId, get);
         }
+      } finally {
+        if (serverRefreshLoads.get(serverId) === refreshIdentity) serverRefreshLoads.delete(serverId);
       }
     },
 
@@ -4738,14 +4778,24 @@ export const useAppStore = create<AppState>((set, get) => {
       if (before.demoMode) return;
       const target = getTarget(before.servers, serverId);
       if (!target) return;
+      const epochGeneration = getServerEpochGeneration(serverId);
+      const isCurrentSync = () => {
+        const currentTarget = getTarget(get().servers, serverId);
+        return (
+          serverEpochGenerationByServer.get(serverId) === epochGeneration &&
+          currentTarget?.baseUrl === target.baseUrl && currentTarget?.token === target.token
+        );
+      };
       try {
         const fetchedSessions = await bridgeClient.listSessions(
           target,
           opts?.forceSync ? { sync: true } : undefined
         );
+        if (!isCurrentSync()) return;
         const projects = await bridgeClient.listProjects(target).catch(
           () => get().projectsByServer[serverId] ?? []
         );
+        if (!isCurrentSync()) return;
         set((s) => {
           const { sessions, metrics } = reconcileSessionRefresh(serverId, fetchedSessions, before, s);
           const shouldResolveDraft =

@@ -1075,6 +1075,46 @@ func (s *Store) ListSessionEventsAll(ctx context.Context, sessionID string) ([]E
 	return scanEvents(rows)
 }
 
+// StreamSessionEvents visits bounded history without materializing every event.
+// Oversized payloads are omitted by SQLite before crossing into Go memory.
+// A false visitor result stops at an event boundary and reports truncation.
+func (s *Store) StreamSessionEvents(ctx context.Context, sessionID string, maxEvents, maxPayloadBytes int, visit func(Event) bool) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	rows, err := s.readDB().QueryContext(ctx,
+		`SELECT seq, session_id, type, CASE WHEN length(CAST(payload_json AS BLOB)) <= ? THEN payload_json ELSE '' END, created_at, length(CAST(payload_json AS BLOB)) FROM events WHERE session_id = ? AND type NOT IN ('session.created', 'session.deleted', 'session.read') ORDER BY seq ASC LIMIT ?;`,
+		maxPayloadBytes, sessionID, maxEvents+1)
+	if err != nil {
+		return false, fmt.Errorf("stream session events: %w", err)
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		var ev Event
+		var payload string
+		var payloadBytes int
+		if err := rows.Scan(&ev.Seq, &ev.SessionID, &ev.Type, &payload, &ev.Ts, &payloadBytes); err != nil {
+			return false, fmt.Errorf("scan export event: %w", err)
+		}
+		if count >= maxEvents || payloadBytes > maxPayloadBytes {
+			return true, nil
+		}
+		ev.Payload = json.RawMessage(payload)
+		if !visit(ev) {
+			return true, nil
+		}
+		count++
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return false, rows.Err()
+}
+
 // ListSessionEventsUpTo returns events for sessionID with seq <= upToSeq (or all if upToSeq <= 0), ordered ascending.
 func (s *Store) ListSessionEventsUpTo(ctx context.Context, sessionID string, upToSeq int64) ([]Event, error) {
 	if upToSeq <= 0 {

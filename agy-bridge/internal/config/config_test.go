@@ -54,6 +54,22 @@ func TestValidateListenAddress(t *testing.T) {
 	}
 }
 
+func TestValidateListenAddressLocalHostnames(t *testing.T) {
+	for _, host := range []string{"localhost", "localhost.", "app.localhost", "box.ts.net", "host.local", "host.local.", "host.internal", "workstation", "WORKSTATION."} {
+		if err := ValidateListenAddress(host+":8787", false); err != nil {
+			t.Errorf("local hostname %q rejected: %v", host, err)
+		}
+	}
+	for _, host := range []string{"api.example.com", "example.com.", "evil.public.net", "ts.net", "example.com.local.evil", "localhost..", "bad name", "-host", "host-", "*"} {
+		if err := ValidateListenAddress(host+":8787", false); !errors.Is(err, ErrAllInterfacesForbidden) {
+			t.Errorf("hostname %q should require override: %v", host, err)
+		}
+		if err := ValidateListenAddress(host+":8787", true); err != nil {
+			t.Errorf("hostname %q rejected with explicit override: %v", host, err)
+		}
+	}
+}
+
 func TestLoadEnforces0600AndParsesConfig(t *testing.T) {
 	dir := t.TempDir()
 	projDir := filepath.Join(dir, "proj-a")

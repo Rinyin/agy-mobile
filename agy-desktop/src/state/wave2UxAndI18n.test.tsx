@@ -284,8 +284,8 @@ describe('Wave 2 Desktop UX, Chinese Unification & Sync Features', () => {
     const s2 = makeSession({
       session_id: 'sess_unread_2',
       title: '手机端将读的任务',
-      latest_seq: 25,
-      last_read_seq: 5,
+      latest_seq: 100,
+      last_read_seq: 40,
       has_unread: true,
       attention_state: 'unread_done',
     });
@@ -379,6 +379,30 @@ describe('Wave 2 Desktop UX, Chinese Unification & Sync Features', () => {
     // Cross-device `session.read` WS frame from Android immediately clears s2's unread indicator
     expect(wsFrameHandler).toBeDefined();
 
+    useAppStore.setState({ unreadBySession: { 'local::sess_unread_2': true } });
+    wsFrameHandler?.({
+      server_id: 'local',
+      data: JSON.stringify({
+        seq: 0,
+        ts: '2026-12-11T09:04:00Z',
+        session_id: 'sess_unread_2',
+        type: 'session.read_updated',
+        payload: {
+          session_id: 'sess_unread_2',
+          last_read_seq: 90,
+          latest_seq: 90,
+          has_unread: false,
+          attention_state: 'idle',
+        },
+      }),
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120);
+    });
+    expect(useAppStore.getState().sessionsByServer.local?.find((s) => s.session_id === s2.session_id))
+      .toMatchObject({ latest_seq: 100, last_read_seq: 90, has_unread: true, attention_state: 'unread_done' });
+    expect(useAppStore.getState().unreadBySession['local::sess_unread_2']).toBe(true);
+
     act(() => {
       wsFrameHandler?.({
         server_id: 'local',
@@ -389,8 +413,8 @@ describe('Wave 2 Desktop UX, Chinese Unification & Sync Features', () => {
           type: 'session.read',
           payload: {
             session_id: 'sess_unread_2',
-            last_read_seq: 25,
-            latest_seq: 25,
+            last_read_seq: 100,
+            latest_seq: 100,
             has_unread: false,
             attention_state: 'idle',
           },
@@ -407,14 +431,15 @@ describe('Wave 2 Desktop UX, Chinese Unification & Sync Features', () => {
       (s) => s.session_id === 'sess_unread_2'
     );
     expect(updatedS2?.has_unread).toBe(false);
-    expect(updatedS2?.last_read_seq).toBe(25);
+    expect(updatedS2?.last_read_seq).toBe(100);
+    expect(updatedS2?.attention_state).toBe('idle');
     expect(screen.queryByTestId('mark-all-read-btn')).not.toBeInTheDocument();
 
     // Older bridge returning 404 silently stops further read-sync calls without error toasts
     markReadSpy.mockRejectedValueOnce(new BridgeApiError(404, 'NOT_FOUND', 'unsupported'));
     const toastsBefore = useAppStore.getState().toasts.length;
     act(() => {
-      useAppStore.getState().markSessionRead('local', 'sess_unread_2', { seq: 30, immediate: true });
+      useAppStore.getState().markSessionRead('local', 'sess_unread_2', { seq: 130, immediate: true });
     });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(50);
@@ -424,7 +449,7 @@ describe('Wave 2 Desktop UX, Chinese Unification & Sync Features', () => {
     // Subsequent call on same server is skipped after 404 detection
     const callsAfter404 = markReadSpy.mock.calls.length;
     act(() => {
-      useAppStore.getState().markSessionRead('local', 'sess_unread_2', { seq: 31, immediate: true });
+      useAppStore.getState().markSessionRead('local', 'sess_unread_2', { seq: 131, immediate: true });
     });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(50);
@@ -686,6 +711,59 @@ describe('Wave 2 Desktop UX, Chinese Unification & Sync Features', () => {
     expect(document.activeElement).toBe(parentClose);
 
     unmount();
+  });
+
+  it.each([{ isComposing: true }, { keyCode: 229 }])(
+    'keeps modal focus unchanged during IME Tab composition (%j)',
+    (composition) => {
+      render(
+        <ModalShell title="输入法焦点" onClose={vi.fn()}>
+          <button type="button">最后操作</button>
+        </ModalShell>
+      );
+      const first = screen.getByRole('button', { name: '关闭弹窗' });
+      const last = screen.getByRole('button', { name: '最后操作' });
+      first.focus();
+      fireEvent.keyDown(first, { key: 'Tab', shiftKey: true, ...composition });
+      expect(document.activeElement).toBe(first);
+      last.focus();
+      fireEvent.keyDown(last, { key: 'Tab', ...composition });
+      expect(document.activeElement).toBe(last);
+      fireEvent.keyDown(last, { key: 'Tab' });
+      expect(document.activeElement).toBe(first);
+      fireEvent.keyDown(first, { key: 'Tab', shiftKey: true });
+      expect(document.activeElement).toBe(last);
+    }
+  );
+
+  it.each([
+    ['default', 'Upstream Default'],
+    ['plan', 'Inspect Without Changes'],
+    ['edit', 'Upstream Editing'],
+    ['custom_mode', 'Custom ACP Mode'],
+    ['empty_name', ''],
+  ])('renders ACP mode %s name verbatim in the active label and menu', (id, name) => {
+    const sess = makeSession({ session_id: 'sess_mode', mode: id });
+    useAppStore.setState({
+      demoMode: false,
+      activeServerId: 'local',
+      activeSessionId: sess.session_id,
+      servers: [makeServer()],
+      sessionsByServer: { local: [sess] },
+      configBySession: {
+        [sessionKey('local', sess.session_id)]: {
+          config_options: [],
+          modes: [{ id, name, description: '' }],
+          current_mode_id: id,
+        },
+      },
+    });
+    render(<Composer />);
+    const trigger = screen.getByTestId('execution-mode-trigger');
+    expect(trigger).toHaveTextContent(name || id);
+    fireEvent.click(trigger);
+    expect(within(screen.getByTestId('execution-mode-popover')).getByRole('button', { name: name || id }))
+      .toBeInTheDocument();
   });
 
   it('(g) preserves dynamic ACP thinking intensity labels strictly verbatim in Composer', () => {

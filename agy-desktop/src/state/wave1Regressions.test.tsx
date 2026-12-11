@@ -587,6 +587,108 @@ describe('Wave 1 Desktop Regressions', () => {
     }
   });
 
+  it('keeps same-epoch live history when a parallel REST refresh finishes behind the WS cursor', async () => {
+    localStorage.setItem(DB_EPOCH_STORAGE_KEY, JSON.stringify({ local: 'epoch-E' }));
+    setServerLastAckedSeq('local', 100);
+    vi.spyOn(bridgeClient, 'getInfo').mockResolvedValue({
+      info: { ...makeServer('local').info!, db_epoch: 'epoch-E', latest_seq: 100 }, latencyMs: 1,
+    });
+    vi.spyOn(bridgeClient, 'listSessions').mockResolvedValue([]);
+    vi.spyOn(bridgeClient, 'listPendingPermissions').mockResolvedValue([]);
+    let finishProjects: (() => void) | undefined;
+    vi.spyOn(bridgeClient, 'listProjects').mockImplementation(() => new Promise((resolve) => {
+      finishProjects = () => resolve([]);
+    }));
+    vi.spyOn(bridgeClient, 'getSystemProxy').mockRejectedValue(new Error('skip'));
+    const pending = useAppStore.getState().refreshServer('local');
+    await waitFor(() => expect(finishProjects).toBeDefined());
+    // A live event arrives while the companion REST request is still pending.
+    setServerLastAckedSeq('local', 101);
+    const liveHistory = [{ kind: 'system_notice' as const, id: 'live', seq: 101, timestamp: '', message: 'live' }];
+    useAppStore.setState({ chatItemsBySession: { 'local::s1': liveHistory } });
+    finishProjects!();
+    await pending;
+    expect(getServerLastAckedSeq('local')).toBe(101);
+    expect(useAppStore.getState().chatItemsBySession['local::s1']).toBe(liveHistory);
+    expect(new URL(vi.mocked(tauri.bridgeWsConnect).mock.lastCall![0].ws_url).searchParams.get('after_seq')).toBe('101');
+  });
+
+  it('discards held old-epoch REST info after a WebSocket epoch reset', async () => {
+    let wsFrameHandler: ((payload: tauri.BridgeWsEventPayload) => void) | undefined;
+    vi.spyOn(tauri, 'onBridgeWsEvent').mockImplementation(async (cb) => {
+      wsFrameHandler = cb;
+      return () => {};
+    });
+    vi.spyOn(tauri, 'onBridgeWsState').mockResolvedValue(() => {});
+    vi.spyOn(tauri, 'onWindowsProxyChanged').mockResolvedValue(() => {});
+    vi.spyOn(tauri, 'onTrayOpenPairing').mockResolvedValue(() => {});
+    vi.spyOn(tauri, 'getLocalBridgeInfo').mockResolvedValue({
+      status: 'running', local_url: 'http://127.0.0.1:18787', remote_url: '',
+      token: 'tok_local', server_name: 'Local', pairing_uri: '',
+    });
+    localStorage.setItem(DB_EPOCH_STORAGE_KEY, JSON.stringify({ local: 'epoch-E' }));
+    const oldInfo = { info: { ...makeServer('local').info!, db_epoch: 'epoch-E', latest_seq: 100 }, latencyMs: 1 };
+    const infoSpy = vi.spyOn(bridgeClient, 'getInfo').mockResolvedValue(oldInfo);
+    vi.spyOn(bridgeClient, 'listSessions').mockResolvedValue([]);
+    vi.spyOn(bridgeClient, 'listPendingPermissions').mockResolvedValue([]);
+    const projectsSpy = vi.spyOn(bridgeClient, 'listProjects').mockResolvedValue([]);
+    vi.spyOn(bridgeClient, 'getSystemProxy').mockRejectedValue(new Error('skip'));
+    await useAppStore.getState().initialize();
+
+    let finishInfo!: (value: Awaited<ReturnType<typeof bridgeClient.getInfo>>) => void;
+    infoSpy.mockImplementationOnce(() => new Promise((resolve) => { finishInfo = resolve; }));
+    const heldRefresh = useAppStore.getState().refreshServer('local');
+    expect(finishInfo).toBeDefined();
+    const freshSession = makeSession('same-id', '', { title: 'Current epoch session', latest_seq: 11 });
+    wsFrameHandler!({ server_id: 'local', data: JSON.stringify({
+      seq: 0, ts: '', session_id: '', type: 'sync.snapshot',
+      payload: { db_epoch: 'epoch-E2', latest_seq: 10, sessions_summary: [freshSession], pending_permissions: [] },
+    }) });
+    wsFrameHandler!({ server_id: 'local', data: JSON.stringify({
+      seq: 11, ts: '', session_id: freshSession.session_id, type: 'session.updated', payload: { session: freshSession },
+    }) });
+    await waitFor(() => {
+      expect(getServerDbEpoch('local')).toBe('epoch-E2');
+      expect(getServerLastAckedSeq('local')).toBe(11);
+    });
+    const freshHistory = [{ kind: 'system_notice' as const, id: 'fresh', seq: 11, timestamp: '', message: 'Current epoch history' }];
+    useAppStore.setState({ chatItemsBySession: { 'local::same-id': freshHistory } });
+    const projectsCalls = projectsSpy.mock.calls.length;
+    const wsCalls = vi.mocked(tauri.bridgeWsConnect).mock.calls.length;
+    finishInfo(oldInfo);
+    await heldRefresh;
+    expect(getServerDbEpoch('local')).toBe('epoch-E2');
+    expect(getServerLastAckedSeq('local')).toBe(11);
+    expect(useAppStore.getState().sessionsByServer.local?.[0].title).toBe('Current epoch session');
+    expect(useAppStore.getState().chatItemsBySession['local::same-id']).toBe(freshHistory);
+    expect(projectsSpy).toHaveBeenCalledTimes(projectsCalls);
+    expect(tauri.bridgeWsConnect).toHaveBeenCalledTimes(wsCalls);
+  });
+
+  it.each([
+    ['', 'epoch-E', 100, 100, false],
+    ['epoch-E', '', 100, 100, false],
+    ['', 'epoch-E', 101, 100, true],
+    ['epoch-E', '', 101, 100, true],
+    ['', '', 101, 100, true],
+  ] as const)('uses legacy sequence fallback for epoch transition %s -> %s (%i/%i)', async (storedEpoch, remoteEpoch, localSeq, latestSeq, reset) => {
+    localStorage.setItem(DB_EPOCH_STORAGE_KEY, JSON.stringify({ local: storedEpoch }));
+    setServerLastAckedSeq('local', localSeq);
+    useAppStore.setState({ chatItemsBySession: {
+      'local::s1': [{ kind: 'system_notice', id: 'old', seq: 1, timestamp: '', message: 'history' }],
+    } });
+    vi.spyOn(bridgeClient, 'getInfo').mockResolvedValue({
+      info: { ...makeServer('local').info!, db_epoch: remoteEpoch, latest_seq: latestSeq }, latencyMs: 1,
+    });
+    vi.spyOn(bridgeClient, 'listSessions').mockResolvedValue([]);
+    vi.spyOn(bridgeClient, 'listPendingPermissions').mockResolvedValue([]);
+    vi.spyOn(bridgeClient, 'listProjects').mockResolvedValue([]);
+    vi.spyOn(bridgeClient, 'getSystemProxy').mockRejectedValue(new Error('skip'));
+    await useAppStore.getState().refreshServer('local');
+    expect(getServerLastAckedSeq('local')).toBe(reset ? 0 : localSeq);
+    expect(useAppStore.getState().chatItemsBySession['local::s1'] === undefined).toBe(reset);
+  });
+
   it('resets lastAckedSeq to 0 and clears stale chat items when db_epoch changes', async () => {
     localStorage.setItem(DB_EPOCH_STORAGE_KEY, JSON.stringify({ local: 'epoch-old' }));
     setServerLastAckedSeq('local', 88);

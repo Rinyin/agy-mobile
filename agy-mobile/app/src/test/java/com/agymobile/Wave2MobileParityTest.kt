@@ -73,6 +73,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.runBlocking
@@ -153,6 +154,28 @@ class Wave2MobileParityTest {
             WordDiff.computeWordDiff("line old $i", "line new $i")
         }
         assertEquals(256, WordDiff.cacheSizeForTests())
+    }
+
+    @Test
+    fun `WordDiff oversized pairs never populate or evict bounded cached entries`() {
+        WordDiff.clearCacheForTests()
+        val cached = WordDiff.computeWordDiff("keep old", "keep new")
+        repeat(255) { WordDiff.computeWordDiff("old $it", "new $it") }
+        assertEquals(256, WordDiff.cacheSizeForTests())
+
+        repeat(300) {
+            val huge = "x".repeat(WordDiff.DEFAULT_MAX_CHARS + 1) + it
+            val result = WordDiff.computeWordDiff(huge, "$huge changed")
+            assertTrue(result.degraded)
+            assertTrue(result.left.isEmpty())
+            assertTrue(result.right.isEmpty())
+        }
+        val huge = "x".repeat(WordDiff.DEFAULT_MAX_CHARS + 1)
+        assertTrue(WordDiff.computeWordDiff(huge, huge).degraded)
+        assertTrue(WordDiff.computeWordDiff("", huge).degraded)
+        assertEquals(256, WordDiff.cacheSizeForTests())
+        assertSame(cached, WordDiff.computeWordDiff("keep old", "keep new"))
+        WordDiff.clearCacheForTests()
     }
 
     // -------------------------------------------------------------------------
@@ -530,6 +553,42 @@ class Wave2MobileParityTest {
     // -------------------------------------------------------------------------
 
     @Test
+    fun `epoch reset clears ViewModel read dedup for a reused session ID`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            val repo = Wave2FakeRepository()
+            repo.serversFlow.value = listOf(ServerProfile(
+                id = "srv1", name = "Dev", baseUrl = "http://127.0.0.1:8787", isOnline = true
+            ))
+            val oldSession = SessionSummary(
+                sessionId = "s1", title = "Reused", latestSeq = 500L, lastReadSeq = 0L,
+                hasUnread = true, attentionState = "unread_done"
+            )
+            val sessions = MutableStateFlow(listOf(oldSession))
+            repo.sessionsByServer["srv1"] = sessions
+            val vm = AgyMainViewModel(repo, draftStore = null, draftIoDispatcher = dispatcher)
+            advanceUntilIdle()
+            assertEquals(listOf(Triple("srv1", "s1", 500L)), repo.markReadCalls)
+
+            val restored = oldSession.copy(latestSeq = 10L)
+            sessions.value = listOf(restored)
+            advanceUntilIdle()
+            assertEquals(1, repo.markReadCalls.size)
+
+            repo.epochResetFlow.emit("srv1")
+            advanceUntilIdle()
+            assertEquals(Triple("srv1", "s1", 10L), repo.markReadCalls.last())
+            assertEquals(2, repo.markReadCalls.size)
+            vm.scheduleMarkSessionReadIfNeeded("srv1", restored)
+            advanceUntilIdle()
+            assertEquals(2, repo.markReadCalls.size)
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
     fun `SessionExportFormatter formats Markdown and JSON fallback and strips forbidden gemini cwd`() {
         val session = SessionSummary(
             sessionId = "sess/unsafe..1",
@@ -749,6 +808,7 @@ class Wave2MobileParityTest {
 
     private class Wave2FakeRepository : AgyRepositoryContract {
         val serversFlow = MutableStateFlow<List<ServerProfile>>(emptyList())
+        val epochResetFlow = MutableSharedFlow<String>(extraBufferCapacity = 16)
         val projectsByServer = mutableMapOf<String, MutableStateFlow<List<ProjectSummary>>>()
         val sessionsByServer = mutableMapOf<String, MutableStateFlow<List<SessionSummary>>>()
         val themeModeFlow = MutableStateFlow(ThemeMode.SYSTEM)
@@ -758,6 +818,7 @@ class Wave2MobileParityTest {
         val createdSessionWorktrees = mutableListOf<String?>()
 
         override val servers: Flow<List<ServerProfile>> = serversFlow
+        override val epochResetSignals: Flow<String> = epochResetFlow
         override val connectionStates: StateFlow<Map<String, ConnectionState>> = MutableStateFlow(emptyMap())
         override val authBanners: StateFlow<Map<String, String?>> = MutableStateFlow(emptyMap())
         override val allPendingPermissions: StateFlow<List<PendingPermission>> = MutableStateFlow(emptyList())

@@ -60,6 +60,7 @@ export function useFocusTrap(containerRef: RefObject<HTMLElement | null>, active
     }
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.defaultPrevented || e.key !== 'Tab') return;
       if (activeTrapStack[activeTrapStack.length - 1] !== container) return;
       const focusables = getFocusableElements(container);

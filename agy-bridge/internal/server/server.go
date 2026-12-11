@@ -4141,75 +4141,52 @@ func (s *Server) handleDownloadAttachment(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) resolveSafeAttachmentPath(diskPath string) (realPath string, status int, code string, msg string) {
-	if strings.TrimSpace(diskPath) == "" || !filepath.IsAbs(diskPath) {
+	s.cfgMu.RLock()
+	uploadDir := s.cfg.Storage.UploadDir
+	s.cfgMu.RUnlock()
+	return resolveSafeAttachmentPathWithOps(uploadDir, diskPath, config.ResolveSafeWorkspacePath, fsgit.SafeResolvePath, os.Stat)
+}
+
+// All filesystem operations are behind the lexical gate. The function arguments
+// also let tests prove that rejected persisted metadata never reaches a probe.
+func resolveSafeAttachmentPathWithOps(uploadDir, diskPath string, resolveRoot func(string) (string, error), resolvePath func(string, string) (string, error), stat func(string) (os.FileInfo, error)) (string, int, string, string) {
+	unsafeLexical := func(p string) bool {
+		if strings.ContainsRune(p, 0) || config.HasGeminiSegment(p) || config.HasNonDriveColon(p) {
+			return true
+		}
+		for _, part := range strings.Split(strings.ReplaceAll(p, `\`, "/"), "/") {
+			if strings.TrimRight(part, " ") == ".." || (len(part) > 1 && strings.TrimRight(part, ". ") == "") {
+				return true
+			}
+		}
+		return false
+	}
+	if unsafeLexical(diskPath) || unsafeLexical(uploadDir) || !filepath.IsAbs(diskPath) || !filepath.IsAbs(uploadDir) {
 		return "", http.StatusForbidden, CodePathOutOfBounds, "attachment path is outside upload directory"
 	}
-
-	s.cfgMu.RLock()
-	cleanUploadDir := filepath.Clean(s.cfg.Storage.UploadDir)
-	s.cfgMu.RUnlock()
-	realUploadDir := cleanUploadDir
-	if resolved, err := filepath.EvalSymlinks(cleanUploadDir); err == nil {
-		realUploadDir = filepath.Clean(resolved)
+	cleanUploadDir, cleanDisk := filepath.Clean(uploadDir), filepath.Clean(diskPath)
+	if !isStrictlyWithinDir(cleanUploadDir, cleanDisk) {
+		return "", http.StatusForbidden, CodePathOutOfBounds, "attachment path is outside upload directory"
 	}
-
-	cleanDisk := filepath.Clean(diskPath)
-
-	// Walk segments under uploadDir using fsgit.SafeResolvePath when inside uploadDir so
-	// symlinks AND Windows NTFS directory junctions pointing outside uploadDir are always rejected.
-	if isStrictlyWithinDir(cleanUploadDir, cleanDisk) || isStrictlyWithinDir(realUploadDir, cleanDisk) {
-		rel, relErr := filepath.Rel(cleanUploadDir, cleanDisk)
-		if relErr != nil || strings.HasPrefix(rel, "..") {
-			rel, relErr = filepath.Rel(realUploadDir, cleanDisk)
-		}
-		if relErr == nil && !strings.HasPrefix(rel, "..") {
-			resolvedSafe, serr := fsgit.SafeResolvePath(realUploadDir, rel)
-			if serr != nil {
-				if errors.Is(serr, fsgit.ErrPathOutOfBounds) {
-					return "", http.StatusForbidden, CodePathOutOfBounds, "attachment path escapes upload directory"
-				}
-				return "", http.StatusForbidden, CodePathOutOfBounds, "attachment path resolution failed"
-			}
-			if _, statErr := os.Stat(resolvedSafe); statErr != nil {
-				if os.IsNotExist(statErr) {
-					return "", http.StatusNotFound, CodeNotFound, "attachment file has expired or been removed"
-				}
-				return "", http.StatusForbidden, CodePathOutOfBounds, "attachment path cannot be accessed"
-			}
-			if !isStrictlyWithinDir(realUploadDir, resolvedSafe) {
-				return "", http.StatusForbidden, CodePathOutOfBounds, "attachment path escapes upload directory"
-			}
-			return resolvedSafe, 0, "", ""
-		}
+	rel, err := filepath.Rel(cleanUploadDir, cleanDisk)
+	if err != nil {
+		return "", http.StatusForbidden, CodePathOutOfBounds, "attachment path is outside upload directory"
 	}
-
-	linfo, lerr := os.Lstat(cleanDisk)
-	if lerr != nil {
-		if os.IsNotExist(lerr) {
-			if !isStrictlyWithinDir(cleanUploadDir, cleanDisk) && !isStrictlyWithinDir(realUploadDir, cleanDisk) {
-				return "", http.StatusForbidden, CodePathOutOfBounds, "attachment path is outside upload directory"
-			}
+	realUploadDir, err := resolveRoot(cleanUploadDir)
+	if err != nil {
+		return "", http.StatusForbidden, CodePathOutOfBounds, "attachment upload directory cannot be resolved"
+	}
+	resolvedSafe, err := resolvePath(realUploadDir, rel)
+	if err != nil || !isStrictlyWithinDir(realUploadDir, resolvedSafe) {
+		return "", http.StatusForbidden, CodePathOutOfBounds, "attachment path escapes upload directory"
+	}
+	if _, err := stat(resolvedSafe); err != nil {
+		if os.IsNotExist(err) {
 			return "", http.StatusNotFound, CodeNotFound, "attachment file has expired or been removed"
 		}
 		return "", http.StatusForbidden, CodePathOutOfBounds, "attachment path cannot be accessed"
 	}
-
-	resolvedDisk, rerr := filepath.EvalSymlinks(cleanDisk)
-	if rerr != nil {
-		if linfo.Mode()&os.ModeSymlink != 0 {
-			return "", http.StatusForbidden, CodePathOutOfBounds, "attachment symlink target escapes upload directory"
-		}
-		if os.IsNotExist(rerr) {
-			return "", http.StatusNotFound, CodeNotFound, "attachment file has expired or been removed"
-		}
-		return "", http.StatusForbidden, CodePathOutOfBounds, "attachment path resolution failed"
-	}
-	resolvedDisk = filepath.Clean(resolvedDisk)
-
-	if !isStrictlyWithinDir(realUploadDir, resolvedDisk) {
-		return "", http.StatusForbidden, CodePathOutOfBounds, "attachment path escapes upload directory"
-	}
-	return resolvedDisk, 0, "", ""
+	return resolvedSafe, 0, "", ""
 }
 
 func isStrictlyWithinDir(rootDir, targetPath string) bool {

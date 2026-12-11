@@ -190,8 +190,10 @@ import com.agymobile.ui.components.buildProxyDrawerSummary
 import com.agymobile.ui.components.buildQuotaDrawerSummary
 import com.agymobile.ui.theme.AgyMobileTheme
 import com.agymobile.ui.theme.AgyTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Root Jetpack Compose entry point invoked by [com.agymobile.MainActivity].
@@ -288,7 +290,9 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
 
         LaunchedEffect(uiState.pendingSessionExport) {
             val export = uiState.pendingSessionExport ?: return@LaunchedEffect
-            SessionExportFormatter.shareExport(context, export)
+            withContext(Dispatchers.IO) {
+                SessionExportFormatter.prepareShareIntent(context, export)
+            }.mapCatching { chooser -> context.startActivity(chooser) }
                 .onFailure { err ->
                     viewModel.showSnackbarMessage("无法打开分享面板：${err.message ?: "请稍后重试"}")
                 }

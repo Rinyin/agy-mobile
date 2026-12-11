@@ -66,6 +66,11 @@ object WordDiff {
         maxTokens: Int = DEFAULT_MAX_TOKENS,
         maxCells: Int = DEFAULT_MAX_CELLS
     ): WordDiffResult {
+        // Reject before constructing a cache key: degraded results must not retain huge lines
+        // in the shared LRU or evict bounded pairs that are useful to the UI.
+        if (oldLine.length > maxChars || newLine.length > maxChars) {
+            return WordDiffResult(left = emptyList(), right = emptyList(), degraded = true)
+        }
         val useDefaultCache = maxChars == DEFAULT_MAX_CHARS &&
             maxTokens == DEFAULT_MAX_TOKENS &&
             maxCells == DEFAULT_MAX_CELLS

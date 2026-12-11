@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"agy-bridge/internal/config"
 	"agy-bridge/internal/store"
@@ -166,113 +167,228 @@ type exportEntry struct {
 	TurnID     string `json:"turn_id,omitempty"`
 	StopReason string `json:"stop_reason,omitempty"`
 	Error      string `json:"error,omitempty"`
+	Args       string `json:"args,omitempty"`
+	Result     string `json:"result,omitempty"`
 }
 
-func buildExportEntries(events []store.Event) []exportEntry {
-	entries := make([]exportEntry, 0, len(events))
-	appendMerged := func(seq int64, ts, kind, text string) {
-		if text == "" {
-			return
-		}
-		redacted := sysproxy.RedactText(text)
-		if n := len(entries); n > 0 && entries[n-1].Kind == kind {
-			entries[n-1].Seq = seq
-			entries[n-1].Text += redacted
-			return
-		}
-		entries = append(entries, exportEntry{
-			Seq:  seq,
-			Ts:   ts,
-			Kind: kind,
-			Text: redacted,
-		})
-	}
+const (
+	maxExportEvents        = 10000
+	maxExportBytes         = 16 << 20
+	maxExportMetadataBytes = 512 << 10
+	exportNotice           = "Export truncated: history exceeded the export size or event limit."
+)
 
+// Keep a conservative serialized-size budget, including escaping, redaction
+// expansion, entry framing, and reserved metadata/footer space.
+type exportAssembler struct {
+	ctx        context.Context
+	entries    []exportEntry
+	pending    exportEntry
+	text       strings.Builder
+	errorText  strings.Builder
+	args       strings.Builder
+	result     strings.Builder
+	usedBytes  int
+	eventCount int
+	truncated  bool
+}
+
+func redactExportEntry(e exportEntry) exportEntry {
+	for _, field := range []*string{&e.Ts, &e.Kind, &e.Text, &e.ToolCallID, &e.ToolName, &e.Title, &e.Status, &e.TurnID, &e.StopReason, &e.Error, &e.Args, &e.Result} {
+		*field = sysproxy.RedactText(*field)
+	}
+	return e
+}
+
+func (a *exportAssembler) flush() {
+	if a.pending.Kind == "" {
+		return
+	}
+	a.pending.Text = a.text.String()
+	a.pending.Error = a.errorText.String()
+	a.pending.Args = a.args.String()
+	a.pending.Result = a.result.String()
+	a.entries = append(a.entries, redactExportEntry(a.pending))
+	a.pending = exportEntry{}
+	a.text.Reset()
+	a.errorText.Reset()
+	a.args.Reset()
+	a.result.Reset()
+}
+
+// JSON fields are decoded before textual redaction, including Windows paths
+// whose backslashes would otherwise be hidden by JSON escaping.
+func exportRawText(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var value any
+	if json.Unmarshal(raw, &value) != nil {
+		return sysproxy.RedactText(string(raw))
+	}
+	if s, ok := value.(string); ok {
+		return s // Redact after adjoining streamed fields have been assembled.
+	}
+	var redact func(any) any
+	redact = func(v any) any {
+		switch v := v.(type) {
+		case string:
+			return sysproxy.RedactText(v)
+		case []any:
+			for i := range v {
+				v[i] = redact(v[i])
+			}
+		case map[string]any:
+			out := make(map[string]any, len(v))
+			for k, item := range v {
+				out[sysproxy.RedactText(k)] = redact(item)
+			}
+			return out
+		}
+		return v
+	}
+	encoded, _ := json.Marshal(redact(value))
+	return string(encoded)
+}
+
+func (a *exportAssembler) add(ev store.Event) bool {
+	if a.ctx.Err() != nil {
+		return false
+	}
+	cost := 12*(len(ev.Payload)+len(ev.Ts)+len(ev.Type)) + 1024
+	if a.eventCount >= maxExportEvents || cost > maxExportBytes-maxExportMetadataBytes-a.usedBytes {
+		a.truncated = true
+		return false
+	}
+	a.eventCount++
+	a.usedBytes += cost
+	e := exportEntry{Seq: ev.Seq, Ts: ev.Ts}
+	switch ev.Type {
+	case "turn.started":
+		var p struct {
+			TurnID      string `json:"turn_id"`
+			UserMessage string `json:"user_message"`
+		}
+		if json.Unmarshal(ev.Payload, &p) == nil && p.UserMessage != "" {
+			e.Kind, e.TurnID, e.Text = "user", p.TurnID, p.UserMessage
+		}
+	case "session.update":
+		var p struct {
+			Kind       string          `json:"kind"`
+			Text       string          `json:"text"`
+			Delta      string          `json:"delta"`
+			ToolCallID string          `json:"tool_call_id"`
+			ToolName   string          `json:"tool_name"`
+			Title      string          `json:"title"`
+			Status     string          `json:"status"`
+			Args       json.RawMessage `json:"args"`
+			Input      json.RawMessage `json:"input"`
+			RawInput   json.RawMessage `json:"raw_input"`
+			Output     json.RawMessage `json:"output"`
+			Result     json.RawMessage `json:"result"`
+			RawOutput  json.RawMessage `json:"raw_output"`
+			Diff       string          `json:"diff_preview"`
+		}
+		if json.Unmarshal(ev.Payload, &p) != nil {
+			return true
+		}
+		txt := p.Text
+		if txt == "" {
+			txt = p.Delta
+		}
+		switch p.Kind {
+		case "user_message_chunk":
+			e.Kind, e.Text = "user", txt
+		case "message_chunk":
+			e.Kind, e.Text = "assistant", txt
+		case "thought_chunk":
+			e.Kind, e.Text = "thought", txt
+		case "tool_call", "tool_call_update":
+			e.Kind, e.ToolCallID, e.ToolName, e.Title, e.Status = "tool_call", p.ToolCallID, p.ToolName, p.Title, p.Status
+			for _, raw := range []json.RawMessage{p.Args, p.Input, p.RawInput} {
+				if len(raw) > 0 {
+					e.Args = exportRawText(raw)
+					break
+				}
+			}
+			for _, raw := range []json.RawMessage{p.Output, p.Result, p.RawOutput} {
+				if len(raw) > 0 {
+					e.Result = exportRawText(raw)
+					break
+				}
+			}
+			e.Text = txt + p.Diff
+		}
+	case "turn.completed":
+		var p struct {
+			TurnID     string `json:"turn_id"`
+			StopReason string `json:"stop_reason"`
+		}
+		_ = json.Unmarshal(ev.Payload, &p)
+		e.Kind, e.TurnID, e.StopReason = "turn_completed", p.TurnID, p.StopReason
+	case "turn.failed", "turn.error":
+		var p struct {
+			TurnID  string `json:"turn_id"`
+			Message string `json:"message"`
+			Error   string `json:"error"`
+		}
+		_ = json.Unmarshal(ev.Payload, &p)
+		errMsg := p.Message
+		if errMsg == "" {
+			errMsg = p.Error
+		}
+		e.Kind, e.TurnID, e.Error = "turn_failed", p.TurnID, errMsg
+	}
+	if e.Kind == "" {
+		return true
+	}
+	merge := a.pending.Kind == e.Kind && ev.Type != "turn.started" && e.Kind != "turn_completed"
+	if e.Kind == "tool_call" {
+		merge = merge && a.pending.ToolCallID == e.ToolCallID
+	}
+	if e.Kind == "turn_failed" {
+		merge = merge && a.pending.TurnID == e.TurnID
+	}
+	if !merge {
+		a.flush()
+		a.pending = e
+	}
+	a.pending.Seq = e.Seq
+	if e.ToolName != "" {
+		a.pending.ToolName = e.ToolName
+	}
+	if e.Title != "" {
+		a.pending.Title = e.Title
+	}
+	if e.Status != "" {
+		a.pending.Status = e.Status
+	}
+	a.text.WriteString(e.Text)
+	a.errorText.WriteString(e.Error)
+	a.args.WriteString(e.Args)
+	a.result.WriteString(e.Result)
+	return true
+}
+
+func buildExportEntries(ctx context.Context, events []store.Event) ([]exportEntry, bool, error) {
+	a := exportAssembler{ctx: ctx, entries: make([]exportEntry, 0)}
 	for _, ev := range events {
-		switch ev.Type {
-		case "turn.started":
-			var p struct {
-				TurnID      string `json:"turn_id"`
-				UserMessage string `json:"user_message"`
-			}
-			if json.Unmarshal(ev.Payload, &p) == nil && p.UserMessage != "" {
-				entries = append(entries, exportEntry{
-					Seq:    ev.Seq,
-					Ts:     ev.Ts,
-					Kind:   "user",
-					TurnID: p.TurnID,
-					Text:   sysproxy.RedactText(p.UserMessage),
-				})
-			}
-		case "session.update":
-			var p struct {
-				Kind       string `json:"kind"`
-				Text       string `json:"text"`
-				Delta      string `json:"delta"`
-				ToolCallID string `json:"tool_call_id"`
-				ToolName   string `json:"tool_name"`
-				Title      string `json:"title"`
-				Status     string `json:"status"`
-			}
-			if json.Unmarshal(ev.Payload, &p) != nil {
-				continue
-			}
-			txt := p.Text
-			if txt == "" {
-				txt = p.Delta
-			}
-			switch p.Kind {
-			case "user_message_chunk":
-				appendMerged(ev.Seq, ev.Ts, "user", txt)
-			case "message_chunk":
-				appendMerged(ev.Seq, ev.Ts, "assistant", txt)
-			case "thought_chunk":
-				appendMerged(ev.Seq, ev.Ts, "thought", txt)
-			case "tool_call", "tool_call_update":
-				entries = append(entries, exportEntry{
-					Seq:        ev.Seq,
-					Ts:         ev.Ts,
-					Kind:       "tool_call",
-					ToolCallID: p.ToolCallID,
-					ToolName:   p.ToolName,
-					Title:      sysproxy.RedactText(p.Title),
-					Status:     p.Status,
-				})
-			}
-		case "turn.completed":
-			var p struct {
-				TurnID     string `json:"turn_id"`
-				StopReason string `json:"stop_reason"`
-			}
-			_ = json.Unmarshal(ev.Payload, &p)
-			entries = append(entries, exportEntry{
-				Seq:        ev.Seq,
-				Ts:         ev.Ts,
-				Kind:       "turn_completed",
-				TurnID:     p.TurnID,
-				StopReason: p.StopReason,
-			})
-		case "turn.failed":
-			var p struct {
-				TurnID  string `json:"turn_id"`
-				Message string `json:"message"`
-				Error   string `json:"error"`
-			}
-			_ = json.Unmarshal(ev.Payload, &p)
-			errMsg := p.Message
-			if errMsg == "" {
-				errMsg = p.Error
-			}
-			entries = append(entries, exportEntry{
-				Seq:    ev.Seq,
-				Ts:     ev.Ts,
-				Kind:   "turn_failed",
-				TurnID: p.TurnID,
-				Error:  sysproxy.RedactText(errMsg),
-			})
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		if !a.add(ev) {
+			break
 		}
 	}
-	return entries
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	// A truncated final stream may end inside a credential. Omit that unfinished
+	// entry rather than export an unrecognizable partial secret.
+	if !a.truncated {
+		a.flush()
+	}
+	return a.entries, a.truncated, nil
 }
 
 func sanitizeExportID(id string) string {
@@ -319,23 +435,29 @@ func (s *Server) handleExportSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	events, err := s.store.ListSessionEventsAll(ctx, sessionID)
+	a := exportAssembler{ctx: ctx, entries: make([]exportEntry, 0)}
+	truncated, err := s.store.StreamSessionEvents(ctx, sessionID, maxExportEvents, (maxExportBytes-maxExportMetadataBytes)/12, a.add)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
+		writeError(w, http.StatusInternalServerError, CodeInternalError, sysproxy.RedactText(err.Error()))
 		return
 	}
+	if err := ctx.Err(); err != nil {
+		writeError(w, http.StatusRequestTimeout, CodeInternalError, "export cancelled")
+		return
+	}
+	truncated = truncated || a.truncated
+	if !truncated {
+		a.flush()
+	}
+	entries := a.entries
 
 	exportedAt := time.Now().UTC().Format(time.RFC3339)
-	safeCwd := ""
-	if sess.Cwd != "" && !config.IsGeminiPath(sess.Cwd) {
-		safeCwd = sysproxy.RedactText(sess.Cwd)
-	}
 	header := exportSessionMeta{
 		SessionID:     sess.SessionID,
 		ProjectID:     sess.ProjectID,
-		Cwd:           safeCwd,
+		Cwd:           sess.Cwd,
 		Pool:          sess.Pool,
-		Title:         sysproxy.RedactText(sess.Title),
+		Title:         sess.Title,
 		Status:        sess.Status,
 		Model:         sess.Model,
 		ThinkingLevel: sess.ThinkingLevel,
@@ -343,8 +465,18 @@ func (s *Server) handleExportSession(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:     sess.CreatedAt.UTC().Format(time.RFC3339),
 		UpdatedAt:     sess.UpdatedAt.UTC().Format(time.RFC3339),
 	}
-	entries := buildExportEntries(events)
-	safeID := sanitizeExportID(sess.SessionID)
+	for _, field := range []*string{&header.SessionID, &header.ProjectID, &header.Cwd, &header.Pool, &header.Title, &header.Status, &header.Model, &header.ThinkingLevel, &header.Mode, &header.CreatedAt, &header.UpdatedAt} {
+		*field = sysproxy.RedactText(*field)
+		if len(*field) > 4096 {
+			end := 4096
+			for end > 0 && !utf8.RuneStart((*field)[end]) {
+				end--
+			}
+			*field = (*field)[:end] + " [TRUNCATED]"
+			truncated = true
+		}
+	}
+	safeID := sanitizeExportID(sysproxy.RedactText(sess.SessionID))
 
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store")
@@ -361,6 +493,8 @@ func (s *Server) handleExportSession(w http.ResponseWriter, r *http.Request) {
 			"exported_at": exportedAt,
 			"session":     header,
 			"entries":     entries,
+			"truncated":   truncated,
+			"notice":      exportTruncationNotice(truncated),
 		})
 		return
 	}
@@ -396,6 +530,9 @@ func (s *Server) handleExportSession(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintf(bw, "- **Exported At**: %s\n\n---\n\n", exportedAt)
 
 	for _, entry := range entries {
+		if ctx.Err() != nil {
+			return
+		}
 		switch entry.Kind {
 		case "user":
 			_, _ = fmt.Fprintf(bw, "## User\n\n%s\n\n", strings.TrimSpace(entry.Text))
@@ -416,6 +553,15 @@ func (s *Server) handleExportSession(w http.ResponseWriter, r *http.Request) {
 			} else {
 				_, _ = fmt.Fprintf(bw, "- Tool: `%s`\n", label)
 			}
+			if entry.Args != "" {
+				_, _ = fmt.Fprintf(bw, "\nArguments:\n\n%s\n", entry.Args)
+			}
+			if entry.Result != "" {
+				_, _ = fmt.Fprintf(bw, "\nResult:\n\n%s\n", entry.Result)
+			}
+			if entry.Text != "" {
+				_, _ = fmt.Fprintf(bw, "\n%s\n", entry.Text)
+			}
 		case "turn_completed":
 			if entry.StopReason != "" {
 				_, _ = fmt.Fprintf(bw, "\n*Turn completed (%s).*\n\n---\n\n", entry.StopReason)
@@ -430,6 +576,16 @@ func (s *Server) handleExportSession(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if truncated {
+		_, _ = fmt.Fprintf(bw, "\n---\n\n> %s\n", exportNotice)
+	}
+}
+
+func exportTruncationNotice(truncated bool) string {
+	if truncated {
+		return exportNotice
+	}
+	return ""
 }
 
 // handleDiagnostics serves GET /api/v1/diagnostics with a redacted operational telemetry snapshot

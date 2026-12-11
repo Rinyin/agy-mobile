@@ -275,7 +275,7 @@ class Wave1HardeningAndParityTest {
                 remoteLatestSeq = 5L
             )
         )
-        assertTrue(
+        assertFalse(
             AgyRepository.shouldResetSequenceCursor(
                 storedEpoch = "epoch-a",
                 observedEpoch = "epoch-a",

@@ -200,6 +200,7 @@ class AgyRepository(
     private val serverDraftCommands = ConcurrentHashMap<String, MutableStateFlow<List<SlashCommandItem>>>()
     private val sessionCommands = ConcurrentHashMap<String, MutableStateFlow<List<SlashCommandItem>>>()
     private val sessionStreams = ConcurrentHashMap<String, SessionStreamController>()
+    private val serverHistoryStates = ConcurrentHashMap<String, SessionHistoryState>()
     private val notifiedPermissionIds = ConcurrentHashMap.newKeySet<String>()
     private val parkedIdleSessions = ConcurrentHashMap.newKeySet<String>()
     private val prewarmUnsupportedServers: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -269,6 +270,9 @@ class AgyRepository(
 
     private val _syncTruncatedSignals = MutableSharedFlow<SyncTruncatedSignal>(extraBufferCapacity = 16)
     override val syncTruncatedSignals: Flow<SyncTruncatedSignal> = _syncTruncatedSignals.asSharedFlow()
+
+    private val _epochResetSignals = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    override val epochResetSignals: Flow<String> = _epochResetSignals.asSharedFlow()
 
     private val childRegistryLock = Any()
     private val _childSessionRegistry = MutableStateFlow<Map<String, Map<String, String>>>(emptyMap())
@@ -668,8 +672,9 @@ class AgyRepository(
         private val serverId: String,
         private val sessionId: String
     ) {
-        val historyMutex = Mutex()
-        var historyRevision = 0L
+        val historyState = SessionHistoryState()
+        val historyMutex = historyState.mutex
+        val historyRevision: Long get() = historyState.revision
         var hasSyncedHistory = false
         private val mutex = Mutex()
         @Volatile
@@ -683,6 +688,11 @@ class AgyRepository(
         val agentActivity = MutableStateFlow<AgentActivity?>(null)
 
         suspend fun ensureHydrated() {
+            if (hydrated) return
+            serverHistoryState(serverId).mutex.withLock { hydrateFromCache() }
+        }
+
+        private suspend fun hydrateFromCache() {
             if (hydrated) return
             val existingEntities = withContext(Dispatchers.IO) {
                 cachedEventDao.getBySession(serverId, sessionId)
@@ -761,11 +771,13 @@ class AgyRepository(
         }
 
         suspend fun resetForEpochReset() {
+            // The caller holds historyMutex, fencing every previously started /events load.
+            historyState.invalidate()
             withContext(Dispatchers.Default) {
                 mutex.withLock {
                     uiFlushJob?.cancel()
                     uiFlushJob = null
-                    hydrated = false
+                    hydrated = true
                     hasSyncedHistory = false
                     optimisticMessages.clear()
                     accumulator.reset(
@@ -947,7 +959,20 @@ class AgyRepository(
     private fun appliedSeqCounter(serverId: String, initialValue: Long = 0L): AtomicLong =
         lastAppliedSeqByServer.computeIfAbsent(serverId) { AtomicLong(initialValue.coerceAtLeast(0L)) }
 
+    private fun serverHistoryState(serverId: String): SessionHistoryState =
+        serverHistoryStates.computeIfAbsent(serverId) { SessionHistoryState() }
+
     private suspend fun reconcileServerEpochAndSeq(
+        serverId: String,
+        observedEpoch: String?,
+        remoteLatestSeq: Long?,
+        resetTargetSeq: Long
+    ): Boolean = serverHistoryState(serverId).mutex.withLock {
+        reconcileServerEpochAndSeqLocked(serverId, observedEpoch, remoteLatestSeq, resetTargetSeq)
+    }
+
+    // The caller holds the server history mutex through reset and every admitted refresh write.
+    private suspend fun reconcileServerEpochAndSeqLocked(
         serverId: String,
         observedEpoch: String?,
         remoteLatestSeq: Long?,
@@ -967,17 +992,20 @@ class AgyRepository(
         )
         if (shouldReset) {
             val target = resetTargetSeq.coerceAtLeast(0L)
+            // History merges take this server lock too, so an admitted old write is cleared
+            // before the lock is released and a later old response cannot be admitted.
+            serverHistoryState(serverId).invalidate()
+            val prefix = "$serverId::"
+            for ((key, controller) in sessionStreams.entries) {
+                if (key.startsWith(prefix)) {
+                    controller.historyMutex.withLock { controller.resetForEpochReset() }
+                }
+            }
             db.withTransaction {
                 cachedEventDao.deleteByServer(serverId)
                 serverDao.setLastAckedSeq(serverId, target)
             }
             appliedSeqCounter(serverId, target).set(target)
-            val prefix = "$serverId::"
-            for ((key, controller) in sessionStreams.entries) {
-                if (key.startsWith(prefix)) {
-                    controller.resetForEpochReset()
-                }
-            }
             var clearedReadOverride = false
             for (key in sessionReadOverrides.keys.toList()) {
                 if (key.startsWith(prefix) && sessionReadOverrides.remove(key) != null) {
@@ -987,6 +1015,7 @@ class AgyRepository(
             if (clearedReadOverride) {
                 sessionReadVersion.update { it + 1L }
             }
+            _epochResetSignals.emit(serverId)
             Log.i("AgyRepository", "Reset durable seq cursor for server $serverId from $effectiveLocalSeq to $target")
         }
         if (cleanEpoch.isNotEmpty() && cleanEpoch != storedEpoch) {
@@ -1070,6 +1099,9 @@ class AgyRepository(
     override suspend fun refreshServer(serverId: String) {
         if (serverId in removedServerIds) return
         val (server, token) = resolveServerCredentials(serverId) ?: return
+        val history = serverHistoryState(serverId)
+        val epochRevision = history.mutex.withLock { history.revision }
+        val connection = wsClients[serverId]
         val indexRevision = sessionIndexMutex.withLock { sessionIndexRevisions[serverId] }
 
         var shouldReconnectForEpochReset = false
@@ -1100,89 +1132,92 @@ class AgyRepository(
             permsRes.exceptionOrNull()?.let { if (it is CancellationException) throw it }
             val (sessionsRes, projectsRes) = sessionsAndProjectsDeferred.await()
 
-            if (serverId in removedServerIds || serverDao.getById(serverId) == null) return@coroutineScope
+            history.applyIfCurrent(epochRevision) {
+                if (serverId in removedServerIds || serverDao.getById(serverId) == null ||
+                    wsClients[serverId] !== connection) return@applyIfCurrent
 
-            infoRes
-                .onSuccess { info ->
-                    val didReset = reconcileServerEpochAndSeq(
-                        serverId = serverId,
-                        observedEpoch = info.dbEpoch,
-                        remoteLatestSeq = info.latestSeq,
-                        resetTargetSeq = 0L
-                    )
-                    if (didReset) {
-                        shouldReconnectForEpochReset = true
-                    }
-                    serverDao.updateServerInfo(
-                        serverId = serverId,
-                        isOnline = true,
-                        lastSeenAt = System.currentTimeMillis(),
-                        agyVersion = info.agyVersion,
-                        bridgeVersion = info.bridgeVersion,
-                        authStatus = info.authStatus,
-                        agyReady = info.agyReady,
-                        activeTaskCount = info.activeTaskCount,
-                        pendingPermissionCount = info.pendingPermissionCount
-                    )
-                    if (info.platform.isNotBlank()) {
-                        _serverPlatforms.update { it + (serverId to info.platform) }
-                    }
-                    if (info.proxy != null) {
-                        _proxyStatuses.update { it + (serverId to info.proxy) }
-                    }
-                    _warmPoolStatuses.update { it + (serverId to info.warmPool) }
-                    applyServerInfoConfig(
-                        serverId = serverId,
-                        info = info,
-                        manuallySelectedServers = draftManuallySelectedServers,
-                        onRecordTemplate = { cfg -> recordServerConfigTemplate(serverId, cfg) },
-                        onRecordCommands = { cmds -> recordServerCommandTemplate(serverId, cmds) },
-                        onSaveRecentConfig = { model, thinking ->
-                            saveRecentSessionConfig(
-                                serverId = serverId,
-                                model = model,
-                                thinkingLevel = thinking
-                            )
+                infoRes
+                    .onSuccess { info ->
+                        val didReset = reconcileServerEpochAndSeqLocked(
+                            serverId = serverId,
+                            observedEpoch = info.dbEpoch,
+                            remoteLatestSeq = info.latestSeq,
+                            resetTargetSeq = 0L
+                        )
+                        if (didReset) {
+                            shouldReconnectForEpochReset = true
                         }
-                    )
-                    updateAuthBannerFromStatus(serverId, info.authStatus)
-                }
-                .onFailure { handleAuthErrorIfNeeded(serverId, it) }
+                        serverDao.updateServerInfo(
+                            serverId = serverId,
+                            isOnline = true,
+                            lastSeenAt = System.currentTimeMillis(),
+                            agyVersion = info.agyVersion,
+                            bridgeVersion = info.bridgeVersion,
+                            authStatus = info.authStatus,
+                            agyReady = info.agyReady,
+                            activeTaskCount = info.activeTaskCount,
+                            pendingPermissionCount = info.pendingPermissionCount
+                        )
+                        if (info.platform.isNotBlank()) {
+                            _serverPlatforms.update { it + (serverId to info.platform) }
+                        }
+                        if (info.proxy != null) {
+                            _proxyStatuses.update { it + (serverId to info.proxy) }
+                        }
+                        _warmPoolStatuses.update { it + (serverId to info.warmPool) }
+                        applyServerInfoConfig(
+                            serverId = serverId,
+                            info = info,
+                            manuallySelectedServers = draftManuallySelectedServers,
+                            onRecordTemplate = { cfg -> recordServerConfigTemplate(serverId, cfg) },
+                            onRecordCommands = { cmds -> recordServerCommandTemplate(serverId, cmds) },
+                            onSaveRecentConfig = { model, thinking ->
+                                saveRecentSessionConfig(
+                                    serverId = serverId,
+                                    model = model,
+                                    thinkingLevel = thinking
+                                )
+                            }
+                        )
+                        updateAuthBannerFromStatus(serverId, info.authStatus)
+                    }
+                    .onFailure { handleAuthErrorIfNeeded(serverId, it) }
 
-            sessionsRes
-                .onSuccess { sessions ->
-                    if (serverId !in removedServerIds) {
-                        sessionIndexMutex.withLock {
-                            if (serverId !in removedServerIds && sessionIndexRevisions[serverId] == indexRevision) {
-                                val merged = mergeSessionsWithCachedMetadata(serverId, sessions)
-                                db.withTransaction {
-                                    sessionDao.replaceForServer(serverId, merged)
-                                    cachedEventDao.deleteOrphanedForServer(serverId)
+                sessionsRes
+                    .onSuccess { sessions ->
+                        if (serverId !in removedServerIds) {
+                            sessionIndexMutex.withLock {
+                                if (serverId !in removedServerIds && sessionIndexRevisions[serverId] == indexRevision) {
+                                    val merged = mergeSessionsWithCachedMetadata(serverId, sessions)
+                                    db.withTransaction {
+                                        sessionDao.replaceForServer(serverId, merged)
+                                        cachedEventDao.deleteOrphanedForServer(serverId)
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                .onFailure { handleAuthErrorIfNeeded(serverId, it) }
+                    .onFailure { handleAuthErrorIfNeeded(serverId, it) }
 
-            projectsRes
-                .onSuccess { projects ->
-                    if (serverId !in removedServerIds && serverDao.getById(serverId) != null) {
-                        projectDao.replaceForServer(
-                            serverId = serverId,
-                            projects = projects.map { ProjectEntity.fromDomain(serverId, it) }
-                        )
+                projectsRes
+                    .onSuccess { projects ->
+                        if (serverId !in removedServerIds && serverDao.getById(serverId) != null) {
+                            projectDao.replaceForServer(
+                                serverId = serverId,
+                                projects = projects.map { ProjectEntity.fromDomain(serverId, it) }
+                            )
+                        }
                     }
-                }
-                .onFailure { handleAuthErrorIfNeeded(serverId, it) }
+                    .onFailure { handleAuthErrorIfNeeded(serverId, it) }
 
-            permsRes
-                .onSuccess { perms ->
-                    if (serverId !in removedServerIds) {
-                        replaceServerPendingPermissions(serverId, perms, notifyNew = true)
+                permsRes
+                    .onSuccess { perms ->
+                        if (serverId !in removedServerIds) {
+                            replaceServerPendingPermissions(serverId, perms, notifyNew = true)
+                        }
                     }
-                }
-                .onFailure { handleAuthErrorIfNeeded(serverId, it) }
+                    .onFailure { handleAuthErrorIfNeeded(serverId, it) }
+            }
         }
 
         if (shouldReconnectForEpochReset && serverId !in removedServerIds) {
@@ -1572,13 +1607,15 @@ class AgyRepository(
     override suspend fun syncSessionEvents(serverId: String, sessionId: String): Result<Unit> = runCatching {
         val (server, token) = requireServerCredentials(serverId)
         val controller = streamFor(serverId, sessionId)
+        val serverHistory = serverHistoryState(serverId)
         controller.ensureHydrated()
-
-        val (startingCursor, revision) = controller.historyMutex.withLock {
-            // Older versions could acknowledge events that never reached Room. Scan the
-            // retained history once per opened session to repair gaps in that cache.
-            val cursor = if (controller.hasSyncedHistory) cachedEventDao.getMaxSeqForSession(serverId, sessionId) else 0L
-            cursor to controller.historyRevision
+        val (startingCursor, revision, epochRevision) = serverHistory.mutex.withLock {
+            controller.historyMutex.withLock {
+                // Older versions could acknowledge events that never reached Room. Scan the
+                // retained history once per opened session to repair gaps in that cache.
+                val cursor = if (controller.hasSyncedHistory) cachedEventDao.getMaxSeqForSession(serverId, sessionId) else 0L
+                Triple(cursor, controller.historyRevision, serverHistory.revision)
+            }
         }
         var cursor = startingCursor
         var upperBound: Long? = null
@@ -1607,12 +1644,15 @@ class AgyRepository(
             cursor = maxInPage
         }
 
-        controller.historyMutex.withLock {
-            if (controller.historyRevision != revision || sessionStreams[sessionKey(serverId, sessionId)] !== controller) {
-                return@withLock
+        serverHistory.mutex.withLock serverLock@{
+            if (!serverHistory.isCurrent(epochRevision)) return@serverLock
+            controller.historyMutex.withLock {
+                if (controller.historyRevision != revision || sessionStreams[sessionKey(serverId, sessionId)] !== controller) {
+                    return@withLock
+                }
+                mergeSessionHistory(serverId, sessionId, controller, fetchedEnvelopes)
+                controller.hasSyncedHistory = true
             }
-            mergeSessionHistory(serverId, sessionId, controller, fetchedEnvelopes)
-            controller.hasSyncedHistory = true
         }
     }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
 
@@ -2297,7 +2337,7 @@ class AgyRepository(
         markerEvents: List<EventEnvelope>
     ): AccumulatedSessionTimeline {
         val controller = streamFor(serverId, sessionId)
-        controller.historyRevision++
+        controller.historyState.invalidate()
         val events = db.withTransaction {
             for (marker in markerEvents.sortedBy { it.seq }) {
                 val discarded = marker.rewoundSequenceRange() ?: continue
@@ -2770,11 +2810,16 @@ class AgyRepository(
         seq: Long?
     ): Result<BridgeOptionalResult<MarkSessionReadResponse>> = runCatching {
         val (server, token) = requireServerCredentials(serverId)
+        val history = serverHistoryState(serverId)
+        val epochRevision = history.mutex.withLock { history.revision }
         restClient.markSessionRead(server.baseUrl, token, sessionId, seq).also { res ->
-            if (res is BridgeOptionalResult.Success) {
-                val sid = res.data.sessionId.ifBlank { sessionId }
-                if (sid.isNotBlank()) {
-                    applyMonotonicSessionReadOverride(serverId, sid, res.data.copy(sessionId = sid))
+            history.mutex.withLock {
+                if (!history.isCurrent(epochRevision)) throw CancellationException("Database epoch changed")
+                if (res is BridgeOptionalResult.Success) {
+                    val sid = res.data.sessionId.ifBlank { sessionId }
+                    if (sid.isNotBlank()) {
+                        applyMonotonicSessionReadOverride(serverId, sid, res.data.copy(sessionId = sid))
+                    }
                 }
             }
         }
@@ -2921,8 +2966,7 @@ class AgyRepository(
         bumpVersion: Boolean = true
     ) {
         val key = sessionKey(serverId, sessionId)
-        val merged = mergeSessionReadCursor(sessionReadOverrides[key], incoming.copy(sessionId = sessionId))
-        sessionReadOverrides[key] = merged
+        mergeSessionReadCursorAtomically(sessionReadOverrides, key, incoming.copy(sessionId = sessionId))
         if (bumpVersion) {
             sessionReadVersion.update { it + 1L }
         }
@@ -2935,26 +2979,27 @@ class AgyRepository(
         status: SessionStatus
     ) {
         val key = sessionKey(serverId, sessionId)
-        val prev = sessionReadOverrides[key]
-        val nextLatest = maxOf(prev?.latestSeq ?: 0L, eventSeq.coerceAtLeast(0L))
-        val prevRead = prev?.lastReadSeq ?: 0L
-        val nextUnread = if (nextLatest > 0L) nextLatest > prevRead else (prev?.hasUnread == true)
         val pendingCount = _allPendingPermissions.value.count {
             it.serverId == serverId && it.sessionId == sessionId
         }
-        val nextAttention = SessionAttentionState.compute(
-            pendingPermissionCount = pendingCount,
-            status = status,
-            hasUnread = nextUnread
-        )
-        sessionReadOverrides[key] = MarkSessionReadResponse(
-            sessionId = sessionId,
-            lastReadSeq = prevRead,
-            latestSeq = nextLatest,
-            hasUnread = nextUnread,
-            pendingPermissionCount = pendingCount,
-            attentionState = nextAttention.wireValue
-        )
+        sessionReadOverrides.compute(key) { _, prev ->
+            val nextLatest = maxOf(prev?.latestSeq ?: 0L, eventSeq.coerceAtLeast(0L))
+            val prevRead = prev?.lastReadSeq ?: 0L
+            val nextUnread = if (nextLatest > 0L) nextLatest > prevRead else (prev?.hasUnread == true)
+            val nextAttention = SessionAttentionState.compute(
+                pendingPermissionCount = pendingCount,
+                status = status,
+                hasUnread = nextUnread
+            )
+            MarkSessionReadResponse(
+                sessionId = sessionId,
+                lastReadSeq = prevRead,
+                latestSeq = nextLatest,
+                hasUnread = nextUnread,
+                pendingPermissionCount = pendingCount,
+                attentionState = nextAttention.wireValue
+            )
+        }
         sessionReadVersion.update { it + 1L }
     }
 
@@ -2968,11 +3013,19 @@ class AgyRepository(
             if (durable) persistWebSocketCursor(serverId, envelope)
         }
         val controller = when {
-            envelope.sessionId.isBlank() || envelope.type == EventType.SESSION_CREATED -> null
+            envelope.sessionId.isBlank() || envelope.type == EventType.SESSION_CREATED ||
+                envelope.type == EventType.SYNC_SNAPSHOT || envelope.type == EventType.SYNC_TRUNCATED -> null
             envelope.type == EventType.SESSION_DELETED -> sessionStreams[sessionKey(serverId, envelope.sessionId)]
             else -> streamFor(serverId, envelope.sessionId)
         }
-        if (controller == null) apply() else controller.historyMutex.withLock { apply() }
+        if (controller == null) {
+            apply()
+        } else {
+            controller.ensureHydrated()
+            serverHistoryState(serverId).mutex.withLock {
+                controller.historyMutex.withLock { apply() }
+            }
+        }
     }
 
     private suspend fun persistWebSocketCursor(serverId: String, envelope: EventEnvelope) {
@@ -3811,33 +3864,41 @@ class AgyRepository(
             existing: MarkSessionReadResponse?,
             incoming: MarkSessionReadResponse
         ): MarkSessionReadResponse {
-            if (existing == null) return incoming
-            val nextLastRead = maxOf(existing.lastReadSeq, incoming.lastReadSeq)
-            val nextLatest = maxOf(existing.latestSeq, incoming.latestSeq)
-            val incomingIsStrictlyOlder = incoming.latestSeq < existing.latestSeq &&
-                incoming.lastReadSeq <= existing.lastReadSeq
-            val nextHasUnread = when {
-                nextLatest > 0L && nextLatest <= nextLastRead -> false
-                incomingIsStrictlyOlder -> existing.hasUnread
-                else -> incoming.hasUnread
-            }
-            val rawAttention = if (incomingIsStrictlyOlder) {
-                existing.attentionState.ifBlank { incoming.attentionState }
+            val nextLastRead = maxOf(existing?.lastReadSeq ?: 0L, incoming.lastReadSeq)
+            val nextLatest = maxOf(existing?.latestSeq ?: 0L, incoming.latestSeq)
+            val nextHasUnread = if (nextLatest > 0L) nextLatest > nextLastRead else incoming.hasUnread
+            val incomingIsOlder = existing != null && incoming.latestSeq < existing.latestSeq
+            val nextPending = if (incomingIsOlder) existing!!.pendingPermissionCount else incoming.pendingPermissionCount
+            val previousAttention = SessionAttentionState.fromWire(existing?.attentionState)
+            val incomingAttention = SessionAttentionState.fromWire(incoming.attentionState)
+            val rawAttention = if (existing != null && incoming.latestSeq <= existing.latestSeq &&
+                previousAttention != null && previousAttention.priority < SessionAttentionState.UNREAD_DONE.priority) {
+                previousAttention
             } else {
-                incoming.attentionState.ifBlank { existing.attentionState }
+                incomingAttention ?: previousAttention
             }
-            val nextAttention = if (!nextHasUnread && rawAttention.equals("unread_done", ignoreCase = true)) {
-                SessionAttentionState.IDLE.wireValue
-            } else {
-                rawAttention
-            }
+            val nextAttention = when {
+                nextPending > 0 -> SessionAttentionState.PERMISSION_PENDING
+                rawAttention != null && rawAttention.priority < SessionAttentionState.UNREAD_DONE.priority -> rawAttention
+                nextHasUnread -> SessionAttentionState.UNREAD_DONE
+                else -> SessionAttentionState.IDLE
+            }.wireValue
             return incoming.copy(
                 lastReadSeq = nextLastRead,
                 latestSeq = nextLatest,
                 hasUnread = nextHasUnread,
+                pendingPermissionCount = nextPending,
                 attentionState = nextAttention
             )
         }
+
+        internal fun mergeSessionReadCursorAtomically(
+            overrides: ConcurrentHashMap<String, MarkSessionReadResponse>,
+            key: String,
+            incoming: MarkSessionReadResponse
+        ): MarkSessionReadResponse = overrides.compute(key) { _, existing ->
+            mergeSessionReadCursor(existing, incoming)
+        }!!
 
         /**
          * Detects when a remote bridge SQLite database was recreated (`db_epoch` mismatch)
@@ -3851,8 +3912,8 @@ class AgyRepository(
         ): Boolean {
             val cleanStored = storedEpoch?.trim().orEmpty()
             val cleanObserved = observedEpoch?.trim().orEmpty()
-            if (cleanStored.isNotEmpty() && cleanObserved.isNotEmpty() && cleanStored != cleanObserved) {
-                return true
+            if (cleanStored.isNotEmpty() && cleanObserved.isNotEmpty()) {
+                return cleanStored != cleanObserved
             }
             if (remoteLatestSeq != null && remoteLatestSeq >= 0L && localSeq > 0L && remoteLatestSeq < localSeq) {
                 return true

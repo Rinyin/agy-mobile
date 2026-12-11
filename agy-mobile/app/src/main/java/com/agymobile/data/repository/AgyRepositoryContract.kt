@@ -126,6 +126,10 @@ interface AgyRepositoryContract {
     val syncTruncatedSignals: Flow<SyncTruncatedSignal>
         get() = emptyFlow()
 
+    /** Emits the server ID after a database epoch reset invalidates its history and read cursors. */
+    val epochResetSignals: Flow<String>
+        get() = emptyFlow()
+
     /**
      * Locally persisted registry of inspected child Subagent / Swarm worker sessions, keyed by
      * serverId → (childSessionId → parentSessionId). Used only to hide children from the drawer.

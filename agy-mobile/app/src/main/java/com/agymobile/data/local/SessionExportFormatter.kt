@@ -85,6 +85,36 @@ object SessionExportFormatter {
     private const val MAX_FALLBACK_EXTRA_TEXT_CHARS = 100_000
     private const val MAX_CACHED_EXPORT_FILES = 10
 
+    private val urlCredentials = Regex("""([A-Za-z][A-Za-z0-9+.-]*://)[^\s"'<>`]+@""", RegexOption.IGNORE_CASE)
+    private val bearerToken = Regex("""\b(Bearer[ \t]+)[^\s"'`<>,;]+""", RegexOption.IGNORE_CASE)
+    private val quotedGeminiPath = Regex(
+        """(["'`])(?:[^"'`\r\n]*[\\/])?\.gemini[. ]*(?:[\\/][^"'`\r\n]*)?\1""",
+        RegexOption.IGNORE_CASE
+    )
+    private val geminiPath = Regex(
+        """(?<![A-Za-z0-9_.])(?:[^\s"'`<>|]*[\\/])?\.gemini[. ]*(?:[\\/][^\s"'`<>|,;)]*)?(?![A-Za-z0-9_])""",
+        RegexOption.IGNORE_CASE
+    )
+
+    /** Text-only sanitization of complete export fields; never resolves or probes paths. */
+    internal fun redactText(text: String): String {
+        val safeUrls = urlCredentials.replace(text) { "${it.groupValues[1]}[REDACTED]@" }
+        val safeTokens = bearerToken.replace(safeUrls) { "${it.groupValues[1]}[REDACTED]" }
+        val safeQuotedPaths = quotedGeminiPath.replace(safeTokens) { "${it.groupValues[1]}[REDACTED_PATH]${it.groupValues[1]}" }
+        return geminiPath.replace(safeQuotedPaths, "[REDACTED_PATH]")
+    }
+
+    private fun LocalExportEntry.redacted(): LocalExportEntry = copy(
+        ts = redactText(ts),
+        kind = redactText(kind),
+        text = redactText(text),
+        toolCallId = redactText(toolCallId),
+        toolName = redactText(toolName),
+        title = redactText(title),
+        status = redactText(status),
+        error = redactText(error)
+    )
+
     private val prettyJson = Json {
         prettyPrint = true
         encodeDefaults = false
@@ -123,7 +153,7 @@ object SessionExportFormatter {
     ): SessionExportResponse {
         val normalizedFormat = if (format.trim().equals("json", ignoreCase = true)) "json" else "markdown"
         val safeCwd = sanitizeCwd(session?.cwd.orEmpty())
-        val resolvedId = session?.sessionId?.ifBlank { sessionId } ?: sessionId
+        val resolvedId = redactText(session?.sessionId?.ifBlank { sessionId } ?: sessionId)
         val title = session?.displayTitle?.ifBlank { resolvedId } ?: resolvedId
         val filename = sanitizeFilename(resolvedId, normalizedFormat)
 
@@ -183,21 +213,21 @@ object SessionExportFormatter {
                         text = item.message
                     )
                 }
-            }
+            }.map { it.redacted() }
             val doc = LocalExportDocument(
-                exportedAt = exportedAt,
+                exportedAt = redactText(exportedAt),
                 session = LocalExportSessionMeta(
                     sessionId = resolvedId,
-                    projectId = session?.projectId.orEmpty(),
-                    cwd = safeCwd,
-                    pool = session?.pool.orEmpty().ifBlank { "standard" },
-                    title = session?.title.orEmpty(),
-                    status = session?.status.orEmpty().ifBlank { "idle" },
-                    model = session?.model.orEmpty(),
-                    thinkingLevel = session?.thinkingLevel.orEmpty(),
-                    mode = session?.mode.orEmpty(),
-                    createdAt = session?.createdAt.orEmpty(),
-                    updatedAt = session?.safeUpdatedAt.orEmpty()
+                    projectId = redactText(session?.projectId.orEmpty()),
+                    cwd = redactText(safeCwd),
+                    pool = redactText(session?.pool.orEmpty().ifBlank { "standard" }),
+                    title = redactText(session?.title.orEmpty()),
+                    status = redactText(session?.status.orEmpty().ifBlank { "idle" }),
+                    model = redactText(session?.model.orEmpty()),
+                    thinkingLevel = redactText(session?.thinkingLevel.orEmpty()),
+                    mode = redactText(session?.mode.orEmpty()),
+                    createdAt = redactText(session?.createdAt.orEmpty()),
+                    updatedAt = redactText(session?.safeUpdatedAt.orEmpty())
                 ),
                 entries = entries
             )
@@ -270,7 +300,7 @@ object SessionExportFormatter {
         return SessionExportResponse(
             sessionId = resolvedId,
             format = "markdown",
-            content = md,
+            content = redactText(md),
             contentType = "text/markdown; charset=utf-8",
             filename = filename
         )
@@ -281,7 +311,7 @@ object SessionExportFormatter {
      * under `cacheDir/session_exports` (`FileProvider`), falling back to capped `text/plain`
      * `EXTRA_TEXT` if URI creation fails.
      */
-    fun shareExport(context: Context, export: SessionExportResponse): Result<Unit> = runCatching {
+    fun prepareShareIntent(context: Context, export: SessionExportResponse): Result<Intent> = runCatching {
         val isJson = export.format.trim().equals("json", ignoreCase = true)
         val mimeType = if (isJson) "application/json" else "text/markdown"
         val filename = export.filename.trim().ifBlank {
@@ -315,10 +345,9 @@ object SessionExportFormatter {
                 putExtra(Intent.EXTRA_TEXT, capped)
             }
         }
-        val chooser = Intent.createChooser(sendIntent, "导出会话记录").apply {
+        Intent.createChooser(sendIntent, "导出会话记录").apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        context.startActivity(chooser)
     }
 
     private fun pruneOldExportFiles(dir: File) {

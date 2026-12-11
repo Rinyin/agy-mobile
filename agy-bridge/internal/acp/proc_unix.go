@@ -19,8 +19,8 @@ func configureProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr.Setpgid = true
 }
 
-func attachProcessTree(_ *exec.Cmd) *procHandle {
-	return nil
+func attachProcessTree(_ *exec.Cmd) (*procHandle, error) {
+	return nil, nil
 }
 
 func (h *procHandle) killTree(cmd *exec.Cmd) {

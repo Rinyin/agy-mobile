@@ -49,8 +49,9 @@ type Hub struct {
 	snapshotProvider SnapshotProvider
 	logger           *slog.Logger
 
-	mu      sync.RWMutex
-	clients map[*wsClient]struct{}
+	mu         sync.RWMutex
+	clients    map[*wsClient]struct{}
+	minAuthGen uint64 // Registration and revocation share the same lock.
 }
 
 type authTokenGenContextKey struct{}
@@ -161,9 +162,10 @@ func (h *Hub) CloseBeforeGenWithStatus(minGen uint64, code websocket.StatusCode,
 		return
 	}
 	h.mu.Lock()
+	h.minAuthGen = max(h.minAuthGen, minGen)
 	var stale []*wsClient
 	for cl := range h.clients {
-		if cl.authGen < minGen {
+		if cl.authGen < h.minAuthGen {
 			stale = append(stale, cl)
 			delete(h.clients, cl)
 		}
@@ -210,7 +212,9 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		done:    make(chan struct{}),
 		authGen: authTokenGenFromContext(r.Context()),
 	}
-	h.addClient(cl)
+	if !h.addClient(cl) {
+		return
+	}
 	defer h.removeClient(cl)
 
 	// Start draining client control/text frames immediately so Ping/Close are handled during replay.
@@ -356,10 +360,18 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *Hub) addClient(cl *wsClient) {
+func (h *Hub) addClient(cl *wsClient) bool {
 	h.mu.Lock()
+	if cl.authGen < h.minAuthGen {
+		h.mu.Unlock()
+		cl.closeOnce.Do(func() {
+			_ = cl.conn.Close(WSCloseTokenRotated, "token rotated")
+		})
+		return false
+	}
 	h.clients[cl] = struct{}{}
 	h.mu.Unlock()
+	return true
 }
 
 func (h *Hub) removeClient(cl *wsClient) {

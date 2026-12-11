@@ -155,6 +155,10 @@ type RPCOptions struct {
 
 // StartProcessRPC spawns an external command and attaches an NDJSON JSON-RPC 2.0 client to its stdio.
 func StartProcessRPC(cmd *exec.Cmd, opts RPCOptions) (*RPCClient, error) {
+	return startProcessRPCWithAttachment(cmd, opts, attachProcessTree)
+}
+
+func startProcessRPCWithAttachment(cmd *exec.Cmd, opts RPCOptions, attach func(*exec.Cmd) (*procHandle, error)) (*RPCClient, error) {
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("create stdin pipe: %w", err)
@@ -173,9 +177,23 @@ func StartProcessRPC(cmd *exec.Cmd, opts RPCOptions) (*RPCClient, error) {
 
 	configureProcessGroup(cmd)
 	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		_ = stderr.Close()
 		return nil, fmt.Errorf("start process %q: %w", cmd.Path, err)
 	}
-	proc := attachProcessTree(cmd)
+	proc, err := attach(cmd)
+	if err != nil {
+		// No RPC goroutine or client may observe an uncontained Windows child.
+		// Kill and reap it before returning, and release all pipe/job handles.
+		proc.killTree(cmd)
+		_ = stdin.Close()
+		_ = stdout.Close()
+		_ = stderr.Close()
+		_ = cmd.Wait()
+		proc.release()
+		return nil, fmt.Errorf("contain process %q: %w", cmd.Path, err)
+	}
 
 	c := newRPCClientWithProc(stdin, stdout, stderr, cmd, proc, opts)
 	return c, nil

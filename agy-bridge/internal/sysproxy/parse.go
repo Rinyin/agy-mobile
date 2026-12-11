@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 )
 
@@ -476,43 +477,42 @@ func queryMatchesOrPreservesRedacted(submittedQuery, storedQuery string) bool {
 	return true
 }
 
-// RedactText scans arbitrary log or error text and redacts embedded credentials or sensitive
-// query parameters in any http(s)/socks proxy URL occurrences.
+var bearerTextPattern = regexp.MustCompile(`(?i)\bBearer[ \t]+[^\s"'` + "`" + `<>(),;]+`)
+var geminiTextPattern = regexp.MustCompile(`(?i)(?:[^\s"'` + "`" + `<>|()\[\]{},;]*[\\/])?\.gemini(?:[. ]*[\\/][^\s"'` + "`" + `<>|()\[\]{},;]*|[. ]*(?:$|[\s"'` + "`" + `<>|()\[\]{},;]))`)
+var proxyTextPattern = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\x00-\x20"'` + "`" + `<>)\],;]*`)
+var quotedTextPattern = regexp.MustCompile(`"[^"\r\n]*"|'[^'\r\n]*'|` + "`[^`\r\n]*`")
+var geminiSegmentTextPattern = regexp.MustCompile(`(?i)(?:^|[\\/])\.gemini[. ]*(?:[\\/]|$)`)
+
+// RedactText sanitizes textual secrets without probing any referenced path.
 func RedactText(s string) string {
-	if s == "" || !strings.Contains(s, "://") {
+	if s == "" {
 		return s
 	}
-	lower := strings.ToLower(s)
-	var b strings.Builder
-	b.Grow(len(s))
-	pos := 0
-	for pos < len(s) {
-		best := -1
-		for _, scheme := range proxyURLSchemes {
-			if idx := strings.Index(lower[pos:], scheme); idx >= 0 {
-				cand := pos + idx
-				if best < 0 || cand < best {
-					best = cand
-				}
-			}
+	s = quotedTextPattern.ReplaceAllStringFunc(s, func(value string) string {
+		if geminiSegmentTextPattern.MatchString(value[1:len(value)-1]) {
+			return value[:1] + "[REDACTED_PATH]" + value[len(value)-1:]
 		}
-		if best < 0 {
-			b.WriteString(s[pos:])
-			break
-		}
-		b.WriteString(s[pos:best])
-		end := best
-		for end < len(s) {
-			ch := s[end]
-			if ch <= ' ' || ch == '"' || ch == '\'' || ch == '`' || ch == '<' || ch == '>' || ch == ')' || ch == ']' || ch == ',' || ch == ';' {
-				break
-			}
+		return value
+	})
+	s = proxyTextPattern.ReplaceAllStringFunc(s, RedactProxyURL)
+	s = bearerTextPattern.ReplaceAllStringFunc(s, func(value string) string {
+		end := strings.IndexAny(value, " \t")
+		for end < len(value) && (value[end] == ' ' || value[end] == '\t') {
 			end++
 		}
-		b.WriteString(RedactProxyURL(s[best:end]))
-		pos = end
-	}
-	return b.String()
+		return value[:end] + "[REDACTED]"
+	})
+	return geminiTextPattern.ReplaceAllStringFunc(s, func(value string) string {
+		// Retain a consumed closing delimiter so surrounding prose stays readable.
+		last := value[len(value)-1]
+		if strings.ContainsRune("\r\n\t\"'`<>|()[]{},;", rune(last)) {
+			return "[REDACTED_PATH]" + string(last)
+		}
+		if last == ' ' {
+			return "[REDACTED_PATH] "
+		}
+		return "[REDACTED_PATH]"
+	})
 }
 
 // BuildChildEnv constructs the environment variable list for official `agy` child processes.

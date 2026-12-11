@@ -447,7 +447,8 @@ func (c *Config) Validate(allowAllInterfaces bool) error {
 // ValidateListenAddress rejects empty, wildcard (0.0.0.0, ::, :port), or concrete public/non-private
 // numeric bind addresses unless allowAllInterfaces is explicitly true.
 // Concrete numeric IPs are restricted to loopback, RFC1918 private, CGNAT/Tailscale (100.64.0.0/10),
-// IPv6 ULA (fc00::/7), and link-local unicast ranges without performing blocking DNS lookups.
+// IPv6 ULA (fc00::/7), and link-local unicast ranges. Hostnames are restricted to
+// local/mesh suffixes and single-label LAN names, without performing DNS lookups.
 func ValidateListenAddress(listen string, allowAllInterfaces bool) error {
 	listen = strings.TrimSpace(listen)
 	if listen == "" {
@@ -487,8 +488,39 @@ func ValidateListenAddress(listen string, allowAllInterfaces bool) error {
 			return fmt.Errorf("%w: %q", ErrAllInterfacesForbidden, listen)
 		}
 	}
+	if !allowAllInterfaces && !isAllowedLocalBindHost(host) {
+		return fmt.Errorf("%w: non-local bind hostname %q requires --allow-all-interfaces", ErrAllInterfacesForbidden, listen)
+	}
 
 	return nil
+}
+
+func isAllowedLocalBindHost(host string) bool {
+	// A single DNS root dot is harmless; trimming all dots could turn malformed
+	// or public names into an accepted single-label hostname.
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, c := range label {
+			if c != '-' && (c < 'a' || c > 'z') && (c < '0' || c > '9') {
+				return false
+			}
+		}
+	}
+	if !strings.Contains(host, ".") {
+		return true
+	}
+	for _, suffix := range []string{".localhost", ".local", ".ts.net", ".internal"} {
+		if strings.HasSuffix(host, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 func isAllowedPrivateBindAddr(ip netip.Addr) bool {

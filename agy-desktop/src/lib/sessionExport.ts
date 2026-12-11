@@ -4,13 +4,39 @@ import { downloadTextFile, exportSessionAsMarkdown } from '../utils/format';
 
 export type SessionExportFormat = 'markdown' | 'json';
 
+/** Text-only redaction: export must never inspect credential paths. */
+export function redactExportText(text: string): string {
+  return text
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s"'<>`]+@/gi, '$1[REDACTED]@')
+    .replace(/(\bBearer[ \t]+)[^\s"'<>`,;]+/gi, '$1[REDACTED]')
+    .replace(
+      /(["'`])(?:[^"'`\r\n]*[\\/])?\.gemini[. ]*(?:[\\/][^"'`\r\n]*)?\1/gi,
+      '$1[REDACTED_PATH]$1'
+    )
+    .replace(
+      /(^|[\s"'<>`(=])(?:[^\s"'<>`]*[\\/])?\.gemini[. ]*(?:[\\/][^\s"'<>`),;]*)?(?=$|[\s"'<>`),;])/gi,
+      '$1[REDACTED_PATH]'
+    );
+}
+
+function redactExportValue<T>(value: T): T {
+  if (typeof value === 'string') return redactExportText(value) as T;
+  if (Array.isArray(value)) return value.map(redactExportValue) as T;
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, entry]) => [redactExportText(key), redactExportValue(entry)])
+    ) as T;
+  }
+  return value;
+}
+
 export function sanitizeExportFilename(
   title: string | undefined,
   sessionId: string,
   ext: 'md' | 'json'
 ): string {
   const fallback = sessionId.slice(0, 8) || 'session';
-  const raw = (title || fallback).trim();
+  const raw = redactExportText(title || fallback).trim();
   const safe = raw
     .replace(/[<>:"/\\|?*\x00-\x1f]+/g, '_')
     .replace(/\s+/g, '_')
@@ -33,14 +59,17 @@ function buildLocalExport(
   localItems: ChatItem[],
   format: SessionExportFormat
 ): { content: string; contentType: string } {
+  // Redact assembled fields before JSON escapes Windows paths or Markdown formats them.
+  const safeSession = redactExportValue(session);
+  const safeItems = redactExportValue(localItems);
   if (format === 'json') {
     return {
-      content: JSON.stringify({ session, items: localItems }, null, 2),
+      content: JSON.stringify({ session: safeSession, items: safeItems }, null, 2),
       contentType: 'application/json;charset=utf-8',
     };
   }
   return {
-    content: exportSessionAsMarkdown(session, localItems),
+    content: redactExportText(exportSessionAsMarkdown(safeSession, safeItems)),
     contentType: 'text/markdown;charset=utf-8',
   };
 }

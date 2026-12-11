@@ -126,13 +126,7 @@ const DOUBLE_ESC_WINDOW_MS = 1500;
 const INITIAL_HISTORY_NAV: PromptHistoryNavState = { cursor: -1, stashedDraft: null };
 
 function formatModeLabel(modeId: string, fallbackName: string): string {
-  const low = modeId.toLowerCase();
-  if (low === 'bypass' || low === 'allow-all' || low === 'auto_approve_all') return '完全访问';
-  if (low === 'default') return '默认';
-  if (low === 'auto' || low === 'auto_edit' || low === 'auto-edit') return '自动';
-  if (low === 'edit' || low === 'edit_only' || low === 'edit-only') return '仅编辑';
-  if (low === 'plan' || low === 'read_only' || low === 'read-only') return '计划';
-  return fallbackName || modeId;
+  return (fallbackName || modeId).trim();
 }
 
 /** Thinking intensity levels are displayed verbatim as returned by `agy acp` configOptions. */
@@ -1357,7 +1351,7 @@ export function Composer() {
   const activeModeObj =
     modeOptions.find((m) => m.id === rawModeId) ?? modeOptions[0];
   const currentModeId = activeModeObj?.id ?? rawModeId;
-  const activeModeDisplay = formatModeLabel(currentModeId, activeModeObj?.name || '默认');
+  const activeModeDisplay = formatModeLabel(currentModeId, activeModeObj?.name || '');
 
   const activeModelChoice = modelOption?.options.find(
     (o) => o.value === modelOption.current_value

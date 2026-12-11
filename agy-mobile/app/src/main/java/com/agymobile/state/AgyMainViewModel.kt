@@ -121,6 +121,7 @@ class AgyMainViewModel(
     private var exportSessionJob: Job? = null
     private var snippetsMutated = false
     private val lastSentReadSeqBySession = mutableMapOf<String, Long>()
+    private val readEpochRevisionByServer = mutableMapOf<String, Long>()
     private val readCursorUnsupportedServers = mutableSetOf<String>()
     private var mentionRequestAttempt = 0L
     private var drawerSearchAttempt = 0L
@@ -355,6 +356,12 @@ class AgyMainViewModel(
                         childSessionRegistry = state.activeServerId?.let { registry[it] }.orEmpty()
                     )
                 }
+            }
+        }
+
+        viewModelScope.launch {
+            repository.epochResetSignals.collect { serverId ->
+                handleServerEpochReset(serverId)
             }
         }
 
@@ -4884,6 +4891,7 @@ class AgyMainViewModel(
         val dedupKey = "$serverId::$sessionId"
         val sentSeq = lastSentReadSeqBySession[dedupKey]
         val dedupToken = if (targetSeq > 0L) targetSeq else -1L
+        val epochRevision = readEpochRevisionByServer[serverId] ?: 0L
         if (sentSeq != null && ((targetSeq > 0L && sentSeq >= targetSeq) || (targetSeq == 0L && sentSeq == -1L))) {
             return
         }
@@ -4891,7 +4899,8 @@ class AgyMainViewModel(
         markReadJob = viewModelScope.launch {
             delay(MARK_READ_DEBOUNCE_MS)
             val current = _uiState.value
-            if (!isActive || current.activeServerId != serverId || current.activeSessionId != sessionId) {
+            if (!isActive || current.activeServerId != serverId || current.activeSessionId != sessionId ||
+                (readEpochRevisionByServer[serverId] ?: 0L) != epochRevision) {
                 return@launch
             }
             val latestSent = lastSentReadSeqBySession[dedupKey]
@@ -4904,9 +4913,10 @@ class AgyMainViewModel(
                 sessionId = sessionId,
                 seq = targetSeq.takeIf { it > 0L }
             ).onSuccess { result ->
+                if ((readEpochRevisionByServer[serverId] ?: 0L) != epochRevision) return@onSuccess
                 when (result) {
                     is BridgeOptionalResult.Success -> {
-                        val confirmed = maxOf(result.data.lastReadSeq, targetSeq)
+                        val confirmed = result.data.lastReadSeq
                         if (confirmed > 0L) {
                             lastSentReadSeqBySession[dedupKey] = confirmed
                         }
@@ -4916,11 +4926,25 @@ class AgyMainViewModel(
                     }
                 }
             }.onFailure {
+                if ((readEpochRevisionByServer[serverId] ?: 0L) != epochRevision) return@onFailure
                 // Allow retry on next focus/update if the transient request failed.
                 if (lastSentReadSeqBySession[dedupKey] == dedupToken) {
                     lastSentReadSeqBySession.remove(dedupKey)
                 }
             }
+        }
+    }
+
+    internal fun handleServerEpochReset(serverId: String) {
+        readEpochRevisionByServer[serverId] = (readEpochRevisionByServer[serverId] ?: 0L) + 1L
+        val prefix = "$serverId::"
+        lastSentReadSeqBySession.keys.removeAll { it.startsWith(prefix) }
+        readCursorUnsupportedServers.remove(serverId)
+        val current = _uiState.value
+        if (current.activeServerId == serverId) {
+            markReadJob?.cancel()
+            markReadJob = null
+            scheduleMarkSessionReadIfNeeded(serverId, current.activeSession)
         }
     }
 
@@ -4930,12 +4954,14 @@ class AgyMainViewModel(
         val session = state.sessions.firstOrNull { it.sessionId == sessionId }
         val targetSeq = session?.latestSeq?.takeIf { it > 0L }
         val dedupKey = "$serverId::$sessionId"
+        val epochRevision = readEpochRevisionByServer[serverId] ?: 0L
         viewModelScope.launch {
             repository.markSessionRead(serverId = serverId, sessionId = sessionId, seq = targetSeq)
                 .onSuccess { result ->
+                    if ((readEpochRevisionByServer[serverId] ?: 0L) != epochRevision) return@onSuccess
                     when (result) {
                         is BridgeOptionalResult.Success -> {
-                            val confirmed = maxOf(result.data.lastReadSeq, targetSeq ?: 0L)
+                            val confirmed = result.data.lastReadSeq
                             if (confirmed > 0L) lastSentReadSeqBySession[dedupKey] = confirmed
                             _uiState.update { it.copy(snackbarMessage = "已标记为已读") }
                         }
@@ -4946,6 +4972,7 @@ class AgyMainViewModel(
                     }
                 }
                 .onFailure { err ->
+                    if ((readEpochRevisionByServer[serverId] ?: 0L) != epochRevision) return@onFailure
                     _uiState.update { it.copy(snackbarMessage = "标记已读失败：${err.message}") }
                 }
         }
@@ -4956,19 +4983,22 @@ class AgyMainViewModel(
         val serverId = state.activeServerId ?: return
         val targets = state.sessions.filter { !it.archived && it.needsReadCursorSync }
         if (targets.isEmpty()) return
+        val epochRevision = readEpochRevisionByServer[serverId] ?: 0L
         viewModelScope.launch {
             var markedCount = 0
             var unsupported = false
             for (session in targets) {
+                if ((readEpochRevisionByServer[serverId] ?: 0L) != epochRevision) return@launch
                 val targetSeq = session.latestSeq.takeIf { it > 0L }
                 val res = repository.markSessionRead(serverId, session.sessionId, targetSeq)
+                if ((readEpochRevisionByServer[serverId] ?: 0L) != epochRevision) return@launch
                 val opt = res.getOrNull()
                 if (opt is BridgeOptionalResult.Unsupported) {
                     readCursorUnsupportedServers.add(serverId)
                     unsupported = true
                     break
                 } else if (opt is BridgeOptionalResult.Success) {
-                    val confirmed = maxOf(opt.data.lastReadSeq, targetSeq ?: 0L)
+                    val confirmed = opt.data.lastReadSeq
                     if (confirmed > 0L) {
                         lastSentReadSeqBySession["$serverId::${session.sessionId}"] = confirmed
                     }

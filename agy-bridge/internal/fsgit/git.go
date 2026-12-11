@@ -219,6 +219,23 @@ func ensureGitRepo(ctx context.Context, projectRoot string) (string, error) {
 	return realRoot, nil
 }
 
+// Apply exclusions inside Git, before its worktree walk or patch generation.
+// glob/icase/top are supported by both Git for Windows and Linux Git. The
+// conservative suffix patterns also cover NTFS trailing dots/spaces and ADS.
+func safeGitPathspecs(rel string) []string {
+	include := "."
+	if rel != "" {
+		include = ":(top,literal)" + rel
+	}
+	paths := []string{"--", include}
+	for _, name := range []string{".gemini", ".gemini[. :]*"} {
+		for _, pattern := range []string{name, name + "/**", "**/" + name, "**/" + name + "/**"} {
+			paths = append(paths, ":(top,exclude,glob,icase)"+pattern)
+		}
+	}
+	return paths
+}
+
 // GitStatus returns the current branch, staged/unstaged/untracked entries with
 // added/deleted line statistics, and total dirty file count.
 func GitStatus(ctx context.Context, projectRoot string) (*GitStatusResult, error) {
@@ -227,7 +244,8 @@ func GitStatus(ctx context.Context, projectRoot string) (*GitStatusResult, error
 		return nil, err
 	}
 
-	out, stderr, _, err := runGit(ctx, realRoot, "status", "--porcelain=v1", "-b", "-z", "--untracked-files=all")
+	args := append([]string{"status", "--porcelain=v1", "-b", "-z", "--untracked-files=all"}, safeGitPathspecs("")...)
+	out, stderr, _, err := runGit(ctx, realRoot, args...)
 	if err != nil {
 		return nil, fmt.Errorf("git status failed: %w (%s)", err, strings.TrimSpace(stderr))
 	}
@@ -368,13 +386,11 @@ func GitDiff(ctx context.Context, projectRoot, relPath string, staged bool) (*Gi
 		}
 	}
 
-	args := []string{"diff", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=3"}
+	args := []string{"diff", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--unified=3"}
 	if staged {
 		args = append(args, "--cached")
 	}
-	if cleanRel != "" {
-		args = append(args, "--", cleanRel)
-	}
+	args = append(args, safeGitPathspecs(cleanRel)...)
 
 	out, stderr, _, err := runGit(ctx, realRoot, args...)
 	if err != nil {
@@ -384,6 +400,7 @@ func GitDiff(ctx context.Context, projectRoot, relPath string, staged bool) (*Gi
 		return nil, fmt.Errorf("git diff failed: %w (%s)", err, strings.TrimSpace(stderr))
 	}
 
+	out = filterSafeGitDiff(out)
 	res := &GitDiffResult{Path: cleanRel, Staged: staged, Diff: out}
 	if out == "" && !staged && cleanRel != "" {
 		original := filepath.Join(realRoot, filepath.FromSlash(strings.ReplaceAll(strings.TrimSpace(relPath), `\`, "/")))
@@ -391,7 +408,8 @@ func GitDiff(ctx context.Context, projectRoot, relPath string, staged bool) (*Gi
 		if err != nil || isLinkOrJunction(info.Mode()) || !info.Mode().IsRegular() {
 			return res, nil
 		}
-		untracked, stderr, _, err := runGit(ctx, realRoot, "ls-files", "--others", "--exclude-standard", "-z", "--", cleanRel)
+		args := append([]string{"ls-files", "--others", "--exclude-standard", "-z"}, safeGitPathspecs(cleanRel)...)
+		untracked, stderr, _, err := runGit(ctx, realRoot, args...)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -407,7 +425,8 @@ func GitDiff(ctx context.Context, projectRoot, relPath string, staged bool) (*Gi
 		}
 	}
 	if !staged && cleanRel == "" {
-		untracked, stderr, _, err := runGit(ctx, realRoot, "ls-files", "--others", "--exclude-standard", "-z")
+		args := append([]string{"ls-files", "--others", "--exclude-standard", "-z"}, safeGitPathspecs("")...)
+		untracked, stderr, _, err := runGit(ctx, realRoot, args...)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -428,6 +447,9 @@ func GitDiff(ctx context.Context, projectRoot, relPath string, staged bool) (*Gi
 				break
 			}
 			p = filepath.ToSlash(p)
+			if HasGeminiSegment(p) {
+				continue
+			}
 			patch, truncated, err := untrackedPatch(ctx, realRoot, p)
 			if err != nil {
 				return nil, err
@@ -532,7 +554,8 @@ func GitShow(ctx context.Context, projectRoot, hash string) (*GitShowResult, err
 		return nil, err
 	}
 	format := "%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%s%x1f%b%x1e"
-	out, stderr, _, err := runGit(ctx, realRoot, "show", "--no-ext-diff", "--no-textconv", "--no-show-signature", "--no-color", "--stat", "--patch", "--unified=3", "--format="+format, hash, "--")
+	args := append([]string{"show", "--no-ext-diff", "--no-textconv", "--no-show-signature", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--stat", "--patch", "--unified=3", "--format=" + format, hash}, safeGitPathspecs("")...)
+	out, stderr, _, err := runGit(ctx, realRoot, args...)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -560,7 +583,8 @@ func GitShow(ctx context.Context, projectRoot, hash string) (*GitShowResult, err
 	} else if i := strings.Index(rest, "\ndiff --git "); i >= 0 {
 		stat, diff = rest[:i], rest[i+1:]
 	}
-	res.Stat = strings.Trim(stat, "\r\n")
+	res.Stat = filterSafeGitStat(strings.Trim(stat, "\r\n"))
+	diff = filterSafeGitDiff(diff)
 	if len(diff) > MaxGitShowDiffBytes {
 		end := MaxGitShowDiffBytes
 		for end > 0 && !utf8.RuneStart(diff[end]) {
@@ -704,6 +728,7 @@ func collectNumStat(ctx context.Context, realRoot string, staged bool) map[strin
 	if staged {
 		args = append(args, "--cached")
 	}
+	args = append(args, safeGitPathspecs("")...)
 	out, _, _, err := runGit(ctx, realRoot, args...)
 	if err != nil || out == "" {
 		return nil
@@ -729,14 +754,19 @@ func collectNumStat(ctx context.Context, realRoot string, staged bool) map[strin
 		}
 
 		path := parts[2]
+		oldPath := ""
 		if path == "" {
 			// Rename/copy format under -z: "added\tdeleted\t\0oldpath\0newpath\0"
 			if i+2 < len(tokens) {
+				oldPath = tokens[i+1]
 				path = tokens[i+2]
 				i += 2
 			} else {
 				continue
 			}
+		}
+		if HasGeminiSegment(path) || HasGeminiSegment(oldPath) {
+			continue
 		}
 		stats[path] = st
 	}
