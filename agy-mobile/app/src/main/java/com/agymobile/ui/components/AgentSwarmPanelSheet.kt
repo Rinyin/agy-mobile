@@ -9,6 +9,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,10 +29,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Forum
@@ -50,6 +54,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -62,6 +67,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -77,6 +85,7 @@ import com.agymobile.model.SwarmState
 import com.agymobile.model.SwarmThread
 import com.agymobile.state.ChildInspectorState
 import com.agymobile.ui.theme.AgyTheme
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private enum class AgentPanelTab {
@@ -421,6 +430,24 @@ private fun PanelSegmentPill(
     }
 }
 
+private enum class SwarmMemberStatusFilter(val label: String) {
+    ALL("全部"),
+    RUNNING("运行中"),
+    WAITING("等待"),
+    TERMINATED("已终止")
+}
+
+private fun matchesSwarmMemberFilter(member: SwarmMember, filter: SwarmMemberStatusFilter): Boolean {
+    if (filter == SwarmMemberStatusFilter.ALL) return true
+    val normalized = member.state.trim().lowercase()
+    return when (filter) {
+        SwarmMemberStatusFilter.ALL -> true
+        SwarmMemberStatusFilter.RUNNING -> normalized == "working" || normalized == "running" || normalized == "in_progress"
+        SwarmMemberStatusFilter.WAITING -> normalized == "waiting" || normalized == "idle" || normalized == "completed" || normalized == "done" || normalized == "success"
+        SwarmMemberStatusFilter.TERMINATED -> normalized == "killed" || normalized == "cancelled" || normalized == "canceled" || normalized == "stopped"
+    }
+}
+
 @Composable
 private fun AgentOverviewTab(
     swarm: SwarmState?,
@@ -428,6 +455,18 @@ private fun AgentOverviewTab(
     activeSessionId: String?,
     onOpenSubagentSession: (childSessionId: String, displayName: String, role: String) -> Unit
 ) {
+    var memberFilter by rememberSaveable { mutableStateOf(SwarmMemberStatusFilter.ALL) }
+    val latestReplyByAgent = remember(swarm?.messages) {
+        buildMap<String, String> {
+            swarm?.messages.orEmpty().forEach { msg ->
+                val cleanAgent = msg.agent.trim().lowercase()
+                val cleanText = msg.text.trim()
+                if (cleanAgent.isNotEmpty() && cleanText.isNotEmpty()) {
+                    put(cleanAgent, cleanText)
+                }
+            }
+        }
+    }
     val hasSwarmDetails = swarm != null && (
         swarm.goalTitle.isNotBlank() ||
             swarm.goalLine.isNotBlank() ||
@@ -506,32 +545,100 @@ private fun AgentOverviewTab(
 
         // Swarm member roster
         if (swarm != null && swarm.members.isNotEmpty()) {
+            val runningCount = swarm.members.count { matchesSwarmMemberFilter(it, SwarmMemberStatusFilter.RUNNING) }
+            val waitingCount = swarm.members.count { matchesSwarmMemberFilter(it, SwarmMemberStatusFilter.WAITING) }
+            val terminatedCount = swarm.members.count { matchesSwarmMemberFilter(it, SwarmMemberStatusFilter.TERMINATED) }
+            val filteredMembers = swarm.members.filter { matchesSwarmMemberFilter(it, memberFilter) }
+
             item(key = "hdr_members", contentType = "section_header") {
-                Text(
-                    text = "Swarm 成员（${swarm.members.size}）",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            itemsIndexed(
-                items = swarm.members,
-                key = { idx, m -> "member_${idx}_${m.name}_${m.conversationId.trim()}" },
-                contentType = { _, _ -> "swarm_member" }
-            ) { _, member ->
-                val cleanConversationId = member.conversationId.trim()
-                val isCurrentSession = !activeSessionId.isNullOrBlank() &&
-                    cleanConversationId == activeSessionId.trim()
-                val displayName = member.name.ifBlank { member.role.ifBlank { "Swarm 成员" } }
-                val role = member.role.ifBlank { member.name }
-                SwarmMemberCard(
-                    member = member,
-                    isCurrentSession = isCurrentSession,
-                    onOpenSession = if (cleanConversationId.isNotBlank() && !isCurrentSession) {
-                        { onOpenSubagentSession(cleanConversationId, displayName, role) }
-                    } else {
-                        null
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Swarm 成员（${swarm.members.size}）",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val filters = listOf(
+                            SwarmMemberStatusFilter.ALL to swarm.members.size,
+                            SwarmMemberStatusFilter.RUNNING to runningCount,
+                            SwarmMemberStatusFilter.WAITING to waitingCount,
+                            SwarmMemberStatusFilter.TERMINATED to terminatedCount
+                        )
+                        filters.forEach { (filterOption, count) ->
+                            val selected = memberFilter == filterOption
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (selected) {
+                                    MaterialTheme.colorScheme.onSurface
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerLow
+                                },
+                                border = BorderStroke(
+                                    width = 1.dp,
+                                    color = if (selected) {
+                                        MaterialTheme.colorScheme.onSurface
+                                    } else {
+                                        MaterialTheme.colorScheme.outlineVariant
+                                    }
+                                ),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable { memberFilter = filterOption }
+                            ) {
+                                Text(
+                                    text = "${filterOption.label} $count",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                    ),
+                                    color = if (selected) {
+                                        MaterialTheme.colorScheme.surface
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
                     }
-                )
+                }
+            }
+            if (filteredMembers.isEmpty()) {
+                item(key = "empty_filtered_members", contentType = "empty_hint") {
+                    Text(
+                        text = "当前状态下暂无 Swarm 成员。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 4.dp)
+                    )
+                }
+            } else {
+                itemsIndexed(
+                    items = filteredMembers,
+                    key = { idx, m -> "member_${idx}_${m.name}_${m.conversationId.trim()}" },
+                    contentType = { _, _ -> "swarm_member" }
+                ) { _, member ->
+                    val cleanConversationId = member.conversationId.trim()
+                    val isCurrentSession = !activeSessionId.isNullOrBlank() &&
+                        cleanConversationId == activeSessionId.trim()
+                    val displayName = member.name.ifBlank { member.role.ifBlank { "Swarm 成员" } }
+                    val role = member.role.ifBlank { member.name }
+                    val latestReply = latestReplyByAgent[member.name.trim().lowercase()]
+                    SwarmMemberCard(
+                        member = member,
+                        latestReplyText = latestReply,
+                        isCurrentSession = isCurrentSession,
+                        onOpenSession = if (cleanConversationId.isNotBlank() && !isCurrentSession) {
+                            { onOpenSubagentSession(cleanConversationId, displayName, role) }
+                        } else {
+                            null
+                        }
+                    )
+                }
             }
         }
 
@@ -613,6 +720,7 @@ private fun SwarmThreadCard(thread: SwarmThread) {
 @Composable
 private fun SwarmMemberCard(
     member: SwarmMember,
+    latestReplyText: String?,
     isCurrentSession: Boolean,
     onOpenSession: (() -> Unit)?
 ) {
@@ -623,7 +731,7 @@ private fun SwarmMemberCard(
         "waiting" -> agyColors.online to "等待中"
         "completed", "done", "success" -> agyColors.online to "已完成"
         "stopped" -> agyColors.warning to "已停止"
-        "killed" -> agyColors.offline to "已终止"
+        "killed", "cancelled", "canceled" -> agyColors.offline to "已终止"
         else -> agyColors.offline to member.state.ifBlank { "未知" }
     }
 
@@ -701,8 +809,11 @@ private fun SwarmMemberCard(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.End
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
             ) {
+                if (!latestReplyText.isNullOrBlank()) {
+                    CopyLatestReplyPill(text = latestReplyText)
+                }
                 when {
                     onOpenSession != null -> OpenSessionActionPill(onClick = onOpenSession)
                     isCurrentSession -> Text(
@@ -836,8 +947,11 @@ private fun SubagentItemCard(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.End
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
             ) {
+                if (subagent.lastUpdate.isNotBlank()) {
+                    CopyLatestReplyPill(text = subagent.lastUpdate.trim())
+                }
                 when {
                     onOpenSession != null -> OpenSessionActionPill(onClick = onOpenSession)
                     isCurrentSession -> Text(
@@ -852,6 +966,52 @@ private fun SubagentItemCard(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun CopyLatestReplyPill(text: String) {
+    val agyColors = AgyTheme.colors
+    val clipboard = LocalClipboardManager.current
+    val haptics = LocalHapticFeedback.current
+    var copied by remember(text) { mutableStateOf(false) }
+
+    if (copied) {
+        LaunchedEffect(Unit) {
+            delay(1600)
+            copied = false
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .clickable {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                clipboard.setText(AnnotatedString(text))
+                copied = true
+            }
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Icon(
+                imageVector = if (copied) Icons.Filled.Check else Icons.Filled.ContentCopy,
+                contentDescription = "复制最新回复",
+                modifier = Modifier.size(13.dp),
+                tint = if (copied) agyColors.online else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = if (copied) "已复制" else "复制最新回复",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (copied) agyColors.online else MaterialTheme.colorScheme.onSurface
+            )
         }
     }
 }

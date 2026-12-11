@@ -28,6 +28,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Refresh
@@ -54,7 +56,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -62,6 +68,7 @@ import com.agymobile.model.AgentActivity
 import com.agymobile.model.ChatItem
 import com.agymobile.state.ChildInspectorState
 import com.agymobile.ui.theme.AgyTheme
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -79,6 +86,24 @@ internal fun ChildTranscriptPage(
     onLinkClick: (String) -> Unit
 ) {
     val agyColors = AgyTheme.colors
+    val clipboard = LocalClipboardManager.current
+    val haptics = LocalHapticFeedback.current
+    var copiedLatest by remember(inspector.sessionId) { mutableStateOf(false) }
+
+    if (copiedLatest) {
+        LaunchedEffect(Unit) {
+            delay(1600)
+            copiedLatest = false
+        }
+    }
+
+    val latestAssistantReply = remember(inspector.items) {
+        inspector.items
+            .asReversed()
+            .firstOrNull { it is ChatItem.AgentMessage && it.text.isNotBlank() }
+            ?.let { (it as ChatItem.AgentMessage).text.trim() }
+            .orEmpty()
+    }
     val member = remember(activity, inspector.sessionId) {
         activity?.swarm?.members?.firstOrNull { it.conversationId.trim() == inspector.sessionId }
     }
@@ -150,6 +175,38 @@ internal fun ChildTranscriptPage(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+            if (latestAssistantReply.isNotEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            clipboard.setText(AnnotatedString(latestAssistantReply))
+                            copiedLatest = true
+                        }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (copiedLatest) Icons.Filled.Check else Icons.Filled.ContentCopy,
+                            contentDescription = "复制最新回复",
+                            modifier = Modifier.size(13.dp),
+                            tint = if (copiedLatest) agyColors.online else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = if (copiedLatest) "已复制" else "复制回复",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (copiedLatest) agyColors.online else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
             }
             IconButton(
                 onClick = onRefresh,

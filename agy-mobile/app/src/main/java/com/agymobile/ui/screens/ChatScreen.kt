@@ -14,6 +14,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.content.MediaType
 import androidx.compose.foundation.content.ReceiveContentListener
@@ -57,6 +58,7 @@ import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Add
@@ -67,9 +69,9 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Image
-import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Shield
@@ -133,6 +135,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.agymobile.R
+import com.agymobile.data.local.PromptSnippet
+import com.agymobile.data.local.PromptSnippetContext
+import com.agymobile.data.local.PromptSnippetHelper
 import com.agymobile.data.repository.ClipboardInspectionHint
 import com.agymobile.data.repository.PastedImageHelper
 import com.agymobile.model.AttachmentSummary
@@ -167,6 +172,7 @@ import com.agymobile.ui.components.ComposerPlusMenuPage
 import com.agymobile.ui.components.ComposerPlusMenuPopup
 import com.agymobile.ui.components.ComposerProjectSelectorPill
 import com.agymobile.ui.components.ContextUsageChip
+import com.agymobile.ui.components.ConversationFindBar
 import com.agymobile.ui.components.FileMentionPopover
 import com.agymobile.ui.components.resolveComposerModelSummary
 import com.agymobile.ui.components.MarkdownRenderer
@@ -179,6 +185,7 @@ import com.agymobile.ui.components.ResolvedProjectTarget
 import com.agymobile.ui.components.SlashCommandPopover
 import com.agymobile.ui.components.ThoughtCard
 import com.agymobile.ui.components.ToolCallCard
+import com.agymobile.ui.components.TranscriptFindHelper
 import com.agymobile.ui.components.UnifiedDiffPreview
 import com.agymobile.ui.components.buildChatTimelineEntries
 import com.agymobile.ui.components.resolveProjectSelectionAction
@@ -186,6 +193,7 @@ import com.agymobile.ui.components.resolveProjectSelectorTarget
 import com.agymobile.ui.theme.AgyTheme
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -214,6 +222,7 @@ fun ChatScreen(
     onInterruptAndSend: (text: String) -> Unit,
     onCancelQueuedPrompt: (queueId: String) -> Unit,
     onSendQueuedPromptNow: (queueId: String) -> Unit = {},
+    onEditQueuedPrompt: (item: QueuedPromptItem, resolvedComposerText: String) -> Unit = { _, _ -> },
     onInterruptQueuedPrompt: (QueuedPromptItem) -> Unit,
     onCancelTurn: () -> Unit,
     onRewindToInput: (targetSeq: Long) -> Unit = {},
@@ -235,6 +244,12 @@ fun ChatScreen(
     onResolveVirtualMention: (suspend (projectId: String, kind: VirtualMentionKind) -> Result<FormattedDiffContext?>)? = null,
     onSaveDraftText: (sessionKey: String, text: String) -> Unit = { _, _ -> },
     onPersistTypingDraft: (sessionKey: String, text: String) -> Unit = { _, _ -> },
+    findBarOpen: Boolean = false,
+    onCloseFindBar: () -> Unit = {},
+    onOpenWorktreesSheet: (projectId: String) -> Unit = {},
+    onOpenSnippetsSheet: () -> Unit = {},
+    pendingSnippetInsertText: String? = null,
+    onConsumeSnippetInsertText: () -> Unit = {},
     onOpenNewSessionDialog: () -> Unit,
     onOpenDrawer: () -> Unit,
     modifier: Modifier = Modifier
@@ -254,6 +269,34 @@ fun ChatScreen(
     var plusMenuPage by remember(sessionKey) { mutableStateOf<ComposerPlusMenuPage?>(null) }
     var showProjectPickerSheet by remember(sessionKey) { mutableStateOf(false) }
     var editingUserMessage by remember(sessionKey) { mutableStateOf<ChatItem.UserMessage?>(null) }
+    val currentDraftTextRef = remember(sessionKey) { AtomicReference("") }
+    var pendingEditQueuedConflict by remember(sessionKey) {
+        mutableStateOf<Pair<QueuedPromptItem, String>?>(null)
+    }
+
+    // In-conversation transcript find state (MOB-C05)
+    var findQuery by remember(sessionKey) { mutableStateOf("") }
+    var debouncedFindQuery by remember(sessionKey) { mutableStateOf("") }
+    var activeFindMatchPos by remember(sessionKey) { mutableIntStateOf(0) }
+
+    LaunchedEffect(findBarOpen) {
+        if (!findBarOpen) {
+            findQuery = ""
+            debouncedFindQuery = ""
+            activeFindMatchPos = 0
+        }
+    }
+    LaunchedEffect(findBarOpen, findQuery) {
+        if (!findBarOpen) return@LaunchedEffect
+        val trimmed = findQuery.trim()
+        if (trimmed.isEmpty()) {
+            debouncedFindQuery = ""
+            activeFindMatchPos = 0
+            return@LaunchedEffect
+        }
+        delay(140L)
+        debouncedFindQuery = trimmed
+    }
 
     val projectSelectorTarget = remember(activeSession, uiState.projects, uiState.effectiveDraftProjectId) {
         resolveProjectSelectorTarget(
@@ -266,6 +309,29 @@ fun ChatScreen(
     // Memoized timeline grouping consecutive Thought / ToolCall / Plan operations per turn
     val timelineEntries = remember(chatItems, isTurnActive) {
         buildChatTimelineEntries(chatItems, isSessionActive = isTurnActive)
+    }
+
+    val findMatchIndices = remember(timelineEntries, debouncedFindQuery, findBarOpen) {
+        if (!findBarOpen || debouncedFindQuery.isBlank()) {
+            emptyList()
+        } else {
+            TranscriptFindHelper.findMatchingEntryIndices(timelineEntries, debouncedFindQuery)
+        }
+    }
+    val matchedEntryIndexSet = remember(findMatchIndices) { findMatchIndices.toSet() }
+    LaunchedEffect(findMatchIndices) {
+        activeFindMatchPos = when {
+            findMatchIndices.isEmpty() -> 0
+            activeFindMatchPos !in findMatchIndices.indices -> 0
+            else -> activeFindMatchPos
+        }
+    }
+    val activeFindEntryIndex = remember(findMatchIndices, activeFindMatchPos, findBarOpen) {
+        if (findBarOpen && findMatchIndices.isNotEmpty()) {
+            findMatchIndices[activeFindMatchPos.coerceIn(0, findMatchIndices.lastIndex)]
+        } else {
+            null
+        }
     }
 
     // Per-session user expand/collapse overrides for operation groups; auto-clears active group override on completion
@@ -454,7 +520,30 @@ fun ChatScreen(
         }
     }
 
-    val topContentPadding = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 58.dp
+    val statusBarTopPadding = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val topContentPadding = statusBarTopPadding + 58.dp + if (findBarOpen) 56.dp else 0.dp
+
+    LaunchedEffect(findBarOpen, activeFindEntryIndex, timelineEntries.size) {
+        val targetIndex = activeFindEntryIndex ?: return@LaunchedEffect
+        if (!findBarOpen || targetIndex !in timelineEntries.indices) return@LaunchedEffect
+        val targetEntry = timelineEntries[targetIndex]
+        if (targetEntry is ChatTimelineEntry.OperationGroup) {
+            groupExpandOverrides[targetEntry.groupId] = true
+        }
+        followScrollJob?.cancel()
+        followScrollJob = null
+        stickyScrollState = stickyScrollState.onUserScrollAway()
+        programmaticScrollDepth += 1
+        try {
+            listState.animateScrollToItem(index = targetIndex, scrollOffset = 0)
+        } finally {
+            lastObservedAnchor = ScrollAnchorPosition(
+                firstVisibleItemIndex = listState.firstVisibleItemIndex,
+                firstVisibleItemScrollOffset = listState.firstVisibleItemScrollOffset
+            )
+            programmaticScrollDepth = (programmaticScrollDepth - 1).coerceAtLeast(0)
+        }
+    }
 
     Column(
         modifier = modifier
@@ -516,6 +605,8 @@ fun ChatScreen(
                     topContentPadding = topContentPadding,
                     cachedAttachmentFiles = uiState.cachedAttachmentFiles,
                     groupExpandOverrides = groupExpandOverrides,
+                    matchedEntryIndices = matchedEntryIndexSet,
+                    focusedEntryIndex = activeFindEntryIndex,
                     onToggleOperationGroup = { groupId, defaultExpanded ->
                         val current = groupExpandOverrides[groupId] ?: defaultExpanded
                         groupExpandOverrides[groupId] = !current
@@ -525,7 +616,8 @@ fun ChatScreen(
                     onLinkClick = onLinkClick,
                     onRequestEditMessage = { editingUserMessage = it },
                     onRewindToInput = onRewindToInput,
-                    onForkFromSeq = onForkFromSeq
+                    onForkFromSeq = onForkFromSeq,
+                    onShowMessage = onShowMessage
                 )
 
                 val pendingPermissions = uiState.activeSessionPendingPermissions
@@ -622,6 +714,47 @@ fun ChatScreen(
                 }
             }
 
+            if (findBarOpen && activeSession != null) {
+                ConversationFindBar(
+                    query = findQuery,
+                    matchCount = findMatchIndices.size,
+                    activeMatchPosition = activeFindMatchPos,
+                    onQueryChange = { next ->
+                        findQuery = next
+                        activeFindMatchPos = 0
+                    },
+                    onPrevious = {
+                        val nextPos = TranscriptFindHelper.stepMatchIndex(
+                            currentIndex = activeFindMatchPos,
+                            totalMatches = findMatchIndices.size,
+                            delta = -1
+                        )
+                        if (nextPos >= 0) activeFindMatchPos = nextPos
+                    },
+                    onNext = {
+                        val nextPos = TranscriptFindHelper.stepMatchIndex(
+                            currentIndex = activeFindMatchPos,
+                            totalMatches = findMatchIndices.size,
+                            delta = 1
+                        )
+                        if (nextPos >= 0) activeFindMatchPos = nextPos
+                    },
+                    onClose = {
+                        findQuery = ""
+                        debouncedFindQuery = ""
+                        activeFindMatchPos = 0
+                        onCloseFindBar()
+                    },
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(
+                            top = statusBarTopPadding + 56.dp,
+                            start = 14.dp,
+                            end = 14.dp
+                        )
+                )
+            }
+
             if (uiState.isLoadingHistory) {
                 LinearProgressIndicator(
                     modifier = Modifier
@@ -658,6 +791,14 @@ fun ChatScreen(
                     }
                     onSendQueuedPromptNow(item.queueId)
                 },
+                onEditQueued = { item ->
+                    val existingDraft = currentDraftTextRef.get().trim()
+                    if (existingDraft.isNotEmpty() && existingDraft != item.text.trim()) {
+                        pendingEditQueuedConflict = item to existingDraft
+                    } else {
+                        onEditQueuedPrompt(item, item.text)
+                    }
+                },
                 onCancelQueued = onCancelQueuedPrompt,
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
             )
@@ -691,6 +832,25 @@ fun ChatScreen(
             }
         }
         val sessionHasProject = activeSession?.projectId?.isNotBlank() == true
+        val worktreeTargetProjectId = activeSession?.projectId?.takeIf { it.isNotBlank() }
+            ?: uiState.effectiveDraftProject?.id?.takeIf { it.isNotBlank() }
+        val effectiveWorktreeSlug = uiState.activeSessionWorktreeSlug ?: uiState.draftWorktreeSlug
+        val snippetContext = remember(
+            uiState.activeBranchName,
+            uiState.activeProject?.name,
+            uiState.activeProject?.path,
+            uiState.effectiveDraftProject?.name,
+            uiState.effectiveDraftProject?.path,
+            activeSession?.cwd
+        ) {
+            PromptSnippetContext(
+                branch = uiState.activeBranchName,
+                project = uiState.activeProject?.name ?: uiState.effectiveDraftProject?.name,
+                cwd = activeSession?.cwd?.ifBlank { null }
+                    ?: uiState.activeProject?.path
+                    ?: uiState.effectiveDraftProject?.path
+            )
+        }
 
         // Signature ChatGPT-style floating pill composer (isolated TextField state + floating `+` popover + `/` slash autocomplete + mid-run interjection)
         ChatComposerBar(
@@ -700,12 +860,17 @@ fun ChatScreen(
             draftMode = uiState.draftMode,
             draftAutoApproveAll = uiState.draftAutoApproveAll,
             availableCommands = uiState.availableCommands,
+            promptSnippets = uiState.promptSnippets,
+            snippetContext = snippetContext,
             mentionContextProjectId = uiState.mentionContextProjectId,
             fileMentionState = uiState.fileMentionState,
             onFileMentionQueryChange = onFileMentionQueryChange,
             onResolveVirtualMention = onResolveVirtualMention,
             onSaveDraftText = onSaveDraftText,
             onPersistTypingDraft = onPersistTypingDraft,
+            onDraftTextChanged = { currentDraftTextRef.set(it) },
+            pendingSnippetInsertText = pendingSnippetInsertText,
+            onConsumeSnippetInsertText = onConsumeSnippetInsertText,
             plusMenuPage = plusMenuPage,
             onPlusMenuPageChange = { plusMenuPage = it },
             onSelectModel = { onUpdateSessionConfig(it, null, null) },
@@ -713,6 +878,7 @@ fun ChatScreen(
             onSelectMode = { onUpdateSessionConfig(null, null, it) },
             onRefreshConfig = onRefreshSessionConfig,
             onOpenQuota = onOpenQuotaSheet,
+            onOpenSnippets = onOpenSnippetsSheet,
             rollbackText = uiState.composerText,
             onConsumeRollbackText = onConsumeRollbackText,
             stagedAttachments = uiState.stagedAttachments,
@@ -724,29 +890,56 @@ fun ChatScreen(
             draftProjectName = uiState.effectiveDraftProject?.name,
             projectSelectorTarget = projectSelectorTarget,
             onOpenProjectPicker = { showProjectPickerSheet = true },
-            statusContent = if (activeSession != null) {
-                {
-                    ComposerStatusChips(
-                        session = activeSession,
-                        uiState = uiState,
-                        onOpenAgentActivity = onOpenAgentActivitySheet,
-                        onOpenGitBranchSwitcher = onOpenGitBranchSwitcher
-                    )
+            statusContent = when {
+                activeSession != null -> {
+                    {
+                        ComposerStatusChips(
+                            session = activeSession,
+                            uiState = uiState,
+                            onOpenAgentActivity = onOpenAgentActivitySheet,
+                            onOpenGitBranchSwitcher = onOpenGitBranchSwitcher,
+                            onOpenWorktrees = activeSession.projectId.takeIf { it.isNotBlank() }?.let { pid ->
+                                { onOpenWorktreesSheet(pid) }
+                            }
+                        )
+                    }
                 }
-            } else {
-                null
+                uiState.draftWorktreeSlug != null && worktreeTargetProjectId != null -> {
+                    {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable { onOpenWorktreesSheet(worktreeTargetProjectId) }
+                        ) {
+                            Text(
+                                text = "wt: ${uiState.draftWorktreeSlug}",
+                                style = AgyTheme.codeTypography.badgeMono,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                }
+                else -> null
             },
             contextUsage = contextUsage,
             showContextChip = hasContextUsage,
             contextLabel = contextLabel,
             onOpenContextUsage = onOpenContextUsageSheet,
             hasProject = sessionHasProject,
+            hasWorktreeProject = worktreeTargetProjectId != null,
+            worktreeSlug = effectiveWorktreeSlug,
             dirtyCount = uiState.activeProject?.dirtyCount ?: 0,
             hasBranches = uiState.hasBranchTree,
             branchCount = uiState.sessionBranches.size,
             checkpointsCount = uiState.checkpoints.size,
             onOpenDiff = { onSelectTab(WorkspaceTab.DIFF) },
             onOpenFiles = { onSelectTab(WorkspaceTab.FILES) },
+            onOpenWorktrees = worktreeTargetProjectId?.let { pid -> { onOpenWorktreesSheet(pid) } },
             onOpenBranches = onOpenBranchesSheet,
             onOpenCheckpoints = if (sessionHasProject && !uiState.checkpointsUnsupported) {
                 onOpenCheckpointsSheet
@@ -803,7 +996,59 @@ fun ChatScreen(
                     }
                 }
             },
+            onOpenWorktrees = { pid ->
+                showProjectPickerSheet = false
+                onOpenWorktreesSheet(pid)
+            },
+            worktreeSlug = uiState.activeSessionWorktreeSlug ?: uiState.draftWorktreeSlug,
             onDismiss = { showProjectPickerSheet = false }
+        )
+    }
+
+    val queuedConflict = pendingEditQueuedConflict
+    if (queuedConflict != null) {
+        val (queuedItem, existingDraft) = queuedConflict
+        AlertDialog(
+            onDismissRequest = { pendingEditQueuedConflict = null },
+            title = {
+                Text(
+                    text = "输入框已有草稿",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                )
+            },
+            text = {
+                Text(
+                    text = "撤回排队指令到输入框时，是否保留当前未发送草稿？",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingEditQueuedConflict = null
+                        val merged = "$existingDraft\n\n${queuedItem.text}"
+                        onEditQueuedPrompt(queuedItem, merged)
+                    }
+                ) {
+                    Text("保留并追加")
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(
+                        onClick = {
+                            pendingEditQueuedConflict = null
+                            onEditQueuedPrompt(queuedItem, queuedItem.text)
+                        }
+                    ) {
+                        Text("覆盖草稿")
+                    }
+                    TextButton(onClick = { pendingEditQueuedConflict = null }) {
+                        Text("取消")
+                    }
+                }
+            }
         )
     }
 
@@ -838,6 +1083,8 @@ private fun ChatTimelineList(
     topContentPadding: Dp,
     cachedAttachmentFiles: Map<String, String>,
     groupExpandOverrides: Map<String, Boolean>,
+    matchedEntryIndices: Set<Int> = emptySet(),
+    focusedEntryIndex: Int? = null,
     onToggleOperationGroup: (groupId: String, defaultExpanded: Boolean) -> Unit,
     onAttachmentClick: (AttachmentSummary) -> Unit,
     onInspectDiffPath: (String) -> Unit,
@@ -845,6 +1092,7 @@ private fun ChatTimelineList(
     onRequestEditMessage: (ChatItem.UserMessage) -> Unit,
     onRewindToInput: (Long) -> Unit,
     onForkFromSeq: (Long) -> Unit,
+    onShowMessage: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val lastActiveBoundary = remember(entries) {
@@ -870,32 +1118,60 @@ private fun ChatTimelineList(
             key = { _, entry -> entry.stableKey },
             contentType = { _, entry -> entry.contentType }
         ) { index, entry ->
-            when (entry) {
-                is ChatTimelineEntry.Single -> {
-                    val forceSettled = !isTurnActive || index < lastActiveBoundary
-                    ChatTimelineItem(
-                        item = entry.item,
-                        forceSettled = forceSettled,
-                        isMutatingSessionBranch = isMutatingSessionBranch,
-                        cachedAttachmentFiles = cachedAttachmentFiles,
-                        onAttachmentClick = onAttachmentClick,
-                        onInspectDiffPath = onInspectDiffPath,
-                        onLinkClick = onLinkClick,
-                        onRequestEditMessage = onRequestEditMessage,
-                        onRewindToInput = onRewindToInput,
-                        onForkFromSeq = onForkFromSeq
+            val isMatched = index in matchedEntryIndices
+            val isFocusedMatch = focusedEntryIndex == index
+            val highlightModifier = when {
+                isFocusedMatch -> Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f))
+                    .border(
+                        width = 1.5.dp,
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(14.dp)
                     )
-                }
-                is ChatTimelineEntry.OperationGroup -> {
-                    val defaultExpanded = entry.isActive || entry.hasFailure
-                    val expanded = groupExpandOverrides[entry.groupId] ?: defaultExpanded
-                    OperationGroupCard(
-                        group = entry,
-                        expanded = expanded,
-                        onToggleExpanded = {
-                            onToggleOperationGroup(entry.groupId, defaultExpanded)
-                        }
+                    .padding(6.dp)
+                isMatched -> Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.05f))
+                    .border(
+                        width = 1.dp,
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.22f),
+                        shape = RoundedCornerShape(14.dp)
                     )
+                    .padding(6.dp)
+                else -> Modifier.fillMaxWidth()
+            }
+            Box(modifier = highlightModifier) {
+                when (entry) {
+                    is ChatTimelineEntry.Single -> {
+                        val forceSettled = !isTurnActive || index < lastActiveBoundary
+                        ChatTimelineItem(
+                            item = entry.item,
+                            forceSettled = forceSettled,
+                            isMutatingSessionBranch = isMutatingSessionBranch,
+                            cachedAttachmentFiles = cachedAttachmentFiles,
+                            onAttachmentClick = onAttachmentClick,
+                            onInspectDiffPath = onInspectDiffPath,
+                            onLinkClick = onLinkClick,
+                            onRequestEditMessage = onRequestEditMessage,
+                            onRewindToInput = onRewindToInput,
+                            onForkFromSeq = onForkFromSeq,
+                            onShowMessage = onShowMessage
+                        )
+                    }
+                    is ChatTimelineEntry.OperationGroup -> {
+                        val defaultExpanded = entry.isActive || entry.hasFailure
+                        val expanded = groupExpandOverrides[entry.groupId] ?: defaultExpanded
+                        OperationGroupCard(
+                            group = entry,
+                            expanded = expanded,
+                            onToggleExpanded = {
+                                onToggleOperationGroup(entry.groupId, defaultExpanded)
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -915,7 +1191,8 @@ private fun ComposerStatusChips(
     session: SessionSummary,
     uiState: AgyUiState,
     onOpenAgentActivity: () -> Unit,
-    onOpenGitBranchSwitcher: () -> Unit
+    onOpenGitBranchSwitcher: () -> Unit,
+    onOpenWorktrees: (() -> Unit)? = null
 ) {
     val effectiveActivity = uiState.effectiveActiveAgentActivity
     val hasSwarmOrSubagents = effectiveActivity?.hasAnyActivity == true ||
@@ -944,7 +1221,14 @@ private fun ComposerStatusChips(
             Surface(
                 shape = RoundedCornerShape(999.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
+                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = if (onOpenWorktrees != null) {
+                    Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(onClick = onOpenWorktrees)
+                } else {
+                    Modifier
+                }
             ) {
                 Text(
                     text = "wt: $worktreeSlug",
@@ -1095,7 +1379,8 @@ private fun ChatTimelineItem(
     onLinkClick: (String) -> Unit,
     onRequestEditMessage: (ChatItem.UserMessage) -> Unit,
     onRewindToInput: (Long) -> Unit,
-    onForkFromSeq: (Long) -> Unit
+    onForkFromSeq: (Long) -> Unit,
+    onShowMessage: (String) -> Unit = {}
 ) {
     when (item) {
         is ChatItem.UserMessage -> UserMessageBubble(
@@ -1111,7 +1396,8 @@ private fun ChatTimelineItem(
             item = item,
             isMutatingSessionBranch = isMutatingSessionBranch,
             onLinkClick = onLinkClick,
-            onForkFromHere = { onForkFromSeq(item.seq) }
+            onForkFromHere = { onForkFromSeq(item.seq) },
+            onShowMessage = onShowMessage
         )
         is ChatItem.ThoughtBlock -> ThoughtCard(item = item, forceSettled = forceSettled)
         is ChatItem.PlanCard -> PlanCard(item = item)
@@ -1292,7 +1578,7 @@ private fun UserAttachmentsStrip(
                             imageVector = if (att.isImage) {
                                 Icons.Filled.Image
                             } else {
-                                Icons.Filled.InsertDriveFile
+                                Icons.AutoMirrored.Filled.InsertDriveFile
                             },
                             contentDescription = "查看附件",
                             modifier = Modifier.size(15.dp),
@@ -1331,7 +1617,8 @@ private fun AgentMessageView(
     item: ChatItem.AgentMessage,
     isMutatingSessionBranch: Boolean,
     onLinkClick: (String) -> Unit,
-    onForkFromHere: () -> Unit
+    onForkFromHere: () -> Unit,
+    onShowMessage: (String) -> Unit = {}
 ) {
     val clipboard = LocalClipboardManager.current
     val haptics = LocalHapticFeedback.current
@@ -1382,6 +1669,7 @@ private fun AgentMessageView(
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             clipboard.setText(AnnotatedString(item.text))
                             copied = true
+                            onShowMessage("已复制回复内容")
                         },
                         modifier = Modifier.size(26.dp)
                     ) {
@@ -1553,14 +1841,29 @@ private fun SystemNoticeRow(item: ChatItem.SystemNotice) {
 private fun QueuedPromptsStrip(
     queuedPrompts: List<QueuedPromptItem>,
     onSendQueuedNow: (QueuedPromptItem) -> Unit,
+    onEditQueued: (QueuedPromptItem) -> Unit = {},
     onCancelQueued: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val maxCollapsedRows = 3
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(queuedPrompts.size) {
+        if (queuedPrompts.size <= maxCollapsedRows && expanded) {
+            expanded = false
+        }
+    }
+    val visiblePrompts = if (expanded || queuedPrompts.size <= maxCollapsedRows) {
+        queuedPrompts
+    } else {
+        queuedPrompts.take(maxCollapsedRows)
+    }
+    val hiddenCount = (queuedPrompts.size - maxCollapsedRows).coerceAtLeast(0)
+
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        queuedPrompts.forEach { item ->
+        visiblePrompts.forEach { item ->
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -1572,7 +1875,7 @@ private fun QueuedPromptsStrip(
                         .fillMaxWidth()
                         .padding(start = 12.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Schedule,
@@ -1606,8 +1909,21 @@ private fun QueuedPromptsStrip(
                             text = "立即发送",
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                             color = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                         )
+                    }
+                    if (item.text.isNotBlank()) {
+                        IconButton(
+                            onClick = { onEditQueued(item) },
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Edit,
+                                contentDescription = "编辑排队指令",
+                                modifier = Modifier.size(15.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                     IconButton(
                         onClick = { onCancelQueued(item.queueId) },
@@ -1618,6 +1934,39 @@ private fun QueuedPromptsStrip(
                             contentDescription = "取消排队",
                             modifier = Modifier.size(15.dp),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+        if (hiddenCount > 0) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable { expanded = !expanded }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = if (expanded) "收起" else "展开其余 $hiddenCount 条",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
@@ -1852,12 +2201,17 @@ private fun ChatComposerBar(
     draftMode: String? = null,
     draftAutoApproveAll: Boolean = false,
     availableCommands: List<SlashCommandItem>,
+    promptSnippets: List<PromptSnippet> = emptyList(),
+    snippetContext: PromptSnippetContext = PromptSnippetContext(),
     mentionContextProjectId: String?,
     fileMentionState: FileMentionState,
     onFileMentionQueryChange: (projectId: String?, query: String?) -> Unit,
     onResolveVirtualMention: (suspend (projectId: String, kind: VirtualMentionKind) -> Result<FormattedDiffContext?>)? = null,
     onSaveDraftText: (sessionKey: String, text: String) -> Unit,
     onPersistTypingDraft: (sessionKey: String, text: String) -> Unit = { _, _ -> },
+    onDraftTextChanged: (String) -> Unit = {},
+    pendingSnippetInsertText: String? = null,
+    onConsumeSnippetInsertText: () -> Unit = {},
     plusMenuPage: ComposerPlusMenuPage?,
     onPlusMenuPageChange: (ComposerPlusMenuPage?) -> Unit,
     onSelectModel: (String) -> Unit,
@@ -1865,6 +2219,7 @@ private fun ChatComposerBar(
     onSelectMode: (String) -> Unit,
     onRefreshConfig: () -> Unit,
     onOpenQuota: () -> Unit,
+    onOpenSnippets: (() -> Unit)? = null,
     rollbackText: String,
     onConsumeRollbackText: () -> Unit,
     stagedAttachments: List<PendingAttachment>,
@@ -1882,12 +2237,15 @@ private fun ChatComposerBar(
     contextLabel: String? = null,
     onOpenContextUsage: () -> Unit = {},
     hasProject: Boolean = false,
+    hasWorktreeProject: Boolean = hasProject,
+    worktreeSlug: String? = null,
     dirtyCount: Int = 0,
     hasBranches: Boolean = false,
     branchCount: Int = 0,
     checkpointsCount: Int = 0,
     onOpenDiff: () -> Unit = {},
     onOpenFiles: () -> Unit = {},
+    onOpenWorktrees: (() -> Unit)? = null,
     onOpenBranches: () -> Unit = {},
     onOpenCheckpoints: (() -> Unit)? = null,
     onPickImage: () -> Unit,
@@ -1983,9 +2341,25 @@ private fun ChatComposerBar(
     val draftText = draftState.text.toString()
     val cursorIndex = draftState.selection.end.coerceIn(0, draftText.length)
     LaunchedEffect(draftText) {
+        onDraftTextChanged(draftText)
         if (slashPopoverDismissedForText != null && slashPopoverDismissedForText != draftText) {
             slashPopoverDismissedForText = null
         }
+    }
+    LaunchedEffect(pendingSnippetInsertText) {
+        val snippetBody = pendingSnippetInsertText ?: return@LaunchedEffect
+        val existing = draftState.text.toString()
+        val nextText = if (existing.isBlank()) {
+            snippetBody
+        } else {
+            val separator = if (existing.endsWith("\n")) "\n" else "\n\n"
+            existing + separator + snippetBody
+        }
+        draftState.setTextAndPlaceCursorAtEnd(nextText)
+        hasObservedNonEmptyDraft = true
+        onPersistTypingDraft(currentSessionKey, nextText)
+        slashPopoverDismissedForText = null
+        onConsumeSnippetInsertText()
     }
     LaunchedEffect(sessionKey, draftText) {
         if (draftText.isNotEmpty()) {
@@ -2001,6 +2375,7 @@ private fun ChatComposerBar(
 
     val slashPopoverState = remember(
         availableCommands,
+        promptSnippets,
         draftText,
         canCompose,
         hasSession,
@@ -2011,7 +2386,8 @@ private fun ChatComposerBar(
             draftText = draftText,
             canCompose = canCompose,
             hasSession = hasSession,
-            dismissedForText = slashPopoverDismissedForText
+            dismissedForText = slashPopoverDismissedForText,
+            snippets = promptSnippets
         )
     }
 
@@ -2147,6 +2523,14 @@ private fun ChatComposerBar(
                     slashPopoverDismissedForText = null
                 },
                 onDismiss = { slashPopoverDismissedForText = draftText },
+                snippets = slashPopoverState.snippets,
+                onSelectSnippet = { snippet ->
+                    val expanded = PromptSnippetHelper.expandSnippet(snippet.body, snippetContext)
+                    draftState.setTextAndPlaceCursorAtEnd(expanded)
+                    hasObservedNonEmptyDraft = true
+                    onPersistTypingDraft(currentSessionKey, expanded)
+                    slashPopoverDismissedForText = null
+                },
                 emptyHint = if (slashPopoverState.showColdDraftEmptyHint) {
                     COLD_DRAFT_SLASH_EMPTY_HINT
                 } else {
@@ -2602,7 +2986,11 @@ private fun ChatComposerBar(
                         draftState.setTextAndPlaceCursorAtEnd(nextText)
                         slashPopoverDismissedForText = null
                     },
+                    onOpenSnippets = onOpenSnippets,
+                    snippetCount = promptSnippets.size,
                     hasProject = hasProject,
+                    hasWorktreeProject = hasWorktreeProject,
+                    worktreeSlug = worktreeSlug,
                     dirtyCount = dirtyCount,
                     hasBranches = hasBranches,
                     branchCount = branchCount,
@@ -2610,6 +2998,7 @@ private fun ChatComposerBar(
                     contextLabel = contextLabel,
                     onOpenDiff = onOpenDiff,
                     onOpenFiles = onOpenFiles,
+                    onOpenWorktrees = onOpenWorktrees,
                     onOpenBranches = onOpenBranches,
                     onOpenCheckpoints = onOpenCheckpoints,
                     onOpenContextUsage = if (hasSession) onOpenContextUsage else null,
@@ -2778,7 +3167,7 @@ private fun StagedAttachmentChip(
                 )
             } else {
                 Icon(
-                    imageVector = Icons.Filled.InsertDriveFile,
+                    imageVector = Icons.AutoMirrored.Filled.InsertDriveFile,
                     contentDescription = null,
                     modifier = Modifier.size(18.dp),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant
@@ -2988,10 +3377,11 @@ private fun EmptyConversationPlaceholder(
 
 internal data class ComposerSlashPopoverState(
     val commands: List<SlashCommandItem> = emptyList(),
+    val snippets: List<PromptSnippet> = emptyList(),
     val showColdDraftEmptyHint: Boolean = false
 ) {
     val isVisible: Boolean
-        get() = commands.isNotEmpty() || showColdDraftEmptyHint
+        get() = commands.isNotEmpty() || snippets.isNotEmpty() || showColdDraftEmptyHint
 }
 
 internal fun resolveComposerSlashPopoverState(
@@ -2999,7 +3389,8 @@ internal fun resolveComposerSlashPopoverState(
     draftText: String,
     canCompose: Boolean,
     hasSession: Boolean,
-    dismissedForText: String?
+    dismissedForText: String?,
+    snippets: List<PromptSnippet> = emptyList()
 ): ComposerSlashPopoverState {
     if (!canCompose || dismissedForText == draftText) {
         return ComposerSlashPopoverState()
@@ -3012,9 +3403,19 @@ internal fun resolveComposerSlashPopoverState(
         availableCommands.filterNot { it.bareName.equals("btw", ignoreCase = true) }
     }
     val matched = SlashCommandMatcher.filter(candidates, draftText)
+    val matchedSnippets = if (snippets.isEmpty()) {
+        emptyList()
+    } else {
+        PromptSnippetHelper.matchSlashQuery(
+            snippets = snippets,
+            draftText = draftText,
+            excludedBareNames = candidates.map { it.bareName }.toSet()
+        )
+    }
     val showEmptyHint = !hasSession && prefix.isEmpty() && matched.isEmpty()
     return ComposerSlashPopoverState(
         commands = matched,
+        snippets = matchedSnippets,
         showColdDraftEmptyHint = showEmptyHint
     )
 }

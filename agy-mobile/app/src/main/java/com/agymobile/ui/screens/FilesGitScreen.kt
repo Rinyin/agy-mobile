@@ -28,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.automirrored.filled.WrapText
 import androidx.compose.material.icons.filled.AccountTree
@@ -41,7 +42,6 @@ import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.SubdirectoryArrowLeft
@@ -102,6 +102,7 @@ fun FilesGitScreen(
     onInspectDiffEntry: (path: String, staged: Boolean) -> Unit,
     onInspectCommit: (GitLogEntry) -> Unit = {},
     onOpenBranchSwitcher: () -> Unit = {},
+    onOpenWorktrees: (() -> Unit)? = null,
     onOpenCheckpoints: () -> Unit = {},
     onStageGitFiles: (paths: List<String>, all: Boolean) -> Unit = { _, _ -> },
     onUnstageGitFiles: (paths: List<String>, all: Boolean) -> Unit = { _, _ -> },
@@ -168,22 +169,44 @@ fun FilesGitScreen(
                 }
             }
 
-            IconButton(
-                onClick = {
-                    if (subTab == FilesSubTab.BROWSER) {
-                        onLoadTree(uiState.currentTreePath)
-                    } else {
-                        onRefreshGit()
-                    }
-                },
-                modifier = Modifier.size(36.dp)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Filled.Refresh,
-                    contentDescription = "刷新",
-                    modifier = Modifier.size(19.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                if (uiState.activeProject != null && onOpenWorktrees != null) {
+                    IconButton(
+                        onClick = onOpenWorktrees,
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.AccountTree,
+                            contentDescription = "管理 Git Worktree",
+                            modifier = Modifier.size(18.dp),
+                            tint = if (uiState.activeSessionWorktreeSlug != null) {
+                                MaterialTheme.colorScheme.onSurface
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = {
+                        if (subTab == FilesSubTab.BROWSER) {
+                            onLoadTree(uiState.currentTreePath)
+                        } else {
+                            onRefreshGit()
+                        }
+                    },
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Refresh,
+                        contentDescription = "刷新",
+                        modifier = Modifier.size(19.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
 
@@ -470,7 +493,7 @@ private fun FileTreeEntryRow(
             imageVector = when {
                 entry.isDir -> Icons.Filled.Folder
                 isCodeFile -> Icons.Filled.Code
-                else -> Icons.Filled.InsertDriveFile
+                else -> Icons.AutoMirrored.Filled.InsertDriveFile
             },
             contentDescription = null,
             modifier = Modifier.size(19.dp),

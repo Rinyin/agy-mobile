@@ -34,6 +34,7 @@ import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.DataUsage
+import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Difference
 import androidx.compose.material.icons.outlined.DonutLarge
 import androidx.compose.material.icons.outlined.FolderOpen
@@ -223,7 +224,11 @@ fun ComposerPlusMenuPopup(
     onRefreshOptions: () -> Unit,
     onOpenQuota: () -> Unit = {},
     onInsertSlashCommand: (() -> Unit)? = null,
+    onOpenSnippets: (() -> Unit)? = null,
+    snippetCount: Int = 0,
     hasProject: Boolean = false,
+    hasWorktreeProject: Boolean = hasProject,
+    worktreeSlug: String? = null,
     dirtyCount: Int = 0,
     hasBranches: Boolean = false,
     branchCount: Int = 0,
@@ -231,6 +236,7 @@ fun ComposerPlusMenuPopup(
     contextLabel: String? = null,
     onOpenDiff: (() -> Unit)? = null,
     onOpenFiles: (() -> Unit)? = null,
+    onOpenWorktrees: (() -> Unit)? = null,
     onOpenBranches: (() -> Unit)? = null,
     onOpenCheckpoints: (() -> Unit)? = null,
     onOpenContextUsage: (() -> Unit)? = null,
@@ -402,13 +408,28 @@ fun ComposerPlusMenuPopup(
                                 )
                             }
 
+                            if (onOpenSnippets != null) {
+                                PlusMenuRootRow(
+                                    icon = Icons.Outlined.Description,
+                                    label = "常用片段",
+                                    trailingValue = if (snippetCount > 0) "$snippetCount 条" else null,
+                                    showChevron = true,
+                                    enabled = canInsertSlashCommand,
+                                    onClick = {
+                                        onDismiss()
+                                        onOpenSnippets()
+                                    }
+                                )
+                            }
+
                             // Secondary session & workspace utilities (only rendered when applicable)
                             val showDiff = hasProject && onOpenDiff != null
                             val showFiles = hasProject && onOpenFiles != null
+                            val showWorktrees = hasWorktreeProject && onOpenWorktrees != null
                             val showBranches = hasBranches && onOpenBranches != null
                             val showCheckpoints = hasSession && hasProject && onOpenCheckpoints != null
                             val showContext = hasSession && onOpenContextUsage != null
-                            if (showDiff || showFiles || showBranches || showCheckpoints || showContext) {
+                            if (showDiff || showFiles || showWorktrees || showBranches || showCheckpoints || showContext) {
                                 HorizontalDivider(
                                     thickness = 0.5.dp,
                                     color = MaterialTheme.colorScheme.outlineVariant,
@@ -439,6 +460,17 @@ fun ComposerPlusMenuPopup(
                                         onClick = {
                                             onDismiss()
                                             onOpenFiles?.invoke()
+                                        }
+                                    )
+                                }
+                                if (showWorktrees) {
+                                    PlusMenuCompactRow(
+                                        icon = Icons.Outlined.AccountTree,
+                                        label = "Git Worktree",
+                                        trailingValue = worktreeSlug?.let { "wt:$it" },
+                                        onClick = {
+                                            onDismiss()
+                                            onOpenWorktrees?.invoke()
                                         }
                                     )
                                 }

@@ -46,7 +46,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -54,19 +54,22 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AccountTree
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MonitorHeart
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PushPin
@@ -74,13 +77,16 @@ import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Unarchive
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.DataUsage
+import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Extension
+import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -143,13 +149,19 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.agymobile.R
+import com.agymobile.data.local.PromptSnippetContext
+import com.agymobile.data.local.PromptSnippetHelper
+import com.agymobile.data.local.SessionExportFormatter
 import com.agymobile.model.ConnectionState
+import com.agymobile.model.DrawerProjectGroup
 import com.agymobile.model.ProjectSummary
 import com.agymobile.model.ServerProfile
+import com.agymobile.model.SessionAttentionState
 import com.agymobile.model.SessionSearchHit
-import com.agymobile.model.SessionStatus
 import com.agymobile.model.SessionSummary
+import com.agymobile.model.ThemeMode
 import com.agymobile.model.WorktreePathHelper
+import com.agymobile.model.groupRegularDrawerSessions
 import com.agymobile.state.AgyMainViewModel
 import com.agymobile.state.AgyUiState
 import com.agymobile.state.PROJECT_FILTER_NONE
@@ -159,15 +171,20 @@ import com.agymobile.ui.components.AttachmentPreviewDialog
 import com.agymobile.ui.components.CheckpointsSheet
 import com.agymobile.ui.components.CommitDiffSheet
 import com.agymobile.ui.components.ContextUsageSheet
+import com.agymobile.ui.components.DiagnosticsSheet
 import com.agymobile.ui.components.EcosystemSheet
 import com.agymobile.ui.components.FileLinkPreviewSheet
 import com.agymobile.ui.components.GitBranchSwitcherSheet
 import com.agymobile.ui.components.PermissionApprovalSheet
+import com.agymobile.ui.components.ProjectManagerSheet
+import com.agymobile.ui.components.PromptSnippetsSheet
 import com.agymobile.ui.components.ProxyStatusInlineCard
 import com.agymobile.ui.components.ProxyStatusSheet
 import com.agymobile.ui.components.QuotaSheet
+import com.agymobile.ui.components.ServerPairingAndRotateSheet
 import com.agymobile.ui.components.SessionBranchesSheet
 import com.agymobile.ui.components.WarmPoolStatusCard
+import com.agymobile.ui.components.WorktreeManagerSheet
 import com.agymobile.ui.components.buildEcosystemDrawerSummary
 import com.agymobile.ui.components.buildProxyDrawerSummary
 import com.agymobile.ui.components.buildQuotaDrawerSummary
@@ -189,8 +206,15 @@ import kotlinx.coroutines.launch
 fun AgyMobileApp(viewModel: AgyMainViewModel) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     var useDynamicColor by rememberSaveable { mutableStateOf(false) }
+    val systemDark = isSystemInDarkTheme()
+    val resolvedDarkTheme = when (uiState.themeMode) {
+        ThemeMode.SYSTEM -> systemDark
+        ThemeMode.LIGHT -> false
+        ThemeMode.DARK -> true
+    }
 
-    AgyMobileTheme(dynamicColor = useDynamicColor) {
+    AgyMobileTheme(darkTheme = resolvedDarkTheme, dynamicColor = useDynamicColor) {
+        val context = LocalContext.current
         val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
         val scope = rememberCoroutineScope()
         val uriHandler = LocalUriHandler.current
@@ -223,10 +247,53 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
         var showProxySheet by rememberSaveable { mutableStateOf(false) }
         var showNewSessionDialog by rememberSaveable { mutableStateOf(false) }
         var showSettingsSheet by rememberSaveable { mutableStateOf(false) }
+        var findBarOpen by rememberSaveable { mutableStateOf(false) }
+        var showSnippetsSheet by rememberSaveable { mutableStateOf(false) }
+        var pendingSnippetInsertText by remember { mutableStateOf<String?>(null) }
+        var worktreesSheetProjectId by rememberSaveable { mutableStateOf<String?>(null) }
+        var showDiagnosticsSheet by rememberSaveable { mutableStateOf(false) }
+        var showProjectManagerSheet by rememberSaveable { mutableStateOf(false) }
+        var showPairingManageSheet by rememberSaveable { mutableStateOf(false) }
         var serverPendingRemoval by remember { mutableStateOf<ServerProfile?>(null) }
         var sessionPendingDeletion by remember { mutableStateOf<SessionSummary?>(null) }
         var sessionPendingRename by remember { mutableStateOf<SessionSummary?>(null) }
         val tabSaveableStateHolder = rememberSaveableStateHolder()
+
+        val openWorktreesSheet: (String) -> Unit = { projectId ->
+            val clean = projectId.trim()
+            if (clean.isNotEmpty()) {
+                worktreesSheetProjectId = clean
+                viewModel.loadWorktrees(clean)
+            }
+        }
+
+        val openDiagnosticsSheet: () -> Unit = {
+            showDiagnosticsSheet = true
+            viewModel.loadDiagnostics(force = false)
+        }
+
+        val openProjectManagerSheet: () -> Unit = {
+            showProjectManagerSheet = true
+            viewModel.clearProjectMutationError()
+        }
+
+        val openPairingManageSheet: () -> Unit = {
+            showPairingManageSheet = true
+            viewModel.loadPairingInfo(force = false)
+        }
+
+        LaunchedEffect(uiState.activeSessionId, uiState.selectedTab) {
+            findBarOpen = false
+        }
+
+        LaunchedEffect(uiState.pendingSessionExport) {
+            val export = uiState.pendingSessionExport ?: return@LaunchedEffect
+            SessionExportFormatter.shareExport(context, export)
+                .onFailure { err ->
+                    viewModel.showSnackbarMessage("无法打开分享面板：${err.message ?: "请稍后重试"}")
+                }
+            viewModel.consumePendingSessionExport()
+        }
 
         val openQuotaSheet: () -> Unit = {
             showQuotaSheet = true
@@ -264,15 +331,26 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
             activeToastMessage = null
         }
 
-        // System Back returns from DIFF/FILES to CHAT (when no file viewer is open), or from a subagent session to parent
-        val canBackToChat = !showPairingScreen &&
+        // System Back closes in-conversation find bar first, then returns from DIFF/FILES to CHAT, or from subagent to parent
+        val noBlockingOverlay = !showPairingScreen &&
             !showQuotaSheet &&
             !showEcosystemSheet &&
             !showProxySheet &&
+            !showDiagnosticsSheet &&
+            !showProjectManagerSheet &&
+            !showPairingManageSheet &&
+            !showSnippetsSheet &&
+            worktreesSheetProjectId == null &&
             !drawerState.isOpen &&
             uiState.attachmentPreview == null &&
             uiState.fileLinkPreview == null &&
-            uiState.activePermissionSheet == null &&
+            uiState.activePermissionSheet == null
+
+        BackHandler(enabled = noBlockingOverlay && findBarOpen && uiState.selectedTab == WorkspaceTab.CHAT) {
+            findBarOpen = false
+        }
+
+        val canBackToChat = noBlockingOverlay &&
             uiState.selectedTab != WorkspaceTab.CHAT &&
             uiState.openedFile == null &&
             !uiState.isLoadingFile
@@ -280,14 +358,8 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
             viewModel.selectTab(WorkspaceTab.CHAT)
         }
 
-        val canBackToParent = !showPairingScreen &&
-            !showQuotaSheet &&
-            !showEcosystemSheet &&
-            !showProxySheet &&
-            !drawerState.isOpen &&
-            uiState.attachmentPreview == null &&
-            uiState.fileLinkPreview == null &&
-            uiState.activePermissionSheet == null &&
+        val canBackToParent = noBlockingOverlay &&
+            !findBarOpen &&
             uiState.selectedTab == WorkspaceTab.CHAT &&
             uiState.parentSessionBreadcrumb != null
         BackHandler(enabled = canBackToParent) {
@@ -345,7 +417,18 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                         showNewSessionDialog = true
                     },
                     onSearchQueryChange = viewModel::updateDrawerSearchQuery,
+                    onToggleAttentionFilter = viewModel::toggleDrawerAttentionFilter,
+                    onToggleSortMode = viewModel::toggleDrawerSortMode,
+                    onToggleProjectGroupCollapsed = viewModel::toggleDrawerProjectGroupCollapsed,
                     onToggleShowArchived = viewModel::toggleShowArchivedSessions,
+                    onMarkSessionRead = { session ->
+                        viewModel.markSessionAsReadNow(session.sessionId)
+                    },
+                    onMarkAllRead = viewModel::markAllSessionsAsRead,
+                    onExportSession = { session, format ->
+                        scope.launch { drawerState.close() }
+                        viewModel.exportSessionTranscript(session.sessionId, format)
+                    },
                     onRequestRenameSession = { sessionPendingRename = it },
                     onTogglePinSession = { session ->
                         viewModel.setSessionPinned(session.sessionId, !session.pinned)
@@ -429,6 +512,7 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                                     onInterruptAndSend = viewModel::interruptAndSend,
                                     onCancelQueuedPrompt = viewModel::cancelQueuedPrompt,
                                     onSendQueuedPromptNow = viewModel::sendQueuedPromptNow,
+                                    onEditQueuedPrompt = viewModel::editQueuedPrompt,
                                     onInterruptQueuedPrompt = viewModel::interruptAndSendQueuedPrompt,
                                     onCancelTurn = { viewModel.cancelActiveTurn() },
                                     onRewindToInput = { seq -> viewModel.rewindSession(targetSeq = seq, editText = null) },
@@ -467,6 +551,12 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                                     onResolveVirtualMention = viewModel::resolveVirtualDiffMention,
                                     onSaveDraftText = viewModel::saveComposerDraft,
                                     onPersistTypingDraft = viewModel::persistTypingDraft,
+                                    findBarOpen = findBarOpen,
+                                    onCloseFindBar = { findBarOpen = false },
+                                    onOpenWorktreesSheet = openWorktreesSheet,
+                                    onOpenSnippetsSheet = { showSnippetsSheet = true },
+                                    pendingSnippetInsertText = pendingSnippetInsertText,
+                                    onConsumeSnippetInsertText = { pendingSnippetInsertText = null },
                                     onOpenNewSessionDialog = { showNewSessionDialog = true },
                                     onOpenDrawer = { scope.launch { drawerState.open() } },
                                     modifier = Modifier.fillMaxSize()
@@ -498,6 +588,13 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                                     onOpenCheckpoints = {
                                         showCheckpointsSheet = true
                                         viewModel.loadCheckpoints()
+                                    },
+                                    onOpenWorktrees = {
+                                        val pid = uiState.activeProject?.id
+                                            ?: uiState.effectiveDraftProject?.id
+                                        if (!pid.isNullOrBlank()) {
+                                            openWorktreesSheet(pid)
+                                        }
                                     },
                                     onStageGitFiles = viewModel::stageGitFiles,
                                     onUnstageGitFiles = viewModel::unstageGitFiles,
@@ -537,11 +634,23 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                         )
                     }
 
-                    // 3. Minimalist top overlay: ONLY top-left & top-right 42dp floating balls (+ optional return-to-parent pill)
+                    // 3. Minimalist top overlay: floating corner balls (+ optional return-to-parent pill & chat overflow menu)
                     FloatingTopOverlay(
                         uiState = uiState,
+                        findBarOpen = findBarOpen,
                         onOpenDrawer = { scope.launch { drawerState.open() } },
                         onReturnToParent = viewModel::returnToParentSession,
+                        onToggleFindBar = { findBarOpen = !findBarOpen },
+                        onExportActiveSession = { format ->
+                            uiState.activeSessionId?.let { sid ->
+                                viewModel.exportSessionTranscript(sid, format)
+                            }
+                        },
+                        onMarkActiveSessionRead = {
+                            uiState.activeSessionId?.let { sid ->
+                                viewModel.markSessionAsReadNow(sid)
+                            }
+                        },
                         onRightBallClick = {
                             when {
                                 uiState.servers.isEmpty() -> showPairingScreen = true
@@ -853,11 +962,12 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
             )
         }
 
-        // Settings & Onboarding Sheet (POST_NOTIFICATIONS, battery optimization, VISIBILITY_PRIVATE, global allow-all, remote proxy)
+        // Settings & Onboarding Sheet (theme mode, POST_NOTIFICATIONS, battery optimization, VISIBILITY_PRIVATE, global allow-all, server management)
         if (showSettingsSheet) {
             SettingsOnboardingSheet(
                 uiState = uiState,
                 useDynamicColor = useDynamicColor,
+                onSelectThemeMode = viewModel::setThemeMode,
                 onToggleDynamicColor = { useDynamicColor = it },
                 onToggleHideLowRiskOnLockscreen = viewModel::setHideLowRiskActionsOnLockscreen,
                 onToggleGlobalAutoApproveAll = viewModel::setGlobalAutoApproveAll,
@@ -866,8 +976,138 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                     openProxySheet()
                 },
                 onReloadProxy = { viewModel.reloadProxy(force = false) },
+                onOpenProjectManager = {
+                    showSettingsSheet = false
+                    openProjectManagerSheet()
+                },
+                onOpenPairingManage = {
+                    showSettingsSheet = false
+                    openPairingManageSheet()
+                },
+                onOpenDiagnostics = {
+                    showSettingsSheet = false
+                    openDiagnosticsSheet()
+                },
                 onReconnect = viewModel::reconnectActiveServer,
                 onDismiss = { showSettingsSheet = false }
+            )
+        }
+
+        // Prompt Snippets Library BottomSheet (MOB-C04)
+        if (showSnippetsSheet) {
+            PromptSnippetsSheet(
+                snippets = uiState.promptSnippets,
+                onInsertSnippet = { snippet ->
+                    val ctx = PromptSnippetContext(
+                        branch = uiState.activeBranchName,
+                        project = uiState.activeProject?.name ?: uiState.effectiveDraftProject?.name,
+                        cwd = uiState.activeSession?.cwd?.ifBlank { null }
+                            ?: uiState.activeProject?.path
+                            ?: uiState.effectiveDraftProject?.path
+                    )
+                    pendingSnippetInsertText = PromptSnippetHelper.expandSnippet(snippet.body, ctx)
+                    showSnippetsSheet = false
+                },
+                onSaveSnippet = viewModel::savePromptSnippet,
+                onDeleteSnippet = viewModel::deletePromptSnippet,
+                onResetDefaults = viewModel::resetPromptSnippets,
+                onDismiss = { showSnippetsSheet = false }
+            )
+        }
+
+        // Git Worktree Manager BottomSheet (MOB-C09)
+        val wtProjectId = worktreesSheetProjectId
+        if (wtProjectId != null && uiState.activeServer != null) {
+            val wtProject = uiState.projects.firstOrNull { it.id == wtProjectId }
+            val currentActiveWtPath = uiState.gitWorktreeOverridePath
+                ?: uiState.activeSessionWorktreePath
+                ?: uiState.draftWorktreePath
+            WorktreeManagerSheet(
+                projectName = wtProject?.name ?: wtProjectId,
+                worktrees = if (uiState.worktreesProjectId == wtProjectId) uiState.worktrees else emptyList(),
+                activeWorktreePath = currentActiveWtPath,
+                isLoading = uiState.isLoadingWorktrees,
+                isMutating = uiState.isMutatingWorktree,
+                error = uiState.worktreesError,
+                unsupported = uiState.worktreesUnsupported,
+                showApplyToFilesGit = true,
+                onRefresh = { viewModel.loadWorktrees(wtProjectId) },
+                onCreateWorktree = { branch, baseRef, createBranch ->
+                    viewModel.createWorktree(
+                        projectId = wtProjectId,
+                        branch = branch,
+                        baseRef = baseRef,
+                        createBranch = createBranch
+                    )
+                },
+                onDeleteWorktree = { wt, force, deleteBranch ->
+                    viewModel.deleteWorktree(
+                        projectId = wtProjectId,
+                        path = wt.path,
+                        force = force,
+                        deleteBranch = deleteBranch
+                    )
+                },
+                onStartSessionInWorktree = { wt ->
+                    worktreesSheetProjectId = null
+                    viewModel.startNewSessionInWorktree(wtProjectId, wt)
+                    if (uiState.selectedTab != WorkspaceTab.CHAT) {
+                        viewModel.selectTab(WorkspaceTab.CHAT)
+                    }
+                },
+                onApplyToFilesGit = { wt ->
+                    worktreesSheetProjectId = null
+                    viewModel.applyWorktreeToFilesAndGit(wt)
+                },
+                onDismiss = { worktreesSheetProjectId = null }
+            )
+        }
+
+        // Redacted Operational Diagnostics BottomSheet
+        if (showDiagnosticsSheet && uiState.activeServer != null) {
+            DiagnosticsSheet(
+                serverName = uiState.activeServer?.name.orEmpty(),
+                snapshot = uiState.diagnosticsSnapshot,
+                isLoading = uiState.isLoadingDiagnostics,
+                error = uiState.diagnosticsError,
+                unsupported = uiState.diagnosticsUnsupported,
+                onRefresh = { viewModel.loadDiagnostics(force = true) },
+                onDismiss = { showDiagnosticsSheet = false }
+            )
+        }
+
+        // Whitelisted Project Manager BottomSheet (MOB-C11)
+        if (showProjectManagerSheet && uiState.activeServer != null) {
+            ProjectManagerSheet(
+                projects = uiState.projects,
+                isMutating = uiState.isMutatingProject,
+                error = uiState.projectMutationError,
+                onClearError = viewModel::clearProjectMutationError,
+                onAddProject = viewModel::addProject,
+                onRemoveProject = viewModel::removeProject,
+                onDismiss = {
+                    viewModel.clearProjectMutationError()
+                    showProjectManagerSheet = false
+                }
+            )
+        }
+
+        // Pairing Info & Access Token Rotation BottomSheet (MOB-C11)
+        if (showPairingManageSheet && uiState.activeServer != null) {
+            ServerPairingAndRotateSheet(
+                serverName = uiState.activeServer?.name.orEmpty(),
+                pairingInfo = uiState.pairingInfo,
+                rotatedResult = uiState.rotatedPairingResult,
+                isLoading = uiState.isLoadingPairingInfo,
+                isRotating = uiState.isRotatingPairingToken,
+                error = uiState.pairingInfoError,
+                unsupported = uiState.pairingInfoUnsupported,
+                onRefresh = { viewModel.loadPairingInfo(force = true) },
+                onRotateToken = viewModel::rotatePairingToken,
+                onDismiss = {
+                    viewModel.clearRotatedPairingResult()
+                    showPairingManageSheet = false
+                }
             )
         }
 
@@ -978,12 +1218,17 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
 @Composable
 private fun FloatingTopOverlay(
     uiState: AgyUiState,
+    findBarOpen: Boolean,
     onOpenDrawer: () -> Unit,
     onReturnToParent: () -> Unit,
+    onToggleFindBar: () -> Unit,
+    onExportActiveSession: (format: String) -> Unit,
+    onMarkActiveSessionRead: () -> Unit,
     onRightBallClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val agyColors = AgyTheme.colors
+    var chatMenuExpanded by remember { mutableStateOf(false) }
     val pendingCount = uiState.globalPendingPermissionCount
     val showDisconnectedDot = uiState.activeServer != null &&
         uiState.connectionState != ConnectionState.CONNECTED
@@ -1077,30 +1322,138 @@ private fun FloatingTopOverlay(
             }
         }
 
-        // Top-Right Floating Ball (New Session on CHAT; 1-tap Back to Chat on DIFF / FILES)
+        // Top-Right Floating Controls: optional calm overflow menu in active CHAT + primary New Session / Back ball
         val isSecondaryTab = uiState.servers.isNotEmpty() && uiState.selectedTab != WorkspaceTab.CHAT
-        Surface(
-            shape = CircleShape,
-            color = agyColors.popoverBackground,
-            shadowElevation = 6.dp,
-            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
-            modifier = Modifier
-                .align(Alignment.CenterEnd)
-                .size(42.dp)
-                .clip(CircleShape)
-                .clickable(onClick = onRightBallClick)
+        val activeSession = uiState.activeSession
+        val showChatOverflow = uiState.servers.isNotEmpty() &&
+            uiState.selectedTab == WorkspaceTab.CHAT &&
+            activeSession != null
+
+        Row(
+            modifier = Modifier.align(Alignment.CenterEnd),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = if (isSecondaryTab) {
-                        Icons.Outlined.ChatBubbleOutline
-                    } else {
-                        Icons.Filled.DriveFileRenameOutline
-                    },
-                    contentDescription = if (isSecondaryTab) "返回对话" else "新建会话",
-                    modifier = Modifier.size(19.dp),
-                    tint = MaterialTheme.colorScheme.onSurface
-                )
+            if (showChatOverflow && activeSession != null) {
+                Box {
+                    Surface(
+                        shape = CircleShape,
+                        color = agyColors.popoverBackground,
+                        shadowElevation = 6.dp,
+                        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(CircleShape)
+                            .clickable { chatMenuExpanded = true }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Filled.MoreVert,
+                                contentDescription = "更多对话操作",
+                                modifier = Modifier.size(19.dp),
+                                tint = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+
+                    DropdownMenu(
+                        expanded = chatMenuExpanded,
+                        onDismissRequest = { chatMenuExpanded = false },
+                        shape = RoundedCornerShape(14.dp),
+                        containerColor = agyColors.popoverBackground,
+                        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text(if (findBarOpen) "关闭查找" else "查找对话") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Filled.Search,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                            },
+                            onClick = {
+                                chatMenuExpanded = false
+                                onToggleFindBar()
+                            }
+                        )
+                        if (activeSession.needsReadCursorSync) {
+                            DropdownMenuItem(
+                                text = { Text("标记为已读") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Filled.DoneAll,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                },
+                                onClick = {
+                                    chatMenuExpanded = false
+                                    onMarkActiveSessionRead()
+                                }
+                            )
+                        }
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = MaterialTheme.colorScheme.outlineVariant,
+                            modifier = Modifier.padding(vertical = 2.dp)
+                        )
+                        DropdownMenuItem(
+                            text = { Text("导出 Markdown") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Outlined.Description,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                            },
+                            enabled = !uiState.isExportingSession,
+                            onClick = {
+                                chatMenuExpanded = false
+                                onExportActiveSession("markdown")
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("导出 JSON") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Filled.Code,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                            },
+                            enabled = !uiState.isExportingSession,
+                            onClick = {
+                                chatMenuExpanded = false
+                                onExportActiveSession("json")
+                            }
+                        )
+                    }
+                }
+            }
+
+            Surface(
+                shape = CircleShape,
+                color = agyColors.popoverBackground,
+                shadowElevation = 6.dp,
+                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier
+                    .size(42.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onRightBallClick)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = if (isSecondaryTab) {
+                            Icons.Outlined.ChatBubbleOutline
+                        } else {
+                            Icons.Filled.DriveFileRenameOutline
+                        },
+                        contentDescription = if (isSecondaryTab) "返回对话" else "新建会话",
+                        modifier = Modifier.size(19.dp),
+                        tint = MaterialTheme.colorScheme.onSurface
+                    )
+                }
             }
         }
     }
@@ -1251,7 +1604,13 @@ private fun AgyDrawerContent(
     onNewChat: () -> Unit,
     onCreateSessionClick: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
+    onToggleAttentionFilter: () -> Unit,
+    onToggleSortMode: () -> Unit,
+    onToggleProjectGroupCollapsed: (String) -> Unit,
     onToggleShowArchived: () -> Unit,
+    onMarkSessionRead: (SessionSummary) -> Unit,
+    onMarkAllRead: () -> Unit,
+    onExportSession: (SessionSummary, String) -> Unit,
     onRequestRenameSession: (SessionSummary) -> Unit,
     onTogglePinSession: (SessionSummary) -> Unit,
     onToggleArchiveSession: (SessionSummary) -> Unit,
@@ -1625,15 +1984,96 @@ private fun AgyDrawerContent(
                 }
             }
 
-            // 6. Inline drawer search bar + Sessions section header with "Show archived" toggle
+            // 6. Inline drawer search bar + compact filter/sort row (`待处理` / `按活跃·按最近` / `全部已读`)
             if (uiState.activeServer != null) {
                 DrawerSessionSearchBar(
                     query = uiState.drawerSearchQuery,
                     onQueryChange = onSearchQueryChange,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 2.dp)
+                        .padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 4.dp)
                 )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 14.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val attentionLabel = if (uiState.attentionCountInScope > 0) {
+                        "待处理 ${uiState.attentionCountInScope}"
+                    } else {
+                        "待处理"
+                    }
+                    DrawerFilterToggleChip(
+                        label = attentionLabel,
+                        selected = uiState.drawerAttentionOnly,
+                        highlightDotColor = if (uiState.attentionCountInScope > 0 && !uiState.drawerAttentionOnly) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            null
+                        },
+                        onClick = onToggleAttentionFilter
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable(onClick = onToggleSortMode)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.SwapVert,
+                                contentDescription = "切换排序方式",
+                                modifier = Modifier.size(12.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = uiState.drawerSortMode.displayLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    if (uiState.unreadCountInScope > 0) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable(onClick = onMarkAllRead)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.DoneAll,
+                                    contentDescription = "全部标记为已读",
+                                    modifier = Modifier.size(12.dp),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = "全部已读",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             Row(
@@ -1714,8 +2154,25 @@ private fun AgyDrawerContent(
                         .eachCount()
                 }
             }
+            val autoExpandProjectGroups = uiState.drawerSearchQuery.isNotBlank() || uiState.drawerAttentionOnly
+            val regularProjectGroups = remember(
+                regularSessions,
+                projectsById,
+                uiState.drawerCollapsedProjects,
+                autoExpandProjectGroups,
+                pendingCountBySessionId
+            ) {
+                groupRegularDrawerSessions(
+                    regularSessions = regularSessions,
+                    projectsById = projectsById,
+                    collapsedProjectKeys = uiState.drawerCollapsedProjects,
+                    autoExpand = autoExpandProjectGroups,
+                    pendingCountBySessionId = pendingCountBySessionId,
+                    projectlessKey = PROJECT_FILTER_NONE
+                )
+            }
 
-            // 7. Session list (pinned grouped cleanly, approval > failed > running priority, archived optional)
+            // 7. Session list (pinned + collapsible project groups + optional archived & remote matches)
             LazyColumn(
                 modifier = Modifier
                     .weight(1f)
@@ -1734,6 +2191,8 @@ private fun AgyDrawerContent(
                                     uiState.activeServer == null -> "尚未连接服务器。"
                                     uiState.drawerSearchQuery.isNotBlank() ->
                                         "未找到匹配「${uiState.drawerSearchQuery.trim()}」的会话。"
+                                    uiState.drawerAttentionOnly ->
+                                        "当前没有待审批、异常或未读完成的会话。"
                                     uiState.archivedCountInScope > 0 && !uiState.showArchivedSessions ->
                                         "当前分类会话已归档，可点击上方「显示已归档」查看。"
                                     else -> "暂无会话，点击上方「新对话」开始。"
@@ -1741,9 +2200,12 @@ private fun AgyDrawerContent(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            if (uiState.drawerSearchQuery.isNotBlank()) {
+                            if (uiState.drawerSearchQuery.isNotBlank() || uiState.drawerAttentionOnly) {
                                 TextButton(
-                                    onClick = { onSearchQueryChange("") },
+                                    onClick = {
+                                        if (uiState.drawerSearchQuery.isNotBlank()) onSearchQueryChange("")
+                                        if (uiState.drawerAttentionOnly) onToggleAttentionFilter()
+                                    },
                                     modifier = Modifier.padding(0.dp)
                                 ) {
                                     Text("清除筛选", style = MaterialTheme.typography.labelMedium)
@@ -1756,11 +2218,11 @@ private fun AgyDrawerContent(
                         item(key = "group_pinned", contentType = "group_header") {
                             DrawerGroupSubheader(text = "置顶 · ${pinnedSessions.size}")
                         }
-                        items(
+                        itemsIndexed(
                             items = pinnedSessions,
-                            key = { "pin_${it.sessionId}" },
-                            contentType = { "drawer_session_row" }
-                        ) { session ->
+                            key = { idx, s -> "pin_${idx}_${s.sessionId}" },
+                            contentType = { _, _ -> "drawer_session_row" }
+                        ) { _, session ->
                             val pendingForSession = pendingCountBySessionId[session.sessionId] ?: 0
                             DrawerSessionRow(
                                 session = session,
@@ -1768,6 +2230,9 @@ private fun AgyDrawerContent(
                                 selected = session.sessionId == uiState.activeSessionId,
                                 pendingCount = pendingForSession,
                                 onClick = { onSelectSession(session.sessionId) },
+                                onMarkRead = { onMarkSessionRead(session) },
+                                onExportMarkdown = { onExportSession(session, "markdown") },
+                                onExportJson = { onExportSession(session, "json") },
                                 onRename = { onRequestRenameSession(session) },
                                 onTogglePin = { onTogglePinSession(session) },
                                 onToggleArchive = { onToggleArchiveSession(session) },
@@ -1776,29 +2241,38 @@ private fun AgyDrawerContent(
                         }
                     }
 
-                    if (regularSessions.isNotEmpty()) {
-                        if (pinnedSessions.isNotEmpty() || archivedSessions.isNotEmpty()) {
-                            item(key = "group_recent", contentType = "group_header") {
-                                DrawerGroupSubheader(text = "近期 · ${regularSessions.size}")
-                            }
-                        }
-                        items(
-                            items = regularSessions,
-                            key = { it.sessionId },
-                            contentType = { "drawer_session_row" }
-                        ) { session ->
-                            val pendingForSession = pendingCountBySessionId[session.sessionId] ?: 0
-                            DrawerSessionRow(
-                                session = session,
-                                project = projectsById[session.projectId],
-                                selected = session.sessionId == uiState.activeSessionId,
-                                pendingCount = pendingForSession,
-                                onClick = { onSelectSession(session.sessionId) },
-                                onRename = { onRequestRenameSession(session) },
-                                onTogglePin = { onTogglePinSession(session) },
-                                onToggleArchive = { onToggleArchiveSession(session) },
-                                onDelete = { onRequestDeleteSession(session) }
+                    regularProjectGroups.forEach { group ->
+                        item(
+                            key = "proj_grp_${group.groupKey}",
+                            contentType = "drawer_project_group_header"
+                        ) {
+                            DrawerProjectGroupHeader(
+                                group = group,
+                                onClick = { onToggleProjectGroupCollapsed(group.groupKey) }
                             )
+                        }
+                        if (!group.isCollapsed) {
+                            itemsIndexed(
+                                items = group.sessions,
+                                key = { idx, s -> "reg_${group.groupKey}_${idx}_${s.sessionId}" },
+                                contentType = { _, _ -> "drawer_session_row" }
+                            ) { _, session ->
+                                val pendingForSession = pendingCountBySessionId[session.sessionId] ?: 0
+                                DrawerSessionRow(
+                                    session = session,
+                                    project = projectsById[session.projectId],
+                                    selected = session.sessionId == uiState.activeSessionId,
+                                    pendingCount = pendingForSession,
+                                    onClick = { onSelectSession(session.sessionId) },
+                                    onMarkRead = { onMarkSessionRead(session) },
+                                    onExportMarkdown = { onExportSession(session, "markdown") },
+                                    onExportJson = { onExportSession(session, "json") },
+                                    onRename = { onRequestRenameSession(session) },
+                                    onTogglePin = { onTogglePinSession(session) },
+                                    onToggleArchive = { onToggleArchiveSession(session) },
+                                    onDelete = { onRequestDeleteSession(session) }
+                                )
+                            }
                         }
                     }
 
@@ -1806,11 +2280,11 @@ private fun AgyDrawerContent(
                         item(key = "group_archived", contentType = "group_header") {
                             DrawerGroupSubheader(text = "已归档 · ${archivedSessions.size}")
                         }
-                        items(
+                        itemsIndexed(
                             items = archivedSessions,
-                            key = { "arch_${it.sessionId}" },
-                            contentType = { "drawer_session_row" }
-                        ) { session ->
+                            key = { idx, s -> "arch_${idx}_${s.sessionId}" },
+                            contentType = { _, _ -> "drawer_session_row" }
+                        ) { _, session ->
                             val pendingForSession = pendingCountBySessionId[session.sessionId] ?: 0
                             DrawerSessionRow(
                                 session = session,
@@ -1818,6 +2292,9 @@ private fun AgyDrawerContent(
                                 selected = session.sessionId == uiState.activeSessionId,
                                 pendingCount = pendingForSession,
                                 onClick = { onSelectSession(session.sessionId) },
+                                onMarkRead = { onMarkSessionRead(session) },
+                                onExportMarkdown = { onExportSession(session, "markdown") },
+                                onExportJson = { onExportSession(session, "json") },
                                 onRename = { onRequestRenameSession(session) },
                                 onTogglePin = { onTogglePinSession(session) },
                                 onToggleArchive = { onToggleArchiveSession(session) },
@@ -1864,11 +2341,11 @@ private fun AgyDrawerContent(
                             }
                         }
 
-                        items(
+                        itemsIndexed(
                             items = messageMatches,
-                            key = { "msg_${it.sessionId}_${it.seq}" },
-                            contentType = { "drawer_message_match" }
-                        ) { hit ->
+                            key = { idx, hit -> "msg_${idx}_${hit.sessionId}_${hit.seq}" },
+                            contentType = { _, _ -> "drawer_message_match" }
+                        ) { _, hit ->
                             DrawerMessageMatchRow(
                                 hit = hit,
                                 project = projectsById[hit.projectId],
@@ -1912,6 +2389,117 @@ private fun DrawerGroupSubheader(text: String) {
         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
         modifier = Modifier.padding(start = 10.dp, end = 10.dp, top = 6.dp, bottom = 2.dp)
     )
+}
+
+@Composable
+private fun DrawerFilterToggleChip(
+    label: String,
+    selected: Boolean,
+    highlightDotColor: Color? = null,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            0.5.dp,
+            if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outlineVariant
+        ),
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            if (highlightDotColor != null) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(highlightDotColor)
+                )
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                ),
+                color = if (selected) {
+                    MaterialTheme.colorScheme.surface
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun DrawerProjectGroupHeader(
+    group: DrawerProjectGroup,
+    onClick: () -> Unit
+) {
+    val agyColors = AgyTheme.colors
+    val dotColor: Color? = if (group.isCollapsed) {
+        when (group.highestAttention) {
+            SessionAttentionState.PERMISSION_PENDING, SessionAttentionState.ERROR ->
+                MaterialTheme.colorScheme.error
+            SessionAttentionState.RUNNING -> agyColors.running
+            SessionAttentionState.UNREAD_DONE -> MaterialTheme.colorScheme.primary
+            SessionAttentionState.IDLE -> null
+        }
+    } else {
+        null
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+            .padding(start = 6.dp, end = 8.dp, top = 6.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Icon(
+            imageVector = if (group.isCollapsed) Icons.Filled.ChevronRight else Icons.Filled.ExpandMore,
+            contentDescription = if (group.isCollapsed) "展开项目分组" else "折叠项目分组",
+            modifier = Modifier.size(15.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            text = group.title,
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false)
+        )
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = MaterialTheme.colorScheme.surfaceContainer
+        ) {
+            Text(
+                text = group.sessions.size.toString(),
+                style = AgyTheme.codeTypography.badgeMono,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+            )
+        }
+        Spacer(modifier = Modifier.weight(1f))
+        if (dotColor != null) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(dotColor)
+            )
+        }
+    }
 }
 
 @Composable
@@ -2345,6 +2933,9 @@ private fun DrawerSessionRow(
     selected: Boolean,
     pendingCount: Int,
     onClick: () -> Unit,
+    onMarkRead: () -> Unit,
+    onExportMarkdown: () -> Unit,
+    onExportJson: () -> Unit,
     onRename: () -> Unit,
     onTogglePin: () -> Unit,
     onToggleArchive: () -> Unit,
@@ -2352,10 +2943,12 @@ private fun DrawerSessionRow(
 ) {
     val agyColors = AgyTheme.colors
     var menuExpanded by remember { mutableStateOf(false) }
-    val status = session.parsedStatus
-    val hasPending = pendingCount > 0 || status == SessionStatus.WAITING_PERMISSION
-    val isFailed = !hasPending && status == SessionStatus.ERROR
-    val isRunning = !hasPending && status == SessionStatus.RUNNING
+    val effectivePending = maxOf(session.pendingPermissionCount, pendingCount)
+    val attentionState = session.effectiveAttentionState(effectivePending)
+    val hasPending = attentionState == SessionAttentionState.PERMISSION_PENDING
+    val isFailed = attentionState == SessionAttentionState.ERROR
+    val isRunning = attentionState == SessionAttentionState.RUNNING
+    val isUnreadDone = attentionState == SessionAttentionState.UNREAD_DONE
 
     val containerColor = when {
         selected -> MaterialTheme.colorScheme.surfaceContainerHigh
@@ -2390,25 +2983,32 @@ private fun DrawerSessionRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            when {
-                hasPending -> Box(
+            when (attentionState) {
+                SessionAttentionState.PERMISSION_PENDING -> Box(
                     modifier = Modifier
                         .size(7.dp)
                         .clip(CircleShape)
                         .background(MaterialTheme.colorScheme.error)
                 )
-                isFailed -> Icon(
+                SessionAttentionState.ERROR -> Icon(
                     imageVector = Icons.Filled.ErrorOutline,
                     contentDescription = "执行异常",
                     modifier = Modifier.size(13.dp),
                     tint = MaterialTheme.colorScheme.error
                 )
-                isRunning -> Box(
+                SessionAttentionState.RUNNING -> Box(
                     modifier = Modifier
                         .size(7.dp)
                         .clip(CircleShape)
                         .background(agyColors.running)
                 )
+                SessionAttentionState.UNREAD_DONE -> Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primary)
+                )
+                SessionAttentionState.IDLE -> Unit
             }
 
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -2427,10 +3027,10 @@ private fun DrawerSessionRow(
                     Text(
                         text = session.displayTitle,
                         style = MaterialTheme.typography.bodyMedium.copy(
-                            fontWeight = if (selected || hasPending || isFailed || isRunning) {
-                                FontWeight.Medium
-                            } else {
-                                FontWeight.Normal
+                            fontWeight = when {
+                                isUnreadDone -> FontWeight.SemiBold
+                                selected || hasPending || isFailed || isRunning -> FontWeight.Medium
+                                else -> FontWeight.Normal
                             }
                         ),
                         color = MaterialTheme.colorScheme.onSurface,
@@ -2508,6 +3108,7 @@ private fun DrawerSessionRow(
                         hasPending -> add("待审批")
                         isFailed -> add("异常")
                         isRunning -> add("运行中")
+                        isUnreadDone -> add("未读")
                     }
                     if (projectTag.isNotBlank()) add(projectTag)
                     if (session.hasSwarm) {
@@ -2530,6 +3131,7 @@ private fun DrawerSessionRow(
                         color = when {
                             hasPending || isFailed -> MaterialTheme.colorScheme.error
                             isRunning -> agyColors.running
+                            isUnreadDone -> MaterialTheme.colorScheme.primary
                             else -> MaterialTheme.colorScheme.onSurfaceVariant
                         },
                         maxLines = 1,
@@ -2573,6 +3175,22 @@ private fun DrawerSessionRow(
                     containerColor = agyColors.popoverBackground,
                     border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
                 ) {
+                    if (session.needsReadCursorSync) {
+                        DropdownMenuItem(
+                            text = { Text("标记为已读") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Filled.DoneAll,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onMarkRead()
+                            }
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text("重命名") },
                         leadingIcon = {
@@ -2613,6 +3231,39 @@ private fun DrawerSessionRow(
                         onClick = {
                             menuExpanded = false
                             onToggleArchive()
+                        }
+                    )
+                    HorizontalDivider(
+                        thickness = 0.5.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant,
+                        modifier = Modifier.padding(vertical = 2.dp)
+                    )
+                    DropdownMenuItem(
+                        text = { Text("导出 Markdown") },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Outlined.Description,
+                                contentDescription = null,
+                                modifier = Modifier.size(17.dp)
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onExportMarkdown()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("导出 JSON") },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Filled.Code,
+                                contentDescription = null,
+                                modifier = Modifier.size(17.dp)
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onExportJson()
                         }
                     )
                     HorizontalDivider(
@@ -2893,11 +3544,15 @@ private fun NewSessionDialog(
 private fun SettingsOnboardingSheet(
     uiState: AgyUiState,
     useDynamicColor: Boolean,
+    onSelectThemeMode: (ThemeMode) -> Unit,
     onToggleDynamicColor: (Boolean) -> Unit,
     onToggleHideLowRiskOnLockscreen: (Boolean) -> Unit,
     onToggleGlobalAutoApproveAll: (Boolean) -> Unit,
     onOpenProxySheet: () -> Unit,
     onReloadProxy: () -> Unit,
+    onOpenProjectManager: () -> Unit,
+    onOpenPairingManage: () -> Unit,
+    onOpenDiagnostics: () -> Unit,
     onReconnect: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -3139,7 +3794,72 @@ private fun SettingsOnboardingSheet(
                 }
             }
 
-            // 4. Optional Material You dynamic color (Android 12+)
+            // 4. Theme mode segmented selector (`跟随系统` / `浅色` / `深色`)
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "外观主题",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        ThemeMode.entries.forEach { mode ->
+                            val selected = uiState.themeMode == mode
+                            Surface(
+                                shape = RoundedCornerShape(9.dp),
+                                color = if (selected) {
+                                    MaterialTheme.colorScheme.onSurface
+                                } else {
+                                    MaterialTheme.colorScheme.surface
+                                },
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) {
+                                        MaterialTheme.colorScheme.onSurface
+                                    } else {
+                                        MaterialTheme.colorScheme.outlineVariant
+                                    }
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .clickable { onSelectThemeMode(mode) }
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(vertical = 8.dp)
+                                ) {
+                                    Text(
+                                        text = mode.displayLabel,
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                        ),
+                                        color = if (selected) {
+                                            MaterialTheme.colorScheme.surface
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurface
+                                        },
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4b. Optional Material You dynamic color (Android 12+)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
@@ -3185,6 +3905,24 @@ private fun SettingsOnboardingSheet(
                 uiState.warmPoolStatus?.let { warmPool ->
                     WarmPoolStatusCard(warmPool = warmPool)
                 }
+                SettingsActionRow(
+                    icon = Icons.Outlined.Folder,
+                    title = "项目管理",
+                    subtitle = "${uiState.projects.size} 个白名单项目（添加或移除工作区）",
+                    onClick = onOpenProjectManager
+                )
+                SettingsActionRow(
+                    icon = Icons.Filled.Key,
+                    title = "配对与令牌轮换",
+                    subtitle = "查看配对地址或轮换访问令牌（自动更新本机）",
+                    onClick = onOpenPairingManage
+                )
+                SettingsActionRow(
+                    icon = Icons.Filled.MonitorHeart,
+                    title = "系统诊断",
+                    subtitle = "查看已脱敏的运行状态、SQLite 与 Warm Pool 指标",
+                    onClick = onOpenDiagnostics
+                )
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
                         text = "当前服务器：${srv.name}",
@@ -3248,6 +3986,59 @@ private fun SettingsOnboardingSheet(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun SettingsActionRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                modifier = Modifier.size(19.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Icon(
+                imageVector = Icons.Filled.ChevronRight,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }
@@ -3338,7 +4129,7 @@ private fun FloatingPillToastOverlay(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val isDark = isSystemInDarkTheme()
+    val isDark = AgyTheme.isDark
     val agyColors = AgyTheme.colors
     var lastMessage by remember { mutableStateOf("") }
     if (!message.isNullOrBlank()) {

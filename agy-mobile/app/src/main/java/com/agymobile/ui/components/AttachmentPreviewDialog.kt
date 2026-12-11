@@ -42,13 +42,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.WrapText
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
@@ -503,16 +503,6 @@ private fun TextAttachmentDialog(
     val rawLines = remember(state.content) {
         state.content.replace("\r\n", "\n").lines()
     }
-    val highlightedLines = remember(rawLines, detectedLang, agyColors, defaultColor) {
-        rawLines.map { line ->
-            SyntaxHighlighter.highlight(
-                code = line,
-                language = detectedLang,
-                colors = agyColors,
-                defaultTextColor = defaultColor
-            )
-        }
-    }
     val maxLineChars = remember(rawLines) {
         rawLines.maxOfOrNull { it.length }?.coerceIn(40, 260) ?: 60
     }
@@ -585,8 +575,20 @@ private fun TextAttachmentDialog(
 
                     IconButton(
                         onClick = {
-                            clipboard.setText(AnnotatedString(state.content))
-                            copied = true
+                            val textToCopy = if (state.content.length > MAX_CLIPBOARD_PREVIEW_CHARS) {
+                                state.content.take(MAX_CLIPBOARD_PREVIEW_CHARS)
+                            } else {
+                                state.content
+                            }
+                            runCatching {
+                                clipboard.setText(AnnotatedString(textToCopy))
+                                copied = true
+                                if (state.content.length > MAX_CLIPBOARD_PREVIEW_CHARS) {
+                                    externalError = "文本较长，已复制前 ${MAX_CLIPBOARD_PREVIEW_CHARS / 1000}K 字符（完整内容请点击外部打开）"
+                                }
+                            }.onFailure {
+                                externalError = "剪贴板容量不足，请点击右上角「外部打开」查看完整内容"
+                            }
                         },
                         modifier = Modifier.size(36.dp)
                     ) {
@@ -685,10 +687,18 @@ private fun TextAttachmentDialog(
                                     .padding(vertical = 8.dp)
                             ) {
                                 itemsIndexed(
-                                    items = highlightedLines,
+                                    items = rawLines,
                                     key = { index, _ -> index },
                                     contentType = { _, _ -> "text_preview_line" }
-                                ) { index, lineText ->
+                                ) { index, rawLine ->
+                                    val lineText = remember(rawLine, detectedLang, agyColors, defaultColor) {
+                                        SyntaxHighlighter.highlight(
+                                            code = rawLine,
+                                            language = detectedLang,
+                                            colors = agyColors,
+                                            defaultTextColor = defaultColor
+                                        )
+                                    }
                                     PreviewCodeLineRow(
                                         lineNumber = index + 1,
                                         content = lineText,
@@ -715,10 +725,18 @@ private fun TextAttachmentDialog(
                                         .padding(vertical = 8.dp)
                                 ) {
                                     itemsIndexed(
-                                        items = highlightedLines,
+                                        items = rawLines,
                                         key = { index, _ -> index },
                                         contentType = { _, _ -> "text_preview_line" }
-                                    ) { index, lineText ->
+                                    ) { index, rawLine ->
+                                        val lineText = remember(rawLine, detectedLang, agyColors, defaultColor) {
+                                            SyntaxHighlighter.highlight(
+                                                code = rawLine,
+                                                language = detectedLang,
+                                                colors = agyColors,
+                                                defaultTextColor = defaultColor
+                                            )
+                                        }
                                         PreviewCodeLineRow(
                                             lineNumber = index + 1,
                                             content = lineText,
@@ -802,7 +820,7 @@ private fun BinaryAttachmentDialog(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Filled.InsertDriveFile,
+                        imageVector = Icons.AutoMirrored.Filled.InsertDriveFile,
                         contentDescription = null,
                         modifier = Modifier.size(26.dp),
                         tint = MaterialTheme.colorScheme.onSurface
@@ -1031,6 +1049,8 @@ private fun launchExternalViewer(
         onError(err.message ?: "无法调用外部应用打开文件。")
     }
 }
+
+private const val MAX_CLIPBOARD_PREVIEW_CHARS = 250_000
 
 private fun formatPreviewBytes(bytes: Long): String {
     if (bytes <= 0L) return "0 B"
