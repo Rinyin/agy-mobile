@@ -701,8 +701,6 @@ func (s *Server) onACPUpdate(pool string, upd *acp.NormalizedUpdate) {
 			upd.SessionID = logicalID
 		}
 	}
-	s.observeTurnTiming(upd, receivedAt)
-
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -763,7 +761,7 @@ func (s *Server) onACPUpdate(pool string, upd *acp.NormalizedUpdate) {
 		// Wake up parked coordinator when it resumes producing thoughts, text, or non-swarm_wait tools.
 		isCoordinatorResume := upd.Kind == "message_chunk" || upd.Kind == "thought_chunk" ||
 			(upd.ToolRaw != nil && !isSwarmWait)
-		if isCoordinatorResume && s.clearParkedTurnState(upd.SessionID) {
+		if isCoordinatorResume && s.clearParkedTurnState(upd.SessionID, receivedAt) {
 			_ = s.store.UpdateSessionStatus(ctx, upd.SessionID, store.StatusRunning)
 			s.emitEvent(upd.SessionID, "session.update", map[string]any{
 				"kind":                     "session_status",
@@ -772,9 +770,10 @@ func (s *Server) onACPUpdate(pool string, upd *acp.NormalizedUpdate) {
 			})
 		}
 		if upd.ToolRaw != nil && isSwarmWait {
-			shouldParkAfterEmit, danglingToolsToSettle, emitParkedStatus = s.evaluateParkOnSwarmWait(upd.SessionID, upd.ToolRaw)
+			shouldParkAfterEmit, danglingToolsToSettle, emitParkedStatus = s.evaluateParkOnSwarmWait(upd.SessionID, upd.ToolRaw, receivedAt)
 		}
 	}
+	s.observeTurnTiming(upd, receivedAt)
 
 	if upd.EmitEvent {
 		if upd.Kind == "available_commands" {
@@ -2677,6 +2676,8 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 		// Native concurrent ACP mid-run steering (verified on agy acp v1.5.21, incl. while parked in swarm_wait).
 		wasParked := existing.parkedWaitingSubagents
 		existing.parkedWaitingSubagents = false
+		existing.startedAt = time.Now().UTC()
+		existing.timing = store.GenerationTiming{}
 		existing.lastUserMessage = req.Text
 		existing.gen++
 		myGen := existing.gen
@@ -2905,6 +2906,8 @@ func (s *Server) startQueuedEntryNow(ctx context.Context, sess *store.Session, e
 		case !existing.finishing && !hasPendingPerm && !interruptActive:
 			wasParked := existing.parkedWaitingSubagents
 			existing.parkedWaitingSubagents = false
+			existing.startedAt = time.Now().UTC()
+			existing.timing = store.GenerationTiming{}
 			existing.lastUserMessage = entry.Text
 			existing.gen++
 			myGen := existing.gen

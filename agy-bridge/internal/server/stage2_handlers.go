@@ -229,7 +229,7 @@ func (s *Server) classifyAndTrackToolLifecycle(sessionID string, tool *acp.ToolR
 // evaluateParkOnSwarmWait checks whether a swarm_wait tool event means the coordinator has
 // parked waiting for subagents/swarm workers. Returns any dangling open toolCallIDs to settle
 // and whether a fresh session_status=idle event should be emitted.
-func (s *Server) evaluateParkOnSwarmWait(sessionID string, tool *acp.ToolRawData) (shouldPark bool, danglingTools []string, emitStatus bool) {
+func (s *Server) evaluateParkOnSwarmWait(sessionID string, tool *acp.ToolRawData, at time.Time) (shouldPark bool, danglingTools []string, emitStatus bool) {
 	if tool == nil || sessionID == "" {
 		return false, nil, false
 	}
@@ -273,12 +273,15 @@ func (s *Server) evaluateParkOnSwarmWait(sessionID string, tool *acp.ToolRawData
 
 	emitStatus = !st.parkedWaitingSubagents
 	st.parkedWaitingSubagents = true
+	if !st.finishing {
+		st.timing.SetWaiting("parked", true, at)
+	}
 	return true, danglingTools, emitStatus
 }
 
 // clearParkedTurnState clears parkedWaitingSubagents if the session has an active parked turn,
 // returning true when transitioning from parked -> actively running.
-func (s *Server) clearParkedTurnState(sessionID string) bool {
+func (s *Server) clearParkedTurnState(sessionID string, at time.Time) bool {
 	if sessionID == "" {
 		return false
 	}
@@ -289,6 +292,9 @@ func (s *Server) clearParkedTurnState(sessionID string) bool {
 		return false
 	}
 	st.parkedWaitingSubagents = false
+	if !st.finishing {
+		st.timing.SetWaiting("parked", false, at)
+	}
 	return true
 }
 

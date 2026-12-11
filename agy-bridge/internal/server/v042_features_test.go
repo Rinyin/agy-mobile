@@ -40,6 +40,7 @@ func TestHelperV042MockACP(t *testing.T) {
 	}
 
 	permResultCh := make(chan json.RawMessage, 8)
+	steerTimingCh := make(chan struct{}, 1)
 	parentID := os.Getenv("MOCK_SWARM_PARENT_ID")
 
 	for scanner.Scan() {
@@ -221,6 +222,15 @@ func TestHelperV042MockACP(t *testing.T) {
 							"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "metrics answer"}},
 						},
 					})
+					time.Sleep(180 * time.Millisecond)
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": p.SessionID,
+							"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": " complete"}},
+						},
+					})
 					send(map[string]any{
 						"jsonrpc": "2.0",
 						"id":      reqID,
@@ -234,6 +244,60 @@ func TestHelperV042MockACP(t *testing.T) {
 								"thoughtTokens":     90,
 								"totalTokens":       11570,
 							},
+						},
+					})
+				}()
+
+			case strings.Contains(text, "[timing-park]") || strings.Contains(text, "[timing-steer-"):
+				go func() {
+					update := func(payload map[string]any) {
+						send(map[string]any{
+							"jsonrpc": "2.0", "method": "session/update",
+							"params": map[string]any{"sessionId": p.SessionID, "update": payload},
+						})
+					}
+					chunk := func(text string) {
+						update(map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": text},
+						})
+					}
+					outputTokens := 320
+					switch {
+					case strings.Contains(text, "[timing-park]"):
+						time.Sleep(35 * time.Millisecond)
+						chunk("before-park")
+						update(map[string]any{
+							"sessionUpdate": "tool_call", "toolCallId": "park-dangling",
+							"title": "Read documentation", "kind": "read", "status": "in_progress",
+						})
+						update(map[string]any{
+							"sessionUpdate": "tool_call", "toolCallId": "park-swarm",
+							"name": "swarm_wait", "title": "Waiting for a message", "status": "in_progress",
+						})
+						time.Sleep(250 * time.Millisecond)
+						chunk("after-park-first")
+						time.Sleep(180 * time.Millisecond)
+						chunk("after-park-last")
+					case strings.Contains(text, "[timing-steer-first]"):
+						time.Sleep(35 * time.Millisecond)
+						chunk("superseded-first")
+						time.Sleep(180 * time.Millisecond)
+						chunk("superseded-last")
+						<-steerTimingCh
+						outputTokens = 999
+					case strings.Contains(text, "[timing-steer-next]"):
+						steerTimingCh <- struct{}{}
+						time.Sleep(70 * time.Millisecond)
+						chunk("steered-first")
+						time.Sleep(180 * time.Millisecond)
+						chunk("steered-last")
+					}
+					send(map[string]any{
+						"jsonrpc": "2.0", "id": reqID,
+						"result": map[string]any{
+							"stopReason": "end_turn",
+							"usage":      map[string]any{"inputTokens": 100, "outputTokens": outputTokens, "totalTokens": 100 + outputTokens},
 						},
 					})
 				}()

@@ -6,6 +6,8 @@ import (
 	"agy-bridge/internal/acp"
 )
 
+const minGenerationMs = 150
+
 // TurnMetrics captures per-turn TPS, TTFT, duration, and cache hit statistics
 // derived purely from official ACP `session/prompt` result.usage + turn timestamps.
 type TurnMetrics struct {
@@ -85,8 +87,12 @@ func ComputeTurnMetricsWithGeneration(usage *acp.PromptUsage, durationMs, ttftMs
 		total = clampNonNegative(usage.TotalTokens)
 	}
 
-	promptTotal, uncachedInput := cachePromptTokens(input, output, cachedRead, cachedWrite, total)
-	generatedTokens := max(output, thought)
+	promptTotal, uncachedInput := cachePromptTokens(input, output, thought, cachedRead, cachedWrite, total)
+	generatedTokens := generatedTokenCount(promptTotal, output, thought, total)
+	var generationTPS float64
+	if generationMs >= minGenerationMs {
+		generationTPS = tokensPerSecond(generatedTokens, generationMs)
+	}
 
 	return TurnMetrics{
 		HasUsage:            &hasUsage,
@@ -101,15 +107,24 @@ func ComputeTurnMetricsWithGeneration(usage *acp.PromptUsage, durationMs, ttftMs
 		UncachedInputTokens: uncachedInput,
 		TotalTokens:         total,
 		TPS:                 tokensPerSecond(generatedTokens, durationMs),
-		GenerationTPS:       tokensPerSecond(generatedTokens, generationMs),
+		GenerationTPS:       generationTPS,
 		CacheHitPercent:     cacheHitPercent(cachedRead, promptTotal),
 		CacheSavedTokens:    cachedRead,
 	}
 }
 
-func cachePromptTokens(input, output, read, write, total int64) (prompt, uncached int64) {
+func generatedTokenCount(promptTotal, output, thought, total int64) int64 {
+	if total > 0 && output > 0 && thought > 0 && total >= promptTotal+output+thought-4 {
+		return output + thought
+	}
+	return max(output, thought)
+}
+
+func cachePromptTokens(input, output, thought, read, write, total int64) (prompt, uncached int64) {
 	// Gemini includes cached tokens in input; Anthropic reports cache fields separately.
-	if read <= input && (total > 0 && input+output >= total-4 || total == 0 && read > 0) {
+	withThought := input + output + thought
+	if read <= input && (total > 0 && (input+output >= total-4 ||
+		thought > 0 && withThought >= total-4 && withThought <= total+4) || total == 0 && read > 0) {
 		return input, input - read
 	}
 	return input + read + write, input
@@ -164,7 +179,8 @@ func AccumulateSessionMetrics(cur *SessionMetrics, tm TurnMetrics) SessionMetric
 
 	samples := cur.metricSamples()
 	if tm.sampledUsage() {
-		generated := max(tm.OutputTokens, tm.ThoughtTokens)
+		prompt, _ := cachePromptTokens(tm.InputTokens, tm.OutputTokens, tm.ThoughtTokens, tm.CachedReadTokens, tm.CachedWriteTokens, tm.TotalTokens)
+		generated := generatedTokenCount(prompt, tm.OutputTokens, tm.ThoughtTokens, tm.TotalTokens)
 		if tm.DurationMs > 0 {
 			samples.OverallTokens += generated
 			samples.OverallMs += tm.DurationMs
@@ -172,11 +188,10 @@ func AccumulateSessionMetrics(cur *SessionMetrics, tm TurnMetrics) SessionMetric
 			out.LastGenerationTPS = tm.GenerationTPS
 			out.LastTTFTMs = tm.TTFTMs
 		}
-		if duration := tm.sampledGenerationMs(); duration > 0 {
+		if duration := tm.sampledGenerationMs(); duration >= minGenerationMs {
 			samples.GenerationTokens += generated
 			samples.GenerationMs += duration
 		}
-		prompt, _ := cachePromptTokens(tm.InputTokens, tm.OutputTokens, tm.CachedReadTokens, tm.CachedWriteTokens, tm.TotalTokens)
 		samples.PromptTokens += prompt
 		out.LastCacheHitPercent = tm.CacheHitPercent
 	}
@@ -197,8 +212,8 @@ func (m *SessionMetrics) metricSamples() SessionMetricSamples {
 	if m.Samples != nil {
 		return *m.Samples
 	}
-	generated := max(m.TotalOutputTokens, m.TotalThoughtTokens)
-	prompt, _ := cachePromptTokens(m.TotalInputTokens, m.TotalOutputTokens, m.TotalCachedReadTokens, m.TotalCachedWriteTokens, m.TotalTokens)
+	prompt, _ := cachePromptTokens(m.TotalInputTokens, m.TotalOutputTokens, m.TotalThoughtTokens, m.TotalCachedReadTokens, m.TotalCachedWriteTokens, m.TotalTokens)
+	generated := generatedTokenCount(prompt, m.TotalOutputTokens, m.TotalThoughtTokens, m.TotalTokens)
 	generationMs := m.TotalGenerationMs
 	if generationMs == 0 && m.AvgGenerationTPS > 0 {
 		generationMs = m.TotalDurationMs

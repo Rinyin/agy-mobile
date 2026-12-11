@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -65,6 +66,141 @@ func TestComputeTurnMetrics_GeminiAndAnthropicCacheMath(t *testing.T) {
 	zero := ComputeTurnMetrics(nil, 0, 0)
 	if zero.TPS != 0 || zero.GenerationTPS != 0 || zero.CacheHitPercent != 0 {
 		t.Fatalf("unexpected zero metrics: %+v", zero)
+	}
+}
+
+func TestMetricsGeneratedTokenAccounting(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		usage     acp.PromptUsage
+		generated int64
+		prompt    int64
+		uncached  int64
+		cacheHit  float64
+	}{
+		{
+			name: "Gemini inclusive output and cache",
+			usage: acp.PromptUsage{
+				InputTokens: 11250, OutputTokens: 33, ThoughtTokens: 31,
+				CachedReadTokens: 9200, CachedWriteTokens: 1100, TotalTokens: 11283,
+			},
+			generated: 33, prompt: 11250, uncached: 2050, cacheHit: 81.8,
+		},
+		{
+			name: "Gemini disjoint output and inclusive cache",
+			usage: acp.PromptUsage{
+				InputTokens: 11250, OutputTokens: 33, ThoughtTokens: 31,
+				CachedReadTokens: 9200, CachedWriteTokens: 1100, TotalTokens: 11314,
+			},
+			generated: 64, prompt: 11250, uncached: 2050, cacheHit: 81.8,
+		},
+		{
+			name: "Gemini disjoint total within tolerance",
+			usage: acp.PromptUsage{
+				InputTokens: 11250, OutputTokens: 33, ThoughtTokens: 31,
+				CachedReadTokens: 9200, CachedWriteTokens: 1100, TotalTokens: 11310,
+			},
+			generated: 64, prompt: 11250, uncached: 2050, cacheHit: 81.8,
+		},
+		{
+			name: "Gemini missing total",
+			usage: acp.PromptUsage{
+				InputTokens: 11250, OutputTokens: 33, ThoughtTokens: 31, CachedReadTokens: 9200,
+			},
+			generated: 33, prompt: 11250, uncached: 2050, cacheHit: 81.8,
+		},
+		{
+			name: "Anthropic inclusive output and separate cache",
+			usage: acp.PromptUsage{
+				InputTokens: 2050, OutputTokens: 33, ThoughtTokens: 31,
+				CachedReadTokens: 9200, CachedWriteTokens: 1100, TotalTokens: 12383,
+			},
+			generated: 33, prompt: 12350, uncached: 2050, cacheHit: 74.5,
+		},
+		{
+			name: "Anthropic disjoint output and separate cache",
+			usage: acp.PromptUsage{
+				InputTokens: 2050, OutputTokens: 33, ThoughtTokens: 31,
+				CachedReadTokens: 9200, CachedWriteTokens: 1100, TotalTokens: 12414,
+			},
+			generated: 64, prompt: 12350, uncached: 2050, cacheHit: 74.5,
+		},
+		{
+			name: "Anthropic inclusive output with small separate cache",
+			usage: acp.PromptUsage{
+				InputTokens: 1000, OutputTokens: 33, ThoughtTokens: 31,
+				CachedReadTokens: 100, CachedWriteTokens: 50, TotalTokens: 1183,
+			},
+			generated: 33, prompt: 1150, uncached: 1000, cacheHit: 8.7,
+		},
+		{
+			name: "Anthropic disjoint output with small separate cache",
+			usage: acp.PromptUsage{
+				InputTokens: 1000, OutputTokens: 33, ThoughtTokens: 31,
+				CachedReadTokens: 100, CachedWriteTokens: 50, TotalTokens: 1214,
+			},
+			generated: 64, prompt: 1150, uncached: 1000, cacheHit: 8.7,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			turn := ComputeTurnMetricsWithGeneration(&tt.usage, 1000, 100, 500)
+			if turn.TPS != float64(tt.generated) || turn.GenerationTPS != float64(2*tt.generated) ||
+				turn.UncachedInputTokens != tt.uncached || turn.CacheHitPercent != tt.cacheHit {
+				t.Fatalf("unexpected turn metrics: %+v", turn)
+			}
+			first := AccumulateSessionMetrics(nil, turn)
+			session := AccumulateSessionMetrics(&first, turn)
+			if session.AvgTPS != turn.TPS || session.AvgGenerationTPS != turn.GenerationTPS ||
+				session.CacheHitPercent != tt.cacheHit || session.Samples.OverallTokens != 2*tt.generated ||
+				session.Samples.GenerationTokens != 2*tt.generated || session.Samples.PromptTokens != 2*tt.prompt {
+				t.Fatalf("unexpected accumulated metrics: %+v samples=%+v", session, session.Samples)
+			}
+			legacy := SessionMetrics{
+				TotalInputTokens: tt.usage.InputTokens, TotalOutputTokens: tt.usage.OutputTokens,
+				TotalThoughtTokens: tt.usage.ThoughtTokens, TotalTokens: tt.usage.TotalTokens,
+				TotalCachedReadTokens: tt.usage.CachedReadTokens, TotalCachedWriteTokens: tt.usage.CachedWriteTokens,
+				TotalDurationMs: 1000, TotalGenerationMs: 500,
+			}
+			want := SessionMetricSamples{
+				OverallTokens: tt.generated, OverallMs: 1000,
+				GenerationTokens: tt.generated, GenerationMs: 500, PromptTokens: tt.prompt,
+			}
+			if samples := legacy.metricSamples(); samples != want {
+				t.Fatalf("legacy samples = %+v, want %+v", samples, want)
+			}
+		})
+	}
+}
+
+func TestMetricsMinimumGenerationDuration(t *testing.T) {
+	for _, tt := range []struct {
+		ms  int64
+		tps float64
+	}{
+		{ms: 0}, {ms: 1}, {ms: 149}, {ms: 150, tps: 666.67}, {ms: 151, tps: 662.25},
+	} {
+		t.Run(fmt.Sprintf("%dms", tt.ms), func(t *testing.T) {
+			turn := ComputeTurnMetricsWithGeneration(&acp.PromptUsage{OutputTokens: 100}, 1000, 0, tt.ms)
+			if turn.GenerationMs != tt.ms || turn.GenerationTPS != tt.tps || turn.TPS != 100 {
+				t.Fatalf("unexpected generation metrics: %+v", turn)
+			}
+			session := AccumulateSessionMetrics(nil, turn)
+			if session.AvgGenerationTPS != tt.tps {
+				t.Fatalf("average generation TPS = %v, want %v", session.AvgGenerationTPS, tt.tps)
+			}
+			if tt.tps == 0 {
+				if session.Samples.GenerationTokens != 0 || session.Samples.GenerationMs != 0 {
+					t.Fatalf("short generation was sampled: %+v", session.Samples)
+				}
+				measured := ComputeTurnMetricsWithGeneration(&acp.PromptUsage{OutputTokens: 100}, 1000, 0, 1000)
+				session = AccumulateSessionMetrics(&session, measured)
+				if session.AvgGenerationTPS != 100 || session.Samples.GenerationTokens != 100 || session.Samples.GenerationMs != 1000 {
+					t.Fatalf("short generation affected the measured average: %+v", session)
+				}
+			} else if session.Samples.GenerationTokens != 100 || session.Samples.GenerationMs != tt.ms {
+				t.Fatalf("measured generation missing from samples: %+v", session.Samples)
+			}
+		})
 	}
 }
 

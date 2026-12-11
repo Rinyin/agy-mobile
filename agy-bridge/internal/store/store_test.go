@@ -655,6 +655,13 @@ func TestUpdateSessionMeta(t *testing.T) {
 	if cleared.Pinned || cleared.PinnedAt != "" || cleared.Archived || cleared.ArchivedAt != "" || !cleared.UpdatedAt.Equal(renamed.UpdatedAt) {
 		t.Fatalf("unpin/unarchive did not clear metadata cleanly: %+v", cleared)
 	}
+	for deadline := time.Now().Add(100 * time.Millisecond); time.Now().Before(deadline); {
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		if now != archived.PinnedAt && now != archived.ArchivedAt {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
 	reset := update(SessionMetaPatch{Pinned: &enabled, Archived: &enabled})
 	if !reset.Pinned || !reset.Archived || reset.PinnedAt == archived.PinnedAt || reset.ArchivedAt == archived.ArchivedAt || !reset.UpdatedAt.Equal(renamed.UpdatedAt) {
 		t.Fatalf("re-enabled metadata did not receive fresh timestamps: %+v", reset)

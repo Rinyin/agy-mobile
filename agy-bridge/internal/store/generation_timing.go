@@ -2,15 +2,19 @@ package store
 
 import "time"
 
-// GenerationTiming measures the observed interval between ACP chunks, with
-// known tool and permission waits removed. Its caller serializes observations.
+const (
+	minGenerationDuration = 150 * time.Millisecond
+	maxChunkIdleGap       = 2 * time.Second
+)
+
+// GenerationTiming accumulates contiguous ACP chunk intervals outside known
+// waits. Its caller serializes observations.
 type GenerationTiming struct {
-	firstChunk        time.Time
-	lastChunk         time.Time
-	waitSince         time.Time
-	waits             map[string]struct{}
-	paused            time.Duration
-	pausedAtLastChunk time.Duration
+	firstChunk  time.Time
+	lastChunk   time.Time
+	burstAnchor time.Time
+	waits       map[string]struct{}
+	active      time.Duration
 }
 
 func (g *GenerationTiming) FirstChunkAt() time.Time {
@@ -25,47 +29,35 @@ func (g *GenerationTiming) ObserveChunk(at time.Time) {
 		g.firstChunk = at
 	}
 	g.lastChunk = at
-	g.pausedAtLastChunk = g.paused + g.currentPause(at)
+	if len(g.waits) > 0 {
+		g.burstAnchor = time.Time{}
+		return
+	}
+	if !g.burstAnchor.IsZero() {
+		if delta := at.Sub(g.burstAnchor); delta > 0 && delta <= maxChunkIdleGap {
+			g.active += delta
+		}
+	}
+	g.burstAnchor = at
 }
 
-// SetWaiting tracks each blocking source independently so overlapping waits
-// contribute only once to the excluded interval.
+// SetWaiting tracks blocking sources independently; chunks restart the burst
+// only after all waits clear.
 func (g *GenerationTiming) SetWaiting(source string, waiting bool, at time.Time) {
 	if waiting {
-		if len(g.waits) == 0 {
-			g.waitSince = at
-		}
 		if g.waits == nil {
 			g.waits = make(map[string]struct{})
 		}
 		g.waits[source] = struct{}{}
-		return
-	}
-	if _, exists := g.waits[source]; !exists {
+		g.burstAnchor = time.Time{}
 		return
 	}
 	delete(g.waits, source)
-	if len(g.waits) == 0 {
-		g.paused += g.currentPause(at)
-		g.waitSince = time.Time{}
-	}
-}
-
-func (g *GenerationTiming) currentPause(at time.Time) time.Duration {
-	if g.waitSince.IsZero() || g.firstChunk.IsZero() {
-		return 0
-	}
-	start := g.waitSince
-	if g.firstChunk.After(start) {
-		start = g.firstChunk
-	}
-	return max(0, at.Sub(start))
 }
 
 func (g *GenerationTiming) GenerationMillis() int64 {
-	elapsed := g.lastChunk.Sub(g.firstChunk) - g.pausedAtLastChunk
-	if elapsed <= 0 {
+	if g.active < minGenerationDuration {
 		return 0
 	}
-	return max(1, elapsed.Milliseconds())
+	return g.active.Milliseconds()
 }
