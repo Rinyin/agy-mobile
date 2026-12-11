@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Keyboard, Search, X } from 'lucide-react';
 import { fuzzyMatch } from '../../lib/fuzzy';
+import { useFocusTrap } from '../../lib/useFocusTrap';
 import {
   formatChordTokens,
   isImeComposing,
@@ -25,7 +26,7 @@ const CATEGORY_META: Record<ShortcutCategory, { title: string; titleZh: string; 
   navigation: { title: 'Navigation', titleZh: '导航与跳转' },
   session: { title: 'Sessions & Dialogs', titleZh: '对话与窗口' },
   inspector: { title: 'Inspector & Terminal', titleZh: '检查器与终端' },
-  composer: { title: 'Composer', titleZh: '输入框内快捷键', badge: 'Composer' },
+  composer: { title: 'Composer', titleZh: '输入框快捷键', badge: '输入区' },
 };
 
 interface CategorySection {
@@ -76,8 +77,11 @@ function balanceSectionsIntoColumns(sections: readonly CategorySection[]): [Cate
 
 export function ShortcutCheatsheetModal({ onClose }: ShortcutCheatsheetModalProps) {
   const [query, setQuery] = useState('');
+  const dialogRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const isMac = useMemo(() => isMacPlatform(), []);
+
+  useFocusTrap(dialogRef, true);
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -111,6 +115,7 @@ export function ShortcutCheatsheetModal({ onClose }: ShortcutCheatsheetModalProp
           item.label,
           item.labelZh,
           item.description ?? '',
+          item.descriptionZh ?? '',
           item.chord,
           ...(item.altChords ?? []),
           meta.title,
@@ -138,16 +143,13 @@ export function ShortcutCheatsheetModal({ onClose }: ShortcutCheatsheetModalProp
   const renderSection = ({ category, meta, items }: CategorySection) => (
     <section
       key={category}
-      aria-label={meta.title}
+      aria-label={meta.titleZh}
       className="flex flex-col rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]/70 p-3.5"
     >
       <div className="mb-2 flex items-center justify-between gap-2">
-        <div className="flex items-baseline gap-1.5">
-          <h3 className="m-0 text-[11.5px] font-semibold uppercase tracking-wider text-[var(--ink-secondary)]">
-            {meta.title}
-          </h3>
-          <span className="text-[11px] text-[var(--ink-faint)]">{meta.titleZh}</span>
-        </div>
+        <h3 className="m-0 text-[11.5px] font-semibold tracking-wider text-[var(--ink-secondary)]">
+          {meta.titleZh}
+        </h3>
         {meta.badge && (
           <span className="rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-ink)]">
             {meta.badge}
@@ -162,15 +164,12 @@ export function ShortcutCheatsheetModal({ onClose }: ShortcutCheatsheetModalProp
             className="flex items-start justify-between gap-2.5 py-1.5 first:pt-0.5 last:pb-0.5"
           >
             <div className="min-w-0">
-              <div className="flex flex-wrap items-baseline gap-x-1.5 text-[12px] font-medium leading-snug text-[var(--ink-primary)]">
-                <span>{item.label}</span>
-                <span className="text-[11px] font-normal text-[var(--ink-muted)]">
-                  {item.labelZh}
-                </span>
+              <div className="text-[12px] font-medium leading-snug text-[var(--ink-primary)]">
+                {item.labelZh}
               </div>
-              {item.description && (
+              {(item.descriptionZh || item.description) && (
                 <div className="mt-0.5 text-[10.5px] leading-snug text-[var(--ink-faint)]">
-                  {item.description}
+                  {item.descriptionZh || item.description}
                 </div>
               )}
             </div>
@@ -198,10 +197,12 @@ export function ShortcutCheatsheetModal({ onClose }: ShortcutCheatsheetModalProp
       }}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
-        aria-label="Keyboard Shortcuts"
-        className="flex max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-popover)]"
+        aria-label="快捷键速查表"
+        className="flex max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-popover)] focus:outline-none"
       >
         {/* Header */}
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-5 py-3.5">
@@ -211,10 +212,10 @@ export function ShortcutCheatsheetModal({ onClose }: ShortcutCheatsheetModalProp
             </span>
             <div>
               <h2 className="m-0 text-[15px] font-semibold text-[var(--ink-primary)]">
-                Keyboard Shortcuts · 快捷键速查表
+                快捷键速查表
               </h2>
               <p className="mt-0.5 mb-0 text-[12px] text-[var(--ink-muted)]">
-                Physical-key shortcuts safe with CJK IME &amp; {isMac ? 'macOS' : 'Windows / Linux'} layouts
+                基于物理按键映射，兼容中文输入法与 {isMac ? 'macOS' : 'Windows / Linux'} 键盘布局
               </p>
             </div>
           </div>
@@ -222,7 +223,7 @@ export function ShortcutCheatsheetModal({ onClose }: ShortcutCheatsheetModalProp
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close keyboard shortcuts"
+            aria-label="关闭快捷键速查表"
             className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
           >
             <X className="h-4 w-4" />
@@ -235,7 +236,7 @@ export function ShortcutCheatsheetModal({ onClose }: ShortcutCheatsheetModalProp
           <input
             ref={inputRef}
             type="text"
-            aria-label="Filter keyboard shortcuts"
+            aria-label="筛选快捷键"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
@@ -246,7 +247,7 @@ export function ShortcutCheatsheetModal({ onClose }: ShortcutCheatsheetModalProp
                 onClose();
               }
             }}
-            placeholder="Filter shortcuts by action, 中文, or key (e.g. find, diff, terminal, 队列)…"
+            placeholder="按功能名称、英文别名或按键筛选（如 find、diff、terminal、队列）…"
             className="flex-1 bg-transparent text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-faint)] focus:outline-none"
           />
           {query && (
@@ -256,13 +257,13 @@ export function ShortcutCheatsheetModal({ onClose }: ShortcutCheatsheetModalProp
                 setQuery('');
                 inputRef.current?.focus();
               }}
-              aria-label="Clear filter"
+              aria-label="清除筛选"
               className="rounded p-0.5 text-[var(--ink-faint)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
             >
               <X className="h-3.5 w-3.5" />
             </button>
           )}
-          <span className="shrink-0 font-mono text-[11px] text-[var(--ink-faint)]">
+          <span className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--ink-faint)]">
             {totalShown} / {SHORTCUTS.length}
           </span>
         </div>
@@ -271,7 +272,7 @@ export function ShortcutCheatsheetModal({ onClose }: ShortcutCheatsheetModalProp
         <div className="min-h-0 flex-1 overflow-y-auto p-5">
           {grouped.length === 0 ? (
             <div className="py-12 text-center text-[12.5px] text-[var(--ink-faint)]">
-              No shortcuts match &ldquo;{query}&rdquo;.
+              未找到匹配“{query}”的快捷键。
             </div>
           ) : (
             <div className="grid grid-cols-1 items-start gap-4 md:grid-cols-2">
@@ -285,12 +286,12 @@ export function ShortcutCheatsheetModal({ onClose }: ShortcutCheatsheetModalProp
 
         {/* Footer */}
         <div className="flex shrink-0 items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]/50 px-5 py-2 text-[11px] text-[var(--ink-faint)]">
-          <span>Tip: Press ? anywhere outside text fields to toggle this sheet.</span>
+          <span>提示：在输入框外按 ? 可随时打开或关闭此速查表。</span>
           <span className="inline-flex items-center gap-1">
             <kbd className="rounded border border-[var(--border-card)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--ink-muted)]">
               Esc
             </kbd>
-            <span>to close</span>
+            <span>关闭</span>
           </span>
         </div>
       </div>

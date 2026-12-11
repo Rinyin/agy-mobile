@@ -44,7 +44,7 @@ describe('Pairing URI & Security Guards', () => {
 
     expect(classifyEndpointKind('http://100.64.18.42:8787')).toBe('Tailscale');
     expect(classifyEndpointKind('http://192.168.1.50:8787')).toBe('LAN');
-    expect(classifyEndpointKind('http://127.0.0.1:18787')).toBe('Local');
+    expect(classifyEndpointKind('http://127.0.0.1:18787')).toBe('本地');
 
     const built = buildPairingUri('Workstation-Win11', 'http://192.168.1.50:8787/', 'agyb_lan_tok');
     const parsed = parsePairingUri(built);

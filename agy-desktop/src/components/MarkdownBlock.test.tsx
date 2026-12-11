@@ -194,8 +194,8 @@ describe('MarkdownBlock File Links & RightPane Inspector Integration', () => {
       </>
     );
 
-    // User switches sub-tab to Git Log first
-    fireEvent.click(screen.getByRole('button', { name: 'Git Log' }));
+    // User switches sub-tab to Git 历史 first
+    fireEvent.click(screen.getByRole('button', { name: 'Git 历史' }));
     expect(screen.queryByTestId('file-preview-pane')).toBeNull();
 
     // Clicking the relative file link switches back to Files and opens AGENTS.md at L2
@@ -287,18 +287,18 @@ describe('MarkdownBlock File Links & RightPane Inspector Integration', () => {
 
     fireEvent.click(screen.getByRole('link', { name: 'creds' }));
     await waitFor(() => {
-      expect(screen.getByText('File link blocked (agy ToS)')).toBeInTheDocument();
+      expect(screen.getByText('文件链接已拦截（agy ToS）')).toBeInTheDocument();
     });
 
     fireEvent.click(screen.getByRole('link', { name: 'ntfs' }));
     fireEvent.click(screen.getByRole('link', { name: 'trav' }));
     await waitFor(() => {
-      expect(screen.getByText('Blocked unsafe file path')).toBeInTheDocument();
+      expect(screen.getByText('已拦截不安全的文件路径')).toBeInTheDocument();
     });
 
     fireEvent.click(screen.getByRole('link', { name: 'outside' }));
     await waitFor(() => {
-      expect(screen.getByText('File outside authorized workspaces')).toBeInTheDocument();
+      expect(screen.getByText('文件位于已授权工作区之外')).toBeInTheDocument();
     });
 
     expect(getFileSpy).not.toHaveBeenCalled();
@@ -343,7 +343,7 @@ describe('MarkdownBlock File Links & RightPane Inspector Integration', () => {
     fireEvent.click(screen.getByRole('link', { name: 'missing.ts' }));
 
     await waitFor(() => {
-      expect(screen.getByText('Failed to open file')).toBeInTheDocument();
+      expect(screen.getByText('打开文件失败')).toBeInTheDocument();
       expect(screen.getByText('file does not exist')).toBeInTheDocument();
       expect(useAppStore.getState().rightPaneLoading).toBe(false);
     });

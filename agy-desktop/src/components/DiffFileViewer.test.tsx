@@ -85,11 +85,11 @@ describe('DiffFileViewer, DiffInspector, FilesGitInspector & WorktreeModal', () 
     );
     expect(marks).toEqual(['1000', '3000']);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Split diff' }));
+    fireEvent.click(screen.getByRole('button', { name: '双栏对比' }));
     expect(card).toHaveAttribute('data-diff-mode', 'split');
     expect(screen.getAllByTestId('split-diff-row').length).toBeGreaterThan(0);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Toggle diff for src/auth.ts' }));
+    fireEvent.click(screen.getByRole('button', { name: '折叠或展开 src/auth.ts 的差异' }));
     expect(screen.queryByTestId('split-diff-row')).toBeNull();
   });
 
@@ -100,7 +100,7 @@ describe('DiffFileViewer, DiffInspector, FilesGitInspector & WorktreeModal', () 
       status: '?',
     };
     const { rerender } = render(<DiffFileViewer file={untrackedFile} mode="unified" />);
-    expect(screen.getByTestId('untracked-badge')).toHaveTextContent('Untracked');
+    expect(screen.getByTestId('untracked-badge')).toHaveTextContent('未跟踪');
 
     const binaryFile: GitDiffFile = {
       path: 'assets/logo.png',
@@ -137,10 +137,10 @@ describe('DiffFileViewer, DiffInspector, FilesGitInspector & WorktreeModal', () 
       rawPatch: '',
     };
     rerender(<DiffFileViewer file={bigFile} mode="unified" maxInitialLines={6} />);
-    const expandBtn = screen.getByRole('button', { name: /Show all 21 lines/i });
+    const expandBtn = screen.getByRole('button', { name: /展开全部 21 行/ });
     expect(expandBtn).toBeInTheDocument();
     fireEvent.click(expandBtn);
-    expect(screen.queryByRole('button', { name: /Show all 21 lines/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /展开全部 21 行/ })).toBeNull();
     expect(screen.getAllByTestId('unified-diff-row')).toHaveLength(20);
   });
 
@@ -149,15 +149,15 @@ describe('DiffFileViewer, DiffInspector, FilesGitInspector & WorktreeModal', () 
     const onInsert = vi.fn();
     render(<StatefulViewer file={file} onInsertLineRef={onInsert} />);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Reference src/auth.ts line 41' }));
+    fireEvent.click(screen.getByRole('button', { name: '引用行号 src/auth.ts:41' }));
     expect(onInsert).toHaveBeenLastCalledWith('@src/auth.ts:L41');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Reference src/auth.ts line 43' }), {
+    fireEvent.click(screen.getByRole('button', { name: '引用行号 src/auth.ts:43' }), {
       shiftKey: true,
     });
     expect(onInsert).toHaveBeenLastCalledWith('@src/auth.ts:L41-L43');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Reference src/auth.ts line 40' }), {
+    fireEvent.click(screen.getByRole('button', { name: '引用行号 src/auth.ts:40' }), {
       shiftKey: true,
     });
     expect(onInsert).toHaveBeenLastCalledWith('@src/auth.ts:L40-L41');
@@ -212,21 +212,21 @@ describe('DiffFileViewer, DiffInspector, FilesGitInspector & WorktreeModal', () 
     expect(observeMock).toHaveBeenCalled();
 
     // Clicking line number in mounted card pushes pendingComposerInsert ref & toast.
-    fireEvent.click(screen.getByRole('button', { name: 'Reference src/mod/file0.ts line 41' }));
+    fireEvent.click(screen.getByRole('button', { name: '引用行号 src/mod/file0.ts:41' }));
     expect(useAppStore.getState().pendingComposerInsert?.text).toBe('@src/mod/file0.ts:L41');
 
     // Keyboard `]` navigates hunks while filter input ignores it.
     const inspector = screen.getByTestId('diff-inspector');
     fireEvent.keyDown(inspector, { key: ']' });
     expect(screen.getByText('1/9')).toBeInTheDocument();
-    const filterInput = screen.getByLabelText('Filter changed files');
+    const filterInput = screen.getByLabelText('筛选变更文件');
     fireEvent.keyDown(filterInput, { key: ']' });
     expect(screen.getByText('1/9')).toBeInTheDocument();
     fireEvent.keyDown(inspector, { key: ']', isComposing: true });
     expect(screen.getByText('1/9')).toBeInTheDocument();
 
     // Unified -> Split updates store mode.
-    fireEvent.click(screen.getByRole('button', { name: 'Split diff' }));
+    fireEvent.click(screen.getByRole('button', { name: '双栏对比' }));
     expect(useAppStore.getState().diffViewMode).toBe('split');
   });
 
@@ -304,31 +304,31 @@ describe('DiffFileViewer, DiffInspector, FilesGitInspector & WorktreeModal', () 
     fireEvent.click(screen.getByRole('button', { name: /^Git/i }));
 
     // Two-step inline discard guard.
-    fireEvent.click(screen.getByRole('button', { name: 'Discard src/a.ts' }));
+    fireEvent.click(screen.getByRole('button', { name: '丢弃改动 src/a.ts' }));
     expect(gitDiscard).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+    fireEvent.click(screen.getByRole('button', { name: '确认' }));
     expect(gitDiscard).toHaveBeenCalledWith({ paths: ['src/a.ts'] }, 'p1');
 
     // Click commit row triggers loadCommitDiff.
     fireEvent.click(screen.getByRole('button', { name: /abc1234/i }));
     expect(loadCommitDiff).toHaveBeenCalledWith('abc1234567890', 'p1');
 
-    // Worktrees button delegates modal open to parent.
-    fireEvent.click(screen.getByRole('button', { name: /Worktrees/i }));
+    // Worktree button delegates modal open to parent.
+    fireEvent.click(screen.getByRole('button', { name: /Worktree/i }));
     expect(onOpenWorktrees).toHaveBeenCalledWith('p1');
 
     // WorktreeModal disables removing main worktree and launches draft in linked worktreePath.
     const onClose = vi.fn();
     render(<WorktreeModal open projectId="p1" onClose={onClose} />);
     const mainRow = screen.getByTestId('worktree-row-main');
-    expect(within(mainRow).getByRole('button', { name: 'Remove worktree main' })).toBeDisabled();
+    expect(within(mainRow).getByRole('button', { name: '移除 Worktree main' })).toBeDisabled();
 
-    const refreshBtn = screen.getByRole('button', { name: 'Refresh worktrees' });
+    const refreshBtn = screen.getByRole('button', { name: '刷新 Worktree 列表' });
     expect(refreshBtn.className).toContain('whitespace-nowrap');
     expect(refreshBtn.className).toContain('shrink-0');
 
     const linkedRow = screen.getByTestId('worktree-row-fix-ui');
-    const newThreadBtn = within(linkedRow).getByRole('button', { name: /在此新建会话/ });
+    const newThreadBtn = within(linkedRow).getByRole('button', { name: /在此新建对话/ });
     expect(newThreadBtn.className).toContain('whitespace-nowrap');
     expect(newThreadBtn.className).not.toContain('bg-[var(--ink-primary)]');
     expect(within(linkedRow).getByText('.worktrees/fix-ui')).toHaveAttribute(
@@ -398,7 +398,7 @@ describe('DiffFileViewer, DiffInspector, FilesGitInspector & WorktreeModal', () 
     expect(useAppStore.getState().diffViewMode).toBe('split');
     expect(screen.getAllByTestId('unified-diff-row')).toHaveLength(2);
     // Narrow card header prioritizes basename while keeping full path in title.
-    const toggleBtn = screen.getByRole('button', { name: `Toggle diff for ${untrackedNew.path}` });
+    const toggleBtn = screen.getByRole('button', { name: `折叠或展开 ${untrackedNew.path} 的差异` });
     expect(toggleBtn).toHaveAttribute('title', untrackedNew.path);
     expect(toggleBtn).toHaveTextContent('WorktreeModal.tsx');
     expect(toggleBtn.textContent).not.toContain('agy-desktop/src/components/modals/');
@@ -416,9 +416,9 @@ describe('DiffFileViewer, DiffInspector, FilesGitInspector & WorktreeModal', () 
     vi.spyOn(Date, 'now').mockReturnValue(now);
 
     expect(formatCommitTimestamp('2026-12-11T11:59:40.000Z')).toBe('刚刚');
-    expect(formatCommitTimestamp('2026-12-11T11:48:00.000Z')).toBe('12m ago');
-    expect(formatCommitTimestamp('2026-12-11T10:00:00.000Z')).toBe('2h ago');
-    expect(formatCommitTimestamp('2026-12-08T12:00:00.000Z')).toBe('3d ago');
+    expect(formatCommitTimestamp('2026-12-11T11:48:00.000Z')).toBe('12 分钟前');
+    expect(formatCommitTimestamp('2026-12-11T10:00:00.000Z')).toBe('2 小时前');
+    expect(formatCommitTimestamp('2026-12-08T12:00:00.000Z')).toBe('3 天前');
     expect(formatCommitTimestamp('2m ago')).toBe('2m ago');
 
     const wtPath = 'c:\\Repo\\.worktrees\\win-polish';
@@ -487,9 +487,9 @@ describe('DiffFileViewer, DiffInspector, FilesGitInspector & WorktreeModal', () 
     expect(pill).toHaveTextContent('wt:win-polish');
     expect(pill).toHaveAttribute('title', wtPath);
 
-    const timeEl = screen.getByText('2h ago');
+    const timeEl = screen.getByText('2 小时前');
     expect(timeEl).toHaveAttribute('title', isoTwoHoursAgo);
-    expect(screen.getByText('(no message)')).toBeInTheDocument();
+    expect(screen.getByText('（无提交说明）')).toBeInTheDocument();
 
     // Draft worktree path also surfaces when no session is active.
     act(() => {
@@ -514,12 +514,12 @@ describe('DiffFileViewer, DiffInspector, FilesGitInspector & WorktreeModal', () 
     const { rerender } = render(
       <DiffFileViewer file={file} mode="unified" containerWidth={520} />
     );
-    expect(screen.queryByRole('button', { name: `Stage ${file.path}` })).toBeNull();
-    expect(screen.queryByRole('button', { name: `Unstage ${file.path}` })).toBeNull();
-    expect(screen.queryByRole('button', { name: `Discard ${file.path}` })).toBeNull();
+    expect(screen.queryByRole('button', { name: `暂存 ${file.path}` })).toBeNull();
+    expect(screen.queryByRole('button', { name: `取消暂存 ${file.path}` })).toBeNull();
+    expect(screen.queryByRole('button', { name: `丢弃改动 ${file.path}` })).toBeNull();
     const wideBadge = screen.getByTestId('untracked-badge');
-    expect(wideBadge).toHaveTextContent('Untracked');
-    expect(wideBadge).toHaveAttribute('title', 'Untracked new file');
+    expect(wideBadge).toHaveTextContent('未跟踪');
+    expect(wideBadge).toHaveAttribute('title', '未跟踪的新文件');
 
     // 2. Unstaged wide mode: Stage pill with label + two-step Discard auto-focusing 取消, never bubbling or collapsing.
     rerender(
@@ -534,14 +534,14 @@ describe('DiffFileViewer, DiffInspector, FilesGitInspector & WorktreeModal', () 
         />
       </div>
     );
-    const stageBtn = screen.getByRole('button', { name: `Stage ${file.path}` });
+    const stageBtn = screen.getByRole('button', { name: `暂存 ${file.path}` });
     expect(stageBtn).toHaveTextContent('暂存');
     fireEvent.click(stageBtn);
     expect(onStage).toHaveBeenCalledWith(file.path);
     expect(parentClick).not.toHaveBeenCalled();
     expect(onToggleCollapse).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole('button', { name: `Discard ${file.path}` }));
+    fireEvent.click(screen.getByRole('button', { name: `丢弃改动 ${file.path}` }));
     expect(onDiscard).not.toHaveBeenCalled();
     const cancelBtn = screen.getByRole('button', { name: '取消' });
     expect(document.activeElement).toBe(cancelBtn);
@@ -549,7 +549,7 @@ describe('DiffFileViewer, DiffInspector, FilesGitInspector & WorktreeModal', () 
     expect(onDiscard).not.toHaveBeenCalled();
     expect(screen.queryByRole('button', { name: '确认' })).toBeNull();
 
-    fireEvent.click(screen.getByRole('button', { name: `Discard ${file.path}` }));
+    fireEvent.click(screen.getByRole('button', { name: `丢弃改动 ${file.path}` }));
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: '确认' }));
     });
@@ -571,10 +571,10 @@ describe('DiffFileViewer, DiffInspector, FilesGitInspector & WorktreeModal', () 
     );
     const narrowBadge = screen.getByTestId('untracked-badge');
     expect(narrowBadge).toHaveTextContent('新');
-    expect(narrowBadge).toHaveAttribute('title', 'Untracked new file');
-    const narrowStage = screen.getByRole('button', { name: `Stage ${file.path}` });
+    expect(narrowBadge).toHaveAttribute('title', '未跟踪的新文件');
+    const narrowStage = screen.getByRole('button', { name: `暂存 ${file.path}` });
     expect(narrowStage.textContent).toBe('');
-    const narrowUnstage = screen.getByRole('button', { name: `Unstage ${file.path}` });
+    const narrowUnstage = screen.getByRole('button', { name: `取消暂存 ${file.path}` });
     expect(narrowUnstage.textContent).toBe('');
     fireEvent.click(narrowUnstage);
     expect(onUnstage).toHaveBeenCalledWith(file.path);
@@ -608,7 +608,7 @@ describe('DiffFileViewer, DiffInspector, FilesGitInspector & WorktreeModal', () 
 
     const { rerender } = render(<DiffInspector />);
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: `Stage ${file.path}` }));
+      fireEvent.click(screen.getByRole('button', { name: `暂存 ${file.path}` }));
     });
     expect(gitStage).toHaveBeenCalledWith({ paths: [file.path], worktree_path: wtPath }, 'p_wt');
 
@@ -617,7 +617,7 @@ describe('DiffFileViewer, DiffInspector, FilesGitInspector & WorktreeModal', () 
     });
     rerender(<DiffInspector />);
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: `Unstage ${file.path}` }));
+      fireEvent.click(screen.getByRole('button', { name: `取消暂存 ${file.path}` }));
     });
     expect(gitUnstage).toHaveBeenCalledWith({ paths: [file.path], worktree_path: wtPath }, 'p_wt');
 
@@ -625,6 +625,6 @@ describe('DiffFileViewer, DiffInspector, FilesGitInspector & WorktreeModal', () 
       useAppStore.setState({ unsupportedCapabilitiesByServer: { srv_wt: { gitBranches: true } } });
     });
     rerender(<DiffInspector />);
-    expect(screen.queryByRole('button', { name: `Unstage ${file.path}` })).toBeNull();
+    expect(screen.queryByRole('button', { name: `取消暂存 ${file.path}` })).toBeNull();
   });
 });

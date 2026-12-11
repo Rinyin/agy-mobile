@@ -162,7 +162,7 @@ describe('RightPane SwarmTabView & ChildTranscriptPanel', () => {
 
     const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
     const { unmount } = render(<RightPane />);
-    const copyBtn = screen.getByRole('button', { name: 'Copy latest reply' });
+    const copyBtn = screen.getByRole('button', { name: '复制最新回复' });
     expect(copyBtn.className).toContain('whitespace-nowrap');
 
     await act(async () => {

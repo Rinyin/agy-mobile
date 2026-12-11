@@ -430,19 +430,19 @@ describe('Draft available_commands template hydration, persistence & Composer sl
     });
 
     render(<Composer />);
-    const textarea = screen.getByLabelText('Prompt input') as HTMLTextAreaElement;
+    const textarea = screen.getByLabelText('提示词输入框') as HTMLTextAreaElement;
     expect(textarea.placeholder).toContain('/ 命令');
     expect(textarea.placeholder).not.toContain('/btw');
 
     // Open + menu in draft: shows slash command entry and hides session-only /btw
-    fireEvent.click(screen.getByRole('button', { name: 'Composer actions' }));
+    fireEvent.click(screen.getByRole('button', { name: '更多输入操作' }));
     const plusMenu = screen.getByTestId('composer-plus-menu');
     expect(within(plusMenu).getByTestId('composer-plus-slash')).toBeInTheDocument();
     expect(within(plusMenu).queryByTestId('composer-plus-btw')).not.toBeInTheDocument();
 
     fireEvent.click(within(plusMenu).getByTestId('composer-plus-slash'));
     expect(textarea.value).toBe('/');
-    const listbox = screen.getByRole('listbox', { name: 'Slash commands' });
+    const listbox = screen.getByRole('listbox', { name: '斜杠命令列表' });
     expect(within(listbox).getByText('/ship-it')).toBeInTheDocument();
     expect(within(listbox).queryByText('/remote-only')).not.toBeInTheDocument();
     expect(within(listbox).queryByText('/btw')).not.toBeInTheDocument();
@@ -452,7 +452,7 @@ describe('Draft available_commands template hydration, persistence & Composer sl
       useAppStore.setState({ activeServerId: 'remote_1' });
     });
     fireEvent.change(textarea, { target: { value: '/', selectionStart: 1 } });
-    const remoteList = screen.getByRole('listbox', { name: 'Slash commands' });
+    const remoteList = screen.getByRole('listbox', { name: '斜杠命令列表' });
     expect(within(remoteList).getByText('/remote-only')).toBeInTheDocument();
     expect(within(remoteList).queryByText('/ship-it')).not.toBeInTheDocument();
 
@@ -468,7 +468,7 @@ describe('Draft available_commands template hydration, persistence & Composer sl
       });
     });
     fireEvent.change(textarea, { target: { value: '/', selectionStart: 1 } });
-    const activeFallbackList = screen.getByRole('listbox', { name: 'Slash commands' });
+    const activeFallbackList = screen.getByRole('listbox', { name: '斜杠命令列表' });
     expect(within(activeFallbackList).getByText('/ship-it')).toBeInTheDocument();
     expect(within(activeFallbackList).getByText('/btw')).toBeInTheDocument();
 
@@ -476,13 +476,13 @@ describe('Draft available_commands template hydration, persistence & Composer sl
     act(() => {
       useAppStore.setState({ commandsBySession: { [key]: activeSessionCmds } });
     });
-    const liveList = screen.getByRole('listbox', { name: 'Slash commands' });
+    const liveList = screen.getByRole('listbox', { name: '斜杠命令列表' });
     expect(within(liveList).getByText('/session-live')).toBeInTheDocument();
     expect(within(liveList).queryByText('/ship-it')).not.toBeInTheDocument();
 
     // Active session + menu includes /btw and updates text & cursor cleanly
     fireEvent.change(textarea, { target: { value: 'check port', selectionStart: 10 } });
-    fireEvent.click(screen.getByRole('button', { name: 'Composer actions' }));
+    fireEvent.click(screen.getByRole('button', { name: '更多输入操作' }));
     fireEvent.click(screen.getByTestId('composer-plus-btw'));
     expect(textarea.value).toBe('/btw check port');
   });
@@ -491,19 +491,19 @@ describe('Draft available_commands template hydration, persistence & Composer sl
     vi.spyOn(mentionSearch, 'filterVisibleSlashCommands').mockReturnValue([]);
     vi.spyOn(promptSnippets, 'loadPromptSnippets').mockReturnValue([]);
     render(<Composer />);
-    const textarea = screen.getByLabelText('Prompt input') as HTMLTextAreaElement;
+    const textarea = screen.getByLabelText('提示词输入框') as HTMLTextAreaElement;
 
     fireEvent.change(textarea, { target: { value: '/', selectionStart: 1 } });
     expect(screen.getByTestId('slash-empty-hint')).toBeInTheDocument();
 
     fireEvent.change(textarea, { target: { value: '/nope', selectionStart: 5 } });
-    expect(screen.queryByRole('listbox', { name: 'Slash commands' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('listbox', { name: '斜杠命令列表' })).not.toBeInTheDocument();
   });
 
   it('keeps user input untouched without pushing history or optimistic message when live-draft /btw is rejected', async () => {
     const createSpy = vi.spyOn(bridgeClient, 'createSession');
     render(<Composer />);
-    const textarea = screen.getByLabelText('Prompt input') as HTMLTextAreaElement;
+    const textarea = screen.getByLabelText('提示词输入框') as HTMLTextAreaElement;
     const draftKey = composerThreadKey('local', null);
 
     // Empty /btw in draft
@@ -542,7 +542,7 @@ describe('Draft available_commands template hydration, persistence & Composer sl
         sendPrompt: vi.fn().mockResolvedValue(false),
       });
       const { unmount } = render(<Composer />);
-      const sameTextarea = screen.getByLabelText('Prompt input') as HTMLTextAreaElement;
+      const sameTextarea = screen.getByLabelText('提示词输入框') as HTMLTextAreaElement;
       const setRangeSpy = vi.spyOn(sameTextarea, 'setSelectionRange');
       fireEvent.change(sameTextarea, { target: { value: '/unmatched', selectionStart: 10 } });
       await act(async () => {
@@ -569,7 +569,7 @@ describe('Draft available_commands template hydration, persistence & Composer sl
       });
 
       render(<Composer />);
-      const textarea = screen.getByLabelText('Prompt input') as HTMLTextAreaElement;
+      const textarea = screen.getByLabelText('提示词输入框') as HTMLTextAreaElement;
       fireEvent.change(textarea, { target: { value: '/deploy staging', selectionStart: 15 } });
 
       act(() => {

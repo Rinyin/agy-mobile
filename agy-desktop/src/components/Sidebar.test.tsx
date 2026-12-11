@@ -195,11 +195,11 @@ describe('Wave 2 fe-sidebar: Sidebar, ConfirmDialog, Titlebar, GitBranchSwitcher
 
     // Open thread overflow menu for unvisited `sess_err`
     const errRow = screen.getByTestId('thread-row-sess_err');
-    fireEvent.click(within(errRow).getByRole('button', { name: 'Thread actions' }));
+    fireEvent.click(within(errRow).getByRole('button', { name: '对话操作' }));
     const menu = screen.getByTestId('thread-actions-menu');
 
     // Export Markdown triggers fetchSessionItemsForExport when chatItemsBySession is empty
-    fireEvent.click(within(menu).getByText('导出 Markdown'));
+    fireEvent.click(within(menu).getByText('导出 Markdown (.md)'));
     await waitFor(() => {
       expect(exportFetchSpy).toHaveBeenCalledWith('local', 'sess_err');
       expect(downloadSpy).toHaveBeenCalledWith(
@@ -210,7 +210,7 @@ describe('Wave 2 fe-sidebar: Sidebar, ConfirmDialog, Titlebar, GitBranchSwitcher
     });
 
     // Re-open menu and click Delete -> opens ConfirmDialog, does NOT delete immediately
-    fireEvent.click(within(errRow).getByRole('button', { name: 'Thread actions' }));
+    fireEvent.click(within(errRow).getByRole('button', { name: '对话操作' }));
     fireEvent.click(within(screen.getByTestId('thread-actions-menu')).getByText('删除对话'));
     const dialog = screen.getByRole('alertdialog');
     expect(dialog).toBeInTheDocument();
@@ -222,7 +222,7 @@ describe('Wave 2 fe-sidebar: Sidebar, ConfirmDialog, Titlebar, GitBranchSwitcher
     expect(deleteSpy).not.toHaveBeenCalled();
 
     // Re-open Delete and click confirm -> calls deleteSession
-    fireEvent.click(within(errRow).getByRole('button', { name: 'Thread actions' }));
+    fireEvent.click(within(errRow).getByRole('button', { name: '对话操作' }));
     fireEvent.click(within(screen.getByTestId('thread-actions-menu')).getByText('删除对话'));
     fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: '确认删除' }));
     await waitFor(() => {
@@ -256,7 +256,7 @@ describe('Wave 2 fe-sidebar: Sidebar, ConfirmDialog, Titlebar, GitBranchSwitcher
     expect(screen.getByTestId('settings-warm-pool-card')).toHaveTextContent('就绪 2');
 
     // Enabling Auto-Approve opens confirmation dialog instead of toggling immediately
-    fireEvent.click(screen.getByRole('switch', { name: 'Auto-Approve All Permissions' }));
+    fireEvent.click(screen.getByRole('switch', { name: '全局自动批准全部权限' }));
     expect(setGlobalSpy).not.toHaveBeenCalled();
     const confirm = screen.getByRole('alertdialog');
     fireEvent.click(within(confirm).getByRole('button', { name: '开启全局免审批' }));
@@ -269,22 +269,22 @@ describe('Wave 2 fe-sidebar: Sidebar, ConfirmDialog, Titlebar, GitBranchSwitcher
     expect(setModalSpy).toHaveBeenCalledWith('shortcuts');
 
     // Sound cues toggle & Prompt Snippets CRUD (including reserved /logout guard)
-    const soundSwitch = screen.getByRole('switch', { name: 'Background Sound Cues' });
+    const soundSwitch = screen.getByRole('switch', { name: '后台任务提示音' });
     expect(soundSwitch).toBeInTheDocument();
     fireEvent.click(soundSwitch);
     expect(useAppStore.getState().soundCueEnabled).toBe(true);
 
     expect(screen.getByTestId('settings-snippets-section')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /新建片段/ }));
-    fireEvent.change(screen.getByLabelText('Snippet trigger'), { target: { value: 'logout' } });
-    fireEvent.change(screen.getByLabelText('Snippet title'), { target: { value: 'Blocked' } });
-    fireEvent.change(screen.getByLabelText('Snippet body'), { target: { value: 'Nope' } });
+    fireEvent.change(screen.getByLabelText('片段触发词'), { target: { value: 'logout' } });
+    fireEvent.change(screen.getByLabelText('片段名称'), { target: { value: 'Blocked' } });
+    fireEvent.change(screen.getByLabelText('片段正文'), { target: { value: 'Nope' } });
     fireEvent.click(screen.getByRole('button', { name: '保存片段' }));
     expect(screen.getByText(/保留命令 \/logout/)).toBeInTheDocument();
 
-    fireEvent.change(screen.getByLabelText('Snippet trigger'), { target: { value: 'ship-check' } });
-    fireEvent.change(screen.getByLabelText('Snippet title'), { target: { value: '发布检查' } });
-    fireEvent.change(screen.getByLabelText('Snippet body'), { target: { value: 'Check {{branch}}' } });
+    fireEvent.change(screen.getByLabelText('片段触发词'), { target: { value: 'ship-check' } });
+    fireEvent.change(screen.getByLabelText('片段名称'), { target: { value: '发布检查' } });
+    fireEvent.change(screen.getByLabelText('片段正文'), { target: { value: 'Check {{branch}}' } });
     fireEvent.click(screen.getByRole('button', { name: '保存片段' }));
     expect(screen.getByTestId('snippet-row-ship-check')).toBeInTheDocument();
   });
@@ -345,7 +345,7 @@ describe('Wave 2 fe-sidebar: Sidebar, ConfirmDialog, Titlebar, GitBranchSwitcher
 
     // Initially 1 session needs attention (`sess_err`)
     const filterBar = screen.getByTestId('sidebar-attention-filter');
-    const attentionBtn = within(filterBar).getByRole('button', { name: /待关注/ });
+    const attentionBtn = within(filterBar).getByRole('button', { name: /待处理/ });
     expect(attentionBtn).toHaveTextContent('1');
 
     // Click 待关注 -> only `sess_err` visible; idle & pinned idle hidden

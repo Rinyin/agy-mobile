@@ -247,7 +247,7 @@ describe('Wave 1 Desktop Regressions', () => {
     expect(jumpSpy.mock.lastCall?.[0]).toEqual(['s_beta_1']);
 
     // Auto-unfold when attentionOnly is enabled
-    fireEvent.click(screen.getByRole('button', { name: /待关注/ }));
+    fireEvent.click(screen.getByRole('button', { name: /待处理/ }));
     expect(screen.queryByTestId('project-group-count-proj_1')).toBeNull();
     expect(screen.getByText('Session s_alpha_2')).toBeInTheDocument();
     expect(screen.getByText('Session s_none_1')).toBeInTheDocument();

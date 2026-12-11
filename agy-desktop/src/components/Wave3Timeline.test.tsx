@@ -69,7 +69,7 @@ describe('ConversationFindBar', () => {
       act(() => {
         window.dispatchEvent(new CustomEvent(OPEN_FIND_EVENT));
       });
-      const input = screen.getByLabelText('Find in conversation input');
+      const input = screen.getByLabelText('对话查找输入框');
       expect(input).toBeInTheDocument();
 
       fireEvent.change(input, { target: { value: 'alpha' } });
@@ -123,17 +123,17 @@ describe('PermissionBar deduplicated Allow All and ACP allow_always guard', () =
       />
     );
 
-    const allowAllButtons = screen.getAllByRole('button', { name: /Allow All/i });
+    const allowAllButtons = screen.getAllByRole('button', { name: /全部允许/ });
     expect(allowAllButtons).toHaveLength(1);
     expect(screen.getByRole('button', { name: 'Allow Once' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Reject' })).toBeInTheDocument();
 
     fireEvent.click(allowAllButtons[0]);
     expect(onAllowAll).not.toHaveBeenCalled();
-    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Cancel' }));
-    fireEvent.keyDown(screen.getByRole('button', { name: 'Confirm Allow All' }), { key: 'Enter' });
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: '取消' }));
+    fireEvent.keyDown(screen.getByRole('button', { name: '确认全部允许' }), { key: 'Enter' });
     expect(onAllowAll).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Confirm Allow All' }));
+    fireEvent.click(screen.getByRole('button', { name: '确认全部允许' }));
     await waitFor(() => expect(onAllowAll).toHaveBeenCalledWith(perm));
     expect(onRespond).not.toHaveBeenCalled();
   });
@@ -151,10 +151,10 @@ describe('PermissionBar deduplicated Allow All and ACP allow_always guard', () =
 
     fireEvent.click(screen.getByRole('button', { name: 'Allow Always' }));
     expect(onRespond).not.toHaveBeenCalled();
-    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Cancel' }));
-    fireEvent.keyDown(screen.getByRole('button', { name: 'Confirm Allow All' }), { key: 'Enter' });
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: '取消' }));
+    fireEvent.keyDown(screen.getByRole('button', { name: '确认全部允许' }), { key: 'Enter' });
     expect(onRespond).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Confirm Allow All' }));
+    fireEvent.click(screen.getByRole('button', { name: '确认全部允许' }));
     await waitFor(() => expect(onRespond).toHaveBeenCalledWith(perm, 'allow_always'));
   });
 });

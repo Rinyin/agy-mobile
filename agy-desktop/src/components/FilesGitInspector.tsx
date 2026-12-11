@@ -18,6 +18,7 @@ import {
   Loader2,
   Minus,
   Plus,
+  RefreshCw,
   Rows2,
   Search,
   Terminal,
@@ -115,6 +116,7 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
   const unsupportedCaps = useAppStore((s) => s.unsupportedCapabilitiesByServer[s.activeServerId]);
 
   const loadTreePath = useAppStore((s) => s.loadTreePath);
+  const ensureWorkspaceFileIndex = useAppStore((s) => s.ensureWorkspaceFileIndex);
   const openProjectFile = useAppStore((s) => s.openProjectFile);
   const insertComposerReference = useAppStore((s) => s.insertComposerReference);
   const pushToast = useAppStore((s) => s.pushToast);
@@ -143,6 +145,7 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
 
   const [commitDiffMode, setCommitDiffMode] = useState<DiffViewMode>('unified');
   const [commitDiffWrap, setCommitDiffWrap] = useState(false);
+  const [refreshingFiles, setRefreshingFiles] = useState(false);
   const [copiedCommitHash, setCopiedCommitHash] = useState(false);
   const [showCommitStat, setShowCommitStat] = useState(false);
 
@@ -492,7 +495,7 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
           {!gitWritesUnsupported && (
             isConfirming ? (
               <div className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--danger)]/35 bg-[var(--danger-soft)] px-1.5 py-0.5 text-[10px]">
-                <span className="font-medium text-[var(--danger)]">Discard?</span>
+                <span className="font-medium text-[var(--danger)]">丢弃改动？</span>
                 <button
                   type="button"
                   disabled={writeDisabled}
@@ -500,14 +503,14 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                     void runGitAction(
                       `discard:${rowKey}`,
                       () => gitDiscard({ paths: [node.path] }, activeProject?.id),
-                      `已丢弃：${node.path}`
+                      `已丢弃改动：${node.path}`
                     ).then((ok) => {
                       if (ok) setConfirmDiscardPath(null);
                     })
                   }
                   className="whitespace-nowrap rounded bg-[var(--danger)] px-1.5 py-0.5 font-medium text-white hover:opacity-90 disabled:opacity-50"
                 >
-                  Confirm
+                  确认
                 </button>
                 <button
                   type="button"
@@ -515,7 +518,7 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                   onClick={() => setConfirmDiscardPath(null)}
                   className="whitespace-nowrap rounded px-1 py-0.5 text-[var(--ink-secondary)] hover:bg-[var(--bg-surface)]"
                 >
-                  Cancel
+                  取消
                 </button>
               </div>
             ) : (
@@ -529,8 +532,8 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                         gitUnstage({ paths: [node.path] }, activeProject?.id)
                       )
                     }
-                    title={demoMode ? 'Demo 模式仅只读' : '取消暂存 (Unstage)'}
-                    aria-label={`Unstage ${node.path}`}
+                    title={demoMode ? '演示模式仅只读' : '取消暂存'}
+                    aria-label={`取消暂存 ${node.path}`}
                     className="flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] disabled:opacity-35"
                   >
                     <Minus className="h-3 w-3" />
@@ -545,8 +548,8 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                           gitStage({ paths: [node.path] }, activeProject?.id)
                         )
                       }
-                      title={demoMode ? 'Demo 模式仅只读' : '暂存 (Stage)'}
-                      aria-label={`Stage ${node.path}`}
+                      title={demoMode ? '演示模式仅只读' : '暂存'}
+                      aria-label={`暂存 ${node.path}`}
                       className="flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--ok-soft)] hover:text-[var(--ok)] disabled:opacity-35"
                     >
                       <Plus className="h-3 w-3" />
@@ -555,8 +558,8 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                       type="button"
                       disabled={writeDisabled}
                       onClick={() => setConfirmDiscardPath(rowKey)}
-                      title={demoMode ? 'Demo 模式仅只读' : '丢弃变更 (Discard)'}
-                      aria-label={`Discard ${node.path}`}
+                      title={demoMode ? '演示模式仅只读' : '丢弃改动'}
+                      aria-label={`丢弃改动 ${node.path}`}
                       className="flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] disabled:opacity-35"
                     >
                       <Undo2 className="h-3 w-3" />
@@ -587,19 +590,19 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                 : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
             }`}
           >
-            Files
+            文件
           </button>
           <button
             type="button"
             onClick={() => setSubTab('git')}
-            title={dirtyTotal > 0 ? `Git Log (${dirtyTotal} changed)` : 'Git Log'}
+            title={dirtyTotal > 0 ? `Git 历史（${dirtyTotal} 项改动）` : 'Git 历史'}
             className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 py-0.5 font-medium transition ${
               subTab === 'git'
                 ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-[var(--shadow-card)]'
                 : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
             }`}
           >
-            <span>Git Log</span>
+            <span>Git 历史</span>
             {dirtyTotal > 0 && (
               <span
                 aria-hidden="true"
@@ -618,8 +621,8 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
               onClick={() => onOpenWorktrees(activeProject.id)}
               title={
                 worktreesUnsupported
-                  ? '当前 agy-bridge 版本不支持 Git Worktrees'
-                  : '管理 Git Worktrees'
+                  ? '当前 agy-bridge 版本不支持 Git Worktree'
+                  : '管理 Git Worktree'
               }
               className={`inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 text-[11px] font-medium transition ${
                 worktreesUnsupported
@@ -628,7 +631,7 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
               }`}
             >
               <GitFork className="h-3 w-3 shrink-0" />
-              <span>Worktrees</span>
+              <span>Worktree</span>
             </button>
           )}
           {activeServer?.isLocal && activeProject && (
@@ -636,7 +639,8 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
               <button
                 type="button"
                 onClick={() => void tauri.openInExplorer(activeProject.path)}
-                title="Open in Explorer"
+                title="在资源管理器中打开"
+                aria-label="在资源管理器中打开"
                 className="rounded p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
               >
                 <FolderOpen className="h-3.5 w-3.5" />
@@ -644,7 +648,8 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
               <button
                 type="button"
                 onClick={() => void tauri.openInEditor(activeProject.path)}
-                title="Open in VS Code"
+                title="在 VS Code 中打开"
+                aria-label="在 VS Code 中打开"
                 className="rounded p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
               >
                 <Code2 className="h-3.5 w-3.5" />
@@ -652,7 +657,8 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
               <button
                 type="button"
                 onClick={() => void tauri.openInTerminal(activeProject.path)}
-                title="Open External Terminal"
+                title="在外部 Terminal 中打开"
+                aria-label="在外部 Terminal 中打开"
                 className="rounded p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
               >
                 <Terminal className="h-3.5 w-3.5" />
@@ -669,25 +675,43 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
             <button
               type="button"
               onClick={() => void loadTreePath('')}
-              className="font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+              className="min-w-0 truncate font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
             >
-              {activeProject?.name || 'root'}
+              {activeProject?.name || '根目录'}
             </button>
             {breadcrumbs.map((seg, i) => {
               const path = breadcrumbs.slice(0, i + 1).join('/');
               return (
-                <span key={path} className="flex items-center gap-1">
-                  <ChevronRight className="h-3 w-3 text-[var(--ink-faint)]" />
+                <span key={path} className="flex min-w-0 items-center gap-1">
+                  <ChevronRight className="h-3 w-3 shrink-0 text-[var(--ink-faint)]" />
                   <button
                     type="button"
                     onClick={() => void loadTreePath(path)}
-                    className="text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                    className="truncate text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
                   >
                     {seg}
                   </button>
                 </span>
               );
             })}
+            {activeProject && (
+              <button
+                type="button"
+                disabled={refreshingFiles}
+                onClick={() => {
+                  setRefreshingFiles(true);
+                  void Promise.allSettled([
+                    loadTreePath(currentTreePath),
+                    ensureWorkspaceFileIndex({ refresh: true }),
+                  ]).finally(() => setRefreshingFiles(false));
+                }}
+                aria-label="刷新文件索引"
+                title="刷新文件索引（跳过缓存）"
+                className="ml-auto flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-45"
+              >
+                <RefreshCw className={`h-3 w-3 ${refreshingFiles ? 'animate-spin' : ''}`} />
+              </button>
+            )}
           </div>
 
           {/* Filter bar when directory has several entries */}
@@ -700,14 +724,14 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                   onChange={(e) => setEntryFilter(e.target.value)}
                   {...filterIme.compositionProps}
                   placeholder="过滤当前目录…"
-                  aria-label="Filter directory entries"
+                  aria-label="筛选目录条目"
                   className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] py-1 pr-6 pl-6 text-[11px] text-[var(--ink-primary)] placeholder:text-[var(--ink-faint)] focus:border-[var(--border-focus)] focus:bg-[var(--bg-surface)] focus:outline-none"
                 />
                 {entryFilter && (
                   <button
                     type="button"
                     onClick={() => setEntryFilter('')}
-                    aria-label="Clear directory filter"
+                    aria-label="清除目录筛选"
                     className="absolute right-1.5 text-[var(--ink-faint)] hover:text-[var(--ink-primary)]"
                   >
                     <X className="h-3 w-3" />
@@ -747,7 +771,7 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                     type="button"
                     onClick={() => handleInsertRef(`@${entry.path}`)}
                     title={`插入 @${entry.path}`}
-                    aria-label={`Mention ${entry.path}`}
+                    aria-label={`引用 ${entry.path}`}
                     className="mr-1 flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--ink-faint)] opacity-0 transition hover:bg-[var(--accent-soft)] hover:text-[var(--accent-ink)] group-hover:opacity-100 focus-visible:opacity-100"
                   >
                     <AtSign className="h-3 w-3" />
@@ -757,7 +781,7 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
             ))}
             {filteredEntries.length === 0 && (
               <div className="px-2 py-3 text-center text-[11.5px] text-[var(--ink-faint)]">
-                {entries.length === 0 ? 'Empty directory' : '无匹配项'}
+                {entries.length === 0 ? '空目录' : '无匹配项'}
               </div>
             )}
           </div>
@@ -800,7 +824,7 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                       type="button"
                       onClick={() => handleInsertRef(`@${selectedFile.path}`)}
                       title={`插入引用 @${selectedFile.path}`}
-                      aria-label={`Mention ${selectedFile.path}`}
+                      aria-label={`引用 ${selectedFile.path}`}
                       className="flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
                     >
                       <AtSign className="h-3 w-3" />
@@ -809,7 +833,7 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                       type="button"
                       onClick={() => void handleCopyFilePath(selectedFile.path)}
                       title={copiedFilePath ? '已复制路径' : '复制路径'}
-                      aria-label={`Copy path ${selectedFile.path}`}
+                      aria-label={`复制路径 ${selectedFile.path}`}
                       className="flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
                     >
                       {copiedFilePath ? (
@@ -822,7 +846,7 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                 </div>
                 {selectedFile.is_binary ? (
                   <div className="p-4 text-[12px] text-[var(--ink-muted)]">
-                    Binary file ({selectedFile.size} bytes) — preview unavailable.
+                    二进制文件（{selectedFile.size} 字节）— 暂不支持预览。
                   </div>
                 ) : (
                   <pre className="m-0 py-3 font-mono text-[11.5px] leading-[1.55] text-[var(--ink-primary)]">
@@ -877,7 +901,7 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
               </div>
             ) : (
               <div className="flex h-full items-center justify-center p-4 text-[12px] text-[var(--ink-faint)]">
-                Select a file above to inspect it read-only.
+                在上方选择文件以只读方式预览。
               </div>
             )}
           </div>
@@ -889,7 +913,7 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
             <button
               type="button"
               onClick={clearCommitDiff}
-              aria-label="Back to Git log"
+              aria-label="返回 Git 历史"
               className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1.5 py-1 text-[11.5px] font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
@@ -924,7 +948,7 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
               <button
                 type="button"
                 onClick={() => setCommitDiffWrap((prev) => !prev)}
-                aria-label="Toggle commit diff line wrap"
+                aria-label="切换提交差异自动换行"
                 aria-pressed={commitDiffWrap}
                 title={commitDiffWrap ? '取消自动换行' : '开启自动换行'}
                 className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md ${
@@ -939,8 +963,8 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                 <button
                   type="button"
                   onClick={() => setCommitDiffMode('unified')}
-                  aria-label="Unified commit diff"
-                  title="Unified diff"
+                  aria-label="单栏视图"
+                  title="单栏视图"
                   className={`rounded p-0.5 ${
                     commitDiffMode === 'unified'
                       ? 'bg-[var(--bg-surface-active)] text-[var(--ink-primary)]'
@@ -952,11 +976,11 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                 <button
                   type="button"
                   onClick={() => setCommitDiffMode('split')}
-                  aria-label="Split commit diff"
+                  aria-label="双栏对比"
                   title={
                     commitViewportWidth !== null && commitViewportWidth < SPLIT_DIFF_MIN_WIDTH_PX
-                      ? `加宽右侧栏（≥${SPLIT_DIFF_MIN_WIDTH_PX}px）以启用分栏对比`
-                      : 'Side-by-side split diff'
+                      ? `加宽右侧栏（≥${SPLIT_DIFF_MIN_WIDTH_PX}px）以启用双栏对比`
+                      : '双栏对比'
                   }
                   className={`rounded p-0.5 ${
                     commitDiffMode === 'split'
@@ -1028,7 +1052,7 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                         ) : (
                           <ChevronRight className="h-3 w-3" />
                         )}
-                        <span>Stat summary</span>
+                        <span>变更统计摘要</span>
                       </button>
                       {showCommitStat && (
                         <pre className="mt-1 mb-0 overflow-x-auto rounded-lg bg-[var(--bg-surface-subtle)] p-2 font-mono text-[10.5px] text-[var(--ink-secondary)]">
@@ -1092,7 +1116,7 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                   >
                     <GitBranch className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
                     <span className="truncate font-mono text-[12px]">
-                      {gitStatus.branch || (branchesRes?.detached ? 'detached' : 'HEAD')}
+                      {gitStatus.branch || (branchesRes?.detached ? '分离 HEAD' : 'HEAD')}
                     </span>
                     <ChevronDown className="h-3 w-3 shrink-0 text-[var(--ink-faint)]" />
                   </button>
@@ -1100,7 +1124,7 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                   <span className="flex min-w-0 items-center gap-1.5 font-medium text-[var(--ink-primary)]">
                     <GitBranch className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
                     <span className="truncate font-mono text-[12px]">
-                      {gitStatus.branch || 'detached'}
+                      {gitStatus.branch || '分离 HEAD'}
                     </span>
                   </span>
                 )}
@@ -1123,9 +1147,9 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
               )}
 
               <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] tabular-nums text-[var(--ink-muted)]">
-                <span>Staged: {gitStatus.staged.length}</span>
-                <span>Unstaged: {gitStatus.unstaged.length}</span>
-                <span>Untracked: {gitStatus.untracked.length}</span>
+                <span>已暂存：{gitStatus.staged.length}</span>
+                <span>未暂存：{gitStatus.unstaged.length}</span>
+                <span>未跟踪：{gitStatus.untracked.length}</span>
               </div>
 
               {branchMenuOpen && branches.length > 0 && (
@@ -1194,10 +1218,10 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                 }}
                 placeholder={
                   demoMode
-                    ? 'Demo 模式仅支持只读预览'
-                    : '输入提交说明（本地 commit，不会 push）…'
+                    ? '演示模式仅支持只读预览'
+                    : '输入提交说明（仅本地提交，不会推送）…'
                 }
-                aria-label="Commit message"
+                aria-label="提交说明"
                 className="w-full resize-none rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1.5 text-[12px] text-[var(--ink-primary)] placeholder:text-[var(--ink-faint)] focus:border-[var(--border-focus)] focus:bg-[var(--bg-canvas)] focus:outline-none disabled:opacity-60"
               />
               <div className="mt-1.5 flex items-center justify-between gap-2">
@@ -1229,9 +1253,9 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                 [
                   {
                     bucket: 'staged' as const,
-                    label: 'Staged Changes',
+                    label: '已暂存改动',
                     count: gitStatus.staged.length,
-                    actionLabel: 'Unstage All',
+                    actionLabel: '全部取消暂存',
                     onBulk: () =>
                       void runGitAction('unstage:all', () =>
                         gitUnstage({ all: true }, activeProject?.id)
@@ -1239,9 +1263,9 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                   },
                   {
                     bucket: 'unstaged' as const,
-                    label: 'Unstaged Changes',
+                    label: '未暂存改动',
                     count: gitStatus.unstaged.length,
-                    actionLabel: 'Stage All',
+                    actionLabel: '全部暂存',
                     onBulk: () =>
                       void runGitAction('stage:all', () =>
                         gitStage({ all: true }, activeProject?.id)
@@ -1249,9 +1273,9 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                   },
                   {
                     bucket: 'untracked' as const,
-                    label: 'Untracked Files',
+                    label: '未跟踪文件',
                     count: gitStatus.untracked.length,
-                    actionLabel: gitStatus.unstaged.length === 0 ? 'Stage All' : undefined,
+                    actionLabel: gitStatus.unstaged.length === 0 ? '全部暂存' : undefined,
                     onBulk:
                       gitStatus.unstaged.length === 0
                         ? () =>
@@ -1309,8 +1333,8 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
 
           {/* Recent Commits (clickable -> GET /git/show) */}
           <div className="space-y-1.5">
-            <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--ink-faint)]">
-              Recent Commits
+            <div className="text-[10.5px] font-semibold tracking-wider text-[var(--ink-faint)]">
+              最近提交
             </div>
             {gitLog.map((c) => (
               <button
@@ -1338,13 +1362,13 @@ export function FilesGitInspector({ onOpenWorktrees }: FilesGitInspectorProps) {
                       : 'italic text-[var(--ink-faint)]'
                   }`}
                 >
-                  {c.message?.trim() || '(no message)'}
+                  {c.message?.trim() || '（无提交说明）'}
                 </div>
                 <div className="mt-0.5 text-[11px] text-[var(--ink-muted)]">{c.author}</div>
               </button>
             ))}
             {gitLog.length === 0 && (
-              <div className="text-[12px] text-[var(--ink-faint)]">No commit history loaded.</div>
+              <div className="text-[12px] text-[var(--ink-faint)]">暂无提交历史。</div>
             )}
           </div>
         </div>

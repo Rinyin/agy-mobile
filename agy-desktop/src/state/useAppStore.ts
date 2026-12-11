@@ -11,6 +11,7 @@ import {
   type BridgeTarget,
 } from '../api/bridgeClient';
 import * as tauri from '../api/tauri';
+import { isSessionUnread } from '../lib/threadStatus';
 import type {
   AddMcpServerRequest,
   AgentActivity,
@@ -977,6 +978,10 @@ const wsConnectedByServer = new Map<string, { baseUrl: string; token: string }>(
 const localTokenRefreshAttempted = new Set<string>();
 const localTokenRefreshInFlight = new Set<string>();
 const agyReadyPollTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const MARK_READ_DEBOUNCE_MS = 400;
+const markReadTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const lastSentReadSeqBySession = new Map<string, number>();
+const sessionReadUnsupportedServers = new Set<string>();
 const lastDraftSendSessionByServer = new Map<string, string | null>();
 const legacySessionRefreshes = new Map<string, Promise<void>>();
 const asyncReqSeq = {
@@ -1069,6 +1074,72 @@ export function getLastDraftSendSessionId(serverId: string): string | null {
   return lastDraftSendSessionByServer.get(serverId) ?? null;
 }
 
+/** Clears debounced read-cursor timers and dedup cache (used on reset/logout/tests). */
+export function resetReadCursorTracking(serverId?: string): void {
+  if (serverId !== undefined) {
+    const prefix = `${serverId}::`;
+    for (const [k, timer] of Array.from(markReadTimers.entries())) {
+      if (k.startsWith(prefix)) {
+        clearTimeout(timer);
+        markReadTimers.delete(k);
+      }
+    }
+    for (const k of Array.from(lastSentReadSeqBySession.keys())) {
+      if (k.startsWith(prefix)) lastSentReadSeqBySession.delete(k);
+    }
+    sessionReadUnsupportedServers.delete(serverId);
+    return;
+  }
+  for (const timer of markReadTimers.values()) clearTimeout(timer);
+  markReadTimers.clear();
+  lastSentReadSeqBySession.clear();
+  sessionReadUnsupportedServers.clear();
+}
+
+function applySessionReadFields(
+  list: SessionSummary[],
+  sessionId: string,
+  fields: {
+    last_read_seq?: number;
+    latest_seq?: number;
+    has_unread?: boolean;
+    pending_permission_count?: number;
+    attention_state?: AttentionState;
+  }
+): SessionSummary[] {
+  const idx = list.findIndex((item) => item.session_id === sessionId);
+  if (idx < 0) return list;
+  const cur = list[idx];
+  const nextLastRead = fields.last_read_seq !== undefined ? fields.last_read_seq : cur.last_read_seq;
+  const nextLatest = fields.latest_seq !== undefined ? fields.latest_seq : cur.latest_seq;
+  const nextHasUnread = fields.has_unread !== undefined ? fields.has_unread : cur.has_unread;
+  const nextPermCount =
+    fields.pending_permission_count !== undefined
+      ? fields.pending_permission_count
+      : cur.pending_permission_count;
+  const nextAttention =
+    fields.attention_state !== undefined ? fields.attention_state : cur.attention_state;
+  if (
+    cur.last_read_seq === nextLastRead &&
+    cur.latest_seq === nextLatest &&
+    cur.has_unread === nextHasUnread &&
+    cur.pending_permission_count === nextPermCount &&
+    cur.attention_state === nextAttention
+  ) {
+    return list;
+  }
+  const next = [...list];
+  next[idx] = {
+    ...cur,
+    ...(nextLastRead !== undefined ? { last_read_seq: nextLastRead } : {}),
+    ...(nextLatest !== undefined ? { latest_seq: nextLatest } : {}),
+    ...(nextHasUnread !== undefined ? { has_unread: nextHasUnread } : {}),
+    ...(nextPermCount !== undefined ? { pending_permission_count: nextPermCount } : {}),
+    ...(nextAttention !== undefined ? { attention_state: nextAttention } : {}),
+  };
+  return next;
+}
+
 function clearServerModuleCaches(serverId: string): void {
   const prefix = `${serverId}::`;
   for (const k of Array.from(accumulators.keys())) {
@@ -1080,6 +1151,7 @@ function clearServerModuleCaches(serverId: string): void {
   for (const k of Array.from(sessionHistoryLoads.keys())) {
     if (k.startsWith(prefix)) sessionHistoryLoads.delete(k);
   }
+  resetReadCursorTracking(serverId);
 }
 
 function reconcileServerEpochAndSeq(
@@ -1258,6 +1330,12 @@ function buildPurgedSessionsPatch(
     accumulators.delete(dk);
     optimisticBySession.delete(dk);
     sessionHistoryLoads.delete(dk);
+    const readTimer = markReadTimers.get(dk);
+    if (readTimer !== undefined) {
+      clearTimeout(readTimer);
+      markReadTimers.delete(dk);
+    }
+    lastSentReadSeqBySession.delete(dk);
     clearQueueDrainTimer(dk);
     drainAttemptsByKey.delete(dk);
     clearComposerDraft(dk);
@@ -1515,6 +1593,12 @@ export interface AppState {
   injectComposerDraft: (text: string) => void;
   insertComposerReference: (ref: string) => void;
   clearSessionUnread: (serverId: string, sessionId: string) => void;
+  markSessionRead: (
+    serverId: string,
+    sessionId: string,
+    opts?: { seq?: number; immediate?: boolean; force?: boolean }
+  ) => Promise<void>;
+  markAllSessionsRead: (serverId: string) => Promise<void>;
 
   // Server & workspace actions
   selectServer: (serverId: string) => Promise<void>;
@@ -1611,7 +1695,7 @@ export interface AppState {
   setGlobalAutoApproveAll: (enabled: boolean) => Promise<void>;
 
   // Right pane actions
-  refreshRightPane: () => Promise<void>;
+  refreshRightPane: (opts?: { refreshFiles?: boolean }) => Promise<void>;
   openFileInDiff: (path: string, staged: boolean) => Promise<void>;
   setDiffStaged: (staged: boolean) => Promise<void>;
   setDiffViewMode: (mode: 'unified' | 'split') => void;
@@ -1624,14 +1708,14 @@ export interface AppState {
   openFileLink: (rawHref: string) => Promise<boolean>;
   searchWorkspaceFiles: (
     query: string,
-    opts?: { signal?: AbortSignal; limit?: number }
+    opts?: { signal?: AbortSignal; limit?: number; refresh?: boolean }
   ) => Promise<ProjectFilesResponse | null>;
   searchSessions: (
     serverId: string,
     query: string,
     opts?: { limit?: number; includeArchived?: boolean; signal?: AbortSignal }
   ) => Promise<SessionSearchResponse>;
-  ensureWorkspaceFileIndex: () => Promise<void>;
+  ensureWorkspaceFileIndex: (opts?: { refresh?: boolean }) => Promise<void>;
 
   // Wave 2: Commit inspection, worktrees, checkpoints & guarded git writes
   loadCommitDiff: (hash: string, projectId?: string) => Promise<GitShowResponse | null>;
@@ -1886,8 +1970,8 @@ export const useAppStore = create<AppState>((set, get) => {
     ) {
       get().pushToast({
         kind: 'error',
-        title: 'Blocked .gemini path',
-        detail: 'Workspace paths cannot include .gemini.',
+        title: '已拦截 .gemini 路径',
+        detail: '工作区路径不能包含 .gemini 目录。',
       });
       return null;
     }
@@ -2177,7 +2261,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const starting = isAgyStartingError(err);
       get().pushToast({
         kind: starting ? 'info' : 'error',
-        title: starting ? '正在连接 agy 运行时…' : 'Failed to create thread',
+        title: starting ? '正在连接 agy 运行时…' : '创建对话失败',
         detail: formatBridgeErrorMessage(err),
       });
       return null;
@@ -2399,6 +2483,7 @@ export const useAppStore = create<AppState>((set, get) => {
     const rewoundSessionKeys = new Set<string>();
     const deletedSessionKeys = new Set<string>();
     const idleSessionsForQueueDrain = new Set<string>();
+    const activeCompletedReadSeqs = new Map<string, number>();
     const newServerInfoPatches = new Map<string, Partial<ManagedServer>>();
     const serversReadyTransition = new Set<string>();
     const serversSyncTruncated = new Set<string>();
@@ -2422,7 +2507,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
     const resolveSessionNoticeTitle = (srvId: string, sessionId: string): string => {
       const match = (sessionsByServer[srvId] ?? []).find((s) => s.session_id === sessionId);
-      return match?.title?.trim() || 'Tern thread';
+      return match?.title?.trim() || 'Tern 对话';
     };
 
     const markUnreadIfBackground = (srvId: string, sessionId: string) => {
@@ -2621,7 +2706,7 @@ export const useAppStore = create<AppState>((set, get) => {
           pendingPermissions = [...pendingPermissions, perm];
           permsChanged = true;
           void tauri.showNativeNotification({
-            title: perm.risk_level === 'high' ? 'High-risk approval required' : 'Approval requested',
+            title: perm.risk_level === 'high' ? '需要高风险权限审批' : '收到权限审批请求',
             body: `${perm.title}: ${perm.command_or_path || perm.summary}`,
             tag: perm.req_id,
             urgency: perm.risk_level === 'high' ? 'high' : 'normal',
@@ -2737,6 +2822,12 @@ export const useAppStore = create<AppState>((set, get) => {
               sessionsByServer = { ...sessionsByServer, [serverId]: nextList };
               sessionsChanged = true;
             }
+          }
+          if (
+            typeof payload.last_read_seq === 'number' &&
+            payload.last_read_seq > (lastSentReadSeqBySession.get(targetKey) ?? -1)
+          ) {
+            lastSentReadSeqBySession.set(targetKey, payload.last_read_seq);
           }
           if (payload.has_unread === false && unreadBySession[targetKey]) {
             if (unreadBySession === state.unreadBySession) {
@@ -2864,9 +2955,20 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         if (!coveredBySnapshot) {
           markUnreadIfBackground(serverId, sid);
+          if (
+            sid &&
+            state.activeServerId === serverId &&
+            state.activeSessionId === sid &&
+            (typeof document === 'undefined' || document.visibilityState === 'visible')
+          ) {
+            activeCompletedReadSeqs.set(
+              key,
+              Math.max(activeCompletedReadSeqs.get(key) ?? 0, envelope.seq || 0)
+            );
+          }
           if (isBackgroundTarget(serverId, sid)) {
             void tauri.showNativeNotification({
-              title: 'Turn completed',
+              title: '对话已完成',
               body: resolveSessionNoticeTitle(serverId, sid),
               tag: `turn-completed:${key}:${envelope.seq}`,
               urgency: 'normal',
@@ -2908,11 +3010,22 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         if (!coveredBySnapshot) {
           markUnreadIfBackground(serverId, sid);
+          if (
+            sid &&
+            state.activeServerId === serverId &&
+            state.activeSessionId === sid &&
+            (typeof document === 'undefined' || document.visibilityState === 'visible')
+          ) {
+            activeCompletedReadSeqs.set(
+              key,
+              Math.max(activeCompletedReadSeqs.get(key) ?? 0, envelope.seq || 0)
+            );
+          }
           if (errCode !== 'CANCELLED' && isBackgroundTarget(serverId, sid)) {
             const detail = String(payload.message ?? payload.error ?? '').trim();
             const title = resolveSessionNoticeTitle(serverId, sid);
             void tauri.showNativeNotification({
-              title: 'Turn failed',
+              title: '对话执行失败',
               body: detail ? `${title}: ${detail}` : title,
               tag: `turn-failed:${key}:${envelope.seq}`,
               urgency: 'high',
@@ -3310,6 +3423,12 @@ export const useAppStore = create<AppState>((set, get) => {
       const current = get();
       if (current.activeServerId === srvId && current.activeSessionId) {
         void current.reloadSessionEvents(srvId, current.activeSessionId);
+      }
+    }
+    for (const [rk, completedSeq] of activeCompletedReadSeqs.entries()) {
+      const [srvId, sid] = parseSessionKey(rk);
+      if (srvId && sid) {
+        void get().markSessionRead(srvId, sid, completedSeq > 0 ? { seq: completedSeq } : undefined);
       }
     }
     for (const dk of idleSessionsForQueueDrain) {
@@ -3844,7 +3963,7 @@ export const useAppStore = create<AppState>((set, get) => {
           remote_url: '',
           remote_urls: [],
           token: '',
-          server_name: 'This PC',
+          server_name: '本地',
           pairing_uri: '',
           error: (err as Error).message,
         })),
@@ -3864,7 +3983,10 @@ export const useAppStore = create<AppState>((set, get) => {
       const localServer: ManagedServer = {
         id: 'local',
         isLocal: true,
-        name: localBridge.server_name ? `This PC (${localBridge.server_name})` : 'This PC (Local)',
+        name:
+          localBridge.server_name && localBridge.server_name !== 'This PC'
+            ? `此电脑（${localBridge.server_name}）`
+            : '此电脑（本地）',
         baseUrl: localBridge.local_url,
         remoteUrl: localBridge.remote_url || localBridge.local_url,
         remoteUrls: localRemoteUrls,
@@ -4021,7 +4143,7 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch (err) {
         get().pushToast({
           kind: 'error',
-          title: 'Failed to save preferences',
+          title: '保存偏好设置失败',
           detail: (err as Error).message,
         });
       }
@@ -4144,11 +4266,180 @@ export const useAppStore = create<AppState>((set, get) => {
     clearSessionUnread: (serverId, sessionId) => {
       const key = sessionKey(serverId, sessionId);
       set((s) => {
-        if (!s.unreadBySession[key]) return {};
-        const next = { ...s.unreadBySession };
-        delete next[key];
-        return { unreadBySession: next };
+        const prevList = s.sessionsByServer[serverId] ?? [];
+        const curSess = prevList.find((item) => item.session_id === sessionId);
+        const nextList = curSess
+          ? applySessionReadFields(prevList, sessionId, {
+              has_unread: false,
+              ...(typeof curSess.latest_seq === 'number' &&
+              curSess.latest_seq > (curSess.last_read_seq ?? 0)
+                ? { last_read_seq: curSess.latest_seq }
+                : {}),
+              ...(curSess.attention_state === 'unread_done' ? { attention_state: 'idle' } : {}),
+            })
+          : prevList;
+        const hadUnreadFlag = Boolean(s.unreadBySession[key]);
+        if (!hadUnreadFlag && nextList === prevList) return {};
+        const nextUnread = hadUnreadFlag ? { ...s.unreadBySession } : s.unreadBySession;
+        if (hadUnreadFlag) delete nextUnread[key];
+        return {
+          ...(hadUnreadFlag ? { unreadBySession: nextUnread } : {}),
+          ...(nextList !== prevList
+            ? { sessionsByServer: { ...s.sessionsByServer, [serverId]: nextList } }
+            : {}),
+        };
       });
+    },
+
+    markSessionRead: async (serverId, sessionId, opts) => {
+      if (!serverId || !sessionId) return;
+      const key = sessionKey(serverId, sessionId);
+      const before = get();
+      const existingSess = (before.sessionsByServer[serverId] ?? []).find(
+        (s) => s.session_id === sessionId
+      );
+      const wasLocallyUnread = Boolean(before.unreadBySession[key]);
+      const hadServerUnread = Boolean(
+        existingSess &&
+          (existingSess.has_unread ||
+            existingSess.attention_state === 'unread_done' ||
+            (typeof existingSess.latest_seq === 'number' &&
+              typeof existingSess.last_read_seq === 'number' &&
+              existingSess.latest_seq > existingSess.last_read_seq))
+      );
+      const desiredSeq =
+        typeof opts?.seq === 'number' && opts.seq > 0
+          ? Math.max(opts.seq, existingSess?.latest_seq ?? 0)
+          : Math.max(existingSess?.latest_seq ?? 0, accumulators.get(key)?.currentMaxSeq() ?? 0);
+
+      // Optimistically clear local unread indicator right away.
+      set((s) => {
+        const prevList = s.sessionsByServer[serverId] ?? [];
+        const curSess = prevList.find((item) => item.session_id === sessionId);
+        const nextList = curSess
+          ? applySessionReadFields(prevList, sessionId, {
+              has_unread: false,
+              ...(desiredSeq > (curSess.last_read_seq ?? 0) ? { last_read_seq: desiredSeq } : {}),
+              ...(curSess.attention_state === 'unread_done' ? { attention_state: 'idle' } : {}),
+            })
+          : prevList;
+        const hasFlag = Boolean(s.unreadBySession[key]);
+        if (!hasFlag && nextList === prevList) return {};
+        const nextUnread = hasFlag ? { ...s.unreadBySession } : s.unreadBySession;
+        if (hasFlag) delete nextUnread[key];
+        return {
+          ...(hasFlag ? { unreadBySession: nextUnread } : {}),
+          ...(nextList !== prevList
+            ? { sessionsByServer: { ...s.sessionsByServer, [serverId]: nextList } }
+            : {}),
+        };
+      });
+
+      if (before.demoMode || sessionReadUnsupportedServers.has(serverId)) return;
+
+      const prevSent = lastSentReadSeqBySession.get(key) ?? -1;
+      if (!opts?.force) {
+        if (desiredSeq > 0 && desiredSeq <= prevSent) return;
+        if (desiredSeq === 0 && prevSent === 0 && !wasLocallyUnread && !hadServerUnread) return;
+      }
+
+      const existingTimer = markReadTimers.get(key);
+      if (existingTimer !== undefined) {
+        clearTimeout(existingTimer);
+        markReadTimers.delete(key);
+      }
+
+      const flush = async () => {
+        const latestState = get();
+        if (latestState.demoMode || sessionReadUnsupportedServers.has(serverId)) return;
+        const target = getTarget(latestState.servers, serverId);
+        if (!target) return;
+        const latestSess = (latestState.sessionsByServer[serverId] ?? []).find(
+          (s) => s.session_id === sessionId
+        );
+        const seqToSend = Math.max(
+          desiredSeq,
+          latestSess?.latest_seq ?? 0,
+          accumulators.get(key)?.currentMaxSeq() ?? 0
+        );
+        const alreadySent = lastSentReadSeqBySession.get(key) ?? -1;
+        if (!opts?.force && seqToSend > 0 && seqToSend <= alreadySent) return;
+        lastSentReadSeqBySession.set(key, seqToSend);
+        try {
+          const res = await bridgeClient.markSessionRead(
+            target,
+            sessionId,
+            seqToSend > 0 ? seqToSend : undefined
+          );
+          if (
+            typeof res.last_read_seq === 'number' &&
+            res.last_read_seq > (lastSentReadSeqBySession.get(key) ?? -1)
+          ) {
+            lastSentReadSeqBySession.set(key, res.last_read_seq);
+          }
+          set((s) => {
+            const prevList = s.sessionsByServer[serverId] ?? [];
+            const nextList = applySessionReadFields(prevList, sessionId, {
+              last_read_seq: res.last_read_seq,
+              latest_seq: res.latest_seq,
+              has_unread: res.has_unread,
+              pending_permission_count: res.pending_permission_count,
+              attention_state: res.attention_state,
+            });
+            const clearFlag = res.has_unread === false && Boolean(s.unreadBySession[key]);
+            if (nextList === prevList && !clearFlag) return {};
+            const nextUnread = clearFlag ? { ...s.unreadBySession } : s.unreadBySession;
+            if (clearFlag) delete nextUnread[key];
+            return {
+              ...(clearFlag ? { unreadBySession: nextUnread } : {}),
+              ...(nextList !== prevList
+                ? { sessionsByServer: { ...s.sessionsByServer, [serverId]: nextList } }
+                : {}),
+            };
+          });
+        } catch (err) {
+          const status =
+            err instanceof BridgeApiError
+              ? err.status
+              : typeof (err as { status?: unknown })?.status === 'number'
+                ? (err as { status: number }).status
+                : 0;
+          if (status === 404 || status === 405 || status === 501) {
+            sessionReadUnsupportedServers.add(serverId);
+            return;
+          }
+          if (lastSentReadSeqBySession.get(key) === seqToSend) {
+            if (alreadySent >= 0) lastSentReadSeqBySession.set(key, alreadySent);
+            else lastSentReadSeqBySession.delete(key);
+          }
+        }
+      };
+
+      if (opts?.immediate) {
+        await flush();
+        return;
+      }
+
+      const timer = setTimeout(() => {
+        markReadTimers.delete(key);
+        void flush();
+      }, MARK_READ_DEBOUNCE_MS);
+      markReadTimers.set(key, timer);
+    },
+
+    markAllSessionsRead: async (serverId) => {
+      const state = get();
+      const list = state.sessionsByServer[serverId] ?? [];
+      const prefix = `${serverId}::`;
+      const localUnread = new Set<string>();
+      for (const [k, v] of Object.entries(state.unreadBySession)) {
+        if (v && k.startsWith(prefix)) localUnread.add(k.slice(prefix.length));
+      }
+      const unreadTargets = list.filter((s) => !s.archived && isSessionUnread(s, localUnread));
+      if (unreadTargets.length === 0) return;
+      await Promise.allSettled(
+        unreadTargets.map((s) => get().markSessionRead(serverId, s.session_id, { immediate: true }))
+      );
     },
 
     selectServer: async (serverId) => {
@@ -4548,7 +4839,7 @@ export const useAppStore = create<AppState>((set, get) => {
           sessionsByServer: { ...s.sessionsByServer, [fake.id]: [] },
           activeModal: null,
         }));
-        get().pushToast({ kind: 'success', title: `Connected to ${input.name}` });
+        get().pushToast({ kind: 'success', title: `已连接到 ${input.name}` });
         return;
       }
 
@@ -4584,7 +4875,7 @@ export const useAppStore = create<AppState>((set, get) => {
         ),
       }));
       await get().refreshServer(saved.id);
-      get().pushToast({ kind: 'success', title: `Added ${saved.name}` });
+      get().pushToast({ kind: 'success', title: `已添加 ${saved.name}` });
     },
 
     removeRemoteServer: async (serverId) => {
@@ -4712,12 +5003,12 @@ export const useAppStore = create<AppState>((set, get) => {
       if (wasActive && nextLocalSessionId) {
         void get().selectSession('local', nextLocalSessionId);
       }
-      get().pushToast({ kind: 'info', title: 'Removed remote server' });
+      get().pushToast({ kind: 'info', title: '已移除远程节点' });
     },
 
     restartLocalBridge: async () => {
       if (get().demoMode) {
-        get().pushToast({ kind: 'success', title: 'Local bridge restarted' });
+        get().pushToast({ kind: 'success', title: '本地服务已重启' });
         return;
       }
       clearDraftPrewarmTimer('local');
@@ -4754,7 +5045,7 @@ export const useAppStore = create<AppState>((set, get) => {
         ),
       }));
       await get().refreshServer('local');
-      get().pushToast({ kind: 'success', title: 'Local agy-bridge restarted' });
+      get().pushToast({ kind: 'success', title: '本地 agy-bridge 已重启' });
     },
 
     rotateLocalToken: async () => {
@@ -4784,8 +5075,8 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       get().pushToast({
         kind: 'success',
-        title: 'Pairing token rotated',
-        detail: 'Scan the refreshed QR code to reconnect mobile devices.',
+        title: '配对令牌已轮换',
+        detail: '请扫描刷新后的 QR 二维码重新连接移动设备。',
       });
     },
 
@@ -4838,8 +5129,8 @@ export const useAppStore = create<AppState>((set, get) => {
       if (isForbiddenGeminiPath(trimmed)) {
         get().pushToast({
           kind: 'error',
-          title: 'Path blocked (agy ToS)',
-          detail: 'Access to .gemini directories is strictly prohibited.',
+          title: '路径已拦截（agy ToS）',
+          detail: '严禁访问 .gemini 目录。',
         });
         return;
       }
@@ -4864,7 +5155,7 @@ export const useAppStore = create<AppState>((set, get) => {
             ? { draftProjectId: proj.id, draftProjectManuallySelected: true }
             : {}),
         }));
-        get().pushToast({ kind: 'success', title: `Opened ${cleanName}` });
+        get().pushToast({ kind: 'success', title: `已打开 ${cleanName}` });
         return;
       }
 
@@ -4885,11 +5176,11 @@ export const useAppStore = create<AppState>((set, get) => {
         if (get().rightPaneOpen) {
           void get().refreshRightPane();
         }
-        get().pushToast({ kind: 'success', title: `Added workspace "${proj.name}"` });
+        get().pushToast({ kind: 'success', title: `已添加工作区「${proj.name}」` });
       } catch (err) {
         get().pushToast({
           kind: 'error',
-          title: 'Failed to open workspace',
+          title: '打开工作区失败',
           detail: (err as Error).message,
         });
       }
@@ -4932,7 +5223,7 @@ export const useAppStore = create<AppState>((set, get) => {
           draftProjectId: nextDraft,
         };
       });
-      get().pushToast({ kind: 'info', title: 'Workspace removed from list (files untouched)' });
+      get().pushToast({ kind: 'info', title: '已从列表移除工作区（本地文件不受影响）' });
     },
 
     scheduleDraftPrewarm: (serverId, opts) => {
@@ -5101,8 +5392,8 @@ export const useAppStore = create<AppState>((set, get) => {
       if (clean && isForbiddenGeminiPath(clean)) {
         get().pushToast({
           kind: 'error',
-          title: 'Path blocked (agy ToS)',
-          detail: 'Worktree paths cannot include .gemini.',
+          title: '路径已拦截（agy ToS）',
+          detail: 'Worktree 路径不能包含 .gemini。',
         });
         return;
       }
@@ -5115,8 +5406,8 @@ export const useAppStore = create<AppState>((set, get) => {
       if (isForbiddenGeminiPath(clean)) {
         get().pushToast({
           kind: 'error',
-          title: 'Path blocked (agy ToS)',
-          detail: 'Additional directories cannot include .gemini.',
+          title: '路径已拦截（agy ToS）',
+          detail: '附加目录不能包含 .gemini。',
         });
         return false;
       }
@@ -5251,6 +5542,14 @@ export const useAppStore = create<AppState>((set, get) => {
       const existingSess = (get().sessionsByServer[serverId] ?? []).find(
         (s) => s.session_id === sessionId
       );
+      const shouldSyncRead = Boolean(
+        get().unreadBySession[key] ||
+          (existingSess &&
+            (isSessionUnread(existingSess) ||
+              (typeof existingSess.latest_seq === 'number' &&
+                typeof existingSess.last_read_seq === 'number' &&
+                existingSess.latest_seq > existingSess.last_read_seq)))
+      );
       const nextLastFromCache =
         !opts?.asChildOf && existingSess
           ? persistLastProject(serverId, existingSess.project_id)
@@ -5277,6 +5576,9 @@ export const useAppStore = create<AppState>((set, get) => {
             : {}),
         };
       });
+      if (shouldSyncRead) {
+        void get().markSessionRead(serverId, sessionId);
+      }
 
       if (get().demoMode) {
         const existsInList = Boolean(existingSess);
@@ -5479,7 +5781,7 @@ export const useAppStore = create<AppState>((set, get) => {
         const starting = isAgyStartingError(err);
         get().pushToast({
           kind: starting ? 'info' : 'error',
-          title: starting ? '正在连接 agy 运行时…' : 'Failed to load session',
+          title: starting ? '正在连接 agy 运行时…' : '加载对话失败',
           detail: formatBridgeErrorMessage(err),
         });
       } finally {
@@ -5895,7 +6197,7 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch (err) {
         get().pushToast({
           kind: 'error',
-          title: 'Failed to update session config',
+          title: '更新对话配置失败',
           detail: (err as Error).message,
         });
       }
@@ -6238,7 +6540,7 @@ export const useAppStore = create<AppState>((set, get) => {
             );
             get().pushToast({
               kind: 'error',
-              title: `Failed to upload ${item.filename}`,
+              title: `上传 ${item.filename} 失败`,
               detail: (err as Error).message,
             });
             return false;
@@ -6423,7 +6725,7 @@ export const useAppStore = create<AppState>((set, get) => {
         const starting = isAgyStartingError(err);
         get().pushToast({
           kind: starting ? 'info' : 'error',
-          title: starting ? '正在连接 agy 运行时…' : 'Failed to send prompt',
+          title: starting ? '正在连接 agy 运行时…' : '发送消息失败',
           detail: formatBridgeErrorMessage(err),
         });
         return false;
@@ -7339,7 +7641,7 @@ export const useAppStore = create<AppState>((set, get) => {
         syncTrayFromState(get());
         get().pushToast({
           kind: 'success',
-          title: 'Allow All enabled for this session',
+          title: '已为当前会话开启全部允许',
         });
         return;
       }
@@ -7376,12 +7678,12 @@ export const useAppStore = create<AppState>((set, get) => {
         syncTrayFromState(get());
         get().pushToast({
           kind: 'success',
-          title: 'Allow All enabled for this session',
+          title: '已为当前会话开启全部允许',
         });
       } catch (err) {
         get().pushToast({
           kind: 'error',
-          title: 'Failed to enable Allow All',
+          title: '开启全部允许失败',
           detail: (err as Error).message,
         });
       }
@@ -7420,7 +7722,7 @@ export const useAppStore = create<AppState>((set, get) => {
         if (enabled) syncTrayFromState(get());
         get().pushToast({
           kind: 'success',
-          title: enabled ? 'Global Auto-Approve enabled' : 'Global Auto-Approve disabled',
+          title: enabled ? '已开启全局自动审批' : '已关闭全局自动审批',
         });
         return;
       }
@@ -7442,19 +7744,19 @@ export const useAppStore = create<AppState>((set, get) => {
         get().pushToast({
           kind: 'success',
           title: res.auto_approve_all
-            ? 'Global Auto-Approve enabled'
-            : 'Global Auto-Approve disabled',
+            ? '已开启全局自动审批'
+            : '已关闭全局自动审批',
         });
       } catch (err) {
         get().pushToast({
           kind: 'error',
-          title: 'Failed to update global permissions',
+          title: '更新全局权限设置失败',
           detail: (err as Error).message,
         });
       }
     },
 
-    refreshRightPane: async () => {
+    refreshRightPane: async (opts) => {
       if (get().demoMode) return;
       const snapState = get();
       const { activeServerId, activeSessionId, diffStaged } = snapState;
@@ -7549,6 +7851,9 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         const diffFiles = parseUnifiedDiff(diffRes.diff);
         projectFileIndexCache.delete(`${activeServerId}::${projectId}`);
+        if (opts?.refreshFiles) {
+          void get().ensureWorkspaceFileIndex({ refresh: true });
+        }
         set((s) => ({
           gitStatus,
           diffFiles,
@@ -7689,7 +7994,7 @@ export const useAppStore = create<AppState>((set, get) => {
         if (classified.kind === 'unsafe') {
           get().pushToast({
             kind: 'warning',
-            title: 'Blocked unsupported link',
+            title: '已拦截不支持的链接',
             detail: classified.reason,
           });
         }
@@ -7719,10 +8024,10 @@ export const useAppStore = create<AppState>((set, get) => {
           kind: resolved.reason === 'invalid_uri' ? 'warning' : 'error',
           title:
             resolved.reason === 'forbidden_gemini'
-              ? 'File link blocked (agy ToS)'
+              ? '文件链接已拦截（agy ToS）'
               : resolved.reason === 'path_traversal'
-                ? 'Blocked unsafe file path'
-                : 'Invalid file link',
+                ? '已拦截不安全的文件路径'
+                : '无效的文件链接',
           detail: resolved.message,
         });
         return false;
@@ -7733,10 +8038,10 @@ export const useAppStore = create<AppState>((set, get) => {
           kind: 'warning',
           title:
             resolved.reason === 'no_active_project'
-              ? 'No active workspace'
+              ? '当前无关联工作区'
               : resolved.reason === 'directory_path'
-                ? 'Cannot preview directory'
-                : 'File outside authorized workspaces',
+                ? '无法预览目录'
+                : '文件位于已授权工作区之外',
           detail: resolved.message,
         });
         return false;
@@ -7747,8 +8052,8 @@ export const useAppStore = create<AppState>((set, get) => {
         if (!target) {
           get().pushToast({
             kind: 'warning',
-            title: 'Bridge unavailable',
-            detail: 'Connect to a bridge server to preview workspace files.',
+            title: '服务暂不可用',
+            detail: '请先连接到 agy-bridge 服务以预览工作区文件。',
           });
           return false;
         }
@@ -7787,7 +8092,7 @@ export const useAppStore = create<AppState>((set, get) => {
         set({ rightPaneLoading: false });
         get().pushToast({
           kind: 'error',
-          title: 'Failed to open file',
+          title: '打开文件失败',
           detail: (err as Error).message || resolved.relativePath,
         });
         return false;
@@ -7879,7 +8184,8 @@ export const useAppStore = create<AppState>((set, get) => {
         return fallbackLegacyTree();
       }
 
-      const cached = projectFileIndexCache.get(cacheKey);
+      const forceRefresh = Boolean(opts?.refresh);
+      const cached = forceRefresh ? undefined : projectFileIndexCache.get(cacheKey);
       const cacheFresh = cached !== undefined && Date.now() - cached.fetchedAt < FILE_INDEX_CACHE_TTL_MS;
       if (cacheFresh && !cached.truncated) {
         return {
@@ -7901,7 +8207,10 @@ export const useAppStore = create<AppState>((set, get) => {
           return opts?.signal?.aborted ? null : filtered;
         }
 
-        const full = await bridgeClient.listProjectFiles(target, projectId, { limit: 2000 });
+        const full = await bridgeClient.listProjectFiles(target, projectId, {
+          limit: 2000,
+          ...(forceRefresh ? { refresh: true } : {}),
+        });
         if (opts?.signal?.aborted) return null;
         projectFileIndexCache.set(cacheKey, {
           files: full.files,
@@ -7928,21 +8237,25 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
-    ensureWorkspaceFileIndex: async () => {
+    ensureWorkspaceFileIndex: async (opts) => {
       const state = get();
       if (state.demoMode) return;
       const projectId = resolveActiveProjectId(state);
       if (!projectId) return;
       const cacheKey = `${state.activeServerId}::${projectId}`;
-      const cached = projectFileIndexCache.get(cacheKey);
+      const forceRefresh = Boolean(opts?.refresh);
+      const cached = forceRefresh ? undefined : projectFileIndexCache.get(cacheKey);
       if (cached && Date.now() - cached.fetchedAt < FILE_INDEX_CACHE_TTL_MS && state.workspaceFileIndex.length > 0) {
         return;
       }
-      if (fileIndexUnsupportedServers.has(state.activeServerId) && state.workspaceFileIndex.length > 0) {
+      if (fileIndexUnsupportedServers.has(state.activeServerId) && state.workspaceFileIndex.length > 0 && !forceRefresh) {
         return;
       }
       try {
-        await get().searchWorkspaceFiles('', { limit: 2000 });
+        await get().searchWorkspaceFiles('', {
+          limit: 2000,
+          ...(forceRefresh ? { refresh: true } : {}),
+        });
       } catch (err) {
         get().pushToast({
           kind: 'warning',
@@ -8040,7 +8353,7 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch (err) {
         get().pushToast({
           kind: 'error',
-          title: '加载 Git Worktrees 失败',
+          title: '加载 Git Worktree 失败',
           detail: (err as Error).message,
         });
         throw err;
@@ -8476,7 +8789,7 @@ export const useAppStore = create<AppState>((set, get) => {
         set((s) => ({
           servers: s.servers.map((srv) => (srv.id === sid ? { ...srv, proxyStatus: next } : srv)),
         }));
-        get().pushToast({ kind: 'success', title: `Proxy mode switched to ${req.mode}` });
+        get().pushToast({ kind: 'success', title: `代理模式已切换为 ${req.mode}` });
         return;
       }
       const target = getTarget(get().servers, sid);
@@ -8487,7 +8800,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }));
       get().pushToast({
         kind: 'success',
-        title: updated.reload_pending ? 'Proxy saved (will apply when idle)' : 'Proxy settings applied',
+        title: updated.reload_pending ? '代理设置已保存（空闲时生效）' : '代理设置已生效',
       });
     },
 
@@ -8501,7 +8814,7 @@ export const useAppStore = create<AppState>((set, get) => {
               : srv
           ),
         }));
-        get().pushToast({ kind: 'success', title: 'ACP pool reloaded with current system proxy' });
+        get().pushToast({ kind: 'success', title: '已使用当前系统代理重载 ACP 池' });
         return;
       }
       const target = getTarget(get().servers, sid);
@@ -8510,7 +8823,7 @@ export const useAppStore = create<AppState>((set, get) => {
       set((s) => ({
         servers: s.servers.map((srv) => (srv.id === sid ? { ...srv, proxyStatus: updated } : srv)),
       }));
-      get().pushToast({ kind: 'success', title: 'Proxy reloaded' });
+      get().pushToast({ kind: 'success', title: '代理配置已重载' });
     },
 
     refreshQuota: async (force = false) => {
@@ -8533,7 +8846,7 @@ export const useAppStore = create<AppState>((set, get) => {
         set({ quotaLoading: false });
         get().pushToast({
           kind: 'error',
-          title: 'Failed to load quota',
+          title: '加载配额失败',
           detail: (err as Error).message,
         });
       }
@@ -8601,14 +8914,14 @@ export const useAppStore = create<AppState>((set, get) => {
           raw_line: `${req.name} (${req.transport})`,
         };
         set((s) => ({ mcpServers: [...s.mcpServers, item] }));
-        get().pushToast({ kind: 'success', title: `Added MCP server "${req.name}"` });
+        get().pushToast({ kind: 'success', title: `已添加 MCP 服务「${req.name}」` });
         return;
       }
       const target = getTarget(get().servers, get().activeServerId);
       if (!target) return;
       await bridgeClient.addMcpServer(target, req);
       await get().refreshEcosystem();
-      get().pushToast({ kind: 'success', title: `Added MCP server "${req.name}"` });
+      get().pushToast({ kind: 'success', title: `已添加 MCP 服务「${req.name}」` });
     },
 
     toggleMcpServer: async (name, enabled) => {
@@ -8652,14 +8965,14 @@ export const useAppStore = create<AppState>((set, get) => {
             },
           ],
         }));
-        get().pushToast({ kind: 'success', title: `Installed plugin "${targetName}"` });
+        get().pushToast({ kind: 'success', title: `已安装插件「${targetName}」` });
         return;
       }
       const target = getTarget(get().servers, get().activeServerId);
       if (!target) return;
       await bridgeClient.installPlugin(target, targetName);
       await get().refreshEcosystem();
-      get().pushToast({ kind: 'success', title: `Installed plugin "${targetName}"` });
+      get().pushToast({ kind: 'success', title: `已安装插件「${targetName}」` });
     },
 
     togglePlugin: async (name, enabled) => {
@@ -8691,13 +9004,13 @@ export const useAppStore = create<AppState>((set, get) => {
         await tauri.launchAgyLogin();
         get().pushToast({
           kind: 'info',
-          title: 'Launched official agy acp --login',
-          detail: 'Complete Google sign-in in the terminal window; Antigravity will detect it automatically.',
+          title: '已启动官方 agy acp --login',
+          detail: '请在终端窗口中完成 Google 登录，Antigravity 会自动检测登录状态。',
         });
       } catch (err) {
         get().pushToast({
           kind: 'error',
-          title: 'Could not launch agy login',
+          title: '无法启动 agy 登录',
           detail: (err as Error).message,
         });
       }

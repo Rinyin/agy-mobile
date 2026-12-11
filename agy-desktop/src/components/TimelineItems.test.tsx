@@ -43,7 +43,7 @@ function makePerm(id: string, title: string, diffPreview?: string): PendingPermi
 describe('DiffStatLabel', () => {
   it('renders compact counts and accessible aria-label', () => {
     render(<DiffStatLabel additions={1250} deletions={11} filesChanged={3} />);
-    const el = screen.getByLabelText('+1250 additions, -11 deletions across 3 files');
+    const el = screen.getByLabelText('新增 1250 行，删除 11 行，涉及 3 个文件');
     expect(el).toHaveTextContent('+1.3k');
     expect(el).toHaveTextContent('-11');
     expect(el).toHaveTextContent('3 文件');
@@ -145,8 +145,8 @@ describe('OperationGroupRow, tool durations, file path opening, and copy actions
     expect(group.type).toBe('operation_group');
     if (group.type === 'operation_group') {
       const summary = formatOperationSummary(group.items, false, true);
-      expect(summary).toContain('1 read');
-      expect(summary).toContain('1 cmd');
+      expect(summary).toContain('1 次读取');
+      expect(summary).toContain('1 次命令');
       expect(summary).toContain('1.2s');
     }
 
@@ -162,12 +162,12 @@ describe('OperationGroupRow, tool durations, file path opening, and copy actions
     expect(screen.getByTestId('operation-group-body')).toBeInTheDocument();
     expect(screen.getByTestId('tool-duration-t_read')).toHaveTextContent('1.2s');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Open src/App.tsx' }));
+    fireEvent.click(screen.getByRole('button', { name: '打开 src/App.tsx' }));
     expect(onOpenFileLink).toHaveBeenCalledWith('src/App.tsx');
 
     fireEvent.click(screen.getByRole('button', { name: /Read src\/App\.tsx/ }));
-    fireEvent.click(screen.getByRole('button', { name: 'Copy input' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Copy output' }));
+    fireEvent.click(screen.getByRole('button', { name: '复制输入' }));
+    fireEvent.click(screen.getByRole('button', { name: '复制输出' }));
     expect(writeText).toHaveBeenCalledWith('export function App() {}');
   });
 });
@@ -215,7 +215,7 @@ describe('CheckpointInlinePanel', () => {
       expect(loadDiff).toHaveBeenCalledWith('turn_7');
       expect(screen.getByText('+const ok = true;')).toBeInTheDocument();
     });
-    expect(screen.getByRole('button', { name: 'Restore files to this checkpoint' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '将文件恢复到此检查点' })).toBeDisabled();
 
     rerender(
       <CheckpointInlinePanel
@@ -226,7 +226,7 @@ describe('CheckpointInlinePanel', () => {
       />
     );
 
-    fireEvent.click(screen.getByRole('button', { name: 'Restore files to this checkpoint' }));
+    fireEvent.click(screen.getByRole('button', { name: '将文件恢复到此检查点' }));
     expect(restore).not.toHaveBeenCalled();
     expect(screen.getByTestId('checkpoint-restore-confirm-turn_7')).toHaveTextContent('pre_restore');
     fireEvent.click(screen.getByRole('button', { name: '确认恢复' }));
@@ -255,21 +255,21 @@ describe('PermissionBar pager, diff reset, and Allow All confirmation', () => {
     expect(screen.getByTestId('permission-pager')).toHaveTextContent('1 / 2');
     expect(screen.getByText('Modifies workspace files')).toBeInTheDocument();
 
-    fireEvent.click(screen.getByText('Inspect diff preview'));
-    expect(screen.getByText('Hide diff preview')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('查看差异预览'));
+    expect(screen.getByText('收起差异预览')).toBeInTheDocument();
 
     // Switching to request 2 collapses diff preview cleanly
-    fireEvent.click(screen.getByRole('button', { name: 'Next permission' }));
+    fireEvent.click(screen.getByRole('button', { name: '下一条待审批请求' }));
     expect(screen.getByTestId('permission-pager')).toHaveTextContent('2 / 2');
     expect(screen.getByText('Delete temp')).toBeInTheDocument();
-    expect(screen.getByText('Inspect diff preview')).toBeInTheDocument();
+    expect(screen.getByText('查看差异预览')).toBeInTheDocument();
 
-    // Allow All opens two-step confirm focused on Cancel and never invokes on first click or Enter
-    fireEvent.click(screen.getByRole('button', { name: 'Allow All in Session' }));
+    // Allow All opens two-step confirm focused on 取消 and never invokes on first click or Enter
+    fireEvent.click(screen.getByRole('button', { name: '本会话全部允许' }));
     expect(onAllowAll).not.toHaveBeenCalled();
-    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Cancel' }));
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: '取消' }));
 
-    const confirmBtn = screen.getByRole('button', { name: 'Confirm Allow All' });
+    const confirmBtn = screen.getByRole('button', { name: '确认全部允许' });
     fireEvent.keyDown(confirmBtn, { key: 'Enter' });
     expect(onAllowAll).not.toHaveBeenCalled();
 
@@ -339,7 +339,7 @@ describe('ChatCanvas dynamic jump pill', () => {
     Object.defineProperty(scroller, 'scrollTop', { configurable: true, writable: true, value: 100 });
     fireEvent.scroll(scroller);
 
-    expect(screen.getByTestId('jump-to-approval-pill')).toHaveTextContent('Jump to approval');
+    expect(screen.getByTestId('jump-to-approval-pill')).toHaveTextContent('跳至待审批');
   });
 
   it('follows streaming updates while pinned at bottom, stops once scrolled up, and re-pins on local prompt send', () => {
@@ -580,8 +580,8 @@ describe('Completed TPS badges do not fall back to overall TPS when generation_m
     const footer = screen.getByTestId('turn-metrics-footer');
     expect(footer).not.toHaveTextContent('tok/s');
     expect(footer).toHaveTextContent('6.2s');
-    expect(footer.getAttribute('title')).toContain('5.3 tok/s (overall)');
-    expect(footer.getAttribute('title')).not.toContain('(gen)');
+    expect(footer.getAttribute('title')).toContain('5.3 tok/s（综合）');
+    expect(footer.getAttribute('title')).not.toContain('（生成）');
   });
 
   it('omits primary tok/s fallback in Composer badge and shows Overall TPS clearly in popover', () => {
@@ -636,14 +636,14 @@ describe('Completed TPS badges do not fall back to overall TPS when generation_m
     });
 
     render(<Composer />);
-    const btn = screen.getByRole('button', { name: 'Context and performance analytics' });
+    const btn = screen.getByRole('button', { name: '上下文窗口与性能统计' });
     // Must NOT fall back to 5.3 tok/s in primary pill
     expect(btn).toHaveTextContent('统计');
     expect(btn).not.toHaveTextContent('5.3 tok/s');
 
     fireEvent.click(btn);
     const popover = screen.getByTestId('context-popover');
-    expect(popover).toHaveTextContent('Overall TPS');
+    expect(popover).toHaveTextContent('综合 TPS');
     expect(popover).toHaveTextContent('5.3 tok/s');
   });
 });

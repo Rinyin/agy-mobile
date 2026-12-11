@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
 import { isImeComposing } from '../../lib/ime';
+import { useFocusTrap } from '../../lib/useFocusTrap';
 
 export interface ConfirmDialogProps {
   open: boolean;
@@ -29,7 +30,10 @@ export function ConfirmDialog({
 }: ConfirmDialogProps) {
   const titleId = useId();
   const descId = useId();
+  const dialogRef = useRef<HTMLDivElement>(null);
   const cancelBtnRef = useRef<HTMLButtonElement>(null);
+
+  useFocusTrap(dialogRef, open);
 
   // Focus Cancel by default so an accidental Enter never confirms a destructive action.
   useEffect(() => {
@@ -65,11 +69,13 @@ export function ConfirmDialog({
       }}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="alertdialog"
         aria-modal="true"
         aria-labelledby={titleId}
         aria-describedby={description ? descId : undefined}
-        className="w-full max-w-md overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-popover)]"
+        className="w-full max-w-md overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-popover)] focus:outline-none"
       >
         <div className="flex items-start gap-3 px-5 pt-5 pb-4">
           <span
@@ -102,7 +108,7 @@ export function ConfirmDialog({
             type="button"
             disabled={busy}
             onClick={onCancel}
-            aria-label="Close confirmation dialog"
+            aria-label="关闭确认弹窗"
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-40"
           >
             <X className="h-4 w-4" />

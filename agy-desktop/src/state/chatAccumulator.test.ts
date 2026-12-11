@@ -179,8 +179,8 @@ describe('IncrementalChatAccumulator & Operation Grouping', () => {
     if (entries[1].type === 'operation_group') {
       expect(entries[1].items).toHaveLength(3);
       expect(entries[1].isActive).toBe(false);
-      expect(formatOperationSummary(entries[1].items, false, false)).toContain('3 steps');
-      expect(formatOperationSummary(entries[1].items, false, false)).toContain('2 tool calls');
+      expect(formatOperationSummary(entries[1].items, false, false)).toContain('3 个步骤');
+      expect(formatOperationSummary(entries[1].items, false, false)).toContain('2 次工具调用');
     }
     expect(entries[2].type).toBe('single');
   });

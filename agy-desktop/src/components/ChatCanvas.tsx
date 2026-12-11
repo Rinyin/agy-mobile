@@ -479,7 +479,7 @@ export function ChatCanvas() {
             ? compact.length > 110
               ? `${compact.slice(0, 110)}…`
               : compact
-            : `Turn ${idx + 1}`;
+            : `第 ${idx + 1} 轮`;
           const hasError = section.bodyEntries.some((entry) =>
             entry.type === 'single'
               ? isErrorChatItem(entry.item)
@@ -1044,7 +1044,7 @@ export function ChatCanvas() {
                 className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-0.5 text-[11.5px] font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
               >
                 <ArrowLeft className="h-3 w-3" />
-                <span>Return to {parentBreadcrumb.title || 'Parent'}</span>
+                <span>返回 {parentBreadcrumb.title || '上一级'}</span>
               </button>
             )}
             <h1 className="m-0 truncate text-[13.5px] font-medium text-[var(--ink-primary)]">
@@ -1080,7 +1080,7 @@ export function ChatCanvas() {
               </button>
             )}
             <span
-              title={activeProject?.path || activeSession?.cwd || 'No Project'}
+              title={activeProject?.path || activeSession?.cwd || '无项目'}
               className="hidden max-w-[240px] items-center gap-1 truncate font-mono text-[11px] text-[var(--ink-faint)] lg:inline-flex"
             >
               {activeSession?.project_id ? (
@@ -1091,7 +1091,7 @@ export function ChatCanvas() {
               ) : (
                 <>
                   <MessageSquare className="h-3 w-3 shrink-0" />
-                  <span>No Project</span>
+                  <span>无项目</span>
                 </>
               )}
             </span>
@@ -1241,7 +1241,7 @@ export function ChatCanvas() {
             </div>
           ) : (
             <div ref={scrollContentRef} className="mx-auto max-w-[740px] space-y-2 pb-4">
-              {turnSections.map((section) => {
+              {turnSections.map((section, turnIdx) => {
                 const checkpoint = section.turnId
                   ? checkpointByTurnId.get(section.turnId) ?? null
                   : null;
@@ -1249,6 +1249,13 @@ export function ChatCanvas() {
                   Boolean(checkpoint) && !section.checkpointTargetKey;
                 const enableSticky =
                   stickyEnabled && Boolean(section.userEntry) && section.bodyEntries.length > 0;
+                const isTrailingTurn = turnIdx === turnSections.length - 1;
+                const hasStreamingEntry = section.bodyEntries.some((entry) =>
+                  entry.type === 'single'
+                    ? Boolean('isStreaming' in entry.item && entry.item.isStreaming)
+                    : entry.isActive
+                );
+                const isCompletedTurn = !isTrailingTurn && !hasStreamingEntry;
 
                 return (
                   <section
@@ -1256,7 +1263,8 @@ export function ChatCanvas() {
                     data-turn-section=""
                     data-turn-key={section.turnKey}
                     data-turn-id={section.turnId || undefined}
-                    className="space-y-1"
+                    data-turn-completed={isCompletedTurn ? 'true' : undefined}
+                    className={isCompletedTurn && !enableSticky ? 'tern-turn-cv space-y-1' : 'space-y-1'}
                   >
                     {section.userEntry && (
                       <div
@@ -1277,7 +1285,13 @@ export function ChatCanvas() {
                     {section.bodyEntries.length > 0 && (
                       <div
                         data-sticky-body={enableSticky ? '' : undefined}
-                        className={enableSticky ? 'tern-sticky-body space-y-1.5' : 'space-y-1.5'}
+                        className={
+                          enableSticky
+                            ? isCompletedTurn
+                              ? 'tern-sticky-body tern-turn-cv space-y-1.5'
+                              : 'tern-sticky-body space-y-1.5'
+                            : 'space-y-1.5'
+                        }
                       >
                         {section.bodyEntries.map((entry) => {
                           const attachCheckpoint =
@@ -1334,7 +1348,7 @@ export function ChatCanvas() {
                 className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-[var(--accent)] bg-[var(--bg-surface)] px-3.5 py-1 text-[11.5px] font-semibold text-[var(--accent-ink)] shadow-[var(--shadow-popover)] ring-2 ring-[var(--accent-soft)] transition hover:bg-[var(--accent-soft)]"
               >
                 <ShieldAlert className="h-3.5 w-3.5 text-[var(--accent)]" />
-                <span>Jump to approval</span>
+                <span>跳至待审批</span>
                 {activeSessionPerms.length > 1 && (
                   <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-px font-mono text-[10px] tabular-nums">
                     {activeSessionPerms.length}

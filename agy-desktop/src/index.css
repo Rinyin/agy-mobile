@@ -443,3 +443,16 @@ kbd,
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 55%, transparent);
   transition: box-shadow 140ms ease;
 }
+
+/* Conservative off-screen skipping for completed turns without breaking sticky prompt or find jumps */
+.tern-turn-cv {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 140px;
+}
+
+.tern-turn-cv[data-find-active="true"],
+.tern-turn-cv:has([data-find-active="true"]),
+.tern-turn-cv:has([data-sticky-prompt][data-stuck="true"]),
+[data-sticky-prompt][data-stuck="true"] + .tern-turn-cv {
+  content-visibility: visible;
+}

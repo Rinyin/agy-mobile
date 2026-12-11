@@ -1,5 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Activity,
+  Check,
+  Copy,
   Flame,
   Globe,
   KeyRound,
@@ -14,18 +17,62 @@ import {
   Trash2,
   Volume2,
 } from 'lucide-react';
+import { BridgeApiError, bridgeClient } from '../../api/bridgeClient';
 import { playCue } from '../../lib/soundCue';
 import { useAppStore } from '../../state/useAppStore';
-import type { ProxyMode, ThemeMode } from '../../types/models';
+import type { DiagnosticsSnapshot, ProxyMode, ThemeMode, WarmPoolStatus } from '../../types/models';
+import { formatBytes } from '../../utils/format';
 import { ConfirmDialog } from './ConfirmDialog';
 import { ModalShell, ToggleSwitch } from './EcosystemModal';
 import { SnippetsSection } from './SnippetsSection';
+
+function formatUptimeConcise(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds || 0));
+  const days = Math.floor(s / 86400);
+  const hours = Math.floor((s % 86400) / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  if (days > 0) return `${days}天 ${hours}时`;
+  if (hours > 0) return `${hours}时 ${mins}分`;
+  if (mins > 0) return `${mins}分 ${secs}秒`;
+  return `${secs}秒`;
+}
+
+function formatDiagProxyMode(mode?: string, enabled?: boolean): string {
+  switch (mode) {
+    case 'system':
+      return enabled === false ? '系统代理（直连）' : '系统代理';
+    case 'env':
+      return '环境变量代理';
+    case 'manual':
+      return '手动代理';
+    case 'direct':
+      return '直连';
+    default:
+      return mode || '未知';
+  }
+}
+
+function formatDiagWarmPool(raw: DiagnosticsSnapshot['warm_pool']): string {
+  if (!raw || typeof raw !== 'object') return '未上报';
+  const wp = raw as Partial<WarmPoolStatus>;
+  if (wp.enabled === false) return '未启用';
+  if (wp.paused_reason) return `已暂停（${wp.paused_reason}）`;
+  const ready = typeof wp.ready_count === 'number' ? wp.ready_count : 0;
+  const hardCap = typeof wp.hard_cap === 'number' ? wp.hard_cap : 0;
+  const warming = typeof wp.warming_count === 'number' ? wp.warming_count : 0;
+  if (hardCap > 0) {
+    return warming > 0 ? `就绪 ${ready}/${hardCap}（预热 ${warming}）` : `就绪 ${ready}/${hardCap}`;
+  }
+  return `就绪 ${ready}`;
+}
 
 export function SettingsModal() {
   const preferences = useAppStore((s) => s.preferences);
   const windowsProxy = useAppStore((s) => s.windowsProxy);
   const servers = useAppStore((s) => s.servers);
   const activeServerId = useAppStore((s) => s.activeServerId);
+  const demoMode = useAppStore((s) => s.demoMode);
   const globalAutoApprove = useAppStore((s) => Boolean(s.globalAutoApproveByServer[s.activeServerId]));
   const soundCueEnabled = useAppStore((s) => s.soundCueEnabled);
 
@@ -39,6 +86,7 @@ export function SettingsModal() {
   const restartLocalBridge = useAppStore((s) => s.restartLocalBridge);
   const removeRemoteServer = useAppStore((s) => s.removeRemoteServer);
   const launchAgyLoginFlow = useAppStore((s) => s.launchAgyLoginFlow);
+  const pushToast = useAppStore((s) => s.pushToast);
 
   const activeServer = servers.find((s) => s.id === activeServerId) ?? servers[0];
   const localServer = servers.find((s) => s.isLocal);
@@ -58,6 +106,92 @@ export function SettingsModal() {
   const [confirmAutoApprove, setConfirmAutoApprove] = useState(false);
   const [togglingAutoApprove, setTogglingAutoApprove] = useState(false);
   const manualHasCredentials = Boolean(proxy?.manual_has_credentials);
+
+  const [diagnostics, setDiagnostics] = useState<DiagnosticsSnapshot | null>(null);
+  const [diagLoading, setDiagLoading] = useState(false);
+  const [diagStatus, setDiagStatus] = useState<'idle' | 'ok' | 'unsupported' | 'demo' | 'error'>('idle');
+  const [diagError, setDiagError] = useState<string | null>(null);
+  const [diagCopied, setDiagCopied] = useState(false);
+  const diagReqIdRef = useRef(0);
+  const diagCopyTimerRef = useRef<number | null>(null);
+
+  const loadDiagnostics = useCallback(async () => {
+    const reqId = ++diagReqIdRef.current;
+    if (demoMode) {
+      setDiagnostics(null);
+      setDiagStatus('demo');
+      setDiagError(null);
+      setDiagLoading(false);
+      return;
+    }
+    if (!activeServer?.baseUrl) {
+      setDiagnostics(null);
+      setDiagStatus('error');
+      setDiagError('当前未连接到可用节点。');
+      setDiagLoading(false);
+      return;
+    }
+    setDiagLoading(true);
+    setDiagError(null);
+    try {
+      const snap = await bridgeClient.getDiagnostics({
+        id: activeServer.id,
+        baseUrl: activeServer.baseUrl,
+        token: activeServer.token,
+        bypassProxy: activeServer.bypassProxy,
+      });
+      if (reqId !== diagReqIdRef.current) return;
+      setDiagnostics(snap);
+      setDiagStatus('ok');
+    } catch (err) {
+      if (reqId !== diagReqIdRef.current) return;
+      setDiagnostics(null);
+      const status =
+        err instanceof BridgeApiError
+          ? err.status
+          : typeof (err as { status?: unknown })?.status === 'number'
+            ? (err as { status: number }).status
+            : 0;
+      if (status === 404 || status === 405 || status === 501) {
+        setDiagStatus('unsupported');
+        setDiagError(null);
+      } else {
+        setDiagStatus('error');
+        setDiagError((err as Error)?.message || '获取诊断信息失败');
+      }
+    } finally {
+      if (reqId === diagReqIdRef.current) {
+        setDiagLoading(false);
+      }
+    }
+  }, [activeServer?.baseUrl, activeServer?.token, demoMode]);
+
+  useEffect(() => {
+    void loadDiagnostics();
+  }, [loadDiagnostics]);
+
+  useEffect(() => {
+    return () => {
+      if (diagCopyTimerRef.current !== null) {
+        window.clearTimeout(diagCopyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyDiagnostics = async () => {
+    if (!diagnostics) return;
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(diagnostics, null, 2));
+      setDiagCopied(true);
+      if (diagCopyTimerRef.current !== null) {
+        window.clearTimeout(diagCopyTimerRef.current);
+      }
+      diagCopyTimerRef.current = window.setTimeout(() => setDiagCopied(false), 1800);
+      pushToast({ kind: 'success', title: '已复制系统诊断 JSON' });
+    } catch {
+      pushToast({ kind: 'error', title: '复制诊断信息失败' });
+    }
+  };
 
   useEffect(() => {
     if (proxy) {
@@ -171,7 +305,7 @@ export function SettingsModal() {
             {proxyMode === 'manual' && (
               <div className="grid grid-cols-2 gap-2.5">
                 <label className="block text-[11.5px] text-[var(--ink-muted)]">
-                  代理地址 (Proxy URL)
+                  代理地址
                   <input
                     value={manualUrl}
                     onChange={(e) => {
@@ -206,7 +340,7 @@ export function SettingsModal() {
               <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3 text-[11.5px] text-[var(--ink-secondary)]">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span>
-                    已检测 WinINET ({windowsProxy.source || 'registry'}):{' '}
+                    已检测 WinINET（{windowsProxy.source || '注册表'}）：{' '}
                     <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[11px]">
                       {windowsProxy.enabled
                         ? windowsProxy.resolved_https || windowsProxy.server || 'PAC'
@@ -323,7 +457,7 @@ export function SettingsModal() {
               <div className="grid grid-cols-2 gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3 text-[12px]">
                 <div>
                   <div className="text-[10.5px] uppercase tracking-wider text-[var(--ink-faint)]">
-                    本地回环通道 (Loopback)
+                    本地回环通道（Loopback）
                   </div>
                   <div className="mt-0.5 font-mono text-[11.5px] text-[var(--ink-primary)]">
                     {localServer.baseUrl}
@@ -355,7 +489,7 @@ export function SettingsModal() {
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--ink-primary)]">
                     <Flame className="h-3.5 w-3.5 text-[var(--accent)]" />
-                    <span>ACP 预热池 (Warm Pool)</span>
+                    <span>ACP 预热池</span>
                   </div>
                   <span
                     className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
@@ -398,6 +532,139 @@ export function SettingsModal() {
               </div>
             )}
 
+            <div
+              data-testid="settings-diagnostics-card"
+              className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--ink-primary)]">
+                  <Activity className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  <span>系统诊断</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={diagLoading}
+                    onClick={() => void loadDiagnostics()}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${diagLoading ? 'animate-spin' : ''}`} />
+                    <span>刷新</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!diagnostics}
+                    onClick={() => void handleCopyDiagnostics()}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-45"
+                  >
+                    {diagCopied ? <Check className="h-3 w-3 text-[var(--ok)]" /> : <Copy className="h-3 w-3" />}
+                    <span>{diagCopied ? '已复制' : '复制诊断信息'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {diagStatus === 'demo' ? (
+                <div className="mt-2 text-[11.5px] text-[var(--ink-muted)]">
+                  演示模式下不采集实时 Bridge 诊断数据，连接真实 agy-bridge 后可查看。
+                </div>
+              ) : diagStatus === 'unsupported' ? (
+                <div className="mt-2 text-[11.5px] text-[var(--ink-muted)]">
+                  当前连接的 agy-bridge 版本较旧，暂不支持 <code className="font-mono">/api/v1/diagnostics</code> 接口。
+                </div>
+              ) : diagStatus === 'error' ? (
+                <div className="mt-2 text-[11.5px] text-[var(--ink-muted)]">
+                  暂无法读取诊断快照：{diagError || '请稍后重试'}
+                </div>
+              ) : !diagnostics ? (
+                <div className="mt-2 text-[11.5px] text-[var(--ink-muted)]">
+                  {diagLoading ? '正在加载系统诊断…' : '暂无诊断快照。'}
+                </div>
+              ) : (
+                <div className="mt-2.5 grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-3">
+                  <div className="min-w-0 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5">
+                    <div className="text-[10px] text-[var(--ink-faint)]">Bridge 版本</div>
+                    <div
+                      title={`${diagnostics.bridge_version} (${diagnostics.os}/${diagnostics.arch} · ${diagnostics.go_version})`}
+                      className="mt-0.5 truncate font-mono font-semibold text-[var(--ink-primary)]"
+                    >
+                      {diagnostics.bridge_version || '未知'}
+                    </div>
+                  </div>
+                  <div className="min-w-0 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5">
+                    <div className="text-[10px] text-[var(--ink-faint)]">运行状态</div>
+                    <div
+                      className={`mt-0.5 truncate font-semibold ${
+                        diagnostics.agy_ready ? 'text-[var(--ok)]' : 'text-[var(--warn)]'
+                      }`}
+                    >
+                      {diagnostics.agy_ready ? 'agy 就绪' : 'agy 启动中'}
+                    </div>
+                  </div>
+                  <div className="min-w-0 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5">
+                    <div className="text-[10px] text-[var(--ink-faint)]">运行时长</div>
+                    <div className="mt-0.5 truncate font-mono tabular-nums font-semibold text-[var(--ink-primary)]">
+                      {formatUptimeConcise(diagnostics.uptime_sec)}
+                    </div>
+                  </div>
+                  <div className="min-w-0 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5">
+                    <div className="text-[10px] text-[var(--ink-faint)]">数据库纪元</div>
+                    <div
+                      title={diagnostics.db_epoch || ''}
+                      className="mt-0.5 truncate font-mono text-[var(--ink-primary)]"
+                    >
+                      {diagnostics.db_epoch ? diagnostics.db_epoch.slice(0, 8) : '—'}
+                    </div>
+                  </div>
+                  <div className="min-w-0 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5">
+                    <div className="text-[10px] text-[var(--ink-faint)]">预热池摘要</div>
+                    <div className="mt-0.5 truncate text-[var(--ink-primary)]">
+                      {formatDiagWarmPool(diagnostics.warm_pool)}
+                    </div>
+                  </div>
+                  <div className="min-w-0 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5">
+                    <div className="text-[10px] text-[var(--ink-faint)]">代理模式（已脱敏）</div>
+                    <div
+                      title={
+                        diagnostics.proxy?.https_proxy ||
+                        diagnostics.proxy?.http_proxy ||
+                        diagnostics.proxy?.manual_url ||
+                        ''
+                      }
+                      className="mt-0.5 truncate text-[var(--ink-primary)]"
+                    >
+                      {formatDiagProxyMode(diagnostics.proxy?.mode, diagnostics.proxy?.enabled)}
+                    </div>
+                  </div>
+                  <div className="min-w-0 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5">
+                    <div className="text-[10px] text-[var(--ink-faint)]">SQLite / WAL</div>
+                    <div className="mt-0.5 truncate font-mono tabular-nums text-[var(--ink-primary)]">
+                      {diagnostics.sqlite
+                        ? `${formatBytes(diagnostics.sqlite.db_bytes)} / ${formatBytes(diagnostics.sqlite.wal_bytes)}`
+                        : '—'}
+                    </div>
+                  </div>
+                  <div className="min-w-0 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5">
+                    <div className="text-[10px] text-[var(--ink-faint)]">WS 连接数</div>
+                    <div className="mt-0.5 truncate font-mono tabular-nums font-semibold text-[var(--ink-primary)]">
+                      {diagnostics.ws_clients}
+                    </div>
+                  </div>
+                  <div className="min-w-0 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5">
+                    <div className="text-[10px] text-[var(--ink-faint)]">会话 / 事件 / 待审批</div>
+                    <div className="mt-0.5 truncate font-mono tabular-nums text-[var(--ink-primary)]">
+                      {diagnostics.sqlite
+                        ? `${diagnostics.sqlite.session_count} / ${diagnostics.sqlite.event_count} / ${diagnostics.sqlite.pending_permissions}`
+                        : '—'}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="mt-2 text-[10.5px] text-[var(--ink-faint)]">
+                已自动脱敏，不含令牌、代理密码或凭据信息
+              </div>
+            </div>
+
             {remoteServers.length > 0 && (
               <div className="space-y-1.5">
                 <div className="text-[11.5px] font-medium text-[var(--ink-muted)]">
@@ -421,7 +688,7 @@ export function SettingsModal() {
                     </div>
                     <button
                       type="button"
-                      aria-label={`Remove remote server ${srv.name}`}
+                      aria-label={`移除远程节点 ${srv.name}`}
                       onClick={() => void removeRemoteServer(srv.id)}
                       className="rounded-lg p-1.5 text-[var(--ink-muted)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
                     >
@@ -448,7 +715,7 @@ export function SettingsModal() {
                 </div>
                 <ToggleSwitch
                   checked={preferences.close_to_tray}
-                  label="Close to tray"
+                  label="关闭窗口时最小化到系统托盘"
                   onChange={(v) => void updatePreferences({ close_to_tray: v })}
                 />
               </div>
@@ -463,14 +730,14 @@ export function SettingsModal() {
                 </div>
                 <ToggleSwitch
                   checked={preferences.launch_at_login}
-                  label="Launch at login"
+                  label="开机自启动"
                   onChange={(v) => void updatePreferences({ launch_at_login: v })}
                 />
               </div>
               <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-2">
                 <div className="pr-3">
                   <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">
-                    后台任务提示音 (Sound Cues)
+                    后台任务提示音
                   </div>
                   <div className="text-[11px] text-[var(--ink-muted)]">
                     后台对话完成、失败或收到权限审批请求时播放轻柔提示音
@@ -489,7 +756,7 @@ export function SettingsModal() {
                   </button>
                   <ToggleSwitch
                     checked={soundCueEnabled}
-                    label="Background Sound Cues"
+                    label="后台任务提示音"
                     onChange={(v) => setSoundCueEnabled(v)}
                   />
                 </div>
@@ -510,7 +777,7 @@ export function SettingsModal() {
                 </div>
                 <ToggleSwitch
                   checked={globalAutoApprove}
-                  label="Auto-Approve All Permissions"
+                  label="全局自动批准全部权限"
                   onChange={(v) => {
                     if (v) {
                       setConfirmAutoApprove(true);

@@ -1,10 +1,16 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
+  Activity,
+  Archive,
+  ArchiveRestore,
   AtSign,
   Blocks,
+  CheckCheck,
   ClipboardCopy,
+  Download,
   FileCode2,
   FileDiff,
+  FileJson,
   FolderOpen,
   FolderPlus,
   Gauge,
@@ -20,6 +26,8 @@ import {
   Moon,
   PanelLeft,
   PanelRight,
+  Pin,
+  PinOff,
   Plus,
   QrCode,
   RefreshCw,
@@ -35,8 +43,10 @@ import {
   TerminalSquare,
   Users,
 } from 'lucide-react';
+import { BridgeApiError, bridgeClient } from '../../api/bridgeClient';
 import { fuzzyMatch } from '../../lib/fuzzy';
 import { useImeComposition } from '../../lib/ime';
+import { useFocusTrap } from '../../lib/useFocusTrap';
 import {
   formatChordTokens,
   isMacPlatform,
@@ -44,6 +54,8 @@ import {
   type ShortcutId,
 } from '../../lib/keybindings';
 import { expandPromptSnippet, loadPromptSnippets } from '../../lib/promptSnippets';
+import { downloadSessionExport } from '../../lib/sessionExport';
+import { isSessionUnread } from '../../lib/threadStatus';
 import {
   deriveSessionWorktreePath,
   formatWorktreeSlug,
@@ -103,11 +115,26 @@ const TRANSCRIPT_SEARCH_DEBOUNCE_MS = 200;
 const MODE_ORDER: readonly PaletteMode[] = ['all', 'commands', 'files', 'sessions'];
 
 const MODE_CHIPS: readonly { id: PaletteMode; label: string; prefix?: string }[] = [
-  { id: 'all', label: 'All' },
-  { id: 'commands', label: 'Commands', prefix: '>' },
-  { id: 'files', label: 'Files', prefix: '@' },
-  { id: 'sessions', label: 'Sessions', prefix: '#' },
+  { id: 'all', label: '全部' },
+  { id: 'commands', label: '命令', prefix: '>' },
+  { id: 'files', label: '文件', prefix: '@' },
+  { id: 'sessions', label: '对话', prefix: '#' },
 ];
+
+function formatSessionStatusZh(status: string): string {
+  switch (status) {
+    case 'running':
+      return '运行中';
+    case 'waiting_permission':
+      return '待审批';
+    case 'error':
+      return '失败';
+    case 'idle':
+      return '空闲';
+    default:
+      return status;
+  }
+}
 
 function HighlightedText({ text, matches }: { text: string; matches: readonly number[] }) {
   if (!matches.length) return <>{text}</>;
@@ -224,10 +251,15 @@ export function CommandPalette({
   const setTerminalOpen = useAppStore((s) => s.setTerminalOpen);
   const cancelActiveTurn = useAppStore((s) => s.cancelActiveTurn);
   const forkSession = useAppStore((s) => s.forkSession);
+  const patchSessionMeta = useAppStore((s) => s.patchSessionMeta);
+  const markSessionRead = useAppStore((s) => s.markSessionRead);
+  const fetchSessionItemsForExport = useAppStore((s) => s.fetchSessionItemsForExport);
   const sendPrompt = useAppStore((s) => s.sendPrompt);
   const insertComposerReference = useAppStore((s) => s.insertComposerReference);
   const focusComposer = useAppStore((s) => s.focusComposer);
   const pushToast = useAppStore((s) => s.pushToast);
+  const demoMode = useAppStore((s) => s.demoMode);
+  const unreadBySession = useAppStore((s) => s.unreadBySession);
 
   const [mode, setMode] = useState<PaletteMode>(initialMode);
   const [query, setQuery] = useState('');
@@ -237,11 +269,14 @@ export function CommandPalette({
   const snippets = useMemo(() => loadPromptSnippets(), []);
   const remoteSearchAttemptRef = useRef(0);
 
+  const dialogRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const itemRefs = useRef(new Map<number, HTMLButtonElement>());
   const navOriginRef = useRef<'keyboard' | 'pointer'>('keyboard');
   const paletteIme = useImeComposition();
   const isMac = useMemo(() => isMacPlatform(), []);
+
+  useFocusTrap(dialogRef, true);
 
   useEffect(() => {
     setMode(initialMode);
@@ -319,10 +354,10 @@ export function CommandPalette({
       out.push({
         id: `perm_jump_${firstPerm.req_id}`,
         bucket: 'commands',
-        group: 'Approval',
-        label: `Jump to Pending Approval (${pendingPermissions.length})`,
+        group: '待审批',
+        label: `跳至待审批请求（${pendingPermissions.length}）`,
         detail: `${firstPerm.tool_name}: ${firstPerm.command_or_path || firstPerm.title}`,
-        keywords: 'permission approve 审批 授权 权限',
+        keywords: 'jump pending permission approve approval 审批 授权 权限',
         badgeTone: 'warn',
         icon: ShieldAlert,
         run: () => {
@@ -337,10 +372,10 @@ export function CommandPalette({
       {
         id: 'act_new_thread',
         bucket: 'commands',
-        group: 'Actions',
-        label: 'New Thread',
-        detail: 'Start a fresh conversation · 新建对话',
-        keywords: 'new chat draft 新聊天 新建',
+        group: '操作',
+        label: '新建对话',
+        detail: '在当前工作区开始一条新对话',
+        keywords: 'new thread chat draft clear 新聊天 新建 对话',
         shortcutId: 'session.new',
         icon: Plus,
         run: () => {
@@ -351,20 +386,20 @@ export function CommandPalette({
       {
         id: 'act_new_thread_options',
         bucket: 'commands',
-        group: 'Actions',
-        label: 'New Thread with Options (Sandbox / Dirs)',
-        detail: 'Configure pool and additional directories · 高级新建选项',
-        keywords: 'sandbox workspace directory 高级 沙箱',
+        group: '操作',
+        label: '新建对话（高级选项）',
+        detail: '配置工作区、Git Worktree、Sandbox 与附加目录',
+        keywords: 'new thread options sandbox worktree workspace directory 高级 沙箱 目录',
         icon: SlidersHorizontal,
         run: () => setActiveModal('new-session'),
       },
       {
         id: 'act_focus_composer',
         bucket: 'commands',
-        group: 'Actions',
-        label: 'Focus Prompt Composer',
-        detail: 'Jump cursor to the prompt input · 聚焦输入框',
-        keywords: 'input prompt focus 输入框',
+        group: '操作',
+        label: '聚焦提示词输入框',
+        detail: '将光标定位到输入框',
+        keywords: 'input prompt composer focus 输入框 聚焦',
         shortcutId: 'composer.focus',
         icon: MessageSquare,
         run: () => {
@@ -384,10 +419,10 @@ export function CommandPalette({
       {
         id: 'act_focus_sidebar_filter',
         bucket: 'commands',
-        group: 'Actions',
-        label: 'Filter Sidebar Threads',
-        detail: 'Focus the thread filter search box · 筛选侧边栏对话',
-        keywords: 'search filter sidebar threads 筛选 搜索',
+        group: '操作',
+        label: '筛选侧边栏对话',
+        detail: '聚焦侧边栏的对话搜索框',
+        keywords: 'search filter sidebar threads clear 筛选 搜索 侧边栏',
         shortcutId: 'sidebar.filter',
         icon: Search,
         run: () => {
@@ -400,10 +435,10 @@ export function CommandPalette({
       {
         id: 'act_open_folder',
         bucket: 'commands',
-        group: 'Actions',
-        label: 'Open Local Folder',
-        detail: 'Add a workspace directory on This PC · 打开本地文件夹',
-        keywords: 'project directory workspace 项目 文件夹',
+        group: '操作',
+        label: '打开本地文件夹',
+        detail: '添加此电脑上的工作区目录',
+        keywords: 'open local folder project directory workspace 项目 文件夹 工作区',
         icon: FolderPlus,
         run: () => {
           setActiveModal(null);
@@ -412,15 +447,22 @@ export function CommandPalette({
       }
     );
 
+    const activeServer = servers.find((s) => s.id === activeServerId) ?? null;
+
     if (activeSession) {
+      const activeKey = sessionKey(activeServerId, activeSession.session_id);
+      const activeUnreadSet = unreadBySession[activeKey]
+        ? new Set([activeSession.session_id])
+        : undefined;
+
       if (activeSession.status === 'running') {
         out.push({
           id: 'act_cancel_turn',
           bucket: 'commands',
-          group: 'Session',
-          label: 'Stop Active Turn',
-          detail: 'Cancel the currently streaming response · 停止当前生成',
-          keywords: 'cancel abort stop 停止 取消',
+          group: '会话',
+          label: '停止当前生成',
+          detail: '中止正在流式输出的回复',
+          keywords: 'cancel abort stop active turn 停止 取消 生成',
           badgeTone: 'warn',
           icon: Square,
           run: () => {
@@ -430,14 +472,60 @@ export function CommandPalette({
         });
       }
 
+      if (isSessionUnread(activeSession, activeUnreadSet)) {
+        out.push({
+          id: 'act_mark_read',
+          bucket: 'commands',
+          group: '会话',
+          label: '标记当前对话为已读',
+          detail: '清除未读状态并同步已读游标',
+          keywords: 'mark read unread clear cursor 已读 未读',
+          icon: CheckCheck,
+          run: () => {
+            setActiveModal(null);
+            void markSessionRead(activeServerId, activeSession.session_id, { immediate: true });
+          },
+        });
+      }
+
       out.push(
+        {
+          id: 'act_toggle_pin',
+          bucket: 'commands',
+          group: '会话',
+          label: activeSession.pinned ? '取消置顶当前对话' : '置顶当前对话',
+          detail: activeSession.pinned ? '从侧边栏置顶区移回项目分组' : '固定在侧边栏顶部便于快速访问',
+          keywords: 'pin unpin thread favorite 置顶 取消置顶',
+          icon: activeSession.pinned ? PinOff : Pin,
+          run: () => {
+            setActiveModal(null);
+            void patchSessionMeta(activeServerId, activeSession.session_id, {
+              pinned: !activeSession.pinned,
+            });
+          },
+        },
+        {
+          id: 'act_toggle_archive',
+          bucket: 'commands',
+          group: '会话',
+          label: activeSession.archived ? '取消归档当前对话' : '归档当前对话',
+          detail: activeSession.archived ? '恢复到侧边栏活跃对话列表' : '移入侧边栏底部已归档分组',
+          keywords: 'archive unarchive thread hide 归档 取消归档',
+          icon: activeSession.archived ? ArchiveRestore : Archive,
+          run: () => {
+            setActiveModal(null);
+            void patchSessionMeta(activeServerId, activeSession.session_id, {
+              archived: !activeSession.archived,
+            });
+          },
+        },
         {
           id: 'act_fork_session',
           bucket: 'commands',
-          group: 'Session',
-          label: 'Fork Current Thread',
-          detail: 'Create an independent branch from this conversation · 分支当前对话',
-          keywords: 'branch fork clone 分支 复制',
+          group: '会话',
+          label: '分支当前对话',
+          detail: '基于当前对话创建一条独立分支',
+          keywords: 'branch fork clone checkpoint thread 分支 复制 检查点',
           icon: GitFork,
           run: () => {
             setActiveModal(null);
@@ -447,10 +535,10 @@ export function CommandPalette({
         {
           id: 'act_compact_session',
           bucket: 'commands',
-          group: 'Session',
-          label: 'Compact Thread Context (/compact)',
-          detail: 'Summarize conversation history to free context window · 压缩上下文',
-          keywords: 'compact context summarize 压缩 上下文',
+          group: '会话',
+          label: '压缩对话上下文 (/compact)',
+          detail: '总结历史内容以释放上下文窗口',
+          keywords: 'compact context summarize clear 压缩 上下文 清理',
           icon: Minimize2,
           run: () => {
             setActiveModal(null);
@@ -458,26 +546,73 @@ export function CommandPalette({
           },
         },
         {
+          id: 'act_export_markdown',
+          bucket: 'commands',
+          group: '会话',
+          label: '导出 Markdown (.md)',
+          detail: '优先从服务端导出完整对话历史为 Markdown 文件',
+          keywords: 'export markdown md download transcript session 导出 对话 记录',
+          icon: Download,
+          run: () => {
+            const targetSess = activeSession;
+            const localItems = useAppStore.getState().chatItemsBySession[activeKey] ?? [];
+            setActiveModal(null);
+            void downloadSessionExport({
+              server: activeServer,
+              demoMode,
+              session: targetSess,
+              localItems,
+              loadLocalItems: () =>
+                fetchSessionItemsForExport(activeServerId, targetSess.session_id),
+              format: 'markdown',
+              pushToast,
+            });
+          },
+        },
+        {
+          id: 'act_export_json',
+          bucket: 'commands',
+          group: '会话',
+          label: '导出 JSON (.json)',
+          detail: '优先从服务端导出完整对话历史为 JSON 文件',
+          keywords: 'export json download transcript session 导出 对话 记录',
+          icon: FileJson,
+          run: () => {
+            const targetSess = activeSession;
+            const localItems = useAppStore.getState().chatItemsBySession[activeKey] ?? [];
+            setActiveModal(null);
+            void downloadSessionExport({
+              server: activeServer,
+              demoMode,
+              session: targetSess,
+              localItems,
+              loadLocalItems: () =>
+                fetchSessionItemsForExport(activeServerId, targetSess.session_id),
+              format: 'json',
+              pushToast,
+            });
+          },
+        },
+        {
           id: 'act_copy_transcript',
           bucket: 'commands',
-          group: 'Session',
-          label: 'Copy Thread Transcript (Markdown)',
-          detail: 'Copy active conversation to clipboard · 复制对话记录',
-          keywords: 'copy export markdown transcript 复制 导出',
+          group: '会话',
+          label: '复制对话记录 (Markdown)',
+          detail: '将当前对话内容复制到剪贴板',
+          keywords: 'copy export markdown transcript thread 复制 导出 对话 记录',
           icon: ClipboardCopy,
           run: () => {
-            const key = sessionKey(activeServerId, activeSession.session_id);
-            const items = useAppStore.getState().chatItemsBySession[key] ?? [];
+            const items = useAppStore.getState().chatItemsBySession[activeKey] ?? [];
             const md = exportSessionAsMarkdown(activeSession, items);
             setActiveModal(null);
             if (navigator.clipboard?.writeText) {
               void navigator.clipboard
                 .writeText(md)
-                .then(() => pushToast({ kind: 'success', title: 'Thread transcript copied' }))
+                .then(() => pushToast({ kind: 'success', title: '已复制对话记录' }))
                 .catch((err) =>
                   pushToast({
                     kind: 'error',
-                    title: 'Failed to copy transcript',
+                    title: '复制对话记录失败',
                     detail: (err as Error).message,
                   })
                 );
@@ -487,10 +622,10 @@ export function CommandPalette({
         {
           id: 'act_copy_session_id',
           bucket: 'commands',
-          group: 'Session',
-          label: 'Copy Active Session ID',
+          group: '会话',
+          label: '复制当前会话 ID',
           detail: activeSession.session_id,
-          keywords: 'copy session id uuid 复制 会话',
+          keywords: 'copy active session id uuid 复制 会话',
           icon: Hash,
           run: () => {
             const sid = activeSession.session_id;
@@ -498,7 +633,7 @@ export function CommandPalette({
             if (navigator.clipboard?.writeText) {
               void navigator.clipboard
                 .writeText(sid)
-                .then(() => pushToast({ kind: 'success', title: 'Session ID copied', detail: sid }))
+                .then(() => pushToast({ kind: 'success', title: '已复制会话 ID', detail: sid }))
                 .catch(() => {});
             }
           },
@@ -508,10 +643,10 @@ export function CommandPalette({
       out.push({
         id: 'act_toggle_draft_sandbox',
         bucket: 'commands',
-        group: 'Draft',
-        label: draftSandbox ? 'Disable Draft Sandbox (--sandbox)' : 'Enable Draft Sandbox (--sandbox)',
-        detail: 'Toggle isolated sandbox pool for the next new thread · 切换沙箱模式',
-        keywords: 'sandbox pool isolation 沙箱',
+        group: '草稿',
+        label: draftSandbox ? '关闭草稿 Sandbox 模式 (--sandbox)' : '开启草稿 Sandbox 模式 (--sandbox)',
+        detail: '为下一条新建对话切换隔离的 Sandbox 进程池',
+        keywords: 'enable disable draft sandbox pool isolation 沙箱 隔离 草稿',
         badgeTone: draftSandbox ? 'accent' : undefined,
         icon: Shield,
         run: () => {
@@ -526,10 +661,10 @@ export function CommandPalette({
       {
         id: 'act_toggle_sidebar',
         bucket: 'commands',
-        group: 'View',
-        label: sidebarCollapsed ? 'Expand Sidebar' : 'Collapse Sidebar',
-        detail: 'Toggle the threads & projects sidebar · 切换侧边栏',
-        keywords: 'sidebar panel nav 侧边栏',
+        group: '视图',
+        label: sidebarCollapsed ? '展开侧边栏' : '收起侧边栏',
+        detail: '显示或隐藏对话与项目侧边栏',
+        keywords: 'expand collapse toggle sidebar panel nav 侧边栏',
         shortcutId: 'sidebar.toggle',
         icon: PanelLeft,
         run: () => {
@@ -540,10 +675,10 @@ export function CommandPalette({
       {
         id: 'act_toggle_terminal',
         bucket: 'commands',
-        group: 'View',
-        label: terminalOpen ? 'Hide Interactive Terminal' : 'Open Interactive Terminal',
-        detail: 'ConPTY shells stay alive while hidden · 切换终端',
-        keywords: 'terminal shell powershell cmd conpty 终端',
+        group: '视图',
+        label: terminalOpen ? '隐藏交互式终端' : '打开交互式终端',
+        detail: '隐藏后 ConPTY Terminal 会话仍保持运行',
+        keywords: 'open hide toggle interactive terminal shell powershell cmd conpty 终端',
         shortcutId: 'terminal.toggle',
         icon: TerminalSquare,
         run: () => {
@@ -554,10 +689,10 @@ export function CommandPalette({
       {
         id: 'act_toggle_inspector',
         bucket: 'commands',
-        group: 'View',
-        label: rightPaneOpen ? 'Hide Right Inspector Pane' : 'Open Right Inspector Pane',
-        detail: 'Diff · Files & Git · Swarm · 切换右侧检查器',
-        keywords: 'inspector right pane 检查器',
+        group: '视图',
+        label: rightPaneOpen ? '隐藏右侧检查器' : '打开右侧检查器',
+        detail: 'Diff · 文件与 Git · Swarm',
+        keywords: 'open hide toggle inspector right pane 检查器',
         shortcutId: 'inspector.toggle',
         icon: PanelRight,
         run: () => {
@@ -568,10 +703,10 @@ export function CommandPalette({
       {
         id: 'act_inspector_diff',
         bucket: 'commands',
-        group: 'Inspector',
-        label: 'Open Diff Inspector',
-        detail: 'Review staged & unstaged workspace changes · 查看 Diff',
-        keywords: 'git diff changes 变更 差异',
+        group: '检查器',
+        label: '打开 Diff 变更视图',
+        detail: '查看当前工作区已暂存与未暂存改动',
+        keywords: 'open git diff inspector changes staged unstaged checkpoint 变更 差异 改动',
         shortcutId: 'inspector.diff',
         icon: FileDiff,
         run: () => {
@@ -582,10 +717,10 @@ export function CommandPalette({
       {
         id: 'act_inspector_files',
         bucket: 'commands',
-        group: 'Inspector',
-        label: 'Open Files & Git Inspector',
-        detail: 'Browse workspace files, git status, and commit log · 文件与 Git',
-        keywords: 'files tree git log status 文件 历史',
+        group: '检查器',
+        label: '打开文件与 Git 检查器',
+        detail: '浏览工作区文件树、Git 状态、Worktree 与提交历史',
+        keywords: 'open files tree git log status worktree 文件 历史 目录',
         shortcutId: 'inspector.files',
         icon: FolderOpen,
         run: () => {
@@ -596,10 +731,10 @@ export function CommandPalette({
       {
         id: 'act_inspector_git',
         bucket: 'commands',
-        group: 'Inspector',
-        label: 'Open Git Status & History',
-        detail: 'Inspect staged changes, commits, and quick git actions · Git 状态与提交',
-        keywords: 'git status commit log stage branches 历史 提交',
+        group: '检查器',
+        label: '打开 Git 状态与历史',
+        detail: '查看暂存改动、分支切换、Worktree 与最近提交',
+        keywords: 'open git status history commit log stage branches worktree 历史 提交 分支',
         shortcutId: 'inspector.git',
         icon: FolderOpen,
         run: () => {
@@ -610,10 +745,10 @@ export function CommandPalette({
       {
         id: 'act_inspector_swarm',
         bucket: 'commands',
-        group: 'Inspector',
-        label: 'Open Swarm & Subagents Inspector',
-        detail: 'Inspect active subagents and swarm message board · Swarm 面板',
-        keywords: 'swarm subagent workers board 协作',
+        group: '检查器',
+        label: '打开 Swarm 协作面板',
+        detail: '查看活跃子代理与 Swarm 消息板',
+        keywords: 'open swarm subagent subagents workers board 协作 子代理',
         shortcutId: 'inspector.swarm',
         icon: Users,
         run: () => {
@@ -624,14 +759,14 @@ export function CommandPalette({
       {
         id: 'act_refresh_inspector',
         bucket: 'commands',
-        group: 'Inspector',
-        label: 'Refresh Right Inspector',
-        detail: 'Reload Git diff, status, and workspace file tree · 刷新检查器',
-        keywords: 'refresh reload git 刷新',
+        group: '检查器',
+        label: '刷新右侧检查器',
+        detail: '重新加载 Git Diff、状态与工作区文件索引',
+        keywords: 'refresh reload right inspector git files 刷新 检查器',
         icon: RefreshCw,
         run: () => {
           setActiveModal(null);
-          void refreshRightPane();
+          void refreshRightPane({ refreshFiles: true });
         },
       }
     );
@@ -641,10 +776,10 @@ export function CommandPalette({
       {
         id: 'act_theme_light',
         bucket: 'commands',
-        group: 'Appearance',
-        label: 'Switch to Soft Light Theme',
-        detail: '浅色主题',
-        keywords: 'theme light 浅色',
+        group: '外观',
+        label: '切换为浅色主题',
+        detail: '柔和浅色界面外观',
+        keywords: 'switch soft theme light appearance 浅色 主题 外观',
         icon: Sun,
         run: () => {
           void setTheme('light');
@@ -654,10 +789,10 @@ export function CommandPalette({
       {
         id: 'act_theme_dark',
         bucket: 'commands',
-        group: 'Appearance',
-        label: 'Switch to Warm Dark Theme',
-        detail: '深色主题',
-        keywords: 'theme dark 深色',
+        group: '外观',
+        label: '切换为深色主题',
+        detail: '暖调深色界面外观',
+        keywords: 'switch warm theme dark appearance 深色 主题 外观',
         icon: Moon,
         run: () => {
           void setTheme('dark');
@@ -667,10 +802,10 @@ export function CommandPalette({
       {
         id: 'act_theme_system',
         bucket: 'commands',
-        group: 'Appearance',
-        label: 'Follow System Theme',
-        detail: '跟随系统外观',
-        keywords: 'theme system auto 系统',
+        group: '外观',
+        label: '跟随系统主题',
+        detail: '自动同步操作系统浅色/深色设置',
+        keywords: 'follow theme system auto appearance 系统 主题 外观',
         icon: Laptop,
         run: () => {
           void setTheme('system');
@@ -684,10 +819,10 @@ export function CommandPalette({
       {
         id: 'act_shortcuts',
         bucket: 'commands',
-        group: 'Panels',
-        label: 'Open Keyboard Shortcuts Cheatsheet',
-        detail: 'View all navigation, inspector, and composer shortcuts · 快捷键速查表',
-        keywords: 'shortcuts keys hotkeys cheatsheet help 快捷键 帮助',
+        group: '面板',
+        label: '打开快捷键速查表',
+        detail: '查看导航、检查器与输入框的全部快捷键',
+        keywords: 'open keyboard shortcuts keys hotkeys cheatsheet help 快捷键 帮助',
         shortcutId: 'shortcuts.open',
         icon: Keyboard,
         run: () => {
@@ -698,43 +833,94 @@ export function CommandPalette({
       {
         id: 'act_ecosystem',
         bucket: 'commands',
-        group: 'Panels',
-        label: 'Open Ecosystem (MCP / Plugins / Agents)',
-        detail: 'MCP 与扩展插件管理',
-        keywords: 'mcp plugins agents extensions 扩展 插件',
+        group: '面板',
+        label: '打开 MCP 与扩展',
+        detail: '管理官方 agy mcp、插件与代理',
+        keywords: 'open ecosystem mcp plugins agents extensions 扩展 插件 代理',
         icon: Blocks,
         run: () => setActiveModal('ecosystem'),
       },
       {
         id: 'act_quota',
         bucket: 'commands',
-        group: 'Panels',
-        label: 'Open Quota & AI Credits',
-        detail: '配额与用量',
-        keywords: 'usage credits quota 配额 用量',
+        group: '面板',
+        label: '打开配额与 AI Credits',
+        detail: '查看订阅方案与当前剩余配额',
+        keywords: 'open usage credits quota 配额 用量 余额',
         icon: Gauge,
         run: () => setActiveModal('quota'),
       },
       {
         id: 'act_pairing_qr',
         bucket: 'commands',
-        group: 'Panels',
-        label: 'Show Mobile Pairing QR Code',
-        detail: '手机配对二维码',
-        keywords: 'qr mobile android pair 二维码 配对',
+        group: '面板',
+        label: '显示手机配对二维码',
+        detail: '使用 Tern Android 端扫码直连此电脑',
+        keywords: 'show mobile pairing qr code android pair 二维码 配对 手机',
         icon: QrCode,
         run: () => setActiveModal('pairing-qr'),
       },
       {
         id: 'act_settings',
         bucket: 'commands',
-        group: 'Panels',
-        label: 'Open Settings & Proxy Configuration',
-        detail: '设置与代理配置',
-        keywords: 'settings proxy preferences 设置 代理',
+        group: '面板',
+        label: '打开设置与代理配置',
+        detail: '配置 Proxy、外观主题、常用片段、Bridge 与远程节点',
+        keywords: 'open settings proxy preferences snippets config 设置 代理 片段 配置',
         shortcutId: 'settings.open',
         icon: Settings,
         run: () => setActiveModal('settings'),
+      },
+      {
+        id: 'act_copy_diagnostics',
+        bucket: 'commands',
+        group: '面板',
+        label: '复制系统诊断',
+        detail: '获取已脱敏的 Bridge 运行诊断 JSON 并复制到剪贴板',
+        keywords: 'copy diagnostics debug health status json bridge 诊断 调试 健康 状态 复制',
+        icon: Activity,
+        run: () => {
+          setActiveModal(null);
+          if (demoMode) {
+            pushToast({ kind: 'info', title: '演示模式下无实时系统诊断数据' });
+            return;
+          }
+          if (!activeServer?.baseUrl) {
+            pushToast({ kind: 'error', title: '当前未连接到可用节点' });
+            return;
+          }
+          void bridgeClient
+            .getDiagnostics({
+              id: activeServer.id,
+              baseUrl: activeServer.baseUrl,
+              token: activeServer.token,
+              bypassProxy: activeServer.bypassProxy,
+            })
+            .then(async (snap) => {
+              await navigator.clipboard.writeText(JSON.stringify(snap, null, 2));
+              pushToast({ kind: 'success', title: '已复制系统诊断 JSON' });
+            })
+            .catch((err) => {
+              const status =
+                err instanceof BridgeApiError
+                  ? err.status
+                  : typeof (err as { status?: unknown })?.status === 'number'
+                    ? (err as { status: number }).status
+                    : 0;
+              if (status === 404 || status === 405 || status === 501) {
+                pushToast({
+                  kind: 'warning',
+                  title: '当前 Bridge 版本暂不支持系统诊断接口',
+                });
+              } else {
+                pushToast({
+                  kind: 'error',
+                  title: '复制系统诊断失败',
+                  detail: (err as Error)?.message,
+                });
+              }
+            });
+        },
       }
     );
 
@@ -784,10 +970,10 @@ export function CommandPalette({
       out.push({
         id: `snippet_${snip.id}`,
         bucket: 'commands',
-        group: 'Snippets',
+        group: '常用片段',
         label: `/${snip.trigger} · ${snip.title}`,
         detail: snip.body,
-        keywords: `snippet prompt template 片段 ${snip.trigger} ${snip.title}`,
+        keywords: `snippet snippets prompt template 片段 ${snip.trigger} ${snip.title}`,
         badgeTone: 'accent',
         icon: Sparkles,
         run: () => {
@@ -813,10 +999,10 @@ export function CommandPalette({
       out.push({
         id: `srv_${srv.id}`,
         bucket: 'commands',
-        group: 'Machines',
-        label: srv.isLocal ? 'Switch to This PC (Local)' : `Switch to ${srv.name}`,
+        group: '设备',
+        label: srv.isLocal ? '切换到此电脑（本地）' : `切换到 ${srv.name}`,
         detail: srv.remoteUrl || srv.baseUrl,
-        keywords: `machine server remote ${srv.name}`,
+        keywords: `switch machine server remote local this pc ${srv.name} 设备 切换 本地`,
         icon: srv.isLocal ? Monitor : Server,
         run: () => {
           setActiveModal(null);
@@ -830,10 +1016,10 @@ export function CommandPalette({
       out.push({
         id: `proj_${proj.id}`,
         bucket: 'commands',
-        group: 'Workspaces',
+        group: '工作区',
         label: proj.name,
         detail: proj.git_branch ? `${proj.path} · ${proj.git_branch}` : proj.path,
-        keywords: `workspace project folder ${proj.git_branch || ''}`,
+        keywords: `workspace project folder ${proj.git_branch || ''} 工作区 项目`,
         icon: FolderOpen,
         run: () => {
           setProjectFilter(proj.id);
@@ -854,20 +1040,20 @@ export function CommandPalette({
         const wtPath = deriveSessionWorktreePath(sess, proj?.path);
         const wtSlug = formatWorktreeSlug(wtPath, { stripWorktreePrefix: true });
         const detailParts = [
-          srv.isLocal ? 'This PC' : srv.name,
+          srv.isLocal ? '此电脑' : srv.name,
           proj?.name || null,
           wtSlug ? `wt:${wtSlug}` : null,
-          sess.archived ? 'Archived' : sess.status,
+          sess.archived ? '已归档' : formatSessionStatusZh(sess.status),
         ].filter(Boolean);
         out.push({
           id: `sess_${srv.id}_${sess.session_id}`,
           bucket: 'sessions',
-          group: sess.archived ? 'Archived' : 'Threads',
-          label: sess.title || `Thread ${sess.session_id.slice(0, 8)}`,
+          group: sess.archived ? '已归档' : '对话',
+          label: sess.title || `对话 ${sess.session_id.slice(0, 8)}`,
           detail: detailParts.join(' · '),
           titleTooltip: wtPath || sess.cwd || undefined,
           archived: Boolean(sess.archived),
-          keywords: `${sess.session_id} ${sess.model || ''} ${sess.pool || ''} ${proj?.name || ''} ${wtSlug} ${sess.cwd || ''}`,
+          keywords: `${sess.session_id} ${sess.model || ''} ${sess.pool || ''} ${proj?.name || ''} ${wtSlug} ${sess.cwd || ''} ${sess.archived ? 'archived 已归档' : 'thread session 对话'}`,
           icon: MessageSquare,
           run: () => {
             setActiveModal(null);
@@ -883,7 +1069,7 @@ export function CommandPalette({
       out.push({
         id: `file_${filePath}`,
         bucket: 'files',
-        group: 'Files',
+        group: '文件',
         label: name,
         detail: dir || filePath,
         keywords: filePath,
@@ -893,8 +1079,8 @@ export function CommandPalette({
           void openProjectFile(filePath, { focusPreview: true });
         },
         secondaryAction: {
-          title: 'Insert @file mention into composer (Shift+Enter)',
-          label: '@mention',
+          title: '在输入框中插入 @文件 引用 (Shift+Enter)',
+          label: '@引用',
           run: () => {
             setActiveModal(null);
             const mention = /\s/.test(filePath) ? `@\`${filePath}\` ` : `@${filePath} `;
@@ -933,7 +1119,12 @@ export function CommandPalette({
     openLocalFolder,
     cancelActiveTurn,
     forkSession,
+    patchSessionMeta,
+    markSessionRead,
+    fetchSessionItemsForExport,
     sendPrompt,
+    demoMode,
+    unreadBySession,
     pushToast,
     setDraftSandbox,
     setSidebarCollapsed,
@@ -1062,7 +1253,7 @@ export function CommandPalette({
         if (hit.match_source === 'title' && localSessionIds.has(hit.session_id)) {
           continue;
         }
-        const label = hit.title || `Thread ${hit.session_id.slice(0, 8)}`;
+        const label = hit.title || `对话 ${hit.session_id.slice(0, 8)}`;
         const snippet = hit.snippet || '';
         const isMsg = hit.match_source === 'message';
         const labelMatches =
@@ -1073,7 +1264,7 @@ export function CommandPalette({
           item: {
             id: `remote_${hit.match_source}_${activeServerId}_${hit.session_id}_${hit.seq}`,
             bucket: 'sessions',
-            group: isMsg ? '消息' : 'Threads',
+            group: isMsg ? '消息' : '对话',
             label,
             detail: snippet || undefined,
             badgeTone: isMsg ? 'accent' : undefined,
@@ -1131,12 +1322,12 @@ export function CommandPalette({
 
   const placeholder =
     effectiveMode === 'files'
-      ? 'Quick open workspace file… (Enter to preview, Shift+Enter to @mention)'
+      ? '快速打开工作区文件…（Enter 预览，Shift+Enter 插入 @引用）'
       : effectiveMode === 'commands'
-        ? 'Run a command, toggle panel, or switch theme…'
+        ? '执行命令、切换面板或更改主题（支持中英文检索）…'
         : effectiveMode === 'sessions'
-          ? 'Jump to a thread across all machines…'
-          : 'Search commands (>), files (@), threads (#), or workspaces…';
+          ? '跨设备搜索并跳转到对话…'
+          : '搜索命令 (>)、文件 (@)、对话 (#) 或工作区…';
 
   return (
     <div
@@ -1146,10 +1337,12 @@ export function CommandPalette({
       }}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
-        aria-label="Command Palette"
-        className="flex w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-popover)]"
+        aria-label="命令面板"
+        className="flex w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-popover)] focus:outline-none"
       >
         {/* Search Input */}
         <div className="flex items-center gap-2.5 border-b border-[var(--border-subtle)] px-4 py-3">
@@ -1157,7 +1350,7 @@ export function CommandPalette({
           <input
             ref={inputRef}
             autoFocus
-            aria-label="Command palette search"
+            aria-label="命令面板搜索"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             {...paletteIme.compositionProps}
@@ -1201,7 +1394,7 @@ export function CommandPalette({
         {/* Mode / Prefix Chips */}
         <div
           role="tablist"
-          aria-label="Palette scope"
+          aria-label="命令面板范围"
           className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]/55 px-3 py-1.5"
         >
           <div className="flex items-center gap-1">
@@ -1234,14 +1427,14 @@ export function CommandPalette({
             })}
           </div>
           <span className="hidden text-[10.5px] text-[var(--ink-faint)] sm:inline">
-            Tab to switch scope
+            按 Tab 切换范围
           </span>
         </div>
 
         {/* Ranked List */}
         <div
           role="listbox"
-          aria-label="Palette results"
+          aria-label="命令面板结果"
           className="max-h-[388px] overflow-y-auto px-1.5 pt-1.5 pb-2.5"
         >
           {rankedItems.map((entry, idx) => {
@@ -1332,7 +1525,7 @@ export function CommandPalette({
                   <button
                     type="button"
                     title={item.secondaryAction.title}
-                    aria-label={`Mention ${item.label}`}
+                    aria-label={`引用 ${item.label}`}
                     onClick={(e) => {
                       e.stopPropagation();
                       item.secondaryAction?.run();
@@ -1349,8 +1542,8 @@ export function CommandPalette({
           {rankedItems.length === 0 && (
             <div className="py-9 text-center text-[12.5px] text-[var(--ink-faint)]">
               {effectiveMode === 'files'
-                ? 'No matching files in the active workspace.'
-                : 'No matching commands, files, or threads.'}
+                ? '当前工作区中没有匹配的文件。'
+                : '没有匹配的命令、文件或对话。'}
             </div>
           )}
         </div>
@@ -1360,8 +1553,8 @@ export function CommandPalette({
           <div className="flex items-center gap-2">
             <span data-testid="palette-result-count">
               {totalMatched > MAX_PALETTE_RESULTS
-                ? `Showing ${rankedItems.length} of ${totalMatched} matches`
-                : `${totalMatched} ${totalMatched === 1 ? 'result' : 'results'}`}
+                ? `显示 ${rankedItems.length} / 共 ${totalMatched} 条匹配`
+                : `共 ${totalMatched} 条结果`}
             </span>
             {remoteSearching && (
               <span className="inline-flex items-center gap-1 text-[10.5px] text-[var(--ink-muted)]">
@@ -1371,10 +1564,10 @@ export function CommandPalette({
             )}
           </div>
           <div className="flex items-center gap-3">
-            <span>↑↓ Navigate</span>
-            <span>↵ Open</span>
-            {effectiveMode === 'files' && <span>⇧↵ @Mention</span>}
-            <span>Tab Scope</span>
+            <span>↑↓ 移动</span>
+            <span>↵ 打开</span>
+            {effectiveMode === 'files' && <span>⇧↵ @引用</span>}
+            <span>Tab 切换范围</span>
           </div>
         </div>
       </div>

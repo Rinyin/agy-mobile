@@ -68,6 +68,30 @@ export interface ThreadActivityContext {
   unreadSessionIds?: ReadonlySet<string>;
 }
 
+export function isSessionUnread(
+  session: SessionSummary,
+  unreadSessionIds?: ReadonlySet<string>
+): boolean {
+  if (unreadSessionIds?.has(session.session_id)) {
+    return true;
+  }
+  if (session.has_unread === true) {
+    return true;
+  }
+  if (session.has_unread === false) {
+    return false;
+  }
+  if (
+    typeof session.latest_seq === 'number' &&
+    typeof session.last_read_seq === 'number' &&
+    session.latest_seq > session.last_read_seq &&
+    session.attention_state === 'unread_done'
+  ) {
+    return true;
+  }
+  return session.attention_state === 'unread_done';
+}
+
 export function resolveThreadActivity(
   session: SessionSummary,
   ctx: ThreadActivityContext = {}
@@ -77,17 +101,20 @@ export function resolveThreadActivity(
   );
   if (
     ctx.pendingPermissionSessionIds?.has(session.session_id) ||
-    (!isParked && session.status === 'waiting_permission')
+    (session.pending_permission_count ?? 0) > 0 ||
+    (!isParked &&
+      (session.status === 'waiting_permission' ||
+        session.attention_state === 'permission_pending'))
   ) {
     return 'approval';
   }
-  if (!isParked && session.status === 'error') {
+  if (!isParked && (session.status === 'error' || session.attention_state === 'error')) {
     return 'failed';
   }
-  if (!isParked && session.status === 'running') {
+  if (!isParked && (session.status === 'running' || session.attention_state === 'running')) {
     return 'running';
   }
-  if (ctx.unreadSessionIds?.has(session.session_id)) {
+  if (isSessionUnread(session, ctx.unreadSessionIds)) {
     return 'unread';
   }
   return 'idle';

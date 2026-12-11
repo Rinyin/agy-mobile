@@ -67,6 +67,50 @@ function workerDotClass(state: string): string {
   return 'bg-[var(--ok)]';
 }
 
+function formatWorkerStateLabel(state: string): string {
+  const norm = (state || '').trim().toLowerCase();
+  switch (norm) {
+    case 'working':
+    case 'running':
+    case 'in_progress':
+      return '运行中';
+    case 'waiting':
+      return '等待中';
+    case 'idle':
+      return '空闲';
+    case 'pending':
+    case 'starting':
+      return '启动中';
+    case 'queued':
+      return '排队中';
+    case 'waiting_permission':
+      return '等待审批';
+    case 'completed':
+    case 'done':
+    case 'finished':
+      return '已完成';
+    case 'killed':
+      return '已终止';
+    case 'stopped':
+      return '已停止';
+    case 'cancelled':
+    case 'canceled':
+      return '已取消';
+    case 'error':
+    case 'failed':
+      return '失败';
+    case 'blocked':
+      return '已阻塞';
+    case 'crashed':
+      return '异常退出';
+    case 'timeout':
+    case 'timed_out':
+      return '已超时';
+    default:
+      return state;
+  }
+}
+
 function countActiveSwarmWorkers(activity: AgentActivity): number {
   const seenIds = new Set<string>();
   let count = 0;
@@ -110,7 +154,11 @@ export function RightPane() {
   if (!rightPaneOpen) return null;
 
   const dirtyCount = gitStatus
-    ? gitStatus.staged.length + gitStatus.unstaged.length + gitStatus.untracked.length
+    ? new Set([
+        ...gitStatus.staged.map((f) => f.path),
+        ...gitStatus.unstaged.map((f) => f.path),
+        ...gitStatus.untracked.map((f) => f.path),
+      ]).size
     : 0;
   const activeSwarmCount = activeActivity
     ? countActiveSwarmWorkers(activeActivity)
@@ -126,7 +174,7 @@ export function RightPane() {
     title?: string;
   }[] = [
     { id: 'diff', label: 'Diff', icon: FileDiff, badge: dirtyCount > 0 ? dirtyCount : undefined },
-    { id: 'files', label: 'Files & Git', icon: FolderOpen },
+    { id: 'files', label: '文件与 Git', icon: FolderOpen },
     {
       id: 'swarm',
       label: 'Swarm',
@@ -143,8 +191,8 @@ export function RightPane() {
       className="flex h-full shrink-0 flex-col overflow-hidden rounded-2xl bg-[var(--bg-canvas)] shadow-[var(--shadow-shell-sheet)]"
     >
       {/* Tab Header */}
-      <div className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-2.5">
-        <div className="flex min-w-0 items-center gap-1">
+      <div className="flex h-11 shrink-0 items-center justify-between gap-1 border-b border-[var(--border-subtle)] px-2.5">
+        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
           {tabs.map((tab) => {
             const Icon = tab.icon;
             const active = rightPaneTab === tab.id;
@@ -178,10 +226,10 @@ export function RightPane() {
 
         <button
           type="button"
-          onClick={() => void refreshRightPane()}
-          title="Refresh Inspector"
-          aria-label="Refresh inspector"
-          className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
+          onClick={() => void refreshRightPane({ refreshFiles: true })}
+          title="刷新检查器"
+          aria-label="刷新检查器"
+          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${rightPaneLoading ? 'animate-spin' : ''}`} />
         </button>
@@ -261,10 +309,9 @@ function SwarmTabView() {
     return (
       <div className="flex h-full flex-col items-center justify-center px-6 text-center text-[12.5px] text-[var(--ink-muted)]">
         <Users className="mb-2 h-7 w-7 text-[var(--ink-faint)]" strokeWidth={1.5} />
-        <p className="m-0 font-medium text-[var(--ink-secondary)]">No active Swarm or Subagents</p>
+        <p className="m-0 font-medium text-[var(--ink-secondary)]">暂无活跃的 Swarm 或子代理</p>
         <p className="mt-1 text-[11.5px] text-[var(--ink-faint)]">
-          Invoke <code className="font-mono">/swarm</code> or subagents in this thread to monitor
-          their roster and message board live.
+          在当前对话中调用 <code className="font-mono">/swarm</code> 或子代理后，可在此实时查看成员列表与消息板。
         </p>
       </div>
     );
@@ -281,7 +328,7 @@ function SwarmTabView() {
       {totalWorkerCount > 0 && (
         <div
           role="group"
-          aria-label="Filter Swarm status"
+          aria-label="筛选 Swarm 状态"
           data-testid="swarm-status-filters"
           className="flex flex-wrap items-center gap-1"
         >
@@ -314,17 +361,17 @@ function SwarmTabView() {
         <section className="space-y-2.5">
           <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[12.5px] font-semibold text-[var(--ink-primary)]">
-                {activity.swarm.title || 'Active Swarm'}
+              <span className="min-w-0 truncate text-[12.5px] font-semibold text-[var(--ink-primary)]">
+                {activity.swarm.title || '当前 Swarm'}
               </span>
               <span
-                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                className={`shrink-0 whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-semibold ${
                   activity.swarm.active
                     ? 'bg-[var(--ok-soft)] text-[var(--ok)]'
                     : 'bg-[var(--bg-surface-subtle)] text-[var(--ink-muted)]'
                 }`}
               >
-                {activity.swarm.active ? 'Live' : 'Settled'}
+                {activity.swarm.active ? '进行中' : '已归档'}
               </span>
             </div>
             {activity.swarm.goal_title && (
@@ -341,12 +388,12 @@ function SwarmTabView() {
 
           {(statusFilter === 'all' || filteredMembers.length > 0) && (
           <div className="space-y-1.5">
-            <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--ink-faint)]">
-              Roster (
+            <div className="text-[10.5px] font-semibold tracking-wider text-[var(--ink-faint)]">
+              成员列表（
               {statusFilter === 'all'
                 ? allMembers.length
                 : `${filteredMembers.length}/${allMembers.length}`}
-              )
+              ）
             </div>
             {filteredMembers.map((m) => {
               const cid = (m.conversation_id || '').trim();
@@ -385,13 +432,13 @@ function SwarmTabView() {
                       <span className="truncate font-mono text-[12px] font-semibold text-[var(--ink-primary)]">
                         @{m.name}
                       </span>
-                      <span className="rounded bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--ink-muted)]">
-                        {m.state}
+                      <span className="shrink-0 whitespace-nowrap rounded bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--ink-muted)]">
+                        {formatWorkerStateLabel(m.state)}
                       </span>
                     </div>
                     {isCurrent ? (
                       <span className="inline-flex shrink-0 items-center rounded-md bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-ink)]">
-                        Current
+                        当前
                       </span>
                     ) : cid ? (
                       <button
@@ -407,7 +454,7 @@ function SwarmTabView() {
                       </button>
                     ) : (
                       <span className="shrink-0 text-[10.5px] text-[var(--ink-faint)]">
-                        No session ID
+                        无会话 ID
                       </span>
                     )}
                   </div>
@@ -426,9 +473,9 @@ function SwarmTabView() {
 
           {activity.swarm.messages.length > 0 && (
             <div className="space-y-1.5">
-              <div className="flex items-center gap-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--ink-faint)]">
+              <div className="flex items-center gap-1 text-[10.5px] font-semibold tracking-wider text-[var(--ink-faint)]">
                 <MessageSquare className="h-3 w-3" />
-                Message Board
+                消息板
               </div>
               {activity.swarm.messages.map((msg) => (
                 <div
@@ -470,13 +517,13 @@ function SwarmTabView() {
       {/* Subagents */}
       {allSubagents.length > 0 && (statusFilter === 'all' || filteredSubagents.length > 0) && (
         <section className="space-y-1.5">
-          <div className="flex items-center gap-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--ink-faint)]">
+          <div className="flex items-center gap-1 text-[10.5px] font-semibold tracking-wider text-[var(--ink-faint)]">
             <Bot className="h-3 w-3" />
-            Subagents (
+            子代理（
             {statusFilter === 'all'
               ? allSubagents.length
               : `${filteredSubagents.length}/${allSubagents.length}`}
-            )
+            ）
           </div>
           {filteredSubagents.map((sub) => {
             const sid = (sub.id || '').trim();
@@ -484,7 +531,7 @@ function SwarmTabView() {
             const canOpen = Boolean(sid && !isCurrent);
             const handleOpenSub = () => {
               if (!canOpen) return;
-              openWorker(sid, sub.role || sub.type_name || 'Subagent', sub.role);
+              openWorker(sid, sub.role || sub.type_name || '子代理', sub.role);
             };
             return (
               <div
@@ -513,12 +560,12 @@ function SwarmTabView() {
                   <div className="flex min-w-0 items-center gap-1.5">
                     <span className={`h-2 w-2 shrink-0 rounded-full ${workerDotClass(sub.status)}`} />
                     <span className="truncate text-[12px] font-semibold text-[var(--ink-primary)]">
-                      {sub.role || sub.type_name || 'Subagent'}
+                      {sub.role || sub.type_name || '子代理'}
                     </span>
                   </div>
                   {isCurrent ? (
                     <span className="inline-flex shrink-0 items-center rounded-md bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-ink)]">
-                      Current
+                      当前
                     </span>
                   ) : sid ? (
                     <button
@@ -534,7 +581,7 @@ function SwarmTabView() {
                     </button>
                   ) : (
                     <span className="shrink-0 text-[10.5px] text-[var(--ink-faint)]">
-                      No session ID
+                      无会话 ID
                     </span>
                   )}
                 </div>
@@ -646,7 +693,7 @@ function ChildTranscriptPanel() {
         <button
           type="button"
           onClick={closeChildInspector}
-          aria-label="Back to Swarm roster"
+          aria-label="返回 Swarm 列表"
           title="返回 Swarm 列表"
           className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
         >
@@ -654,14 +701,14 @@ function ChildTranscriptPanel() {
         </button>
         <span
           className={`h-2 w-2 shrink-0 rounded-full ${
-            isRunning ? 'agy-pulse bg-[var(--accent)]' : memberState === 'killed' || memberState === 'stopped' ? 'bg-[var(--ink-faint)]' : 'bg-[var(--ok)]'
+            isRunning ? 'agy-pulse bg-[var(--accent)]' : workerDotClass(memberState)
           }`}
         />
         <div className="min-w-0 flex-1">
           <div className="truncate font-mono text-[12.5px] font-semibold text-[var(--ink-primary)]">{inspector.title}</div>
           {(inspector.role || memberState) && (
             <div className="truncate text-[10.5px] text-[var(--ink-faint)]">
-              {[inspector.role, memberState].filter(Boolean).join(' · ')}
+              {[inspector.role, memberState ? formatWorkerStateLabel(memberState) : ''].filter(Boolean).join(' · ')}
             </div>
           )}
         </div>
@@ -669,7 +716,7 @@ function ChildTranscriptPanel() {
           type="button"
           disabled={!latestReplyText}
           onClick={() => void handleCopyLatestReply()}
-          aria-label="Copy latest reply"
+          aria-label="复制最新回复"
           title={latestReplyText ? (copiedReply ? '已复制最新回复' : '复制最新回复') : '暂无可复制的回复'}
           className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2 text-[11px] font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)] disabled:cursor-not-allowed disabled:opacity-40"
         >
@@ -688,7 +735,7 @@ function ChildTranscriptPanel() {
         <button
           type="button"
           onClick={() => void refreshChildInspector()}
-          aria-label="Reload subagent transcript"
+          aria-label="重新加载子代理对话"
           title="重新加载"
           className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
         >

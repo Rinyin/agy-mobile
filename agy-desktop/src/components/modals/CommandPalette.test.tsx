@@ -30,28 +30,28 @@ describe('CommandPalette & ShortcutCheatsheetModal integration', () => {
 
     // Ctrl+P opens Command Palette directly in Files scope (lazy-loaded chunk)
     fireEvent.keyDown(window, { key: 'p', code: 'KeyP', ctrlKey: true });
-    const dialog = await screen.findByRole('dialog', { name: 'Command Palette' });
+    const dialog = await screen.findByRole('dialog', { name: '命令面板' }, { timeout: 8000 });
     expect(dialog).toBeInTheDocument();
 
-    const filesTab = within(dialog).getByRole('tab', { name: /Files/i });
+    const filesTab = within(dialog).getByRole('tab', { name: /文件/ });
     expect(filesTab).toHaveAttribute('aria-selected', 'true');
-    expect(within(dialog).getByTestId('palette-result-count')).toHaveTextContent('30 results');
+    expect(within(dialog).getByTestId('palette-result-count')).toHaveTextContent('共 30 条结果');
     expect(within(dialog).getAllByRole('option')).toHaveLength(30);
 
     // IME composition Enter MUST NOT execute the active option or close palette
-    const searchInput = within(dialog).getByLabelText('Command palette search');
+    const searchInput = within(dialog).getByLabelText('命令面板搜索');
     fireEvent.keyDown(searchInput, { key: 'Enter', isComposing: true, keyCode: 229 });
-    expect(screen.getByRole('dialog', { name: 'Command Palette' })).toBeInTheDocument();
+    expect(screen.getByRole('dialog', { name: '命令面板' })).toBeInTheDocument();
 
-    // Typing `>` switches scope to Commands
+    // Typing `>` switches scope to Commands (bilingual keyword search still finds 'shortcuts')
     fireEvent.change(searchInput, { target: { value: '>shortcuts' } });
-    const commandsTab = within(dialog).getByRole('tab', { name: /Commands/i });
+    const commandsTab = within(dialog).getByRole('tab', { name: /命令/ });
     expect(commandsTab).toHaveAttribute('aria-selected', 'true');
 
-    // Pressing Enter (non-IME) runs "Open Keyboard Shortcuts Cheatsheet"
+    // Pressing Enter (non-IME) runs "查看键盘快捷键"
     fireEvent.keyDown(searchInput, { key: 'Enter' });
-    expect(screen.queryByRole('dialog', { name: 'Command Palette' })).not.toBeInTheDocument();
-    expect(await screen.findByRole('dialog', { name: 'Keyboard Shortcuts' })).toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: '命令面板' })).not.toBeInTheDocument();
+    expect(await screen.findByRole('dialog', { name: '快捷键速查表' }, { timeout: 8000 })).toBeInTheDocument();
   });
 
   it('opens ShortcutCheatsheetModal with "?" outside inputs, filters shortcuts, and closes cleanly on Esc', async () => {
@@ -63,21 +63,21 @@ describe('CommandPalette & ShortcutCheatsheetModal integration', () => {
 
     // '?' when focus is on body opens shortcuts modal
     fireEvent.keyDown(document.body, { key: '?', code: 'Slash', shiftKey: true });
-    const modal = await screen.findByRole('dialog', { name: 'Keyboard Shortcuts' });
+    const modal = await screen.findByRole('dialog', { name: '快捷键速查表' }, { timeout: 8000 });
     expect(modal).toBeInTheDocument();
 
-    const filterInput = within(modal).getByLabelText('Filter keyboard shortcuts');
+    const filterInput = within(modal).getByLabelText('筛选快捷键');
     fireEvent.change(filterInput, { target: { value: 'terminal' } });
-    expect(within(modal).getByText('Toggle Terminal Drawer')).toBeInTheDocument();
-    expect(within(modal).queryByText('Open Settings')).not.toBeInTheDocument();
+    expect(within(modal).getByText('切换交互式终端')).toBeInTheDocument();
+    expect(within(modal).queryByText('打开设置与代理')).not.toBeInTheDocument();
 
     // IME Esc inside filter input must not close modal
     fireEvent.keyDown(filterInput, { key: 'Escape', isComposing: true, keyCode: 229 });
-    expect(screen.getByRole('dialog', { name: 'Keyboard Shortcuts' })).toBeInTheDocument();
+    expect(screen.getByRole('dialog', { name: '快捷键速查表' })).toBeInTheDocument();
 
     // Normal Esc closes modal
     fireEvent.keyDown(filterInput, { key: 'Escape' });
-    expect(screen.queryByRole('dialog', { name: 'Keyboard Shortcuts' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: '快捷键速查表' })).not.toBeInTheDocument();
   });
 
   it('guards local DOM dialogs in noModal, syncs Mod+Shift+G to git sub-tab, dispatches tern:open-find, skips archived threads, and expands snippets', async () => {
@@ -135,10 +135,10 @@ describe('CommandPalette & ShortcutCheatsheetModal integration', () => {
 
     // CommandPalette hides archived thread when query is empty, surfaces it when searched
     fireEvent.keyDown(window, { key: 'k', code: 'KeyK', ctrlKey: true });
-    const palette = await screen.findByRole('dialog', { name: 'Command Palette' });
+    const palette = await screen.findByRole('dialog', { name: '命令面板' }, { timeout: 8000 });
     expect(within(palette).queryByText('Archived Secret Thread')).not.toBeInTheDocument();
 
-    const input = within(palette).getByLabelText('Command palette search');
+    const input = within(palette).getByLabelText('命令面板搜索');
     fireEvent.change(input, { target: { value: 'Archived Secret' } });
     expect(within(palette).getByRole('option', { name: /Archived Secret Thread/i })).toBeInTheDocument();
 
@@ -146,7 +146,7 @@ describe('CommandPalette & ShortcutCheatsheetModal integration', () => {
     fireEvent.change(input, { target: { value: '>review-diff' } });
     fireEvent.keyDown(input, { key: 'Enter' });
     await waitFor(() => {
-      const composer = screen.getByLabelText('Prompt input') as HTMLTextAreaElement;
+      const composer = screen.getByLabelText('提示词输入框') as HTMLTextAreaElement;
       expect(composer.value).toContain('请审查项目');
       expect(composer.value).not.toContain('{{branch}}');
       expect(composer.value).not.toContain('{{project}}');
@@ -244,8 +244,8 @@ describe('CommandPalette & ShortcutCheatsheetModal integration', () => {
     });
 
     fireEvent.keyDown(window, { key: 'k', code: 'KeyK', ctrlKey: true });
-    const dialog = await screen.findByRole('dialog', { name: 'Command Palette' });
-    const input = within(dialog).getByLabelText('Command palette search');
+    const dialog = await screen.findByRole('dialog', { name: '命令面板' }, { timeout: 8000 });
+    const input = within(dialog).getByLabelText('命令面板搜索');
 
     vi.useFakeTimers();
     try {
@@ -288,8 +288,8 @@ describe('CommandPalette & ShortcutCheatsheetModal integration', () => {
         });
       });
       fireEvent.keyDown(window, { key: 'k', code: 'KeyK', ctrlKey: true });
-      const dialog2 = screen.getByRole('dialog', { name: 'Command Palette' });
-      const input2 = within(dialog2).getByLabelText('Command palette search');
+      const dialog2 = screen.getByRole('dialog', { name: '命令面板' });
+      const input2 = within(dialog2).getByLabelText('命令面板搜索');
       fireEvent.change(input2, { target: { value: 'anything' } });
       await act(async () => {
         await vi.advanceTimersByTimeAsync(250);

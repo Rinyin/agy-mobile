@@ -5,6 +5,7 @@ import {
   ArrowUpDown,
   Blocks,
   Check,
+  CheckCheck,
   ChevronDown,
   ChevronRight,
   Code2,
@@ -40,8 +41,10 @@ import {
 } from 'lucide-react';
 import * as tauri from '../api/tauri';
 import { useImeComposition } from '../lib/ime';
+import { downloadSessionExport } from '../lib/sessionExport';
 import {
   getThreadActivityStyle,
+  isSessionUnread,
   loadSidebarSortMode,
   matchesThreadSearch,
   orderSessionsWithBranches,
@@ -60,7 +63,6 @@ import {
   useAppStore,
 } from '../state/useAppStore';
 import type { ManagedServer, ProjectSummary, SessionSummary, ThemeMode } from '../types/models';
-import { downloadTextFile, exportSessionAsMarkdown } from '../utils/format';
 import { AnchoredMenu, MenuItem, MenuLabel, MenuSeparator } from './Menu';
 import { ConfirmDialog } from './modals/ConfirmDialog';
 
@@ -95,19 +97,19 @@ function saveCollapsedProjects(map: Record<string, boolean>): void {
   }
 }
 
-/** Codex-style compact age label ("now", "5m", "3h", "2d", "4w"). */
+/** Compact relative age label ("刚刚", "5分", "3时", "2天", "4周", "2月"). */
 function compactAge(iso?: string): string {
   if (!iso || iso.startsWith('0001-')) return '';
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return '';
   const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (sec < 60) return 'now';
-  if (sec < 3600) return `${Math.floor(sec / 60)}m`;
-  if (sec < 86400) return `${Math.floor(sec / 3600)}h`;
+  if (sec < 60) return '刚刚';
+  if (sec < 3600) return `${Math.floor(sec / 60)}分`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)}时`;
   const days = Math.floor(sec / 86400);
-  if (days < 7) return `${days}d`;
-  if (days < 60) return `${Math.floor(days / 7)}w`;
-  return `${Math.floor(days / 30)}mo`;
+  if (days < 7) return `${days}天`;
+  if (days < 60) return `${Math.floor(days / 7)}周`;
+  return `${Math.floor(days / 30)}月`;
 }
 
 type RowMenu =
@@ -140,6 +142,7 @@ export function Sidebar({
   const themeMode = useAppStore((s) => s.preferences.theme);
   const activityBySession = useAppStore((s) => s.activityBySession);
   const childSessionRegistry = useAppStore((s) => s.childSessionRegistry);
+  const demoMode = useAppStore((s) => s.demoMode);
 
   const selectServer = useAppStore((s) => s.selectServer);
   const setProjectFilter = useAppStore((s) => s.setProjectFilter);
@@ -150,6 +153,8 @@ export function Sidebar({
   const selectSession = useAppStore((s) => s.selectSession);
   const startNewDraft = useAppStore((s) => s.startNewDraft);
   const patchSessionMeta = useAppStore((s) => s.patchSessionMeta);
+  const markSessionRead = useAppStore((s) => s.markSessionRead);
+  const markAllSessionsRead = useAppStore((s) => s.markAllSessionsRead);
   const deleteSession = useAppStore((s) => s.deleteSession);
   const fetchSessionItemsForExport = useAppStore((s) => s.fetchSessionItemsForExport);
   const pushToast = useAppStore((s) => s.pushToast);
@@ -263,17 +268,21 @@ export function Sidebar({
     });
   };
 
-  // Count all non-child, non-archived threads that currently need attention.
-  const attentionCount = useMemo(() => {
-    let count = 0;
+  // Count all non-child, non-archived threads that currently need attention or are unread.
+  const { attentionCount, unreadCount } = useMemo(() => {
+    let attention = 0;
+    let unread = 0;
     for (const sess of allSessions) {
       if (sess.archived) continue;
       if (childSessionIds.has(sess.session_id) && sess.session_id !== activeSessionId) continue;
       if (resolveThreadActivity(sess, activityContext) !== 'idle') {
-        count += 1;
+        attention += 1;
+      }
+      if (isSessionUnread(sess, activityContext.unreadSessionIds)) {
+        unread += 1;
       }
     }
-    return count;
+    return { attentionCount: attention, unreadCount: unread };
   }, [allSessions, childSessionIds, activeSessionId, activityContext]);
 
   // Partition non-child sessions into Pinned, Project-grouped, No-Project, and Archived.
@@ -355,11 +364,15 @@ export function Sidebar({
   const resolveFoldedGroupActivity = (threads: SessionSummary[]) => {
     let bestKind: ThreadActivityKind = 'idle';
     let bestRank = THREAD_ACTIVITY_RANK.idle;
-    let attentionCount = 0;
+    let groupAttentionCount = 0;
+    let groupUnreadCount = 0;
     for (const sess of threads) {
+      if (isSessionUnread(sess, activityContext.unreadSessionIds)) {
+        groupUnreadCount += 1;
+      }
       const kind = resolveThreadActivity(sess, activityContext);
       if (kind === 'idle') continue;
-      attentionCount += 1;
+      groupAttentionCount += 1;
       const rank = THREAD_ACTIVITY_RANK[kind];
       if (rank < bestRank) {
         bestRank = rank;
@@ -367,7 +380,12 @@ export function Sidebar({
       }
     }
     if (bestKind === 'idle') return null;
-    return { kind: bestKind, style: getThreadActivityStyle(bestKind), attentionCount };
+    return {
+      kind: bestKind,
+      style: getThreadActivityStyle(bestKind),
+      attentionCount: groupAttentionCount,
+      unreadCount: groupUnreadCount,
+    };
   };
 
   const renderFoldIcon = (
@@ -469,21 +487,19 @@ export function Sidebar({
 
   const handleExportSession = async (sess: SessionSummary, format: 'md' | 'json') => {
     const sk = sessionKey(activeServerId, sess.session_id);
-    let items = useAppStore.getState().chatItemsBySession[sk] ?? [];
-    if (items.length === 0) {
-      pushToast({ kind: 'info', title: '正在加载完整对话记录…' });
-      items = await fetchSessionItemsForExport(activeServerId, sess.session_id);
-    }
-    const safeName = (sess.title || sess.session_id).replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 40);
-    if (format === 'md') {
-      downloadTextFile(`${safeName}.md`, exportSessionAsMarkdown(sess, items), 'text/markdown;charset=utf-8');
-    } else {
-      downloadTextFile(
-        `${safeName}.json`,
-        JSON.stringify({ session: sess, items }, null, 2),
-        'application/json;charset=utf-8'
-      );
-    }
+    const localItems = useAppStore.getState().chatItemsBySession[sk] ?? [];
+    await downloadSessionExport({
+      server: activeServer,
+      demoMode,
+      session: sess,
+      localItems,
+      loadLocalItems: async () => {
+        pushToast({ kind: 'info', title: '正在加载本地完整对话记录…' });
+        return fetchSessionItemsForExport(activeServerId, sess.session_id);
+      },
+      format: format === 'md' ? 'markdown' : 'json',
+      pushToast,
+    });
   };
 
   const toggleGroupExpanded = (groupId: string) => {
@@ -554,12 +570,14 @@ export function Sidebar({
         } ${
           isSelected || menuOpenHere
             ? 'bg-[var(--bg-surface-active)] font-medium text-[var(--ink-primary)]'
-            : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]'
+            : activity === 'unread'
+              ? 'font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-surface-hover)]'
+              : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]'
         }`}
       >
         {activityStyle.show && (
           <span
-            aria-label={activityStyle.label}
+            aria-label={activityStyle.labelZh}
             title={activityStyle.labelZh}
             data-testid={`thread-status-dot-${activity}`}
             className={`h-1.5 w-1.5 shrink-0 rounded-full ${activityStyle.dotClass}`}
@@ -569,21 +587,21 @@ export function Sidebar({
           <Pin
             className="h-2.5 w-2.5 shrink-0 text-[var(--ink-faint)]"
             strokeWidth={1.8}
-            aria-label="Pinned thread"
+            aria-label="已置顶对话"
           />
         )}
         {(isBranchChild || sess.parent_session_id) && (
           <GitBranch
             className="h-3 w-3 shrink-0 text-[var(--ink-faint)]"
             strokeWidth={1.7}
-            aria-label="Branched thread"
+            aria-label="分支对话"
           />
         )}
 
         {isRenaming ? (
           <input
             autoFocus
-            aria-label="Rename thread"
+            aria-label="重命名对话"
             value={renameDraft}
             onChange={(e) => setRenameDraft(e.target.value)}
             onBlur={() => commitRename(sess.session_id)}
@@ -627,7 +645,7 @@ export function Sidebar({
               </span>
             )}
             {sess.pool === 'sandbox' && (
-              <Shield className="h-3 w-3 shrink-0 text-[var(--ok)]" aria-label="Sandbox thread" />
+              <Shield className="h-3 w-3 shrink-0 text-[var(--ok)]" aria-label="Sandbox 对话" />
             )}
           </button>
         )}
@@ -655,7 +673,7 @@ export function Sidebar({
                 )}
                 <button
                   type="button"
-                  aria-label="Thread actions"
+                  aria-label="对话操作"
                   title="更多操作"
                   onClick={(e) => {
                     e.stopPropagation();
@@ -715,23 +733,23 @@ export function Sidebar({
 
   if (sidebarCollapsed) return null;
 
-  const machineLabel = activeServer?.isLocal ? '此计算机' : activeServer?.name || '此计算机';
+  const machineLabel = activeServer?.isLocal ? '此电脑（本地）' : activeServer?.name || '此电脑（本地）';
   const noProjectSelected =
     (!activeSession && draftProjectId === PROJECT_FILTER_NONE) ||
     Boolean(activeSession && !activeSession.project_id) ||
     selectedProjectFilter === PROJECT_FILTER_NONE;
 
   const themeOptions: { id: ThemeMode; label: string; aria: string; icon: typeof Sun }[] = [
-    { id: 'system', label: '系统', aria: 'System theme', icon: Monitor },
-    { id: 'light', label: '浅色', aria: 'Light theme', icon: Sun },
-    { id: 'dark', label: '深色', aria: 'Dark theme', icon: Moon },
+    { id: 'system', label: '系统', aria: '跟随系统主题', icon: Monitor },
+    { id: 'light', label: '浅色', aria: '浅色主题', icon: Sun },
+    { id: 'dark', label: '深色', aria: '深色主题', icon: Moon },
   ];
 
   const showArchivedList = archivedOpen || (Boolean(searchQuery) && archivedSessions.length > 0);
 
   return (
     <aside
-      aria-label="Threads sidebar"
+      aria-label="对话侧边栏"
       style={{ width: sidebarWidth }}
       className="flex h-full shrink-0 select-none flex-col bg-[var(--bg-shell)]"
     >
@@ -741,7 +759,7 @@ export function Sidebar({
           ref={machineRef}
           type="button"
           data-testid="machine-switcher-trigger"
-          aria-label="Switch machine"
+          aria-label="切换设备"
           aria-expanded={machineMenuOpen}
           onClick={() => setMachineMenuOpen((v) => !v)}
           className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-1.5 text-left transition hover:bg-[var(--bg-surface-hover)]"
@@ -775,7 +793,7 @@ export function Sidebar({
           onClose={closeMachineMenu}
           width={264}
           testId="machine-switcher-popover"
-          ariaLabel="Machines"
+          ariaLabel="设备列表"
         >
           <MenuLabel>切换计算设备</MenuLabel>
           <div className="space-y-0.5">
@@ -820,12 +838,12 @@ export function Sidebar({
           <button
             type="button"
             onClick={() => startNewDraft()}
-            aria-label="New"
-            title="新聊天 (Ctrl+N)"
+            aria-label="新建对话"
+            title="新建对话 (Ctrl+N)"
             className="group flex h-8 flex-1 items-center gap-2.5 rounded-[10px] px-2.5 text-[13.5px] text-[var(--ink-primary)] transition hover:bg-[var(--bg-surface-hover)]"
           >
             <SquarePen className="h-[15px] w-[15px] text-[var(--ink-secondary)]" strokeWidth={1.65} />
-            <span className="flex-1 text-left">新聊天</span>
+            <span className="flex-1 text-left">新建对话</span>
             <kbd className="hidden rounded-md px-1 text-[10.5px] font-normal text-[var(--ink-faint)] group-hover:inline">
               Ctrl N
             </kbd>
@@ -834,7 +852,7 @@ export function Sidebar({
             type="button"
             onClick={() => setActiveModal('new-session')}
             title="新建高级选项（Sandbox / 附加目录）"
-            aria-label="New thread options"
+            aria-label="新建对话高级选项"
             className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] text-[var(--ink-faint)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
           >
             <SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.65} />
@@ -852,7 +870,7 @@ export function Sidebar({
               type="text"
               data-testid="sidebar-search-input"
               data-sidebar-filter="true"
-              aria-label="Search threads input"
+              aria-label="搜索对话输入框"
               value={sessionSearchQuery}
               onChange={(e) => setSessionSearchQuery(e.target.value)}
               {...searchIme.compositionProps}
@@ -876,7 +894,7 @@ export function Sidebar({
                 setSessionSearchQuery('');
                 setSearchOpen(false);
               }}
-              aria-label="Clear search"
+              aria-label="清除搜索"
               className="absolute right-2 rounded p-0.5 text-[var(--ink-faint)] hover:text-[var(--ink-primary)]"
             >
               <X className="h-3 w-3" />
@@ -887,7 +905,7 @@ export function Sidebar({
             type="button"
             data-testid="sidebar-search-trigger"
             onClick={() => setSearchOpen(true)}
-            aria-label="Search threads"
+            aria-label="搜索对话"
             title="筛选对话 (Ctrl+Shift+F)"
             className="group flex h-8 w-full items-center gap-2.5 rounded-[10px] px-2.5 text-[13.5px] text-[var(--ink-primary)] transition hover:bg-[var(--bg-surface-hover)]"
           >
@@ -902,7 +920,7 @@ export function Sidebar({
         <div
           data-testid="sidebar-attention-filter"
           role="group"
-          aria-label="Filter threads by attention status"
+          aria-label="按待处理状态筛选对话"
           className="mt-1 grid grid-cols-2 gap-0.5 rounded-[9px] bg-[var(--bg-surface-subtle)] p-0.5 ring-1 ring-[var(--border-subtle)]"
         >
           <button
@@ -927,7 +945,7 @@ export function Sidebar({
                 : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
             }`}
           >
-            <span>待关注</span>
+            <span>待处理</span>
             {attentionCount > 0 && (
               <span
                 className={`rounded-full px-1.5 py-0.2 font-mono text-[10px] leading-tight tabular-nums ${
@@ -962,14 +980,26 @@ export function Sidebar({
           </div>
         )}
 
-        {/* Projects Header: Sort toggle + Add Folder / Remote Project */}
-        <div className="mb-1 flex h-6 items-center justify-between pl-2.5 pr-1">
+        {/* Projects Header: Mark all read + Sort toggle + Add Folder / Remote Project */}
+        <div className="mb-1 flex h-6 items-center justify-between gap-1 pl-2.5 pr-1">
           <span className="text-[11.5px] font-medium text-[var(--ink-faint)]">项目</span>
           <div className="flex items-center gap-0.5">
+            {unreadCount > 0 && (
+              <button
+                type="button"
+                data-testid="mark-all-read-btn"
+                title={`将全部 ${unreadCount} 条未读对话标为已读`}
+                onClick={() => void markAllSessionsRead(activeServerId)}
+                className="inline-flex h-5 items-center gap-0.5 whitespace-nowrap rounded-md px-1.5 text-[10.5px] font-medium text-[var(--ink-faint)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
+              >
+                <CheckCheck className="h-2.5 w-2.5 shrink-0" strokeWidth={1.85} />
+                <span>全部标为已读</span>
+              </button>
+            )}
             <button
               type="button"
               data-testid="sidebar-sort-toggle"
-              aria-label="Sort threads"
+              aria-label="切换对话排序方式"
               title={
                 sortMode === 'activity'
                   ? '当前按活跃优先级排序（待审批 > 失败 > 运行 > 未读 > 最近），点击切换为按最近时间'
@@ -991,7 +1021,7 @@ export function Sidebar({
                 type="button"
                 onClick={() => void openLocalFolder()}
                 title="打开本地文件夹"
-                aria-label="Open local folder"
+                aria-label="打开本地文件夹"
                 className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-faint)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--ink-primary)]"
               >
                 <FolderPlus className="h-3.5 w-3.5" strokeWidth={1.65} />
@@ -1001,7 +1031,7 @@ export function Sidebar({
                 type="button"
                 onClick={() => setRemoteProjOpen((v) => !v)}
                 title="添加远程项目路径"
-                aria-label="Add remote project"
+                aria-label="添加远程项目"
                 aria-expanded={remoteProjOpen}
                 className={`flex h-6 w-6 items-center justify-center rounded-md transition ${
                   remoteProjOpen
@@ -1025,7 +1055,7 @@ export function Sidebar({
               <span>添加远程项目路径</span>
               <button
                 type="button"
-                aria-label="Close add remote project"
+                aria-label="关闭添加远程项目"
                 onClick={() => setRemoteProjOpen(false)}
                 className="rounded p-0.5 text-[var(--ink-faint)] hover:text-[var(--ink-primary)]"
               >
@@ -1036,7 +1066,7 @@ export function Sidebar({
               <input
                 ref={remoteProjInputRef}
                 type="text"
-                aria-label="Remote project path"
+                aria-label="远程项目路径"
                 value={remoteProjPath}
                 onChange={(e) => setRemoteProjPath(e.target.value)}
                 {...remoteProjIme.compositionProps}
@@ -1055,7 +1085,7 @@ export function Sidebar({
               <div className="flex items-center gap-1.5">
                 <input
                   type="text"
-                  aria-label="Remote project display name"
+                  aria-label="远程项目显示名称"
                   value={remoteProjName}
                   onChange={(e) => setRemoteProjName(e.target.value)}
                   {...remoteProjIme.compositionProps}
@@ -1144,13 +1174,30 @@ export function Sidebar({
                         data-testid={`project-group-activity-${proj.id}`}
                         data-activity-kind={foldedActivity.kind}
                         title={
-                          foldedActivity.attentionCount > 1
-                            ? `${foldedActivity.style.labelZh}（${foldedActivity.attentionCount} 项需关注）`
-                            : foldedActivity.style.labelZh
+                          [
+                            foldedActivity.style.labelZh,
+                            foldedActivity.attentionCount > 1
+                              ? `${foldedActivity.attentionCount} 项待处理`
+                              : null,
+                            foldedActivity.unreadCount > 0
+                              ? `${foldedActivity.unreadCount} 条未读`
+                              : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')
                         }
                         aria-label={foldedActivity.style.labelZh}
                         className={`h-2 w-2 shrink-0 rounded-full ${foldedActivity.style.dotClass}`}
                       />
+                    )}
+                    {folded && foldedActivity && foldedActivity.unreadCount > 0 && (
+                      <span
+                        data-testid={`project-group-unread-${proj.id}`}
+                        title={`${foldedActivity.unreadCount} 条未读`}
+                        className="shrink-0 rounded-full bg-[var(--ok-soft)] px-1 font-mono text-[9.5px] font-semibold leading-tight tabular-nums text-[var(--ok)]"
+                      >
+                        {foldedActivity.unreadCount}
+                      </span>
                     )}
                     {folded && projThreads.length > 0 && (
                       <span
@@ -1174,7 +1221,7 @@ export function Sidebar({
                         );
                       }}
                       title="项目操作"
-                      aria-label={`Project actions for ${proj.name}`}
+                      aria-label={`${proj.name} 项目操作`}
                       className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
                     >
                       <MoreHorizontal className="h-3.5 w-3.5" />
@@ -1185,8 +1232,8 @@ export function Sidebar({
                         e.stopPropagation();
                         startNewDraft({ projectId: proj.id });
                       }}
-                      title={`在 ${proj.name} 中新聊天`}
-                      aria-label={`New chat in ${proj.name}`}
+                      title={`在 ${proj.name} 中新建对话`}
+                      aria-label={`在 ${proj.name} 中新建对话`}
                       className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
                     >
                       <SquarePen className="h-3.5 w-3.5" strokeWidth={1.7} />
@@ -1217,7 +1264,7 @@ export function Sidebar({
                   {renderFoldIcon('__none__', '无项目', MessageSquare, 'text-[var(--ink-muted)]')}
                   <button
                     type="button"
-                    aria-label="No Project"
+                    aria-label="无项目"
                     onClick={() => {
                       setProjectFilter(PROJECT_FILTER_NONE);
                       if (!activeSessionId) {
@@ -1226,20 +1273,36 @@ export function Sidebar({
                     }}
                     className="flex min-w-0 flex-1 items-center gap-2 text-left"
                   >
-                    <span className="truncate text-[13.5px] leading-[18px]">对话</span>
-                    <span className="truncate text-[11px] font-normal text-[var(--ink-faint)]">无项目</span>
+                    <span className="truncate text-[13.5px] leading-[18px]">无项目</span>
                     {noneFoldedActivity && (
                       <span
                         data-testid="project-group-activity-__none__"
                         data-activity-kind={noneFoldedActivity.kind}
                         title={
-                          noneFoldedActivity.attentionCount > 1
-                            ? `${noneFoldedActivity.style.labelZh}（${noneFoldedActivity.attentionCount} 项需关注）`
-                            : noneFoldedActivity.style.labelZh
+                          [
+                            noneFoldedActivity.style.labelZh,
+                            noneFoldedActivity.attentionCount > 1
+                              ? `${noneFoldedActivity.attentionCount} 项待处理`
+                              : null,
+                            noneFoldedActivity.unreadCount > 0
+                              ? `${noneFoldedActivity.unreadCount} 条未读`
+                              : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')
                         }
                         aria-label={noneFoldedActivity.style.labelZh}
                         className={`h-2 w-2 shrink-0 rounded-full ${noneFoldedActivity.style.dotClass}`}
                       />
+                    )}
+                    {noneFolded && noneFoldedActivity && noneFoldedActivity.unreadCount > 0 && (
+                      <span
+                        data-testid="project-group-unread-__none__"
+                        title={`${noneFoldedActivity.unreadCount} 条未读`}
+                        className="shrink-0 rounded-full bg-[var(--ok-soft)] px-1 font-mono text-[9.5px] font-semibold leading-tight tabular-nums text-[var(--ok)]"
+                      >
+                        {noneFoldedActivity.unreadCount}
+                      </span>
                     )}
                     {noneFolded && projectlessSessions.length > 0 && (
                       <span
@@ -1258,7 +1321,7 @@ export function Sidebar({
                         startNewDraft({ projectId: PROJECT_FILTER_NONE });
                       }}
                       title="新建无项目对话"
-                      aria-label="New chat without project"
+                      aria-label="新建无项目对话"
                       className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
                     >
                       <SquarePen className="h-3.5 w-3.5" strokeWidth={1.7} />
@@ -1331,7 +1394,7 @@ export function Sidebar({
         <button
           ref={settingsRef}
           type="button"
-          aria-label="Settings and more"
+          aria-label="设置与更多"
           aria-expanded={settingsMenuOpen}
           onClick={() => setSettingsMenuOpen((v) => !v)}
           className={`flex h-9 w-full items-center gap-2.5 rounded-[10px] px-2.5 text-[13px] transition ${
@@ -1358,7 +1421,7 @@ export function Sidebar({
           width={Math.max(236, Math.min(sidebarWidth - 16, 280))}
           placement="up"
           testId="settings-menu"
-          ariaLabel="Settings menu"
+          ariaLabel="设置菜单"
         >
           <MenuItem
             icon={Blocks}
@@ -1458,10 +1521,21 @@ export function Sidebar({
         width={204}
         align="end"
         testId="thread-actions-menu"
-        ariaLabel="Thread actions menu"
+        ariaLabel="对话操作菜单"
       >
         {menuThread && (
           <>
+            {isSessionUnread(menuThread, activityContext.unreadSessionIds) && (
+              <MenuItem
+                icon={CheckCheck}
+                label="标记为已读"
+                onSelect={() => {
+                  const id = menuThread.session_id;
+                  setRowMenu(null);
+                  void markSessionRead(activeServerId, id, { immediate: true });
+                }}
+              />
+            )}
             <MenuItem
               icon={menuThread.pinned ? PinOff : Pin}
               label={menuThread.pinned ? '取消置顶' : '置顶对话'}
@@ -1483,7 +1557,7 @@ export function Sidebar({
             />
             <MenuItem
               icon={Download}
-              label="导出 Markdown"
+              label="导出 Markdown (.md)"
               onSelect={() => {
                 const target = menuThread;
                 setRowMenu(null);
@@ -1492,7 +1566,7 @@ export function Sidebar({
             />
             <MenuItem
               icon={FileJson}
-              label="导出 JSON"
+              label="导出 JSON (.json)"
               onSelect={() => {
                 const target = menuThread;
                 setRowMenu(null);
@@ -1530,13 +1604,13 @@ export function Sidebar({
         width={220}
         align="end"
         testId="project-actions-menu"
-        ariaLabel="Project actions menu"
+        ariaLabel="项目操作菜单"
       >
         {menuProject && (
           <>
             <MenuItem
               icon={SquarePen}
-              label="在此项目中新聊天"
+              label="在此项目中新建对话"
               onSelect={() => {
                 setRowMenu(null);
                 startNewDraft({ projectId: menuProject.id });
@@ -1640,7 +1714,7 @@ function MachineMenuRow({
         )}
         <div className="min-w-0 flex-1">
           <div className="truncate text-[12.5px] font-medium">
-            {server.isLocal ? 'This PC (Local)' : server.name}
+            {server.isLocal ? '此电脑（本地）' : server.name}
           </div>
           {!server.isLocal && (
             <div className="truncate text-[10px] text-[var(--ink-faint)]">直连 · 无代理</div>

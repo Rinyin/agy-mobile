@@ -36,24 +36,24 @@ describe('Desktop UI Components & Store Transitions', () => {
     // Open Codex-style Machine Switcher dropdown -> shows Local PC + Remote server
     fireEvent.click(screen.getByTestId('machine-switcher-trigger'));
     const machinePopover = screen.getByTestId('machine-switcher-popover');
-    expect(within(machinePopover).getByText('This PC (Local)')).toBeInTheDocument();
+    expect(within(machinePopover).getByText('此电脑（本地）')).toBeInTheDocument();
     expect(within(machinePopover).getByText('ubuntu-gpu-01')).toBeInTheDocument();
 
     expect(document.documentElement.getAttribute('data-theme')).toBe('light');
 
     // Theme lives in the sidebar's secondary Settings menu (Codex-style)
-    fireEvent.click(screen.getByRole('button', { name: 'Settings and more' }));
+    fireEvent.click(screen.getByRole('button', { name: '设置与更多' }));
     const settingsMenu = screen.getByTestId('settings-menu');
     expect(within(settingsMenu).getByText('MCP 与扩展')).toBeInTheDocument();
     expect(within(settingsMenu).getByText('配额与用量')).toBeInTheDocument();
-    fireEvent.click(within(settingsMenu).getByRole('button', { name: 'Dark theme' }));
+    fireEvent.click(within(settingsMenu).getByRole('button', { name: '深色主题' }));
     await waitFor(() => {
       expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
     });
 
-    // Open Command Palette via Ctrl+K
+    // Open Command Palette via Ctrl+K (lazy-loaded modal chunk — allow 8000ms on cold CI runners)
     fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
-    expect(await screen.findByRole('dialog', { name: 'Command Palette' })).toBeInTheDocument();
+    expect(await screen.findByRole('dialog', { name: '命令面板' }, { timeout: 8000 })).toBeInTheDocument();
   });
 
   it('renders PermissionBar with graded risk badge, diff preview toggle, and dynamic ACP options', async () => {
@@ -82,10 +82,10 @@ describe('Desktop UI Components & Store Transitions', () => {
       />
     );
 
-    expect(screen.getByText('High Risk')).toBeInTheDocument();
+    expect(screen.getByText('高风险')).toBeInTheDocument();
     expect(screen.getByText('go test ./...')).toBeInTheDocument();
 
-    fireEvent.click(screen.getByText('Inspect diff preview'));
+    fireEvent.click(screen.getByText('查看差异预览'));
     expect(screen.getByText('+new')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Allow Once' }));
@@ -97,19 +97,19 @@ describe('Desktop UI Components & Store Transitions', () => {
   it('triggers slash command (incl. /btw) and @file mention autocomplete in Composer and blocks .gemini workspaces', async () => {
     render(<App />);
     await waitFor(() => {
-      expect(screen.getByLabelText('Prompt input')).toBeInTheDocument();
+      expect(screen.getByLabelText('提示词输入框')).toBeInTheDocument();
     });
 
-    const textarea = screen.getByLabelText('Prompt input') as HTMLTextAreaElement;
+    const textarea = screen.getByLabelText('提示词输入框') as HTMLTextAreaElement;
     fireEvent.change(textarea, { target: { value: '/bt', selectionStart: 3 } });
-    expect(screen.getByRole('listbox', { name: 'Slash commands' })).toBeInTheDocument();
+    expect(screen.getByRole('listbox', { name: '斜杠命令列表' })).toBeInTheDocument();
     expect(screen.getByText('/btw')).toBeInTheDocument();
 
     fireEvent.change(textarea, { target: { value: '/com', selectionStart: 4 } });
     expect(screen.getByText('/compact')).toBeInTheDocument();
 
     fireEvent.change(textarea, { target: { value: 'Inspect @sysp', selectionStart: 13 } });
-    expect(screen.getByRole('listbox', { name: 'Workspace file mentions' })).toBeInTheDocument();
+    expect(screen.getByRole('listbox', { name: '工作区文件引用列表' })).toBeInTheDocument();
 
     // Verify ToS guard blocks adding .gemini folder
     const beforeCount = (useAppStore.getState().projectsByServer['local'] ?? []).length;
@@ -117,13 +117,13 @@ describe('Desktop UI Components & Store Transitions', () => {
       await useAppStore.getState().addProjectPath('C:\\Users\\Rinyi\\.gemini');
     });
     expect((useAppStore.getState().projectsByServer['local'] ?? []).length).toBe(beforeCount);
-    expect(useAppStore.getState().toasts.some((t) => t.title.includes('blocked'))).toBe(true);
+    expect(useAppStore.getState().toasts.some((t) => t.title.includes('拦截'))).toBe(true);
   });
 
   it('handles permission approval, proxy mode switch, MCP toggle, and Swarm drill-down', async () => {
     render(<App />);
     await waitFor(() => {
-      expect(screen.getByText('High Risk')).toBeInTheDocument();
+      expect(screen.getByText('高风险')).toBeInTheDocument();
     });
 
     // Approve pending permission -> clears pending list
@@ -153,7 +153,7 @@ describe('Desktop UI Components & Store Transitions', () => {
       });
     });
     expect(useAppStore.getState().parentBreadcrumb?.sessionId).toBe('sess_proxy_01');
-    expect(screen.getByText(/Return to Parent Thread/i)).toBeInTheDocument();
+    expect(screen.getByText(/返回 Parent Thread/)).toBeInTheDocument();
 
     await act(async () => {
       await useAppStore.getState().returnToParentSession();
@@ -176,26 +176,26 @@ describe('Desktop UI Components & Store Transitions', () => {
     });
 
     // Dedicated No Project group in unified project sidebar
-    expect(screen.getByRole('button', { name: 'No Project' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '无项目' })).toBeInTheDocument();
 
     // Workspace Target Selector inside docked context strip restores persisted last project ("cloud-gateway")
-    const targetBtn = screen.getByRole('button', { name: 'Workspace target' });
+    const targetBtn = screen.getByRole('button', { name: '工作区目标' });
     expect(targetBtn).toHaveTextContent('cloud-gateway');
 
-    const textarea = screen.getByLabelText('Prompt input') as HTMLTextAreaElement;
+    const textarea = screen.getByLabelText('提示词输入框') as HTMLTextAreaElement;
     expect(textarea).not.toBeDisabled();
 
-    // Switch Workspace Target to "No Project" via the picker popover
+    // Switch Workspace Target to "无项目" via the picker popover
     fireEvent.click(targetBtn);
-    const listbox = screen.getByRole('listbox', { name: 'Select workspace target' });
-    expect(within(listbox).getByText('+ Open Local Folder…')).toBeInTheDocument();
-    fireEvent.click(within(listbox).getByRole('option', { name: /No Project/i }));
+    const listbox = screen.getByRole('listbox', { name: '选择工作区目标' });
+    expect(within(listbox).getByText('+ 打开本地文件夹…')).toBeInTheDocument();
+    fireEvent.click(within(listbox).getByRole('option', { name: /无项目/ }));
 
-    expect(targetBtn).toHaveTextContent('No Project');
+    expect(targetBtn).toHaveTextContent('无项目');
     expect(useAppStore.getState().draftProjectId).toBe(PROJECT_FILTER_NONE);
 
     // Toggle --sandbox via the clean '+' composer actions menu
-    fireEvent.click(screen.getByRole('button', { name: 'Composer actions' }));
+    fireEvent.click(screen.getByRole('button', { name: '更多输入操作' }));
     const sandboxItem = screen.getByRole('menuitemcheckbox', { name: 'Sandbox' });
     fireEvent.click(sandboxItem);
     expect(sandboxItem).toHaveAttribute('aria-checked', 'true');
@@ -216,11 +216,12 @@ describe('Desktop UI Components & Store Transitions', () => {
     expect(created?.pool).toBe('sandbox');
     expect(useAppStore.getState().lastProjectByServer['local']).toBe(PROJECT_FILTER_NONE);
 
-    // Active session shows read-only workspace badge ("No Project")
-    expect(screen.getByTestId('active-workspace-badge')).toHaveTextContent('No Project');
+    // Active session shows read-only workspace badge ("无项目")
+    expect(screen.getByTestId('active-workspace-badge')).toHaveTextContent('无项目');
 
-    // Clicking "新聊天" enters Draft Canvas immediately & focuses textarea
-    fireEvent.click(screen.getByRole('button', { name: /^New$/i }));
+    // Clicking "新建对话" in sidebar enters Draft Canvas immediately & focuses textarea
+    const sidebar = screen.getByRole('complementary', { name: '对话侧边栏' });
+    fireEvent.click(within(sidebar).getByRole('button', { name: '新建对话' }));
     await waitFor(() => {
       expect(screen.getByTestId('draft-canvas')).toBeInTheDocument();
     });
@@ -242,7 +243,7 @@ describe('Desktop UI Components & Store Transitions', () => {
         expect(screen.getByTestId('draft-canvas')).toBeInTheDocument();
       });
 
-      const textarea = screen.getByLabelText('Prompt input') as HTMLTextAreaElement;
+      const textarea = screen.getByLabelText('提示词输入框') as HTMLTextAreaElement;
 
       // 1. Plain text paste MUST NOT trigger native clipboard fallback
       const nativeSpy = vi.spyOn(tauri, 'readClipboardAttachments').mockResolvedValue([
@@ -281,11 +282,11 @@ describe('Desktop UI Components & Store Transitions', () => {
       expect(thumb).toHaveAttribute('src', 'blob:test-img-preview');
 
       fireEvent.click(thumb);
-      const lightbox = await screen.findByTestId('image-lightbox');
+      const lightbox = await screen.findByTestId('image-lightbox', undefined, { timeout: 8000 });
       expect(lightbox).toBeInTheDocument();
-      expect(within(lightbox).getByRole('button', { name: 'Zoom in' })).toBeInTheDocument();
-      expect(within(lightbox).getByRole('button', { name: 'Download image' })).toBeInTheDocument();
-      expect(within(lightbox).getByRole('button', { name: 'Close preview' })).toBeInTheDocument();
+      expect(within(lightbox).getByRole('button', { name: '放大' })).toBeInTheDocument();
+      expect(within(lightbox).getByRole('button', { name: '下载图片' })).toBeInTheDocument();
+      expect(within(lightbox).getByRole('button', { name: '关闭预览' })).toBeInTheDocument();
     } finally {
       URL.createObjectURL = origCreate;
       URL.revokeObjectURL = origRevoke;
@@ -295,12 +296,12 @@ describe('Desktop UI Components & Store Transitions', () => {
   it('opens historical killed Swarm members, displays TPS & Cache analytics, supports Allow All Bypass, and anchors toasts top-right', async () => {
     render(<App />);
     await waitFor(() => {
-      expect(screen.getByText('High Risk')).toBeInTheDocument();
+      expect(screen.getByText('高风险')).toBeInTheDocument();
     });
 
     // 1. PermissionBar Allow All in Session -> requires inline 2-step confirmation, then enables bypass
-    fireEvent.click(screen.getByRole('button', { name: 'Allow All in Session' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Confirm Allow All' }));
+    fireEvent.click(screen.getByRole('button', { name: '本会话全部允许' }));
+    fireEvent.click(screen.getByRole('button', { name: '确认全部允许' }));
     await waitFor(() => {
       expect(useAppStore.getState().pendingPermissions).toHaveLength(0);
       expect(screen.getByTestId('allow-all-pill')).toBeInTheDocument();
@@ -311,9 +312,9 @@ describe('Desktop UI Components & Store Transitions', () => {
     expect(toastHost.className).not.toContain('bottom-');
 
     // 2. Context & Performance popover displays Performance & Cache metrics
-    fireEvent.click(screen.getByRole('button', { name: 'Context and performance analytics' }));
+    fireEvent.click(screen.getByRole('button', { name: '上下文窗口与性能统计' }));
     const popover = await screen.findByTestId('context-popover');
-    expect(within(popover).getByText('Performance & Cache')).toBeInTheDocument();
+    expect(within(popover).getByText('性能与缓存')).toBeInTheDocument();
     expect(within(popover).getByText('157.6')).toBeInTheDocument();
     expect(within(popover).getByText('420ms')).toBeInTheDocument();
     expect(within(popover).getByText('79.9%')).toBeInTheDocument();
@@ -325,18 +326,18 @@ describe('Desktop UI Components & Store Transitions', () => {
     await waitFor(() => {
       const footer = screen.getByTestId('turn-metrics-footer');
       expect(footer).toHaveTextContent('157.6 tok/s');
-      expect(footer).toHaveTextContent('Cache 81.8% (9.2K read)');
+      expect(footer).toHaveTextContent('缓存 81.8%（读取 9.2K）');
     });
 
-    // 4. Switch back to sess_proxy_01, open Swarm tab, and click historical KILLED member card!
+    // 4. Switch back to sess_proxy_01, open Swarm tab (lazy-loaded RightPane), and click historical KILLED member card!
     await act(async () => {
       await useAppStore.getState().selectSession('local', 'sess_proxy_01');
       useAppStore.getState().setRightPaneOpen(true);
     });
-    const swarmTab = await screen.findByRole('button', { name: 'Swarm' });
+    const swarmTab = await screen.findByRole('button', { name: 'Swarm' }, { timeout: 8000 });
     fireEvent.click(swarmTab);
     const killedCard = await screen.findByTestId('swarm-member-proxy-audit');
-    expect(within(killedCard).getByText('killed')).toBeInTheDocument();
+    expect(within(killedCard).getByText('已终止')).toBeInTheDocument();
     fireEvent.click(killedCard);
 
     // Subagent transcript opens INSIDE the Swarm panel; main canvas stays on the parent thread
@@ -348,11 +349,11 @@ describe('Desktop UI Components & Store Transitions', () => {
     expect(useAppStore.getState().childSessionRegistry.local?.sess_worker_audit).toBe('sess_proxy_01');
 
     // Child never appears as a top-level thread in the left sidebar
-    const sidebar = screen.getByRole('complementary', { name: 'Threads sidebar' });
+    const sidebar = screen.getByRole('complementary', { name: '对话侧边栏' });
     expect(within(sidebar).queryByText('@proxy-audit')).toBeNull();
 
     // Back returns to the roster
-    fireEvent.click(within(panel).getByRole('button', { name: 'Back to Swarm roster' }));
+    fireEvent.click(within(panel).getByRole('button', { name: '返回 Swarm 列表' }));
     expect(await screen.findByTestId('swarm-member-proxy-audit')).toBeInTheDocument();
   });
 
@@ -397,7 +398,7 @@ describe('Desktop UI Components & Store Transitions', () => {
   it('supports Stage 2 Rewind, inline Edit & Resend, Fork + Branch Switcher, and /btw side-question card', async () => {
     render(<App />);
     await waitFor(() => {
-      expect(screen.getByLabelText('Prompt input')).toBeInTheDocument();
+      expect(screen.getByLabelText('提示词输入框')).toBeInTheDocument();
     });
 
     // Switch to sess_mobile_02 which has clean user + agent messages
@@ -405,7 +406,7 @@ describe('Desktop UI Components & Store Transitions', () => {
       await useAppStore.getState().selectSession('local', 'sess_mobile_02');
     });
 
-    const textarea = screen.getByLabelText('Prompt input') as HTMLTextAreaElement;
+    const textarea = screen.getByLabelText('提示词输入框') as HTMLTextAreaElement;
 
     // 1. /btw side-question renders floating BTW card without mutating main chat items
     const beforeItemsLen = (useAppStore.getState().chatItemsBySession['local::sess_mobile_02'] ?? []).length;
@@ -419,7 +420,7 @@ describe('Desktop UI Components & Store Transitions', () => {
     });
     expect(useAppStore.getState().chatItemsBySession['local::sess_mobile_02']).toHaveLength(beforeItemsLen);
 
-    fireEvent.click(within(btwCard).getByRole('button', { name: 'Dismiss BTW answer' }));
+    fireEvent.click(within(btwCard).getByRole('button', { name: '关闭侧边提问回答' }));
     await waitFor(() => {
       expect(screen.queryByTestId('btw-card')).toBeNull();
     });
@@ -446,7 +447,7 @@ describe('Desktop UI Components & Store Transitions', () => {
     // 3. Inline Edit & Resend user message -> opens edit textarea and re-sends updated prompt
     const editBtn = screen.getAllByRole('button', { name: '修改消息' })[0];
     fireEvent.click(editBtn);
-    const editBox = screen.getByLabelText('Edit message') as HTMLTextAreaElement;
+    const editBox = screen.getByLabelText('编辑消息') as HTMLTextAreaElement;
     fireEvent.change(editBox, { target: { value: 'Edited prompt text' } });
     fireEvent.click(screen.getByRole('button', { name: '保存并重发' }));
     await waitFor(() => {
@@ -530,7 +531,7 @@ describe('Desktop UI Components & Store Transitions', () => {
     fireEvent.click(draftTrigger);
     fireEvent.click(within(screen.getByTestId('model-thinking-popover')).getByRole('button', { name: /Low/i }));
 
-    const textarea = screen.getByLabelText('Prompt input');
+    const textarea = screen.getByLabelText('提示词输入框');
     fireEvent.change(textarea, { target: { value: 'Hello from recent model draft' } });
     fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: false });
 
@@ -635,8 +636,8 @@ describe('Desktop UI Components & Store Transitions', () => {
       expect(prewarmSpy).toHaveBeenCalledTimes(1);
       expect(prewarmSpy).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'local' }), '', false);
 
-      fireEvent.change(screen.getByLabelText(/Primary Workspace/i), { target: { value: 'proj_x' } });
-      fireEvent.click(screen.getByRole('switch', { name: 'Sandbox mode' }));
+      fireEvent.change(screen.getByLabelText(/主工作区/), { target: { value: 'proj_x' } });
+      fireEvent.click(screen.getByRole('switch', { name: 'Sandbox 模式' }));
       await act(async () => {
         await vi.advanceTimersByTimeAsync(DRAFT_PREWARM_DEBOUNCE_MS);
       });
@@ -644,7 +645,7 @@ describe('Desktop UI Components & Store Transitions', () => {
       expect(prewarmSpy).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'local' }), 'proj_x', true);
 
       // Changing option and closing before debounce cancels the pending timer
-      fireEvent.click(screen.getByRole('switch', { name: 'Sandbox mode' }));
+      fireEvent.click(screen.getByRole('switch', { name: 'Sandbox 模式' }));
       unmount();
       await act(async () => {
         await vi.advanceTimersByTimeAsync(DRAFT_PREWARM_DEBOUNCE_MS);

@@ -133,7 +133,7 @@ describe('TerminalDrawer ConPTY lifecycle & leak guards', () => {
       useAppStore.getState().setTerminalOpen(false);
     });
 
-    const drawer = screen.getByLabelText('Interactive Terminal Drawer', { selector: 'section' });
+    const drawer = screen.getByLabelText('交互式终端抽屉', { selector: 'section' });
     expect(drawer.className).toContain('hidden');
     expect(drawer).toHaveAttribute('aria-hidden', 'true');
     expect(killSpy).not.toHaveBeenCalled();
@@ -241,7 +241,7 @@ describe('TerminalDrawer ConPTY lifecycle & leak guards', () => {
       expect(seq).toBe(1);
     });
 
-    const addBtn = screen.getByRole('button', { name: 'New terminal tab' });
+    const addBtn = screen.getByRole('button', { name: '新建终端标签' });
     for (let i = 1; i < MAX_PTY_SESSIONS; i += 1) {
       fireEvent.click(addBtn);
     }
@@ -252,7 +252,7 @@ describe('TerminalDrawer ConPTY lifecycle & leak guards', () => {
     expect(screen.getByText(`${MAX_PTY_SESSIONS}/${MAX_PTY_SESSIONS}`)).toBeInTheDocument();
 
     // Kill All kills every spawned live PTY and closes drawer
-    const killAllBtn = screen.getByRole('button', { name: 'Kill all terminal tabs' });
+    const killAllBtn = screen.getByRole('button', { name: '结束并关闭全部终端标签' });
     fireEvent.click(killAllBtn);
 
     expect(killSpy).toHaveBeenCalled();
@@ -337,12 +337,12 @@ describe('TerminalDrawer ConPTY lifecycle & leak guards', () => {
 
     // Double-click opens rename input
     fireEvent.doubleClick(tabBtn);
-    const input = screen.getByLabelText('Rename terminal tab') as HTMLInputElement;
+    const input = screen.getByLabelText('重命名终端标签') as HTMLInputElement;
     fireEvent.change(input, { target: { value: 'API Server' } });
 
     // IME Enter must NOT commit
     fireEvent.keyDown(input, { key: 'Enter', isComposing: true, keyCode: 229 });
-    expect(screen.getByLabelText('Rename terminal tab')).toBeInTheDocument();
+    expect(screen.getByLabelText('重命名终端标签')).toBeInTheDocument();
 
     // Non-IME Enter saves custom label
     fireEvent.keyDown(input, { key: 'Enter' });
@@ -350,7 +350,7 @@ describe('TerminalDrawer ConPTY lifecycle & leak guards', () => {
 
     // Double-click again + Esc cancels without altering saved label or closing drawer
     fireEvent.doubleClick(screen.getByRole('button', { name: 'API Server' }));
-    const input2 = screen.getByLabelText('Rename terminal tab');
+    const input2 = screen.getByLabelText('重命名终端标签');
     fireEvent.change(input2, { target: { value: 'Discarded' } });
     fireEvent.keyDown(input2, { key: 'Escape' });
     expect(screen.getByRole('button', { name: 'API Server' })).toBeInTheDocument();
