@@ -232,9 +232,12 @@ func (s *Server) handleRotatePairing(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, CodeInternalError, "persist rotated token: "+err.Error())
 		return
 	}
+	changed, tokenGen := s.swapTokenHash(sha256Hex)
 	s.cfgMu.Unlock()
 
-	s.ReloadTokenHash(sha256Hex)
+	if changed && s.hub != nil {
+		s.hub.CloseBeforeGenWithStatus(tokenGen, WSCloseTokenRotated, "token rotated")
+	}
 
 	info := s.computePairingInfo(r.Context())
 	pairingURI, err := pairing.BuildURI(pairing.Payload{

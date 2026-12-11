@@ -36,9 +36,13 @@ import (
 var BridgeVersion = "dev"
 
 const (
-	maxEmbeddedTextBytes  = 128 * 1024 // 128 KiB inline embeddedContext threshold
+	maxEmbeddedTextBytes  = 128 * 1024       // 128 KiB inline embeddedContext threshold
+	maxPromptAttachments  = 16               // Maximum distinct/raw attachment IDs accepted per prompt
+	maxQueuedPromptBytes  = 64 * 1024 * 1024 // 64 MiB cap on retained expanded blocks per session queue
 	sessionListSyncMinGap = 5 * time.Second
 )
+
+var errServerShuttingDown = errors.New("server is shutting down")
 
 type sessionTurnState struct {
 	gen                    uint64
@@ -84,6 +88,7 @@ type Server struct {
 
 	tokenMu     sync.RWMutex
 	tokenSHA256 string
+	tokenGen    uint64
 
 	turnsMu         sync.Mutex
 	activeTurns     map[string]*sessionTurnState
@@ -210,7 +215,7 @@ func New(opts Options) *Server {
 		lastEmittedCommands:    make(map[string]emittedCommands),
 		committedACPIDs:        make(map[string]struct{}),
 		ephemeralACP:           make(map[string]func(*acp.NormalizedUpdate)),
-		startedAt:              time.Now().UTC(),
+		startedAt:              time.Now(),
 		rootCtx:                rootCtx,
 		rootCancel:             rootCancel,
 	}
@@ -402,11 +407,11 @@ func (s *Server) ReloadFromConfig(reloaded *config.Config) {
 	if reloaded == nil {
 		return
 	}
-	s.ReloadTokenHash(reloaded.Server.TokenSHA256)
 
 	s.cfgMu.Lock()
 	s.cfg.Server.Name = reloaded.Server.Name
 	s.cfg.Server.TokenSHA256 = reloaded.Server.TokenSHA256
+	changedToken, tokenGen := s.swapTokenHash(reloaded.Server.TokenSHA256)
 	s.cfg.Projects = append([]config.ProjectConfig(nil), reloaded.Projects...)
 	s.cfg.Agy.AutoDiscoverWorkspaces = reloaded.Agy.AutoDiscoverWorkspaces
 	prevAutoApprove := s.cfg.Agy.AutoApproveAll
@@ -414,6 +419,10 @@ func (s *Server) ReloadFromConfig(reloaded *config.Config) {
 	prevProxy := s.cfg.Proxy
 	s.cfg.Proxy = reloaded.Proxy
 	s.cfgMu.Unlock()
+
+	if changedToken && s.hub != nil {
+		s.hub.CloseBeforeGenWithStatus(tokenGen, WSCloseTokenRotated, "token rotated")
+	}
 
 	if !prevAutoApprove && reloaded.Agy.AutoApproveAll {
 		s.flushPendingAutoApprovals("", "auto_approve_all_global")
@@ -491,16 +500,27 @@ func (s *Server) PruneResolvedPermissions(olderThan time.Duration) int {
 	return s.permQueue.PruneResolved(olderThan)
 }
 
-// ReloadTokenHash updates the active Bearer token SHA-256 hash safely (e.g., on SIGHUP or rotation)
-// and disconnects all active WebSocket connections with close code 4401 when the hash changes.
-func (s *Server) ReloadTokenHash(sha256Hex string) {
+// swapTokenHash atomically updates the active token digest and increments tokenGen on change.
+// Callers persisting config changes must invoke this while holding s.cfgMu so RAM never lags disk.
+func (s *Server) swapTokenHash(sha256Hex string) (bool, uint64) {
 	next := strings.ToLower(strings.TrimSpace(sha256Hex))
 	s.tokenMu.Lock()
 	changed := s.tokenSHA256 != next
-	s.tokenSHA256 = next
+	if changed {
+		s.tokenSHA256 = next
+		s.tokenGen++
+	}
+	gen := s.tokenGen
 	s.tokenMu.Unlock()
+	return changed, gen
+}
+
+// ReloadTokenHash updates the active Bearer token SHA-256 hash safely (e.g., on SIGHUP or rotation)
+// and disconnects stale WebSocket connections with close code 4401 when the hash changes.
+func (s *Server) ReloadTokenHash(sha256Hex string) {
+	changed, gen := s.swapTokenHash(sha256Hex)
 	if changed && s.hub != nil {
-		s.hub.CloseAllWithStatus(WSCloseTokenRotated, "token rotated")
+		s.hub.CloseBeforeGenWithStatus(gen, WSCloseTokenRotated, "token rotated")
 	}
 }
 
@@ -508,6 +528,19 @@ func (s *Server) currentTokenHash() string {
 	s.tokenMu.RLock()
 	defer s.tokenMu.RUnlock()
 	return s.tokenSHA256
+}
+
+func (s *Server) currentTokenSnapshot() (string, uint64) {
+	s.tokenMu.RLock()
+	defer s.tokenMu.RUnlock()
+	return s.tokenSHA256, s.tokenGen
+}
+
+func (s *Server) lifecycleContext() context.Context {
+	if s.rootCtx != nil {
+		return s.rootCtx
+	}
+	return context.Background()
 }
 
 // Shutdown gracefully stops running turns, pending permissions, WS connections, and ACP pools.
@@ -562,7 +595,10 @@ func (s *Server) registerRoutes() {
 
 	authed := func(fn http.HandlerFunc) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			BearerAuthMiddleware(s.currentTokenHash(), fn).ServeHTTP(w, r)
+			tokenHash, tokenGen := s.currentTokenSnapshot()
+			BearerAuthMiddleware(tokenHash, func(w http.ResponseWriter, r *http.Request) {
+				fn(w, r.WithContext(withAuthTokenGen(r.Context(), tokenGen)))
+			}).ServeHTTP(w, r)
 		})
 	}
 
@@ -1625,7 +1661,7 @@ func (s *Server) syncSessionsFromACP(ctx context.Context, force bool) error {
 
 		changed, skippedUnknown, observedEpoch, err := s.runSyncSessionsFromACP(runCtx)
 		if err == nil && skippedUnknown {
-			if inFlight, _ := s.sessionCreateSnapshot(); inFlight == 0 {
+			if inFlight, _ := s.sessionCreateSnapshot(); inFlight == 0 && (s.acpMgr == nil || !s.acpMgr.HasAnyUnresolvedCreates()) {
 				retryChanged, retrySkipped, retryEpoch, retryErr := s.runSyncSessionsFromACP(runCtx)
 				if retryErr == nil {
 					changed = changed || retryChanged
@@ -1731,6 +1767,13 @@ func (s *Server) runSyncSessionsFromACP(ctx context.Context) (bool, bool, uint64
 			skippedUnknown = true
 			continue
 		}
+		// Re-check skip state AFTER quarantine/overlap checks: a late session/new handler
+		// always records the session as warm/retired before clearing unresolvedCreates, so
+		// ordering this check after IsDiscoveryQuarantined closes the TOCTOU window where a
+		// concurrent sync checked shouldSkipSyncedACPSession before the late handler ran.
+		if !isExisting && s.shouldSkipSyncedACPSession(sessionID) {
+			continue
+		}
 
 		normCwd := config.NormalizeACPCwd(it.Cwd)
 
@@ -1814,6 +1857,20 @@ func (s *Server) runSyncSessionsFromACP(ctx context.Context) (bool, bool, uint64
 			continue
 		}
 
+		// Final fence immediately before importing an unknown session into SQLite:
+		// confirm neither quarantine nor retirement/warm marking raced while resolving cwd.
+		if s.acpMgr.IsDiscoveryQuarantined(pool) {
+			if !s.acpMgr.IsDiscoveryPermanentlyQuarantined(pool) {
+				s.acpAliasMu.Lock()
+				s.syncDeferredAfterCreate = true
+				s.acpAliasMu.Unlock()
+				skippedUnknown = true
+			}
+			continue
+		}
+		if s.shouldSkipSyncedACPSession(sessionID) {
+			continue
+		}
 		updated := it.UpdatedAt
 		if updated.IsZero() {
 			updated = time.Now().UTC()
@@ -2705,6 +2762,10 @@ func (s *Server) handleGetSessionEvents(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
+	if s.shuttingDown.Load() {
+		writeError(w, http.StatusServiceUnavailable, CodeInternalError, "server is shutting down")
+		return
+	}
 	if s.IsACPStarting() {
 		writeAgyStartingError(w)
 		return
@@ -2780,8 +2841,14 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 
 	hasPendingPerm := len(s.permQueue.ListPendingBySession(sessionID)) > 0
 
-	turnCtx, turnCancel := context.WithCancel(context.Background())
+	turnCtx, turnCancel := context.WithCancel(s.lifecycleContext())
 	s.lockTurnsForStart()
+	if s.shuttingDown.Load() {
+		s.turnsMu.Unlock()
+		turnCancel()
+		writeError(w, http.StatusServiceUnavailable, CodeInternalError, "server is shutting down")
+		return
+	}
 	existing := s.activeTurns[sessionID]
 	switch {
 	case existing == nil:
@@ -2790,7 +2857,7 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 			gen:              1,
 			inFlight:         1,
 			lastUserMessage:  req.Text,
-			startedAt:        time.Now().UTC(),
+			startedAt:        time.Now(),
 			swarmWaitToolIDs: make(map[string]bool),
 			openToolCalls:    make(map[string]bool),
 			cancels:          map[uint64]context.CancelFunc{1: turnCancel},
@@ -2819,7 +2886,7 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 		// Native concurrent ACP mid-run steering (verified on agy acp v1.5.21, incl. while parked in swarm_wait).
 		wasParked := existing.parkedWaitingSubagents
 		existing.parkedWaitingSubagents = false
-		existing.startedAt = time.Now().UTC()
+		existing.startedAt = time.Now()
 		existing.timing = store.GenerationTiming{}
 		existing.lastUserMessage = req.Text
 		existing.gen++
@@ -2866,9 +2933,13 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 			Blocks:        blocks,
 			CreatedAt:     time.Now().UTC().Format(time.RFC3339Nano),
 		}
-		pos := s.promptQueue.Enqueue(entry)
+		pos, fits := s.promptQueue.EnqueueWithBudget(entry, maxQueuedPromptBytes)
 		s.turnsMu.Unlock()
 		turnCancel()
+		if !fits {
+			writeError(w, http.StatusBadRequest, CodeBadRequest, "queued prompts exceed per-session payload memory limit")
+			return
+		}
 
 		s.emitEvent(sessionID, "turn.queued", map[string]any{
 			"queue_id":    queueID,
@@ -2973,8 +3044,12 @@ func (s *Server) handleSendQueuedPromptNow(w http.ResponseWriter, r *http.Reques
 
 	turnID, steered, err := s.startQueuedEntryNow(ctx, sess, entry, req.Interrupt)
 	if err != nil {
-		// Re-enqueue on context timeout so user never loses their prompt.
-		s.promptQueue.Enqueue(entry)
+		// Restore to the front of the queue so the user never loses their prompt or ordering.
+		s.promptQueue.Prepend(entry)
+		if errors.Is(err, errServerShuttingDown) {
+			writeError(w, http.StatusServiceUnavailable, CodeInternalError, err.Error())
+			return
+		}
 		writeError(w, http.StatusRequestTimeout, CodeInternalError, err.Error())
 		return
 	}
@@ -3009,9 +3084,14 @@ func (s *Server) startQueuedEntryNow(ctx context.Context, sess *store.Session, e
 
 	for attempt := 0; attempt < 3; attempt++ {
 		hasPendingPerm := len(s.permQueue.ListPendingBySession(sessionID)) > 0
-		turnCtx, turnCancel := context.WithCancel(context.Background())
+		turnCtx, turnCancel := context.WithCancel(s.lifecycleContext())
 
 		s.lockTurnsForStart()
+		if s.shuttingDown.Load() {
+			s.turnsMu.Unlock()
+			turnCancel()
+			return "", false, errServerShuttingDown
+		}
 		existing := s.activeTurns[sessionID]
 		switch {
 		case existing == nil:
@@ -3019,7 +3099,7 @@ func (s *Server) startQueuedEntryNow(ctx context.Context, sess *store.Session, e
 				gen:              1,
 				inFlight:         1,
 				lastUserMessage:  entry.Text,
-				startedAt:        time.Now().UTC(),
+				startedAt:        time.Now(),
 				swarmWaitToolIDs: make(map[string]bool),
 				openToolCalls:    make(map[string]bool),
 				cancels:          map[uint64]context.CancelFunc{1: turnCancel},
@@ -3049,7 +3129,7 @@ func (s *Server) startQueuedEntryNow(ctx context.Context, sess *store.Session, e
 		case !existing.finishing && !hasPendingPerm && !interruptActive:
 			wasParked := existing.parkedWaitingSubagents
 			existing.parkedWaitingSubagents = false
-			existing.startedAt = time.Now().UTC()
+			existing.startedAt = time.Now()
 			existing.timing = store.GenerationTiming{}
 			existing.lastUserMessage = entry.Text
 			existing.gen++
@@ -3127,13 +3207,47 @@ func (s *Server) handleGetSessionActivity(w http.ResponseWriter, r *http.Request
 	})
 }
 
+func (s *Server) maxPromptAttachmentBytes() int64 {
+	s.cfgMu.RLock()
+	var maxBytes int64
+	if s.cfg != nil {
+		maxBytes = s.cfg.MaxUploadBytes()
+	}
+	s.cfgMu.RUnlock()
+	if maxBytes <= 0 {
+		maxBytes = int64(config.DefaultMaxUploadMB) << 20
+	}
+	return maxBytes
+}
+
 func (s *Server) buildPromptBlocks(ctx context.Context, sessionID, text string, attIDs []string) ([]acp.PromptBlock, []map[string]any, error) {
-	blocks := make([]acp.PromptBlock, 0, 1+len(attIDs))
-	summaries := make([]map[string]any, 0, len(attIDs))
+	if len(attIDs) > maxPromptAttachments {
+		return nil, nil, fmt.Errorf("too many attachments (%d exceeds limit of %d)", len(attIDs), maxPromptAttachments)
+	}
+
+	uniqueIDs := make([]string, 0, len(attIDs))
+	seen := make(map[string]struct{}, len(attIDs))
+	for _, rawID := range attIDs {
+		aid := strings.TrimSpace(rawID)
+		if aid == "" {
+			continue
+		}
+		if _, dup := seen[aid]; dup {
+			continue
+		}
+		seen[aid] = struct{}{}
+		uniqueIDs = append(uniqueIDs, aid)
+	}
+
+	maxTotalBytes := s.maxPromptAttachmentBytes()
+	var totalReadBytes int64
+
+	blocks := make([]acp.PromptBlock, 0, 1+len(uniqueIDs))
+	summaries := make([]map[string]any, 0, len(uniqueIDs))
 	var pathHints []string
 	var extraBlocks []acp.PromptBlock
 
-	for _, aid := range attIDs {
+	for _, aid := range uniqueIDs {
 		att, err := s.store.GetAttachment(ctx, aid)
 		if err != nil {
 			return nil, nil, fmt.Errorf("attachment %q not found", aid)
@@ -3141,6 +3255,21 @@ func (s *Server) buildPromptBlocks(ctx context.Context, sessionID, text string, 
 		if att.SessionID != sessionID {
 			return nil, nil, fmt.Errorf("attachment %q does not belong to session %q", aid, sessionID)
 		}
+		realPath, _, errCode, errMsg := s.resolveSafeAttachmentPath(att.DiskPath)
+		if errCode != "" {
+			return nil, nil, fmt.Errorf("attachment %q: %s", aid, errMsg)
+		}
+
+		f, err := os.Open(realPath)
+		if err != nil {
+			return nil, nil, fmt.Errorf("open attachment %q: %w", aid, err)
+		}
+		info, statErr := f.Stat()
+		if statErr != nil || !info.Mode().IsRegular() {
+			_ = f.Close()
+			return nil, nil, fmt.Errorf("attachment %q is not a regular file", aid)
+		}
+
 		summaries = append(summaries, map[string]any{
 			"attachment_id": att.AttachmentID,
 			"kind":          att.Kind,
@@ -3150,10 +3279,20 @@ func (s *Server) buildPromptBlocks(ctx context.Context, sessionID, text string, 
 		})
 
 		if att.Kind == "image" {
-			data, err := os.ReadFile(att.DiskPath)
-			if err != nil {
-				return nil, nil, fmt.Errorf("read image attachment %q: %w", aid, err)
+			remaining := maxTotalBytes - totalReadBytes
+			if remaining <= 0 {
+				_ = f.Close()
+				return nil, nil, fmt.Errorf("prompt attachments exceed %d-byte cumulative budget", maxTotalBytes)
 			}
+			data, readErr := io.ReadAll(io.LimitReader(f, remaining+1))
+			_ = f.Close()
+			if readErr != nil {
+				return nil, nil, fmt.Errorf("read image attachment %q: %w", aid, readErr)
+			}
+			if int64(len(data)) > remaining {
+				return nil, nil, fmt.Errorf("prompt attachments exceed %d-byte cumulative budget", maxTotalBytes)
+			}
+			totalReadBytes += int64(len(data))
 			extraBlocks = append(extraBlocks, acp.PromptBlock{
 				Type:     "image",
 				Data:     base64.StdEncoding.EncodeToString(data),
@@ -3163,21 +3302,30 @@ func (s *Server) buildPromptBlocks(ctx context.Context, sessionID, text string, 
 		}
 
 		// Non-image file: stays isolated in upload_dir (outside project git dir).
-		pathHints = append(pathHints, fmt.Sprintf("[Attached file %q (%s, %d bytes) located at: %s]", att.Filename, att.MimeType, att.SizeBytes, att.DiskPath))
+		pathHints = append(pathHints, fmt.Sprintf("[Attached file %q (%s, %d bytes) located at: %s]", att.Filename, att.MimeType, info.Size(), realPath))
 
-		// Small UTF-8 text files are also sent via ACP `embeddedContext` (`resource`).
-		if att.SizeBytes <= maxEmbeddedTextBytes {
-			if data, err := os.ReadFile(att.DiskPath); err == nil && utf8.Valid(data) && !containsNullByte(data) {
+		// Small UTF-8 text files are also sent via ACP `embeddedContext` (`resource`), bounded by
+		// both the inline threshold and the remaining cumulative prompt attachment byte budget.
+		remaining := maxTotalBytes - totalReadBytes
+		embedLimit := int64(maxEmbeddedTextBytes)
+		if remaining < embedLimit {
+			embedLimit = remaining
+		}
+		if embedLimit > 0 && info.Size() <= embedLimit {
+			data, readErr := io.ReadAll(io.LimitReader(f, embedLimit+1))
+			if readErr == nil && int64(len(data)) <= embedLimit && utf8.Valid(data) && !containsNullByte(data) {
+				totalReadBytes += int64(len(data))
 				extraBlocks = append(extraBlocks, acp.PromptBlock{
 					Type: "resource",
 					Resource: &acp.EmbeddedResource{
-						URI:      "file://" + att.DiskPath,
+						URI:      "file://" + realPath,
 						MimeType: att.MimeType,
 						Text:     string(data),
 					},
 				})
 			}
 		}
+		_ = f.Close()
 	}
 
 	fullText := text
@@ -3363,12 +3511,12 @@ func (s *Server) runTurn(turnCtx context.Context, turnCancel context.CancelFunc,
 		nextEntry, _ = s.promptQueue.Dequeue(sess.SessionID)
 	}
 	if nextEntry != nil {
-		nextCtx, nextCancel := context.WithCancel(context.Background())
+		nextCtx, nextCancel := context.WithCancel(s.lifecycleContext())
 		nextSt := &sessionTurnState{
 			gen:              1,
 			inFlight:         1,
 			lastUserMessage:  nextEntry.Text,
-			startedAt:        time.Now().UTC(),
+			startedAt:        time.Now(),
 			swarmWaitToolIDs: make(map[string]bool),
 			openToolCalls:    make(map[string]bool),
 			cancels:          map[uint64]context.CancelFunc{1: nextCancel},
@@ -3511,6 +3659,7 @@ func (s *Server) handleCancelSession(w http.ResponseWriter, r *http.Request) {
 	_ = s.acpMgr.Cancel(ctx, effectiveACPSessionID(sess))
 
 	dispatchedQueued := false
+	var dispatchErrMsg string
 	if doneCh != nil {
 		if hadQueuedBeforeCancel {
 			dispatchedQueued = true
@@ -3537,6 +3686,10 @@ func (s *Server) handleCancelSession(w http.ResponseWriter, r *http.Request) {
 			if nextEntry, ok := s.promptQueue.Dequeue(sessionID); ok && nextEntry != nil {
 				if _, _, serr := s.startQueuedEntryNow(ctx, sess, nextEntry, false); serr == nil {
 					dispatchedQueued = true
+				} else {
+					s.promptQueue.Prepend(nextEntry)
+					dispatchErrMsg = serr.Error()
+					s.logger.Warn("failed to dispatch queued prompt on idle cancel; restored to queue", "session_id", sessionID, "queue_id", nextEntry.QueueID, "err", serr)
 				}
 			}
 		}
@@ -3546,13 +3699,17 @@ func (s *Server) handleCancelSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"cancelled":         true,
 		"session_id":        sessionID,
 		"last_user_message": lastUserMsg,
 		"dispatched_queued": dispatchedQueued,
 		"queued_prompts":    s.promptQueue.List(sessionID),
-	})
+	}
+	if dispatchErrMsg != "" {
+		resp["dispatch_error"] = dispatchErrMsg
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) cancelActiveTurn(sessionID string, skipAutoDequeue bool) <-chan struct{} {
@@ -3826,22 +3983,39 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	mimeType := strings.TrimSpace(header.Header.Get("Content-Type"))
-	if mimeType == "" || mimeType == "application/octet-stream" {
-		if len(headBuf) > 0 {
-			mimeType = http.DetectContentType(headBuf)
-		} else {
-			mimeType = "application/octet-stream"
+	declaredMIME := strings.TrimSpace(header.Header.Get("Content-Type"))
+	if semi := strings.Index(declaredMIME, ";"); semi > 0 {
+		declaredMIME = strings.TrimSpace(declaredMIME[:semi])
+	}
+	sniffedMIME := "application/octet-stream"
+	if len(headBuf) > 0 {
+		sniffedMIME = http.DetectContentType(headBuf)
+		if semi := strings.Index(sniffedMIME, ";"); semi > 0 {
+			sniffedMIME = strings.TrimSpace(sniffedMIME[:semi])
 		}
 	}
-	if semi := strings.Index(mimeType, ";"); semi > 0 {
-		mimeType = strings.TrimSpace(mimeType[:semi])
+
+	isSupportedRasterImage := func(m string) bool {
+		switch strings.ToLower(m) {
+		case "image/png", "image/jpeg", "image/webp", "image/gif":
+			return true
+		default:
+			return false
+		}
 	}
 
+	var mimeType string
 	kind := "file"
-	switch strings.ToLower(mimeType) {
-	case "image/png", "image/jpeg", "image/webp", "image/gif":
+	switch {
+	case isSupportedRasterImage(sniffedMIME):
+		// Classify as image strictly from sniffed content bytes, never solely from client headers.
+		mimeType = strings.ToLower(sniffedMIME)
 		kind = "image"
+	case declaredMIME == "" || strings.EqualFold(declaredMIME, "application/octet-stream") || isSupportedRasterImage(declaredMIME):
+		// Reject/downgrade spoofed raster image Content-Type headers when content bytes are non-image.
+		mimeType = sniffedMIME
+	default:
+		mimeType = declaredMIME
 	}
 
 	att := store.Attachment{
@@ -3934,7 +4108,9 @@ func (s *Server) resolveSafeAttachmentPath(diskPath string) (realPath string, st
 		return "", http.StatusForbidden, CodePathOutOfBounds, "attachment path is outside upload directory"
 	}
 
+	s.cfgMu.RLock()
 	cleanUploadDir := filepath.Clean(s.cfg.Storage.UploadDir)
+	s.cfgMu.RUnlock()
 	realUploadDir := cleanUploadDir
 	if resolved, err := filepath.EvalSymlinks(cleanUploadDir); err == nil {
 		realUploadDir = filepath.Clean(resolved)

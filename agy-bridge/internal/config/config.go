@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -25,6 +26,9 @@ var (
 	ErrAllInterfacesForbidden = errors.New("binding to all interfaces (0.0.0.0 / ::) is refused unless --allow-all-interfaces is explicitly set")
 	ErrInvalidConfig          = errors.New("invalid configuration")
 	ErrForbiddenPath          = errors.New("path references forbidden ~/.gemini directory")
+
+	cgnatPrefix    = netip.MustParsePrefix("100.64.0.0/10")
+	evalSymlinksFn = filepath.EvalSymlinks
 )
 
 const (
@@ -440,8 +444,10 @@ func (c *Config) Validate(allowAllInterfaces bool) error {
 	return nil
 }
 
-// ValidateListenAddress rejects empty or wildcard bind addresses (0.0.0.0, ::, :port)
-// unless allowAllInterfaces is explicitly true.
+// ValidateListenAddress rejects empty, wildcard (0.0.0.0, ::, :port), or concrete public/non-private
+// numeric bind addresses unless allowAllInterfaces is explicitly true.
+// Concrete numeric IPs are restricted to loopback, RFC1918 private, CGNAT/Tailscale (100.64.0.0/10),
+// IPv6 ULA (fc00::/7), and link-local unicast ranges without performing blocking DNS lookups.
 func ValidateListenAddress(listen string, allowAllInterfaces bool) error {
 	listen = strings.TrimSpace(listen)
 	if listen == "" {
@@ -462,10 +468,16 @@ func ValidateListenAddress(listen string, allowAllInterfaces bool) error {
 		return nil
 	}
 
-	ip := net.ParseIP(host)
-	if ip != nil && ip.IsUnspecified() {
-		if !allowAllInterfaces {
-			return fmt.Errorf("%w: %q", ErrAllInterfacesForbidden, listen)
+	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
+		ip := addr.WithZone("").Unmap()
+		if ip.IsUnspecified() {
+			if !allowAllInterfaces {
+				return fmt.Errorf("%w: %q", ErrAllInterfacesForbidden, listen)
+			}
+			return nil
+		}
+		if !allowAllInterfaces && !isAllowedPrivateBindAddr(ip) {
+			return fmt.Errorf("%w: non-private bind address %q requires --allow-all-interfaces", ErrAllInterfacesForbidden, listen)
 		}
 		return nil
 	}
@@ -477,6 +489,13 @@ func ValidateListenAddress(listen string, allowAllInterfaces bool) error {
 	}
 
 	return nil
+}
+
+func isAllowedPrivateBindAddr(ip netip.Addr) bool {
+	return ip.IsLoopback() ||
+		ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() ||
+		cgnatPrefix.Contains(ip)
 }
 
 // GenerateToken produces a cryptographically secure random bearer token and its lowercase hex SHA-256 digest.
@@ -957,16 +976,26 @@ func matchesResolvedGeminiRoot(candidates ...string) bool {
 		return false
 	}
 	// Match canonical candidates as well as their original paths: Windows 8.3
-	// aliases must compare against the long paths returned for ~/.gemini.
-	// Resolve the nearest existing ancestor when a candidate has a missing tail.
+	// aliases must compare against canonical home/.gemini paths without ever
+	// probing ~/.gemini on disk. Resolve only permitted existing ancestors.
 	for _, cand := range candidates {
 		if strings.TrimSpace(cand) == "" {
 			continue
 		}
+		if forbiddenWorkspaceLexical(cand) {
+			return true
+		}
 		ancestor, tail := filepath.Clean(cand), ""
 		for {
-			if resolved, err := filepath.EvalSymlinks(ancestor); err == nil {
-				candidates = append(candidates, filepath.Join(resolved, tail))
+			if forbiddenWorkspaceLexical(ancestor) {
+				return true
+			}
+			if resolved, err := evalSymlinksFn(ancestor); err == nil {
+				joined := filepath.Join(resolved, tail)
+				if forbiddenWorkspaceLexical(joined) {
+					return true
+				}
+				candidates = append(candidates, joined)
 				break
 			} else if !os.IsNotExist(err) {
 				break
@@ -988,11 +1017,10 @@ func matchesResolvedGeminiRoot(candidates ...string) bool {
 	}
 	for _, home := range homes {
 		geminiRoots := []string{filepath.Join(home, ".gemini")}
-		if resHome, err := filepath.EvalSymlinks(home); err == nil && strings.TrimSpace(resHome) != "" {
-			geminiRoots = append(geminiRoots, filepath.Join(filepath.Clean(resHome), ".gemini"))
-		}
-		if resGem, err := filepath.EvalSymlinks(filepath.Join(home, ".gemini")); err == nil && strings.TrimSpace(resGem) != "" {
-			geminiRoots = append(geminiRoots, filepath.Clean(resGem))
+		if !forbiddenWorkspaceLexical(home) {
+			if resHome, err := evalSymlinksFn(home); err == nil && strings.TrimSpace(resHome) != "" {
+				geminiRoots = append(geminiRoots, filepath.Join(filepath.Clean(resHome), ".gemini"))
+			}
 		}
 		for _, cand := range candidates {
 			if strings.TrimSpace(cand) == "" {

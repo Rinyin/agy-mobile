@@ -3,18 +3,22 @@ package agentviz
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
-	maxPromptRunes     = 600
-	maxLastUpdateRunes = 600
-	maxMessageRunes    = 8000
+	maxPromptRunes            = 600
+	maxLastUpdateRunes        = 600
+	maxMessageRunes           = 8000
+	maxEmbeddedJSONAttempts   = 32
+	maxEmbeddedJSONTotalBytes = 512 * 1024
 )
 
 var (
@@ -26,10 +30,14 @@ var (
 // Strictly ToS-compliant: reads ONLY the supplied ToolEvent fields (never touches disk or ~/.gemini/).
 // Returns changed=true whenever act was mutated in a meaningful way.
 func ApplyToolEvent(act *AgentActivity, ev ToolEvent, now time.Time) bool {
-	return applyToolEventWithBriefs(act, ev, now, nil)
+	return applyToolEventWithState(act, ev, now, nil, nil)
 }
 
 func applyToolEventWithBriefs(act *AgentActivity, ev ToolEvent, now time.Time, memberBriefs map[string]string) bool {
+	return applyToolEventWithState(act, ev, now, memberBriefs, nil)
+}
+
+func applyToolEventWithState(act *AgentActivity, ev ToolEvent, now time.Time, memberBriefs map[string]string, idx *trackerIndexes) bool {
 	if act == nil {
 		return false
 	}
@@ -60,13 +68,13 @@ func applyToolEventWithBriefs(act *AgentActivity, ev ToolEvent, now time.Time, m
 	var changed bool
 	switch tool {
 	case "invoke_subagent":
-		changed = applyInvokeSubagent(act, ev, inMap, outMap, metaMap, outText, ts)
+		changed = applyInvokeSubagent(act, ev, inMap, outMap, metaMap, outText, ts, idx)
 	case "manage_subagents":
-		changed = applyManageSubagents(act, ev, inMap, outMap, outText, ts)
+		changed = applyManageSubagents(act, ev, inMap, outMap, outText, ts, idx)
 	case "send_message":
-		changed = applySendMessage(act, ev, inMap, outMap, outText, ts)
+		changed = applySendMessage(act, ev, inMap, outMap, outText, ts, idx)
 	case "swarm":
-		changed = applySwarm(act, ev, inMap, outMap, metaMap, outText, ts, memberBriefs)
+		changed = applySwarm(act, ev, inMap, outMap, metaMap, outText, ts, memberBriefs, idx)
 	case "post_message":
 		changed = applyPostMessage(act, ev, inMap, outMap, outText, ts, memberBriefs)
 	case "read_board":
@@ -137,6 +145,74 @@ func ReconcileIdle(act *AgentActivity, now time.Time) bool {
 	return changed
 }
 
+type trackerIndexes struct {
+	memberByLower map[string]int
+	memberLen     int
+	subByID       map[string]int
+	subByToolCall map[string]int
+	subLen        int
+}
+
+func (idx *trackerIndexes) ensureMembers(members []SwarmMember) {
+	if idx == nil {
+		return
+	}
+	if idx.memberByLower != nil && idx.memberLen == len(members) {
+		return
+	}
+	idx.rebuildMembers(members)
+}
+
+func (idx *trackerIndexes) rebuildMembers(members []SwarmMember) {
+	if idx == nil {
+		return
+	}
+	m := make(map[string]int, len(members))
+	for i := range members {
+		key := strings.ToLower(strings.TrimSpace(members[i].Name))
+		if key != "" {
+			if _, exists := m[key]; !exists {
+				m[key] = i
+			}
+		}
+	}
+	idx.memberByLower = m
+	idx.memberLen = len(members)
+}
+
+func (idx *trackerIndexes) ensureSubagents(subs []SubagentInfo) {
+	if idx == nil {
+		return
+	}
+	if idx.subByID != nil && idx.subLen == len(subs) {
+		return
+	}
+	idx.rebuildSubagents(subs)
+}
+
+func (idx *trackerIndexes) rebuildSubagents(subs []SubagentInfo) {
+	if idx == nil {
+		return
+	}
+	byID := make(map[string]int, len(subs))
+	byTC := make(map[string]int, len(subs))
+	for i := range subs {
+		if subs[i].ID != "" {
+			if _, exists := byID[subs[i].ID]; !exists {
+				byID[subs[i].ID] = i
+			}
+		}
+		if subs[i].ToolCallID != "" {
+			if _, exists := byTC[subs[i].ToolCallID]; !exists {
+				byTC[subs[i].ToolCallID] = i
+			}
+		}
+	}
+	idx.subByID = byID
+	idx.subByToolCall = byTC
+	idx.subLen = len(subs)
+}
+
 // Tracker is a thread-safe stateful wrapper around ApplyToolEvent that correlates
 // tool_call inputs with subsequent tool_call_update outputs using ToolCallID.
 type Tracker struct {
@@ -144,6 +220,7 @@ type Tracker struct {
 	act     *AgentActivity
 	pending map[string]cachedToolCall
 	briefs  map[string]string // lower(memberName) -> captured brief text for artifact correlation
+	idx     *trackerIndexes
 }
 
 type cachedToolCall struct {
@@ -158,6 +235,7 @@ func NewTracker(initial *AgentActivity) *Tracker {
 		act:     Clone(initial),
 		pending: make(map[string]cachedToolCall),
 		briefs:  make(map[string]string),
+		idx:     &trackerIndexes{},
 	}
 }
 
@@ -199,7 +277,7 @@ func (t *Tracker) Apply(ev ToolEvent, now time.Time) bool {
 		}
 	}
 
-	return applyToolEventWithBriefs(t.act, ev, now, t.briefs)
+	return applyToolEventWithState(t.act, ev, now, t.briefs, t.idx)
 }
 
 // CorrelateWithSessionList backfills missing Swarm member ConversationIDs using ONLY
@@ -372,7 +450,7 @@ func isSwarmPlanPath(p string) bool {
 
 // --- Subagent handlers ---
 
-func applyInvokeSubagent(act *AgentActivity, ev ToolEvent, inMap, outMap, metaMap map[string]any, outText, ts string) bool {
+func applyInvokeSubagent(act *AgentActivity, ev ToolEvent, inMap, outMap, metaMap map[string]any, outText, ts string, tIdx *trackerIndexes) bool {
 	toolCallID := strings.TrimSpace(ev.ToolCallID)
 	role := firstNonEmpty(
 		getString(inMap, "role", "Role", "name", "Name", "subagent_name", "subagentName", "agent_name", "agentName", "description", "Description"),
@@ -403,8 +481,8 @@ func applyInvokeSubagent(act *AgentActivity, ev ToolEvent, inMap, outMap, metaMa
 
 	status := deriveSubagentStatus(ev.Status, outMap)
 
-	idx := findSubagentIndex(act.Subagents, toolCallID, convID)
-	if idx < 0 {
+	pos := findSubagentIndexIndexed(act.Subagents, toolCallID, convID, tIdx)
+	if pos < 0 {
 		id := convID
 		if id == "" {
 			id = toolCallID
@@ -415,7 +493,7 @@ func applyInvokeSubagent(act *AgentActivity, ev ToolEvent, inMap, outMap, metaMa
 		if role == "" {
 			role = firstNonEmpty(typeName, strings.TrimSpace(ev.Title), "subagent")
 		}
-		act.Subagents = append(act.Subagents, SubagentInfo{
+		act.Subagents = appendSubagentBounded(act.Subagents, SubagentInfo{
 			ID:         id,
 			ToolCallID: toolCallID,
 			Role:       role,
@@ -426,11 +504,11 @@ func applyInvokeSubagent(act *AgentActivity, ev ToolEvent, inMap, outMap, metaMa
 			LastUpdate: lastUpdate,
 			StartedAt:  ts,
 			UpdatedAt:  ts,
-		})
+		}, tIdx)
 		return true
 	}
 
-	sub := &act.Subagents[idx]
+	sub := &act.Subagents[pos]
 	before := *sub
 	if convID != "" && (sub.ID == "" || sub.ID == sub.ToolCallID) {
 		sub.ID = convID
@@ -461,12 +539,15 @@ func applyInvokeSubagent(act *AgentActivity, ev ToolEvent, inMap, outMap, metaMa
 	}
 	if *sub != before {
 		sub.UpdatedAt = ts
+		if tIdx != nil && (sub.ID != before.ID || sub.ToolCallID != before.ToolCallID) {
+			tIdx.rebuildSubagents(act.Subagents)
+		}
 		return true
 	}
 	return false
 }
 
-func applyManageSubagents(act *AgentActivity, ev ToolEvent, inMap, outMap map[string]any, outText, ts string) bool {
+func applyManageSubagents(act *AgentActivity, ev ToolEvent, inMap, outMap map[string]any, outText, ts string, tIdx *trackerIndexes) bool {
 	action := strings.ToLower(strings.TrimSpace(firstNonEmpty(
 		getString(inMap, "action", "Action", "operation"),
 		getString(outMap, "action"),
@@ -480,10 +561,10 @@ func applyManageSubagents(act *AgentActivity, ev ToolEvent, inMap, outMap map[st
 	switch action {
 	case "kill", "stop", "cancel":
 		if targetID != "" {
-			if idx := findSubagentIndex(act.Subagents, targetID, targetID); idx >= 0 {
-				if act.Subagents[idx].Status != "killed" {
-					act.Subagents[idx].Status = "killed"
-					act.Subagents[idx].UpdatedAt = ts
+			if pos := findSubagentIndexIndexed(act.Subagents, targetID, targetID, tIdx); pos >= 0 {
+				if act.Subagents[pos].Status != "killed" {
+					act.Subagents[pos].Status = "killed"
+					act.Subagents[pos].UpdatedAt = ts
 					changed = true
 				}
 			}
@@ -500,6 +581,9 @@ func applyManageSubagents(act *AgentActivity, ev ToolEvent, inMap, outMap map[st
 
 	// Parse list/status output array (also handles bare list output without action).
 	items := extractSubagentList(outMap, ev.RawOutput, outText)
+	if tIdx == nil && len(items) > 8 {
+		tIdx = &trackerIndexes{}
+	}
 	for _, item := range items {
 		id := firstNonEmpty(
 			getString(item, "conversation_id", "conversationId", "id", "subagent_id", "subagentId", "agent_id"),
@@ -513,15 +597,15 @@ func applyManageSubagents(act *AgentActivity, ev ToolEvent, inMap, outMap map[st
 		status := normalizeSubagentStatus(getString(item, "status", "state"))
 		lastUpd := truncateRunes(getString(item, "last_update", "lastUpdate", "summary", "message"), maxLastUpdateRunes)
 
-		idx := findSubagentIndex(act.Subagents, id, id)
-		if idx < 0 {
+		pos := findSubagentIndexIndexed(act.Subagents, id, id, tIdx)
+		if pos < 0 {
 			if role == "" {
 				role = firstNonEmpty(typeName, id)
 			}
 			if status == "" {
 				status = "running"
 			}
-			act.Subagents = append(act.Subagents, SubagentInfo{
+			act.Subagents = appendSubagentBounded(act.Subagents, SubagentInfo{
 				ID:         id,
 				Role:       role,
 				TypeName:   typeName,
@@ -530,11 +614,11 @@ func applyManageSubagents(act *AgentActivity, ev ToolEvent, inMap, outMap map[st
 				LastUpdate: lastUpd,
 				StartedAt:  ts,
 				UpdatedAt:  ts,
-			})
+			}, tIdx)
 			changed = true
 			continue
 		}
-		sub := &act.Subagents[idx]
+		sub := &act.Subagents[pos]
 		before := *sub
 		if role != "" {
 			sub.Role = role
@@ -560,7 +644,7 @@ func applyManageSubagents(act *AgentActivity, ev ToolEvent, inMap, outMap map[st
 	return changed
 }
 
-func applySendMessage(act *AgentActivity, _ ToolEvent, inMap, outMap map[string]any, outText, ts string) bool {
+func applySendMessage(act *AgentActivity, _ ToolEvent, inMap, outMap map[string]any, outText, ts string, tIdx *trackerIndexes) bool {
 	recipient := firstNonEmpty(
 		getString(inMap, "recipient", "Recipient", "conversation_id", "conversationId", "ConversationID", "subagent_id", "subagentId", "target", "to", "agent_id"),
 		getString(outMap, "recipient", "conversation_id", "conversationId"),
@@ -574,25 +658,25 @@ func applySendMessage(act *AgentActivity, _ ToolEvent, inMap, outMap map[string]
 		return false
 	}
 
-	idx := findSubagentIndex(act.Subagents, recipient, recipient)
-	if idx < 0 {
+	pos := findSubagentIndexIndexed(act.Subagents, recipient, recipient, tIdx)
+	if pos < 0 {
 		// Fallback: match by role name if recipient is a role string.
 		for i := range act.Subagents {
 			if strings.EqualFold(act.Subagents[i].Role, recipient) {
-				idx = i
+				pos = i
 				break
 			}
 		}
 	}
-	if idx < 0 {
+	if pos < 0 {
 		return false
 	}
 
-	if act.Subagents[idx].LastUpdate == msg {
+	if act.Subagents[pos].LastUpdate == msg {
 		return false
 	}
-	act.Subagents[idx].LastUpdate = msg
-	act.Subagents[idx].UpdatedAt = ts
+	act.Subagents[pos].LastUpdate = msg
+	act.Subagents[pos].UpdatedAt = ts
 	return true
 }
 
@@ -612,7 +696,7 @@ func ensureSwarm(act *AgentActivity, ts string) *SwarmState {
 	return act.Swarm
 }
 
-func applySwarm(act *AgentActivity, ev ToolEvent, inMap, outMap, metaMap map[string]any, outText, ts string, memberBriefs map[string]string) bool {
+func applySwarm(act *AgentActivity, ev ToolEvent, inMap, outMap, metaMap map[string]any, outText, ts string, memberBriefs map[string]string, tIdx *trackerIndexes) bool {
 	action := strings.ToLower(strings.TrimSpace(firstNonEmpty(
 		getString(inMap, "action", "Action"),
 		getString(outMap, "action"),
@@ -646,10 +730,10 @@ func applySwarm(act *AgentActivity, ev ToolEvent, inMap, outMap, metaMap map[str
 		}
 
 	case "add":
-		changed = applySwarmAdd(sw, ev, inMap, outMap, metaMap, outText, ts, memberBriefs)
+		changed = applySwarmAdd(sw, ev, inMap, outMap, metaMap, outText, ts, memberBriefs, tIdx)
 
 	case "status":
-		changed = applySwarmStatus(sw, outMap, metaMap, ev.ParentSessionID, ts)
+		changed = applySwarmStatus(sw, outMap, metaMap, ev.ParentSessionID, ts, tIdx)
 
 	case "model":
 		name := firstNonEmpty(
@@ -662,7 +746,7 @@ func applySwarm(act *AgentActivity, ev ToolEvent, inMap, outMap, metaMap map[str
 			getString(inMap, "model", "Model"),
 		)
 		if name != "" && model != "" {
-			if upsertSwarmMember(sw, SwarmMember{Name: name, Model: model}) {
+			if upsertSwarmMemberIndexed(sw, SwarmMember{Name: name, Model: model}, tIdx) {
 				changed = true
 			}
 		}
@@ -673,7 +757,7 @@ func applySwarm(act *AgentActivity, ev ToolEvent, inMap, outMap, metaMap map[str
 			getString(outMap, "name", "Name"),
 		)
 		if name != "" {
-			if upsertSwarmMember(sw, SwarmMember{Name: name, State: "killed"}) {
+			if upsertSwarmMemberIndexed(sw, SwarmMember{Name: name, State: "killed"}, tIdx) {
 				changed = true
 			}
 			active := anyWorkingMember(sw.Members)
@@ -690,7 +774,7 @@ func applySwarm(act *AgentActivity, ev ToolEvent, inMap, outMap, metaMap map[str
 	return changed
 }
 
-func applySwarmAdd(sw *SwarmState, ev ToolEvent, inMap, outMap, metaMap map[string]any, outText, ts string, memberBriefs map[string]string) bool {
+func applySwarmAdd(sw *SwarmState, ev ToolEvent, inMap, outMap, metaMap map[string]any, outText, ts string, memberBriefs map[string]string, tIdx *trackerIndexes) bool {
 	// Ignore failed swarm{action:"add"} calls (e.g. failed worktree share retry) so we don't record ghost members.
 	if normalizeToolCallStatus(ev.Status) == "failed" {
 		return false
@@ -714,21 +798,21 @@ func applySwarmAdd(sw *SwarmState, ev ToolEvent, inMap, outMap, metaMap map[stri
 	}
 
 	recordBrief := func(name, b string) {
-		if memberBriefs == nil || strings.TrimSpace(name) == "" || strings.TrimSpace(b) == "" {
-			return
-		}
-		memberBriefs[strings.ToLower(strings.TrimSpace(name))] = b
+		recordBoundedBrief(sw, memberBriefs, name, b, tIdx)
 	}
 
 	// Handle output containing multiple added members (e.g. n > 1 or tasks sharding).
 	if rawMembers, ok := getSlice(outMap, "members", "added", "workers"); ok && len(rawMembers) > 0 {
+		if tIdx == nil && len(rawMembers) > 8 {
+			tIdx = &trackerIndexes{}
+		}
 		for _, item := range rawMembers {
 			switch tv := item.(type) {
 			case string:
 				if strings.TrimSpace(tv) != "" {
 					wName := strings.TrimSpace(tv)
 					recordBrief(wName, brief)
-					if upsertSwarmMember(sw, SwarmMember{Name: wName, Role: role, Model: model, State: state, Workspace: workspace}) {
+					if upsertSwarmMemberIndexed(sw, SwarmMember{Name: wName, Role: role, Model: model, State: state, Workspace: workspace}, tIdx) {
 						changed = true
 					}
 				}
@@ -744,7 +828,7 @@ func applySwarmAdd(sw *SwarmState, ev ToolEvent, inMap, outMap, metaMap map[stri
 					m.Workspace = workspace
 				}
 				recordBrief(m.Name, brief)
-				if m.Name != "" && upsertSwarmMember(sw, m) {
+				if m.Name != "" && upsertSwarmMemberIndexed(sw, m, tIdx) {
 					changed = true
 				}
 			}
@@ -754,43 +838,49 @@ func applySwarmAdd(sw *SwarmState, ev ToolEvent, inMap, outMap, metaMap map[stri
 		tasksSlice, hasTasks := getSlice(inMap, "tasks")
 		nVal := getInt(inMap, "n")
 		if hasTasks && len(tasksSlice) > 0 {
+			if tIdx == nil && len(tasksSlice) > 8 {
+				tIdx = &trackerIndexes{}
+			}
 			for i, tItem := range tasksSlice {
 				workerName := fmt.Sprintf("%s-%d", baseName, i+1)
 				taskStr, _ := tItem.(string)
 				recordBrief(workerName, brief+" "+taskStr)
-				if upsertSwarmMember(sw, SwarmMember{
+				if upsertSwarmMemberIndexed(sw, SwarmMember{
 					Name:  workerName,
 					Role:  role,
 					Model: model,
 					State: state,
 					Task:  strings.TrimSpace(taskStr),
-				}) {
+				}, tIdx) {
 					changed = true
 				}
 			}
 		} else if nVal > 1 {
+			if tIdx == nil && nVal > 8 {
+				tIdx = &trackerIndexes{}
+			}
 			for i := 1; i <= nVal && i <= 64; i++ {
 				workerName := fmt.Sprintf("%s-%d", baseName, i)
 				recordBrief(workerName, brief)
-				if upsertSwarmMember(sw, SwarmMember{
+				if upsertSwarmMemberIndexed(sw, SwarmMember{
 					Name:  workerName,
 					Role:  role,
 					Model: model,
 					State: state,
-				}) {
+				}, tIdx) {
 					changed = true
 				}
 			}
 		} else {
 			recordBrief(baseName, brief)
-			if upsertSwarmMember(sw, SwarmMember{
+			if upsertSwarmMemberIndexed(sw, SwarmMember{
 				Name:           baseName,
 				Role:           role,
 				Model:          model,
 				State:          state,
 				ConversationID: convID,
 				Workspace:      workspace,
-			}) {
+			}, tIdx) {
 				changed = true
 			}
 		}
@@ -842,7 +932,7 @@ func applySwarmAdd(sw *SwarmState, ev ToolEvent, inMap, outMap, metaMap map[stri
 	return changed
 }
 
-func applySwarmStatus(sw *SwarmState, outMap, metaMap map[string]any, parentSessionID, ts string) bool {
+func applySwarmStatus(sw *SwarmState, outMap, metaMap map[string]any, parentSessionID, ts string, tIdx *trackerIndexes) bool {
 	if outMap == nil && metaMap == nil {
 		return false
 	}
@@ -859,6 +949,9 @@ func applySwarmStatus(sw *SwarmState, outMap, metaMap map[string]any, parentSess
 		}
 
 		if rawMembers, ok := getSlice(outMap, "members", "roster"); ok {
+			if tIdx == nil && len(rawMembers) > 8 {
+				tIdx = &trackerIndexes{}
+			}
 			for _, item := range rawMembers {
 				mm, ok := item.(map[string]any)
 				if !ok {
@@ -868,7 +961,7 @@ func applySwarmStatus(sw *SwarmState, outMap, metaMap map[string]any, parentSess
 				if m.Name == "" {
 					continue
 				}
-				if upsertSwarmMember(sw, m) {
+				if upsertSwarmMemberIndexed(sw, m, tIdx) {
 					changed = true
 				}
 				if m.LastPostSeq > sw.BoardHead {
@@ -1243,46 +1336,151 @@ func parseSwarmMemberMap(mm map[string]any, parentSessionID string) SwarmMember 
 	}
 }
 
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+func recordBoundedBrief(sw *SwarmState, memberBriefs map[string]string, name, brief string, tIdx *trackerIndexes) {
+	if memberBriefs == nil {
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(name))
+	val := truncateUTF8Bytes(strings.TrimSpace(brief), MaxBriefBytes)
+	if key == "" || val == "" {
+		return
+	}
+	if _, exists := memberBriefs[key]; !exists && len(memberBriefs) >= MaxTrackedBriefs {
+		evicted := ""
+		if sw != nil && len(sw.Members) > 0 {
+			if tIdx != nil {
+				tIdx.ensureMembers(sw.Members)
+			}
+			for k := range memberBriefs {
+				present := false
+				if tIdx != nil && tIdx.memberByLower != nil {
+					if pos, ok := tIdx.memberByLower[k]; ok && pos < len(sw.Members) {
+						present = !strings.EqualFold(sw.Members[pos].State, "killed")
+					}
+				} else {
+					for i := range sw.Members {
+						if strings.EqualFold(sw.Members[i].Name, k) {
+							present = !strings.EqualFold(sw.Members[i].State, "killed")
+							break
+						}
+					}
+				}
+				if !present {
+					evicted = k
+					break
+				}
+			}
+		}
+		if evicted == "" {
+			for k := range memberBriefs {
+				evicted = k
+				break
+			}
+		}
+		if evicted != "" {
+			delete(memberBriefs, evicted)
+		}
+	}
+	memberBriefs[key] = val
+}
+
 func upsertSwarmMember(sw *SwarmState, incoming SwarmMember) bool {
-	if strings.TrimSpace(incoming.Name) == "" {
+	return upsertSwarmMemberIndexed(sw, incoming, nil)
+}
+
+func upsertSwarmMemberIndexed(sw *SwarmState, incoming SwarmMember, tIdx *trackerIndexes) bool {
+	name := strings.TrimSpace(incoming.Name)
+	if name == "" {
 		return false
 	}
-	for i := range sw.Members {
-		if strings.EqualFold(sw.Members[i].Name, incoming.Name) {
-			cur := &sw.Members[i]
-			before := *cur
-			if incoming.Role != "" {
-				cur.Role = incoming.Role
-			}
-			if incoming.Model != "" {
-				cur.Model = incoming.Model
-			}
-			if incoming.State != "" {
-				cur.State = incoming.State
-			}
-			if incoming.Task != "" {
-				cur.Task = incoming.Task
-			}
-			if incoming.LastPostSeq > cur.LastPostSeq {
-				cur.LastPostSeq = incoming.LastPostSeq
-			}
-			if incoming.LastPostTime != "" && (cur.LastPostTime == "" || incoming.LastPostSeq >= cur.LastPostSeq) {
-				cur.LastPostTime = incoming.LastPostTime
-			}
-			if incoming.ConversationID != "" {
-				cur.ConversationID = incoming.ConversationID
-			}
-			if incoming.Workspace != "" {
-				cur.Workspace = incoming.Workspace
-			}
-			return *cur != before
+	lower := strings.ToLower(name)
+	matchIdx := -1
+	if tIdx != nil {
+		tIdx.ensureMembers(sw.Members)
+		if pos, ok := tIdx.memberByLower[lower]; ok && pos >= 0 && pos < len(sw.Members) && strings.EqualFold(sw.Members[pos].Name, name) {
+			matchIdx = pos
 		}
+	} else {
+		for i := range sw.Members {
+			if strings.EqualFold(sw.Members[i].Name, name) {
+				matchIdx = i
+				break
+			}
+		}
+	}
+	if matchIdx >= 0 {
+		cur := &sw.Members[matchIdx]
+		before := *cur
+		if incoming.Role != "" {
+			cur.Role = incoming.Role
+		}
+		if incoming.Model != "" {
+			cur.Model = incoming.Model
+		}
+		if incoming.State != "" {
+			cur.State = incoming.State
+		}
+		if incoming.Task != "" {
+			cur.Task = incoming.Task
+		}
+		if incoming.LastPostSeq > cur.LastPostSeq {
+			cur.LastPostSeq = incoming.LastPostSeq
+		}
+		if incoming.LastPostTime != "" && (cur.LastPostTime == "" || incoming.LastPostSeq >= cur.LastPostSeq) {
+			cur.LastPostTime = incoming.LastPostTime
+		}
+		if incoming.ConversationID != "" {
+			cur.ConversationID = incoming.ConversationID
+		}
+		if incoming.Workspace != "" {
+			cur.Workspace = incoming.Workspace
+		}
+		return *cur != before
 	}
 	if incoming.State == "" {
 		incoming.State = "waiting"
 	}
+	if len(sw.Members) >= MaxSwarmMembers {
+		evict := selectEvictSwarmMemberIndex(sw.Members)
+		copy(sw.Members[evict:], sw.Members[evict+1:])
+		sw.Members[len(sw.Members)-1] = incoming
+		if tIdx != nil {
+			tIdx.rebuildMembers(sw.Members)
+		}
+		return true
+	}
 	sw.Members = append(sw.Members, incoming)
+	if tIdx != nil {
+		if tIdx.memberByLower == nil {
+			tIdx.rebuildMembers(sw.Members)
+		} else {
+			tIdx.memberByLower[lower] = len(sw.Members) - 1
+			tIdx.memberLen = len(sw.Members)
+		}
+	}
 	return true
+}
+
+func selectEvictSwarmMemberIndex(members []SwarmMember) int {
+	for _, targetState := range []string{"killed", "stopped", "waiting"} {
+		for i := range members {
+			if strings.EqualFold(members[i].State, targetState) {
+				return i
+			}
+		}
+	}
+	return 0
 }
 
 func updateMemberLastPost(sw *SwarmState, agent string, seq int, msgTime string) bool {
@@ -1436,6 +1634,27 @@ func startsWithDoneToken(s string) bool {
 }
 
 func findSubagentIndex(subs []SubagentInfo, toolCallID, convID string) int {
+	return findSubagentIndexIndexed(subs, toolCallID, convID, nil)
+}
+
+func findSubagentIndexIndexed(subs []SubagentInfo, toolCallID, convID string, tIdx *trackerIndexes) int {
+	if tIdx != nil {
+		tIdx.ensureSubagents(subs)
+		if convID != "" {
+			if pos, ok := tIdx.subByID[convID]; ok && pos >= 0 && pos < len(subs) && subs[pos].ID == convID {
+				return pos
+			}
+		}
+		if toolCallID != "" {
+			if pos, ok := tIdx.subByToolCall[toolCallID]; ok && pos >= 0 && pos < len(subs) && subs[pos].ToolCallID == toolCallID {
+				return pos
+			}
+			if pos, ok := tIdx.subByID[toolCallID]; ok && pos >= 0 && pos < len(subs) && subs[pos].ID == toolCallID {
+				return pos
+			}
+		}
+		return -1
+	}
 	if convID != "" {
 		for i := range subs {
 			if subs[i].ID == convID {
@@ -1451,6 +1670,45 @@ func findSubagentIndex(subs []SubagentInfo, toolCallID, convID string) int {
 		}
 	}
 	return -1
+}
+
+func appendSubagentBounded(subs []SubagentInfo, sub SubagentInfo, tIdx *trackerIndexes) []SubagentInfo {
+	if len(subs) >= MaxSubagents {
+		evict := 0
+		for i := range subs {
+			st := strings.ToLower(subs[i].Status)
+			if st == "completed" || st == "failed" || st == "killed" {
+				evict = i
+				break
+			}
+		}
+		copy(subs[evict:], subs[evict+1:])
+		subs[len(subs)-1] = sub
+		if tIdx != nil {
+			tIdx.rebuildSubagents(subs)
+		}
+		return subs
+	}
+	subs = append(subs, sub)
+	if tIdx != nil {
+		if tIdx.subByID == nil {
+			tIdx.rebuildSubagents(subs)
+		} else {
+			pos := len(subs) - 1
+			if sub.ID != "" {
+				if _, exists := tIdx.subByID[sub.ID]; !exists {
+					tIdx.subByID[sub.ID] = pos
+				}
+			}
+			if sub.ToolCallID != "" {
+				if _, exists := tIdx.subByToolCall[sub.ToolCallID]; !exists {
+					tIdx.subByToolCall[sub.ToolCallID] = pos
+				}
+			}
+			tIdx.subLen = len(subs)
+		}
+	}
+	return subs
 }
 
 func deriveSubagentStatus(evStatus string, outMap map[string]any) string {
@@ -1622,17 +1880,37 @@ func unwrapNestedOutputMap(m map[string]any) map[string]any {
 	return nil
 }
 
-// extractEmbeddedJSONMap scans s for a valid JSON object (handling headers like "Created At: ...\n{...}").
+// extractEmbeddedJSONMap scans s for a valid JSON object (handling headers like "Created At: ...\n{...}"),
+// with fast pre-filtering and bounded decode attempts/bytes to prevent quadratic blowup on adversarial text.
 func extractEmbeddedJSONMap(s string) map[string]any {
-	for start := 0; start < len(s); {
+	attempts := 0
+	var scannedBytes int64
+	for start := 0; start < len(s) && attempts < maxEmbeddedJSONAttempts && scannedBytes < maxEmbeddedJSONTotalBytes; {
 		rel := strings.IndexByte(s[start:], '{')
 		if rel < 0 {
 			return nil
 		}
 		pos := start + rel
-		dec := json.NewDecoder(strings.NewReader(s[pos:]))
+		// Valid JSON objects must begin with '"' or '}' after optional ASCII whitespace.
+		next := pos + 1
+		for next < len(s) && (s[next] == ' ' || s[next] == '\t' || s[next] == '\r' || s[next] == '\n') {
+			next++
+		}
+		if next >= len(s) || (s[next] != '"' && s[next] != '}') {
+			start = pos + 1
+			continue
+		}
+		attempts++
+		remaining := maxEmbeddedJSONTotalBytes - scannedBytes
+		dec := json.NewDecoder(io.LimitReader(strings.NewReader(s[pos:]), remaining))
 		var m map[string]any
-		if err := dec.Decode(&m); err == nil && m != nil {
+		err := dec.Decode(&m)
+		consumed := dec.InputOffset()
+		if consumed <= 0 {
+			consumed = 1
+		}
+		scannedBytes += consumed
+		if err == nil && m != nil {
 			return m
 		}
 		start = pos + 1

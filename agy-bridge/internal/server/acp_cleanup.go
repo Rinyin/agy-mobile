@@ -19,9 +19,27 @@ type disposalKey struct {
 type disposalTask struct {
 	done     chan struct{}
 	acquired bool
+	disposed bool
 	closeErr error
 	finished bool
 	cancels  []context.CancelFunc
+}
+
+func isTerminalCloseRPCError(err error) bool {
+	var rpcErr *acp.RPCError
+	if !errors.As(err, &rpcErr) || rpcErr == nil {
+		return false
+	}
+	// -32601 (Method not found): upstream runtime does not support session/close.
+	if rpcErr.Code == -32601 {
+		return true
+	}
+	msg := strings.ToLower(strings.TrimSpace(rpcErr.Message))
+	return strings.Contains(msg, "not found") ||
+		strings.Contains(msg, "unknown session") ||
+		strings.Contains(msg, "does not exist") ||
+		strings.Contains(msg, "already closed") ||
+		strings.Contains(msg, "no such session")
 }
 type emittedCommands struct {
 	backing  string
@@ -130,7 +148,7 @@ func (s *Server) startDisposal(ctx context.Context, sid, pool string, gen uint64
 			cancels := task.cancels
 			task.cancels = nil
 			_, pendingRetire := s.pendingRetireIDs[key.sid]
-			if s.disposals[key] == task && !pendingRetire && (client == nil || client.IsClosed()) {
+			if s.disposals[key] == task && !pendingRetire && (task.disposed || client == nil || client.IsClosed()) {
 				delete(s.disposals, key)
 			}
 			s.cleanupMu.Unlock()
@@ -177,11 +195,13 @@ func (s *Server) startDisposal(ctx context.Context, sid, pool string, gen uint64
 		if task.closeErr != nil {
 			s.logger.Warn("close retired ACP session failed", "pool", pool, "generation", gen, "err", task.closeErr)
 		}
-		s.acpMgr.ForgetSession(key.sid, client, gen)
-		var rpcErr *acp.RPCError
-		terminalCloseErr := errors.As(task.closeErr, &rpcErr)
-		if s.warmPool != nil && (closeUpstream && (task.closeErr == nil || terminalCloseErr) || client == nil || client.IsClosed()) {
-			s.warmPool.releaseSessionResource(key.sid, client, gen)
+		disposed := (closeUpstream && (task.closeErr == nil || isTerminalCloseRPCError(task.closeErr))) || client == nil || client.IsClosed()
+		task.disposed = disposed
+		if disposed {
+			s.acpMgr.ForgetSession(key.sid, client, gen)
+			if s.warmPool != nil {
+				s.warmPool.releaseSessionResource(key.sid, client, gen)
+			}
 		}
 	}
 	if sealed {
