@@ -14,6 +14,8 @@ import com.agymobile.model.SessionMetrics
 import com.agymobile.model.SessionStatus
 import com.agymobile.model.SessionSummary
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 /**
  * Non-secret server metadata table. Bearer tokens are NEVER stored in Room.
@@ -339,13 +341,31 @@ data class CachedEventEntity(
     }
 
     companion object {
+        const val MAX_CACHED_EVENTS_PER_SESSION = 500
+        const val MAX_CACHED_PAYLOAD_BYTES = 512 * 1024
+
+        internal fun safeEncodePayload(
+            payload: JsonObject,
+            maxBytes: Int = MAX_CACHED_PAYLOAD_BYTES
+        ): String {
+            val encoded = AgyJson.encodeToString(JsonObject.serializer(), payload)
+            val byteLen = encoded.toByteArray(Charsets.UTF_8).size
+            if (byteLen <= maxBytes) return encoded
+            val marker = buildJsonObject {
+                put("truncated", true)
+                put("original_bytes", byteLen)
+                put("reason", "payload_exceeded_cache_limit")
+            }
+            return AgyJson.encodeToString(JsonObject.serializer(), marker)
+        }
+
         fun fromEnvelope(serverId: String, envelope: EventEnvelope): CachedEventEntity = CachedEventEntity(
             serverId = serverId,
             seq = envelope.seq,
             sessionId = envelope.sessionId,
             type = envelope.type,
             ts = envelope.ts,
-            payloadJson = AgyJson.encodeToString(JsonObject.serializer(), envelope.payload)
+            payloadJson = safeEncodePayload(envelope.payload)
         )
     }
 }

@@ -85,16 +85,19 @@ object PairingUriParser {
         "$scheme://$hostPart$portSuffix$cleanPath"
     }
 
+    private val ipv6UlaOrLinkLocalRegex =
+        Regex("""^(?:(?:fc|fd)[0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:.]+$""")
+
     /**
      * Checks whether the target host belongs to a private mesh / LAN / loopback range
-     * (Tailscale 100.64.0.0/10, RFC1918, loopback, .ts.net, or IPv6 ULA/loopback).
+     * (Tailscale 100.64.0.0/10, RFC1918, loopback, .ts.net, or IPv6 ULA/link-local/loopback).
      */
     fun isPrivateOrMeshHost(host: String): Boolean {
         val h = host.trim().lowercase().removeSurrounding("[", "]")
         if (h == "localhost" || h == "::1" || h.endsWith(".ts.net") || h.endsWith(".local")) {
             return true
         }
-        if (h.startsWith("fd") || h.startsWith("fc") || h.startsWith("fe80:")) {
+        if (isPrivateOrLinkLocalIpv6(h)) {
             return true
         }
         val parts = h.split('.')
@@ -111,6 +114,27 @@ object PairingUriParser {
             a == 100 && b in 64..127 -> true // 100.64.0.0/10 (Tailscale CGNAT)
             else -> false
         }
+    }
+
+    /**
+     * Returns true when [rawUrl] normalizes to a cleartext `http://` endpoint targeting a
+     * non-private / non-mesh host so UI can warn and require explicit confirmation.
+     */
+    fun isInsecurePublicHttpUrl(rawUrl: String): Boolean {
+        val normalized = normalizeBaseUrl(rawUrl).getOrNull() ?: return false
+        val uri = runCatching { URI(normalized) }.getOrNull() ?: return false
+        if (!uri.scheme.equals("http", ignoreCase = true)) return false
+        val host = uri.host?.takeIf { it.isNotBlank() } ?: return false
+        return !isPrivateOrMeshHost(host)
+    }
+
+    private fun isPrivateOrLinkLocalIpv6(raw: String): Boolean {
+        if (!raw.contains(':')) return false
+        val addr = raw.substringBefore('%')
+        if (addr == "::1") return true
+        if (addr.contains(":::")) return false
+        if (addr.indexOf("::") != addr.lastIndexOf("::")) return false
+        return ipv6UlaOrLinkLocalRegex.matches(addr)
     }
 
     private fun parseQueryParams(rawQuery: String): Map<String, String> {

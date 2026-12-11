@@ -48,7 +48,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -77,6 +79,7 @@ fun PermissionApprovalBanner(
     val isHighRisk = perm.isHighRisk
     val isResponding = perm.reqId in respondingIds
     val agyColors = AgyTheme.colors
+    val haptics = LocalHapticFeedback.current
 
     val containerColor = if (isHighRisk) {
         MaterialTheme.colorScheme.errorContainer
@@ -178,7 +181,10 @@ fun PermissionApprovalBanner(
                     }
                     if (onAllowAllInSession != null) {
                         OutlinedButton(
-                            onClick = onAllowAllInSession,
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onAllowAllInSession()
+                            },
                             enabled = !isResponding,
                             shape = RoundedCornerShape(10.dp),
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f))
@@ -200,7 +206,10 @@ fun PermissionApprovalBanner(
                 ) {
                     if (rejectOpt != null) {
                         OutlinedButton(
-                            onClick = { onQuickRespond(perm.reqId, rejectOpt.optionId) },
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onQuickRespond(perm.reqId, rejectOpt.optionId)
+                            },
                             enabled = !isResponding,
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.weight(1f)
@@ -210,7 +219,10 @@ fun PermissionApprovalBanner(
                     }
                     if (allowOpt != null) {
                         Button(
-                            onClick = { onQuickRespond(perm.reqId, allowOpt.optionId) },
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onQuickRespond(perm.reqId, allowOpt.optionId)
+                            },
                             enabled = !isResponding,
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.weight(1f)
@@ -250,6 +262,7 @@ fun PermissionApprovalSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val agyColors = AgyTheme.colors
     val clipboard = LocalClipboardManager.current
+    val haptics = LocalHapticFeedback.current
     var copiedCommand by remember(permission.reqId) { mutableStateOf(false) }
 
     if (copiedCommand) {
@@ -357,6 +370,7 @@ fun PermissionApprovalSheet(
                         )
                         IconButton(
                             onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 clipboard.setText(AnnotatedString(permission.commandOrPath))
                                 copiedCommand = true
                             },
@@ -471,6 +485,11 @@ private fun PermissionOptionButton(
     isResponding: Boolean,
     onClick: () -> Unit
 ) {
+    val haptics = LocalHapticFeedback.current
+    val onClickWithHaptic = {
+        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        onClick()
+    }
     val kindLower = option.kind.lowercase()
     val idLower = option.optionId.lowercase()
 
@@ -481,7 +500,7 @@ private fun PermissionOptionButton(
     when {
         isReject -> {
             OutlinedButton(
-                onClick = onClick,
+                onClick = onClickWithHaptic,
                 enabled = !isResponding,
                 shape = RoundedCornerShape(10.dp),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
@@ -495,7 +514,7 @@ private fun PermissionOptionButton(
         }
         isAllowAlways -> {
             FilledTonalButton(
-                onClick = onClick,
+                onClick = onClickWithHaptic,
                 enabled = !isResponding,
                 shape = RoundedCornerShape(10.dp),
                 modifier = Modifier.fillMaxWidth()
@@ -505,7 +524,7 @@ private fun PermissionOptionButton(
         }
         else -> {
             Button(
-                onClick = onClick,
+                onClick = onClickWithHaptic,
                 enabled = !isResponding,
                 shape = RoundedCornerShape(10.dp),
                 colors = if (isHighRisk) {

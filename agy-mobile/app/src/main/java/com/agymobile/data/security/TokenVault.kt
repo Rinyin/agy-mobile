@@ -3,10 +3,17 @@ package com.agymobile.data.security
 import android.content.Context
 import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
+import android.util.Log
 import java.nio.charset.StandardCharsets
+import java.security.GeneralSecurityException
 import java.security.KeyStore
+import java.security.ProviderException
+import java.security.UnrecoverableKeyException
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -21,6 +28,9 @@ interface TokenVault {
     fun getToken(serverId: String): String?
     fun deleteToken(serverId: String)
     fun listServerIds(): Set<String>
+
+    /** Non-secret diagnostic message recorded when decrypting a stored token fails and requires re-pairing. */
+    fun getRepairReason(serverId: String): String? = null
 }
 
 /**
@@ -67,28 +77,57 @@ class AndroidKeystoreTokenVault(
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
 
+    @Volatile
+    private var cachedSecretKey: SecretKey? = null
+    private val repairReasons = ConcurrentHashMap<String, String>()
+
     @Synchronized
     override fun saveToken(serverId: String, token: String) {
         require(serverId.isNotBlank()) { "serverId must not be blank" }
         require(token.isNotBlank()) { "token must not be blank" }
-        val encrypted = AesGcmCodec.encrypt(getOrCreateSecretKey(), token)
-        prefs.edit().putString(prefKey(serverId), encrypted).apply()
+        val encrypted = try {
+            AesGcmCodec.encrypt(getOrCreateSecretKey(), token)
+        } catch (e: Exception) {
+            if (!isRecoverableKeystoreException(e)) throw e
+            Log.w(TAG, "Keystore key invalid during token save (${e.javaClass.simpleName}); regenerating alias")
+            invalidateAndDeleteKey()
+            // Never fall back to plaintext storage; retry once with a freshly generated Keystore key.
+            AesGcmCodec.encrypt(getOrCreateSecretKey(), token)
+        }
+        val persisted = prefs.edit().putString(prefKey(serverId), encrypted).commit()
+        check(persisted) { "无法持久化加密后的认证令牌" }
+        repairReasons.remove(serverId)
     }
 
     @Synchronized
     override fun getToken(serverId: String): String? {
         if (serverId.isBlank()) return null
         val encoded = prefs.getString(prefKey(serverId), null) ?: return null
-        return runCatching {
-            AesGcmCodec.decrypt(getOrCreateSecretKey(), encoded)
-        }.getOrNull()
+        return try {
+            AesGcmCodec.decrypt(getOrCreateSecretKey(), encoded).also {
+                repairReasons.remove(serverId)
+            }
+        } catch (e: Exception) {
+            if (isRecoverableKeystoreException(e) || e is IllegalArgumentException) {
+                cachedSecretKey = null
+                Log.w(TAG, "Stored token decryption failed (${e.javaClass.simpleName}); re-pairing required")
+                repairReasons[serverId] = REPAIR_REASON_DECRYPT_FAILED
+                null
+            } else {
+                throw e
+            }
+        }
     }
 
     @Synchronized
     override fun deleteToken(serverId: String) {
         if (serverId.isBlank()) return
-        prefs.edit().remove(prefKey(serverId)).apply()
+        prefs.edit().remove(prefKey(serverId)).commit()
+        repairReasons.remove(serverId)
     }
+
+    override fun getRepairReason(serverId: String): String? =
+        if (serverId.isBlank()) null else repairReasons[serverId]
 
     @Synchronized
     override fun listServerIds(): Set<String> =
@@ -100,9 +139,11 @@ class AndroidKeystoreTokenVault(
     private fun prefKey(serverId: String): String = "$KEY_PREFIX$serverId"
 
     private fun getOrCreateSecretKey(): SecretKey {
+        cachedSecretKey?.let { return it }
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val existing = keyStore.getEntry(keyAlias, null) as? KeyStore.SecretKeyEntry
         if (existing != null) {
+            cachedSecretKey = existing.secretKey
             return existing.secretKey
         }
         val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
@@ -116,13 +157,34 @@ class AndroidKeystoreTokenVault(
             .setRandomizedEncryptionRequired(true)
             .build()
         keyGenerator.init(spec)
-        return keyGenerator.generateKey()
+        return keyGenerator.generateKey().also { cachedSecretKey = it }
     }
 
+    private fun invalidateAndDeleteKey() {
+        cachedSecretKey = null
+        runCatching {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (keyStore.containsAlias(keyAlias)) {
+                keyStore.deleteEntry(keyAlias)
+            }
+        }
+    }
+
+    private fun isRecoverableKeystoreException(error: Throwable): Boolean =
+        generateSequence(error) { it.cause }.any { cause ->
+            cause is AEADBadTagException ||
+                cause is KeyPermanentlyInvalidatedException ||
+                cause is UnrecoverableKeyException ||
+                cause is GeneralSecurityException ||
+                cause is ProviderException
+        }
+
     companion object {
+        private const val TAG = "AndroidKeystoreVault"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val DEFAULT_KEY_ALIAS = "agy_mobile_bridge_token_aes256_gcm"
         private const val DEFAULT_PREFS_NAME = "agy_mobile_token_vault_encrypted"
         private const val KEY_PREFIX = "tok_"
+        internal const val REPAIR_REASON_DECRYPT_FAILED = "本地加密凭据已失效，请重新配对"
     }
 }

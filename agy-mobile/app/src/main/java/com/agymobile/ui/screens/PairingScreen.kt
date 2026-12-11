@@ -48,6 +48,7 @@ import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -83,6 +84,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.agymobile.data.remote.PairingUriParser
 import com.agymobile.state.AgyUiState
 import com.agymobile.ui.theme.AgyTheme
 import com.google.zxing.BarcodeFormat
@@ -780,7 +782,14 @@ private fun ManualPairingForm(
     onToggleShowToken: () -> Unit,
     onSubmit: () -> Unit
 ) {
-    val canSubmit = !isBusy && serverUrl.isNotBlank() && serverToken.isNotBlank()
+    val trimmedUrl = serverUrl.trim()
+    val isPublicCleartextHttp = remember(trimmedUrl) {
+        PairingUriParser.isInsecurePublicHttpUrl(trimmedUrl)
+    }
+    var acknowledgedCleartextUrl by remember { mutableStateOf<String?>(null) }
+    val cleartextConfirmed = !isPublicCleartextHttp || acknowledgedCleartextUrl == trimmedUrl
+    val canSubmit = !isBusy && trimmedUrl.isNotBlank() && serverToken.isNotBlank() && cleartextConfirmed
+    val agyColors = AgyTheme.colors
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -812,6 +821,63 @@ private fun ManualPairingForm(
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.fillMaxWidth()
         )
+
+        if (isPublicCleartextHttp) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = agyColors.warningContainer,
+                border = BorderStroke(1.dp, agyColors.warning.copy(alpha = 0.5f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.ErrorOutline,
+                            contentDescription = null,
+                            tint = agyColors.warning,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "检测到非私网/非组网地址使用明文 HTTP。Bearer Token 与会话内容可能在公网传输中被窃听，强烈建议改用 Tailscale / WireGuard / 局域网地址或 HTTPS。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = agyColors.onWarningContainer
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                acknowledgedCleartextUrl = if (acknowledgedCleartextUrl == trimmedUrl) {
+                                    null
+                                } else {
+                                    trimmedUrl
+                                }
+                            }
+                            .padding(end = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = acknowledgedCleartextUrl == trimmedUrl,
+                            onCheckedChange = { checked ->
+                                acknowledgedCleartextUrl = if (checked) trimmedUrl else null
+                            }
+                        )
+                        Text(
+                            text = "我已知晓风险，仍要使用明文 HTTP 连接",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = agyColors.onWarningContainer
+                        )
+                    }
+                }
+            }
+        }
 
         OutlinedTextField(
             value = serverToken,

@@ -127,7 +127,8 @@ fun SessionBranchesSheet(
                 ) {
                     items(
                         items = branches,
-                        key = { it.sessionId }
+                        key = { it.sessionId },
+                        contentType = { "session_branch" }
                     ) { branch ->
                         val isCurrent = branch.sessionId == activeSessionId
                         val isRoot = branch.sessionId == rootSessionId || branch.parentSessionId.isBlank()

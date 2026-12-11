@@ -125,8 +125,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -399,6 +401,7 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                             when (uiState.selectedTab) {
                                 WorkspaceTab.CHAT -> ChatScreen(
                                     uiState = uiState,
+                                    chatItemsFlow = viewModel.activeChatItems,
                                     onUpdateSessionConfig = { model, thinking, mode ->
                                         viewModel.updateSessionConfig(
                                             model = model,
@@ -461,7 +464,9 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                                         viewModel.selectDraftProject(projectId)
                                     },
                                     onFileMentionQueryChange = viewModel::updateFileMentionQuery,
+                                    onResolveVirtualMention = viewModel::resolveVirtualDiffMention,
                                     onSaveDraftText = viewModel::saveComposerDraft,
+                                    onPersistTypingDraft = viewModel::persistTypingDraft,
                                     onOpenNewSessionDialog = { showNewSessionDialog = true },
                                     onOpenDrawer = { scope.launch { drawerState.open() } },
                                     modifier = Modifier.fillMaxSize()
@@ -567,6 +572,37 @@ fun AgyMobileApp(viewModel: AgyMainViewModel) {
                                 .statusBarsPadding()
                                 .padding(top = 58.dp, start = 14.dp, end = 14.dp)
                         )
+                    } else if (uiState.servers.isNotEmpty() &&
+                        uiState.activeServer?.isOnline == true &&
+                        uiState.activeServer?.agyReady == false
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            shadowElevation = 2.dp,
+                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .statusBarsPadding()
+                                .padding(top = 58.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(13.dp),
+                                    strokeWidth = 1.8.dp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = "正在连接 agy 运行时…",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                     }
 
                     // 5. Sleek frosted floating pill toast anchored at TopCenter (NEVER covers composer or IME keyboard)
@@ -1104,6 +1140,7 @@ private fun AuthRequiredBanner(
     modifier: Modifier = Modifier
 ) {
     val clipboard = LocalClipboardManager.current
+    val haptics = LocalHapticFeedback.current
     var copied by remember { mutableStateOf(false) }
 
     if (copied) {
@@ -1155,6 +1192,7 @@ private fun AuthRequiredBanner(
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
                         .clickable {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             clipboard.setText(AnnotatedString("agy acp --login"))
                             copied = true
                         }
@@ -1568,7 +1606,7 @@ private fun AgyDrawerContent(
                             onClick = { onSelectProjectFilter(null) }
                         )
                         ProjectFilterChip(
-                            name = "无项目 / No Project",
+                            name = "无项目",
                             branch = null,
                             dirtyCount = 0,
                             selected = uiState.selectedProjectId == PROJECT_FILTER_NONE,
@@ -1664,6 +1702,18 @@ private fun AgyDrawerContent(
             val projectsById = remember(uiState.projects) {
                 uiState.projects.associateBy { it.id }
             }
+            val pendingCountBySessionId = remember(uiState.allPendingPermissions, uiState.activeServerId) {
+                val activeSrv = uiState.activeServerId
+                if (activeSrv == null) {
+                    emptyMap()
+                } else {
+                    uiState.allPendingPermissions
+                        .asSequence()
+                        .filter { it.serverId == activeSrv }
+                        .groupingBy { it.sessionId }
+                        .eachCount()
+                }
+            }
 
             // 7. Session list (pinned grouped cleanly, approval > failed > running priority, archived optional)
             LazyColumn(
@@ -1711,9 +1761,7 @@ private fun AgyDrawerContent(
                             key = { "pin_${it.sessionId}" },
                             contentType = { "drawer_session_row" }
                         ) { session ->
-                            val pendingForSession = uiState.allPendingPermissions.count {
-                                it.serverId == uiState.activeServerId && it.sessionId == session.sessionId
-                            }
+                            val pendingForSession = pendingCountBySessionId[session.sessionId] ?: 0
                             DrawerSessionRow(
                                 session = session,
                                 project = projectsById[session.projectId],
@@ -1739,9 +1787,7 @@ private fun AgyDrawerContent(
                             key = { it.sessionId },
                             contentType = { "drawer_session_row" }
                         ) { session ->
-                            val pendingForSession = uiState.allPendingPermissions.count {
-                                it.serverId == uiState.activeServerId && it.sessionId == session.sessionId
-                            }
+                            val pendingForSession = pendingCountBySessionId[session.sessionId] ?: 0
                             DrawerSessionRow(
                                 session = session,
                                 project = projectsById[session.projectId],
@@ -1765,9 +1811,7 @@ private fun AgyDrawerContent(
                             key = { "arch_${it.sessionId}" },
                             contentType = { "drawer_session_row" }
                         ) { session ->
-                            val pendingForSession = uiState.allPendingPermissions.count {
-                                it.serverId == uiState.activeServerId && it.sessionId == session.sessionId
-                            }
+                            val pendingForSession = pendingCountBySessionId[session.sessionId] ?: 0
                             DrawerSessionRow(
                                 session = session,
                                 project = projectsById[session.projectId],
@@ -2413,7 +2457,7 @@ private fun DrawerSessionRow(
                             color = MaterialTheme.colorScheme.surfaceContainer
                         ) {
                             Text(
-                                text = "No Project",
+                                text = "无项目",
                                 style = AgyTheme.codeTypography.badgeMono,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
@@ -2704,7 +2748,7 @@ private fun NewSessionDialog(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "无项目 / No Project",
+                                    text = "无项目",
                                     style = MaterialTheme.typography.bodyMedium.copy(
                                         fontWeight = if (projectlessSelected) FontWeight.SemiBold else FontWeight.Normal
                                     ),

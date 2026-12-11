@@ -40,6 +40,9 @@ import com.agymobile.model.CheckpointRestoreResponse
 import com.agymobile.model.ConnectionState
 import com.agymobile.model.ContextUsage
 import com.agymobile.model.CreateSessionRequest
+import com.agymobile.model.CreateWorktreeRequest
+import com.agymobile.model.CreateWorktreeResponse
+import com.agymobile.model.DiagnosticsSnapshot
 import com.agymobile.model.EventEnvelope
 import com.agymobile.model.EventType
 import com.agymobile.model.FileContentResponse
@@ -61,6 +64,7 @@ import com.agymobile.model.GitShowResponse
 import com.agymobile.model.GitStatusResponse
 import com.agymobile.model.IndexedFile
 import com.agymobile.model.InstallPluginRequest
+import com.agymobile.model.MarkSessionReadResponse
 import com.agymobile.model.McpListResponse
 import com.agymobile.model.PatchSessionConfigRequest
 import com.agymobile.model.PatchSessionMetaRequest
@@ -87,6 +91,7 @@ import com.agymobile.model.SessionActivityResponse
 import com.agymobile.model.SessionBranchesResponse
 import com.agymobile.model.SessionConfigOptions
 import com.agymobile.model.SessionConfigTemplate
+import com.agymobile.model.SessionExportResponse
 import com.agymobile.model.SessionMetrics
 import com.agymobile.model.SessionSearchResponse
 import com.agymobile.model.SessionStatus
@@ -99,6 +104,7 @@ import com.agymobile.model.ToolCallStatus
 import com.agymobile.model.TurnMetrics
 import com.agymobile.model.UpdateProxyRequest
 import com.agymobile.model.WarmPoolStatus
+import com.agymobile.model.WorktreesListResponse
 import com.agymobile.service.ActiveTaskMonitorService
 import com.agymobile.service.NotificationHelper
 import com.agymobile.state.PROJECT_FILTER_NONE
@@ -107,6 +113,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -129,12 +137,16 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.longOrNull
 import okhttp3.OkHttpClient
 import java.io.File
 import java.io.FileOutputStream
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Full data & realtime orchestration repository connecting:
@@ -166,17 +178,17 @@ class AgyRepository(
 
     private val wsClients = ConcurrentHashMap<String, BridgeWebSocketClient>()
     private val wsJobs = ConcurrentHashMap<String, Job>()
+    private val refreshJobs = ConcurrentHashMap<String, Job>()
+    private val removedServerIds = ConcurrentHashMap.newKeySet<String>()
+    private val lastAppliedSeqByServer = ConcurrentHashMap<String, AtomicLong>()
+    private val persistedEventsSinceTrim = ConcurrentHashMap<String, AtomicInteger>()
     private val sessionIndexMutex = Mutex()
     private val sessionIndexRevisions = mutableMapOf<String, Long>()
     private val sessionConfigs = ConcurrentHashMap<String, MutableStateFlow<SessionConfigOptions>>()
-    private val serverConfigTemplates = ConcurrentHashMap<String, SessionConfigOptions>(
-        loadConfigTemplatesFromPrefs(appPrefs)
-    )
+    private val serverConfigTemplates = ConcurrentHashMap<String, SessionConfigOptions>()
     private val serverDraftConfigs = ConcurrentHashMap<String, MutableStateFlow<SessionConfigOptions>>()
     private val draftManuallySelectedServers = ConcurrentHashMap.newKeySet<String>()
-    private val serverCommandTemplates = ConcurrentHashMap<String, List<SlashCommandItem>>(
-        loadCommandTemplatesFromPrefs(appPrefs)
-    )
+    private val serverCommandTemplates = ConcurrentHashMap<String, List<SlashCommandItem>>()
     private val serverDraftCommands = ConcurrentHashMap<String, MutableStateFlow<List<SlashCommandItem>>>()
     private val sessionCommands = ConcurrentHashMap<String, MutableStateFlow<List<SlashCommandItem>>>()
     private val sessionStreams = ConcurrentHashMap<String, SessionStreamController>()
@@ -186,6 +198,10 @@ class AgyRepository(
     private val filesEndpointUnsupportedServers: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val projectFileIndexCache = ConcurrentHashMap<String, CachedProjectFileIndex>()
     private val sessionWorktreePaths = ConcurrentHashMap<String, String>()
+    private val sessionReadOverrides = ConcurrentHashMap<String, MarkSessionReadResponse>()
+    private val sessionReadVersion = MutableStateFlow(0L)
+    private val hideLowRiskMutated = AtomicBoolean(false)
+    private val lastConnectedMutated = AtomicBoolean(false)
 
     private data class CachedProjectFileIndex(
         val fetchedAtMs: Long,
@@ -207,9 +223,7 @@ class AgyRepository(
     private val _globalRunningCount = MutableStateFlow(0)
     override val globalRunningCount: StateFlow<Int> = _globalRunningCount.asStateFlow()
 
-    private val _hideLowRiskOnLockscreen = MutableStateFlow(
-        appPrefs.getBoolean(KEY_HIDE_LOW_RISK_LOCKSCREEN, true)
-    )
+    private val _hideLowRiskOnLockscreen = MutableStateFlow(true)
     override val hideLowRiskOnLockscreen: StateFlow<Boolean> = _hideLowRiskOnLockscreen.asStateFlow()
 
     private val _proxyStatuses = MutableStateFlow<Map<String, ProxyStatus?>>(emptyMap())
@@ -218,12 +232,10 @@ class AgyRepository(
     private val _serverPlatforms = MutableStateFlow<Map<String, String>>(emptyMap())
     override val serverPlatforms: StateFlow<Map<String, String>> = _serverPlatforms.asStateFlow()
 
-    private val _lastConnectedServerId = MutableStateFlow(
-        appPrefs.getString(KEY_LAST_CONNECTED_SERVER_ID, null)?.trim()?.ifBlank { null }
-    )
+    private val _lastConnectedServerId = MutableStateFlow<String?>(null)
     override val lastConnectedServerId: StateFlow<String?> = _lastConnectedServerId.asStateFlow()
 
-    private val _recentSessionConfigs = MutableStateFlow(loadAllRecentSessionConfigsFromPrefs())
+    private val _recentSessionConfigs = MutableStateFlow<Map<String, RecentSessionConfig>>(emptyMap())
     override val recentSessionConfigs: StateFlow<Map<String, RecentSessionConfig>> =
         _recentSessionConfigs.asStateFlow()
 
@@ -238,7 +250,7 @@ class AgyRepository(
     override val syncTruncatedSignals: Flow<SyncTruncatedSignal> = _syncTruncatedSignals.asSharedFlow()
 
     private val childRegistryLock = Any()
-    private val _childSessionRegistry = MutableStateFlow(loadChildSessionRegistryFromPrefs())
+    private val _childSessionRegistry = MutableStateFlow<Map<String, Map<String, String>>>(emptyMap())
     override val childSessionRegistry: StateFlow<Map<String, Map<String, String>>> =
         _childSessionRegistry.asStateFlow()
 
@@ -254,7 +266,70 @@ class AgyRepository(
         serverDao.observeAll().map { list -> list.map { it.toDomain() } }
 
     init {
+        repoScope.launch(Dispatchers.IO) {
+            hydratePrefsCachesAsync()
+        }
         observeActiveTasksForForegroundService()
+    }
+
+    private fun hydratePrefsCachesAsync() {
+        val loadedHideLowRisk = runCatching {
+            appPrefs.getBoolean(KEY_HIDE_LOW_RISK_LOCKSCREEN, true)
+        }.getOrDefault(true)
+        if (!hideLowRiskMutated.get()) {
+            _hideLowRiskOnLockscreen.value = loadedHideLowRisk
+        }
+
+        val loadedLastConnected = runCatching {
+            appPrefs.getString(KEY_LAST_CONNECTED_SERVER_ID, null)?.trim()?.ifBlank { null }
+        }.getOrNull()
+        if (!lastConnectedMutated.get() && (loadedLastConnected == null || loadedLastConnected !in removedServerIds)) {
+            _lastConnectedServerId.value = loadedLastConnected
+        }
+
+        val loadedConfigs = loadConfigTemplatesFromPrefs(appPrefs)
+        for ((srvId, cfg) in loadedConfigs) {
+            if (srvId in removedServerIds) continue
+            if (serverConfigTemplates.putIfAbsent(srvId, cfg) == null) {
+                refreshDraftConfigFlow(srvId)
+            }
+        }
+
+        val loadedCommands = loadCommandTemplatesFromPrefs(appPrefs)
+        for ((srvId, cmds) in loadedCommands) {
+            if (srvId in removedServerIds) continue
+            if (serverCommandTemplates.putIfAbsent(srvId, cmds) == null) {
+                serverDraftCommands[srvId]?.update { existing -> existing.ifEmpty { cmds } }
+            }
+        }
+
+        val loadedRecent = loadAllRecentSessionConfigsFromPrefs()
+            .filterKeys { it !in removedServerIds }
+        if (loadedRecent.isNotEmpty()) {
+            _recentSessionConfigs.update { current -> loadedRecent + current }
+            for (srvId in loadedRecent.keys) {
+                refreshDraftConfigFlow(srvId)
+            }
+        }
+
+        val loadedChildren = loadChildSessionRegistryFromPrefs()
+        if (loadedChildren.isNotEmpty()) {
+            synchronized(childRegistryLock) {
+                val current = _childSessionRegistry.value
+                val merged = LinkedHashMap<String, Map<String, String>>()
+                for ((srvId, diskMap) in loadedChildren) {
+                    if (srvId in removedServerIds) continue
+                    val inMem = current[srvId]
+                    merged[srvId] = if (inMem != null) diskMap + inMem else diskMap
+                }
+                for ((srvId, inMem) in current) {
+                    if (srvId !in merged && srvId !in removedServerIds) {
+                        merged[srvId] = inMem
+                    }
+                }
+                _childSessionRegistry.value = merged
+            }
+        }
     }
 
     private fun observeActiveTasksForForegroundService() {
@@ -281,11 +356,25 @@ class AgyRepository(
         projectDao.observeByServer(serverId).map { list -> list.map { it.toDomain() } }
 
     override fun observeSessions(serverId: String): Flow<List<SessionSummary>> =
-        sessionDao.observeByServer(serverId).map { list ->
+        combine(sessionDao.observeByServer(serverId), sessionReadVersion) { list, _ ->
             list.map { entity ->
-                val domain = entity.toDomain()
-                val wt = sessionWorktreePaths[sessionKey(serverId, domain.sessionId)]
-                if (!wt.isNullOrBlank()) domain.copy(worktreePath = wt) else domain
+                var domain = entity.toDomain()
+                val key = sessionKey(serverId, domain.sessionId)
+                val wt = sessionWorktreePaths[key]
+                if (!wt.isNullOrBlank()) {
+                    domain = domain.copy(worktreePath = wt)
+                }
+                val readCursor = sessionReadOverrides[key]
+                if (readCursor != null) {
+                    domain = domain.copy(
+                        lastReadSeq = readCursor.lastReadSeq,
+                        latestSeq = readCursor.latestSeq,
+                        hasUnread = readCursor.hasUnread,
+                        pendingPermissionCount = readCursor.pendingPermissionCount,
+                        attentionState = readCursor.attentionState
+                    )
+                }
+                domain
             }
         }
 
@@ -459,6 +548,7 @@ class AgyRepository(
 
     private fun setLastConnectedServerId(serverId: String?) {
         val clean = serverId?.trim()?.ifBlank { null }
+        lastConnectedMutated.set(true)
         _lastConnectedServerId.value = clean
         appPrefs.edit().apply {
             if (clean == null) {
@@ -503,23 +593,24 @@ class AgyRepository(
 
     private fun clearRecentSessionConfig(serverId: String) {
         val cleanServerId = serverId.trim()
-        _recentSessionConfigs.update { it - serverId }
-        serverConfigTemplates.remove(serverId)
-        serverDraftConfigs.remove(serverId)
-        serverCommandTemplates.remove(serverId)
-        serverDraftCommands.remove(serverId)?.value = emptyList()
-        if (cleanServerId.isNotEmpty() && cleanServerId != serverId) {
-            serverCommandTemplates.remove(cleanServerId)
-            serverDraftCommands.remove(cleanServerId)?.value = emptyList()
+        val keys = buildSet {
+            add(serverId)
+            if (cleanServerId.isNotEmpty()) add(cleanServerId)
         }
-        draftManuallySelectedServers.remove(serverId)
+        _recentSessionConfigs.update { it - keys }
+        for (k in keys) {
+            serverConfigTemplates.remove(k)
+            serverDraftConfigs.remove(k)
+            serverCommandTemplates.remove(k)
+            serverDraftCommands.remove(k)?.value = emptyList()
+            draftManuallySelectedServers.remove(k)
+        }
         appPrefs.edit().apply {
-            remove("$KEY_RECENT_MODEL_PREFIX$serverId")
-            remove("$KEY_RECENT_THINKING_PREFIX$serverId")
-            remove("$KEY_CONFIG_TEMPLATE_PREFIX$serverId")
-            remove("$KEY_COMMAND_TEMPLATE_PREFIX$serverId")
-            if (cleanServerId.isNotEmpty() && cleanServerId != serverId) {
-                remove("$KEY_COMMAND_TEMPLATE_PREFIX$cleanServerId")
+            for (k in keys) {
+                remove("$KEY_RECENT_MODEL_PREFIX$k")
+                remove("$KEY_RECENT_THINKING_PREFIX$k")
+                remove("$KEY_CONFIG_TEMPLATE_PREFIX$k")
+                remove("$KEY_COMMAND_TEMPLATE_PREFIX$k")
             }
         }.apply()
     }
@@ -739,17 +830,17 @@ class AgyRepository(
             }
         }
 
-        fun reconcileActivityForIdle(): AgentActivity? {
+        suspend fun reconcileActivityForIdle(): AgentActivity? = mutex.withLock {
             val settledItems = ChatEventAccumulator.reconcileItemsForIdle(chatItems.value)
             if (settledItems !== chatItems.value) {
                 chatItems.value = settledItems
             }
-            val current = agentActivity.value ?: return null
+            val current = agentActivity.value ?: return@withLock null
             val reconciled = current.reconciledForIdle()
             if (reconciled != current) {
                 agentActivity.value = reconciled
             }
-            return reconciled
+            reconciled
         }
 
         fun dispose() {
@@ -770,20 +861,91 @@ class AgyRepository(
         networkMonitor.start()
         val savedServers = serverDao.getAll()
         for (server in savedServers) {
+            removedServerIds.remove(server.id)
             connectServer(server.id)
-            repoScope.launch { refreshServer(server.id) }
+            launchServerRefresh(server.id)
         }
+    }
+
+    private fun launchServerRefresh(
+        serverId: String,
+        afterRefresh: (suspend () -> Unit)? = null
+    ) {
+        val job = repoScope.launch {
+            if (serverId in removedServerIds) return@launch
+            refreshServer(serverId)
+            if (serverId in removedServerIds) return@launch
+            afterRefresh?.invoke()
+        }
+        refreshJobs.put(serverId, job)?.cancel()
+    }
+
+    private fun appliedSeqCounter(serverId: String, initialValue: Long = 0L): AtomicLong =
+        lastAppliedSeqByServer.computeIfAbsent(serverId) { AtomicLong(initialValue.coerceAtLeast(0L)) }
+
+    private suspend fun reconcileServerEpochAndSeq(
+        serverId: String,
+        observedEpoch: String?,
+        remoteLatestSeq: Long?,
+        resetTargetSeq: Long
+    ): Boolean {
+        val cleanEpoch = observedEpoch?.trim().orEmpty()
+        val epochKey = "$KEY_DB_EPOCH_PREFIX$serverId"
+        val storedEpoch = appPrefs.getString(epochKey, null)?.trim().orEmpty()
+        val dbSeq = serverDao.getLastAckedSeq(serverId) ?: 0L
+        val memSeq = lastAppliedSeqByServer[serverId]?.get() ?: 0L
+        val effectiveLocalSeq = maxOf(dbSeq, memSeq)
+        val shouldReset = shouldResetSequenceCursor(
+            storedEpoch = storedEpoch,
+            observedEpoch = cleanEpoch,
+            localSeq = effectiveLocalSeq,
+            remoteLatestSeq = remoteLatestSeq
+        )
+        if (shouldReset) {
+            val target = resetTargetSeq.coerceAtLeast(0L)
+            db.withTransaction {
+                cachedEventDao.deleteByServer(serverId)
+                serverDao.setLastAckedSeq(serverId, target)
+            }
+            appliedSeqCounter(serverId, target).set(target)
+            val prefix = "$serverId::"
+            for ((key, controller) in sessionStreams.entries) {
+                if (key.startsWith(prefix)) {
+                    controller.hasSyncedHistory = false
+                }
+            }
+            Log.i("AgyRepository", "Reset durable seq cursor for server $serverId from $effectiveLocalSeq to $target")
+        }
+        if (cleanEpoch.isNotEmpty() && cleanEpoch != storedEpoch) {
+            appPrefs.edit().putString(epochKey, cleanEpoch).apply()
+        }
+        return shouldReset
     }
 
     override suspend fun connectServer(serverId: String) {
         val server = serverDao.getById(serverId) ?: return
+        removedServerIds.remove(serverId)
         val wsClient = BridgeWebSocketClient(
             serverId = serverId,
             baseUrl = server.baseUrl,
-            tokenProvider = { tokenVault.getToken(serverId) },
+            tokenProvider = {
+                tokenVault.getToken(serverId).also { tok ->
+                    if (tok.isNullOrBlank()) {
+                        tokenVault.getRepairReason(serverId)?.let { reason ->
+                            _authBanners.update { it + (serverId to reason) }
+                        }
+                    }
+                }
+            },
             lastAckedSeqProvider = { serverDao.getLastAckedSeq(serverId) ?: 0L },
             scope = repoScope,
-            baseHttpClient = restClient.directBaseClient
+            baseHttpClient = restClient.directBaseClient,
+            onTokenRotated = {
+                _authBanners.update { it + (serverId to TOKEN_ROTATED_BANNER_MESSAGE) }
+                repoScope.launch {
+                    serverDao.updateOnlineState(serverId, false)
+                }
+            }
         )
         if (wsClients.putIfAbsent(serverId, wsClient) != null) return
 
@@ -795,13 +957,17 @@ class AgyRepository(
                 }
             }
             launch {
-                var lastAppliedSeq = serverDao.getLastAckedSeq(serverId) ?: 0L
+                val initialSeq = serverDao.getLastAckedSeq(serverId) ?: 0L
+                val appliedSeq = appliedSeqCounter(serverId, initialSeq)
+                appliedSeq.set(initialSeq)
                 wsClient.events.collect { envelope ->
                     val durable = shouldAdvanceAckedSeq(envelope)
-                    if (durable && envelope.seq <= lastAppliedSeq) return@collect
+                    if (durable && envelope.seq <= appliedSeq.get()) return@collect
                     try {
                         applyWebSocketEvent(serverId, envelope, durable)
-                        if (durable) lastAppliedSeq = envelope.seq
+                        if (durable) {
+                            appliedSeq.accumulateAndGet(envelope.seq) { prev, next -> maxOf(prev, next) }
+                        }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -827,73 +993,126 @@ class AgyRepository(
     }
 
     override suspend fun refreshServer(serverId: String) {
+        if (serverId in removedServerIds) return
         val (server, token) = resolveServerCredentials(serverId) ?: return
+        val indexRevision = sessionIndexMutex.withLock { sessionIndexRevisions[serverId] }
 
-        runCatching { restClient.getInfo(server.baseUrl, token) }
-            .onSuccess { info ->
-                serverDao.updateServerInfo(
-                    serverId = serverId,
-                    isOnline = true,
-                    lastSeenAt = System.currentTimeMillis(),
-                    agyVersion = info.agyVersion,
-                    bridgeVersion = info.bridgeVersion,
-                    authStatus = info.authStatus,
-                    agyReady = info.agyReady,
-                    activeTaskCount = info.activeTaskCount,
-                    pendingPermissionCount = info.pendingPermissionCount
-                )
-                if (info.platform.isNotBlank()) {
-                    _serverPlatforms.update { it + (serverId to info.platform) }
+        var shouldReconnectForEpochReset = false
+        coroutineScope {
+            val infoDeferred = async {
+                runCatching { restClient.getInfo(server.baseUrl, token) }
+            }
+            val permsDeferred = async {
+                runCatching { restClient.getPendingPermissions(server.baseUrl, token, serverId) }
+            }
+            // Fetch sessions BEFORE projects so bridge ACP session/list auto-discovery finishes
+            // registering newly discovered workspaces before GET /api/v1/projects runs.
+            val sessionsAndProjectsDeferred = async {
+                val sessionsRes = runCatching { restClient.listSessions(server.baseUrl, token) }
+                if (sessionsRes.exceptionOrNull() is CancellationException) {
+                    throw sessionsRes.exceptionOrNull() as CancellationException
                 }
-                if (info.proxy != null) {
-                    _proxyStatuses.update { it + (serverId to info.proxy) }
+                val projectsRes = runCatching { restClient.listProjects(server.baseUrl, token) }
+                if (projectsRes.exceptionOrNull() is CancellationException) {
+                    throw projectsRes.exceptionOrNull() as CancellationException
                 }
-                _warmPoolStatuses.update { it + (serverId to info.warmPool) }
-                applyServerInfoConfig(
-                    serverId = serverId,
-                    info = info,
-                    manuallySelectedServers = draftManuallySelectedServers,
-                    onRecordTemplate = { cfg -> recordServerConfigTemplate(serverId, cfg) },
-                    onRecordCommands = { cmds -> recordServerCommandTemplate(serverId, cmds) },
-                    onSaveRecentConfig = { model, thinking ->
-                        saveRecentSessionConfig(
+                sessionsRes to projectsRes
+            }
+
+            val infoRes = infoDeferred.await()
+            infoRes.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+            val permsRes = permsDeferred.await()
+            permsRes.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+            val (sessionsRes, projectsRes) = sessionsAndProjectsDeferred.await()
+
+            if (serverId in removedServerIds || serverDao.getById(serverId) == null) return@coroutineScope
+
+            infoRes
+                .onSuccess { info ->
+                    val didReset = reconcileServerEpochAndSeq(
+                        serverId = serverId,
+                        observedEpoch = info.dbEpoch,
+                        remoteLatestSeq = info.latestSeq,
+                        resetTargetSeq = 0L
+                    )
+                    if (didReset) {
+                        shouldReconnectForEpochReset = true
+                    }
+                    serverDao.updateServerInfo(
+                        serverId = serverId,
+                        isOnline = true,
+                        lastSeenAt = System.currentTimeMillis(),
+                        agyVersion = info.agyVersion,
+                        bridgeVersion = info.bridgeVersion,
+                        authStatus = info.authStatus,
+                        agyReady = info.agyReady,
+                        activeTaskCount = info.activeTaskCount,
+                        pendingPermissionCount = info.pendingPermissionCount
+                    )
+                    if (info.platform.isNotBlank()) {
+                        _serverPlatforms.update { it + (serverId to info.platform) }
+                    }
+                    if (info.proxy != null) {
+                        _proxyStatuses.update { it + (serverId to info.proxy) }
+                    }
+                    _warmPoolStatuses.update { it + (serverId to info.warmPool) }
+                    applyServerInfoConfig(
+                        serverId = serverId,
+                        info = info,
+                        manuallySelectedServers = draftManuallySelectedServers,
+                        onRecordTemplate = { cfg -> recordServerConfigTemplate(serverId, cfg) },
+                        onRecordCommands = { cmds -> recordServerCommandTemplate(serverId, cmds) },
+                        onSaveRecentConfig = { model, thinking ->
+                            saveRecentSessionConfig(
+                                serverId = serverId,
+                                model = model,
+                                thinkingLevel = thinking
+                            )
+                        }
+                    )
+                    updateAuthBannerFromStatus(serverId, info.authStatus)
+                }
+                .onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+            sessionsRes
+                .onSuccess { sessions ->
+                    if (serverId !in removedServerIds) {
+                        sessionIndexMutex.withLock {
+                            if (serverId !in removedServerIds && sessionIndexRevisions[serverId] == indexRevision) {
+                                val merged = mergeSessionsWithCachedMetadata(serverId, sessions)
+                                db.withTransaction {
+                                    sessionDao.replaceForServer(serverId, merged)
+                                    cachedEventDao.deleteOrphanedForServer(serverId)
+                                }
+                            }
+                        }
+                    }
+                }
+                .onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+            projectsRes
+                .onSuccess { projects ->
+                    if (serverId !in removedServerIds && serverDao.getById(serverId) != null) {
+                        projectDao.replaceForServer(
                             serverId = serverId,
-                            model = model,
-                            thinkingLevel = thinking
+                            projects = projects.map { ProjectEntity.fromDomain(serverId, it) }
                         )
                     }
-                )
-                updateAuthBannerFromStatus(serverId, info.authStatus)
-            }
-            .onFailure { handleAuthErrorIfNeeded(serverId, it) }
+                }
+                .onFailure { handleAuthErrorIfNeeded(serverId, it) }
 
-        // Fetch sessions BEFORE projects so bridge ACP session/list auto-discovery finishes
-        // registering newly discovered workspaces before GET /api/v1/projects runs.
-        val indexRevision = sessionIndexMutex.withLock { sessionIndexRevisions[serverId] }
-        runCatching { restClient.listSessions(server.baseUrl, token) }
-            .onSuccess { sessions ->
-                sessionIndexMutex.withLock {
-                    if (sessionIndexRevisions[serverId] == indexRevision) {
-                        sessionDao.replaceForServer(serverId, mergeSessionsWithCachedMetadata(serverId, sessions))
+            permsRes
+                .onSuccess { perms ->
+                    if (serverId !in removedServerIds) {
+                        replaceServerPendingPermissions(serverId, perms, notifyNew = true)
                     }
                 }
-            }
-            .onFailure { handleAuthErrorIfNeeded(serverId, it) }
+                .onFailure { handleAuthErrorIfNeeded(serverId, it) }
+        }
 
-        runCatching { restClient.listProjects(server.baseUrl, token) }
-            .onSuccess { projects ->
-                projectDao.replaceForServer(
-                    serverId = serverId,
-                    projects = projects.map { ProjectEntity.fromDomain(serverId, it) }
-                )
-            }
-            .onFailure { handleAuthErrorIfNeeded(serverId, it) }
-
-        runCatching { restClient.getPendingPermissions(server.baseUrl, token, serverId) }
-            .onSuccess { perms ->
-                replaceServerPendingPermissions(serverId, perms, notifyNew = true)
-            }
-            .onFailure { handleAuthErrorIfNeeded(serverId, it) }
+        if (shouldReconnectForEpochReset && serverId !in removedServerIds) {
+            wsClients[serverId]?.reconnectNow()
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -927,6 +1146,20 @@ class AgyRepository(
 
         // Store Bearer token encrypted in Android Keystore ONLY (never in Room)
         tokenVault.saveToken(serverId, cleanToken)
+        removedServerIds.remove(serverId)
+
+        val storedEpoch = existing?.let { appPrefs.getString("$KEY_DB_EPOCH_PREFIX${it.id}", null) }
+        val shouldResetCursor = existing != null && shouldResetSequenceCursor(
+            storedEpoch = storedEpoch,
+            observedEpoch = info.dbEpoch,
+            localSeq = maxOf(existing.lastAckedSeq, lastAppliedSeqByServer[serverId]?.get() ?: 0L),
+            remoteLatestSeq = info.latestSeq
+        )
+        val resolvedLastAckedSeq = if (existing == null || shouldResetCursor) {
+            info.latestSeq.coerceAtLeast(0L)
+        } else {
+            existing.lastAckedSeq
+        }
 
         val entity = ServerEntity(
             id = serverId,
@@ -934,7 +1167,7 @@ class AgyRepository(
             baseUrl = normalizedUrl,
             isOnline = true,
             lastSeenAt = now,
-            lastAckedSeq = existing?.lastAckedSeq ?: info.latestSeq.coerceAtLeast(0L),
+            lastAckedSeq = resolvedLastAckedSeq,
             agyVersion = info.agyVersion,
             bridgeVersion = info.bridgeVersion,
             authStatus = info.authStatus,
@@ -944,7 +1177,16 @@ class AgyRepository(
             createdAt = existing?.createdAt ?: now,
             lastConnectedAt = now
         )
-        serverDao.upsert(entity)
+        db.withTransaction {
+            if (shouldResetCursor) {
+                cachedEventDao.deleteByServer(serverId)
+            }
+            serverDao.upsert(entity)
+        }
+        appliedSeqCounter(serverId, resolvedLastAckedSeq).set(resolvedLastAckedSeq)
+        if (info.dbEpoch.isNotBlank()) {
+            appPrefs.edit().putString("$KEY_DB_EPOCH_PREFIX$serverId", info.dbEpoch.trim()).apply()
+        }
         setLastConnectedServerId(serverId)
         if (info.platform.isNotBlank()) {
             _serverPlatforms.update { it + (serverId to info.platform) }
@@ -981,6 +1223,11 @@ class AgyRepository(
     }
 
     override suspend fun removeServer(serverId: String) {
+        val cleanServerId = serverId.trim()
+        removedServerIds.add(serverId)
+        if (cleanServerId.isNotEmpty()) {
+            removedServerIds.add(cleanServerId)
+        }
         disconnectServer(serverId)
         val prefix = "$serverId::"
         sessionStreams.keys.filter { it.startsWith(prefix) }.forEach { key ->
@@ -992,6 +1239,36 @@ class AgyRepository(
         sessionCommands.keys.filter { it.startsWith(prefix) }.forEach { key ->
             sessionCommands.remove(key)
         }
+        parkedIdleSessions.removeIf { it.startsWith(prefix) }
+        notifiedPermissionIds.removeIf { it.startsWith(prefix) }
+        persistedEventsSinceTrim.keys.filter { it.startsWith(prefix) }.forEach {
+            persistedEventsSinceTrim.remove(it)
+        }
+        sessionReadOverrides.keys.filter { it.startsWith(prefix) }.forEach {
+            sessionReadOverrides.remove(it)
+        }
+        sessionReadVersion.update { it + 1L }
+        lastAppliedSeqByServer.remove(serverId)
+        sessionIndexMutex.withLock {
+            sessionIndexRevisions.remove(serverId)
+        }
+        synchronized(childRegistryLock) {
+            val current = _childSessionRegistry.value
+            val updated = current - serverId - cleanServerId
+            if (updated.size != current.size) {
+                _childSessionRegistry.value = updated
+                val encoded = updated.flatMap { (sid, children) ->
+                    children.map { (cid, pid) ->
+                        listOf(sid, cid, pid).joinToString(CHILD_REGISTRY_SEPARATOR)
+                    }
+                }.toSet()
+                appPrefs.edit().putStringSet(KEY_CHILD_SESSION_REGISTRY, encoded).apply()
+            }
+        }
+        appPrefs.edit().apply {
+            remove("$KEY_DB_EPOCH_PREFIX$serverId")
+            if (cleanServerId.isNotEmpty()) remove("$KEY_DB_EPOCH_PREFIX$cleanServerId")
+        }.apply()
         tokenVault.deleteToken(serverId)
         cachedEventDao.deleteByServer(serverId)
         sessionDao.deleteByServer(serverId)
@@ -1023,6 +1300,7 @@ class AgyRepository(
     }
 
     private suspend fun disconnectServer(serverId: String) {
+        refreshJobs.remove(serverId)?.cancel()
         wsClients.remove(serverId)?.stop()
         wsJobs.remove(serverId)?.cancel()
     }
@@ -1036,6 +1314,20 @@ class AgyRepository(
         projectId: String?,
         sandbox: Boolean,
         title: String?
+    ): Result<SessionSummary> = createSession(
+        serverId = serverId,
+        projectId = projectId,
+        sandbox = sandbox,
+        title = title,
+        worktreePath = null
+    )
+
+    override suspend fun createSession(
+        serverId: String,
+        projectId: String?,
+        sandbox: Boolean,
+        title: String?,
+        worktreePath: String?
     ): Result<SessionSummary> = runCatching {
         val (server, token) = requireServerCredentials(serverId)
         val effectiveProjectId = projectId?.trim()
@@ -1050,7 +1342,8 @@ class AgyRepository(
                 sandbox = sandbox,
                 title = title,
                 model = recentPref?.normalizedModel,
-                thinkingLevel = recentPref?.normalizedThinkingLevel
+                thinkingLevel = recentPref?.normalizedThinkingLevel,
+                worktreePath = worktreePath?.trim()?.ifBlank { null }
             )
         )
         val sid = resp.resolvedSessionId()
@@ -1257,6 +1550,7 @@ class AgyRepository(
         val sessionStatus = SessionStatus.fromWire(sessionDao.getById(serverId, sessionId)?.status)
         if (fetchedEnvelopes.isNotEmpty()) {
             cachedEventDao.upsertAll(fetchedEnvelopes.map { CachedEventEntity.fromEnvelope(serverId, it) })
+            cachedEventDao.trimSessionEvents(serverId, sessionId, CachedEventEntity.MAX_CACHED_EVENTS_PER_SESSION)
             val rewinds = fetchedEnvelopes.filter { it.type == EventType.SESSION_REWOUND }
             val acc = if (rewinds.isNotEmpty()) {
                 reconcileRewindHistory(serverId, sessionId, rewinds)
@@ -1387,6 +1681,8 @@ class AgyRepository(
         sessionConfigs.remove(key)
         sessionCommands.remove(key)
         sessionWorktreePaths.remove(key)
+        sessionReadOverrides.remove(key)
+        persistedEventsSinceTrim.remove(key)
         parkedIdleSessions.remove(key)
     }
 
@@ -1953,8 +2249,8 @@ class AgyRepository(
             optionId = optionId,
             source = source
         )
-        removePendingPermission(reqId)
-        NotificationHelper.cancelPermissionNotification(appContext, reqId)
+        removePendingPermission(serverId, reqId)
+        NotificationHelper.cancelPermissionNotification(appContext, reqId, serverId = serverId)
         resp
     }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
 
@@ -2385,7 +2681,71 @@ class AgyRepository(
         restClient.listAgents(server.baseUrl, token)
     }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
 
+    override suspend fun markSessionRead(
+        serverId: String,
+        sessionId: String,
+        seq: Long?
+    ): Result<BridgeOptionalResult<MarkSessionReadResponse>> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        restClient.markSessionRead(server.baseUrl, token, sessionId, seq).also { res ->
+            if (res is BridgeOptionalResult.Success) {
+                val sid = res.data.sessionId.ifBlank { sessionId }
+                if (sid.isNotBlank()) {
+                    sessionReadOverrides[sessionKey(serverId, sid)] = res.data.copy(sessionId = sid)
+                    sessionReadVersion.update { it + 1L }
+                }
+            }
+        }
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun exportSession(
+        serverId: String,
+        sessionId: String,
+        format: String
+    ): Result<BridgeOptionalResult<SessionExportResponse>> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        restClient.exportSession(server.baseUrl, token, sessionId, format)
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun getDiagnostics(
+        serverId: String
+    ): Result<BridgeOptionalResult<DiagnosticsSnapshot>> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        restClient.getDiagnostics(server.baseUrl, token)
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun listWorktrees(
+        serverId: String,
+        projectId: String
+    ): Result<BridgeOptionalResult<WorktreesListResponse>> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        restClient.listWorktrees(server.baseUrl, token, projectId)
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun createWorktree(
+        serverId: String,
+        projectId: String,
+        request: CreateWorktreeRequest
+    ): Result<BridgeOptionalResult<CreateWorktreeResponse>> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        clearProjectFileIndexCache(serverId)
+        restClient.createWorktree(server.baseUrl, token, projectId, request)
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun deleteWorktree(
+        serverId: String,
+        projectId: String,
+        path: String,
+        force: Boolean,
+        deleteBranch: Boolean
+    ): Result<BridgeOptionalResult<Unit>> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        clearProjectFileIndexCache(serverId)
+        restClient.deleteWorktree(server.baseUrl, token, projectId, path, force, deleteBranch)
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
     override fun setHideLowRiskOnLockscreen(hide: Boolean) {
+        hideLowRiskMutated.set(true)
         _hideLowRiskOnLockscreen.value = hide
         appPrefs.edit().putBoolean(KEY_HIDE_LOW_RISK_LOCKSCREEN, hide).apply()
     }
@@ -2411,6 +2771,18 @@ class AgyRepository(
         db.withTransaction {
             if (envelope.sessionId.isNotBlank() && envelope.type in cachedTranscriptEventTypes) {
                 cachedEventDao.upsert(CachedEventEntity.fromEnvelope(serverId, envelope))
+                val sKey = sessionKey(serverId, envelope.sessionId)
+                val count = persistedEventsSinceTrim
+                    .computeIfAbsent(sKey) { AtomicInteger(0) }
+                    .incrementAndGet()
+                if (count >= EVENT_CACHE_TRIM_INTERVAL) {
+                    persistedEventsSinceTrim[sKey]?.set(0)
+                    cachedEventDao.trimSessionEvents(
+                        serverId = serverId,
+                        sessionId = envelope.sessionId,
+                        maxKeep = CachedEventEntity.MAX_CACHED_EVENTS_PER_SESSION
+                    )
+                }
             }
             serverDao.advanceLastAckedSeq(serverId, envelope.seq)
         }
@@ -2569,9 +2941,11 @@ class AgyRepository(
                     ?.let { (it as? JsonPrimitive)?.contentOrNull }
                     .orEmpty()
                 if (reqId.isNotBlank()) {
-                    val resolvedPerm = _allPendingPermissions.value.firstOrNull { it.reqId == reqId }
-                    removePendingPermission(reqId)
-                    NotificationHelper.cancelPermissionNotification(appContext, reqId)
+                    val resolvedPerm = _allPendingPermissions.value.firstOrNull {
+                        it.serverId == serverId && it.reqId == reqId
+                    }
+                    removePendingPermission(serverId, reqId)
+                    NotificationHelper.cancelPermissionNotification(appContext, reqId, serverId = serverId)
 
                     val sid = resolvedPerm?.sessionId?.ifBlank { envelope.sessionId } ?: envelope.sessionId
                     if (sid.isNotBlank()) {
@@ -2689,6 +3063,17 @@ class AgyRepository(
                 }
             }
 
+            EventType.SESSION_READ -> {
+                val parsed = runCatching {
+                    AgyJson.decodeFromJsonElement<MarkSessionReadResponse>(envelope.payload)
+                }.getOrNull()
+                val sid = parsed?.sessionId?.ifBlank { envelope.sessionId } ?: envelope.sessionId
+                if (parsed != null && sid.isNotBlank()) {
+                    sessionReadOverrides[sessionKey(serverId, sid)] = parsed.copy(sessionId = sid)
+                    sessionReadVersion.update { it + 1L }
+                }
+            }
+
             EventType.SERVER_STATUS -> {
                 val authStatus = (envelope.payload["auth_status"] ?: envelope.payload["authStatus"])
                     ?.let { (it as? JsonPrimitive)?.contentOrNull }
@@ -2696,9 +3081,15 @@ class AgyRepository(
                 val agyReady = (envelope.payload["agy_ready"] ?: envelope.payload["agyReady"])
                     ?.let { (it as? JsonPrimitive)?.booleanOrNull }
                     ?: false
+                val wasReady = serverDao.getById(serverId)?.agyReady == true
                 updateAuthBannerFromStatus(serverId, authStatus)
-                serverDao.getById(serverId)?.let { srv ->
-                    serverDao.upsert(srv.copy(authStatus = authStatus, agyReady = agyReady))
+                serverDao.updateAuthStatus(
+                    serverId = serverId,
+                    authStatus = authStatus,
+                    agyReady = agyReady
+                )
+                if (!wasReady && agyReady && serverId !in removedServerIds) {
+                    launchServerRefresh(serverId)
                 }
             }
 
@@ -2716,14 +3107,35 @@ class AgyRepository(
         val payload = envelope.payload
         // Do NOT advance last_acked_seq to latest_seq here because ServeWS sends sync.snapshot
         // BEFORE replaying events with seq > after_seq. Watermark advances per processed event.
+        val snapshotEpoch = (payload["db_epoch"] ?: payload["dbEpoch"])
+            ?.let { (it as? JsonPrimitive)?.contentOrNull }
+        val snapshotLatestSeq = (payload["latest_seq"] ?: payload["latestSeq"])
+            ?.let { (it as? JsonPrimitive)?.longOrNull }
+        reconcileServerEpochAndSeq(
+            serverId = serverId,
+            observedEpoch = snapshotEpoch,
+            remoteLatestSeq = snapshotLatestSeq,
+            resetTargetSeq = 0L
+        )
 
         val sessionsArr = (payload["sessions_summary"] ?: payload["sessionsSummary"] ?: payload["sessions"]) as? JsonArray
-        if (sessionsArr != null) {
+        if (sessionsArr != null && serverId !in removedServerIds) {
             val summaries = runCatching {
                 AgyJson.decodeFromJsonElement<List<SessionSummary>>(sessionsArr)
             }.getOrNull()
             if (summaries != null) {
-                sessionDao.upsertAll(mergeSessionsWithCachedMetadata(serverId, summaries))
+                sessionIndexMutex.withLock {
+                    if (serverId !in removedServerIds) {
+                        val merged = mergeSessionsWithCachedMetadata(serverId, summaries)
+                        db.withTransaction {
+                            sessionDao.replaceForServer(serverId, merged)
+                            cachedEventDao.deleteOrphanedForServer(serverId)
+                        }
+                        if (envelope.seq > 0L) {
+                            sessionIndexRevisions[serverId] = envelope.seq
+                        }
+                    }
+                }
             }
         }
 
@@ -2759,8 +3171,17 @@ class AgyRepository(
             AgyJson.decodeFromJsonElement<SyncTruncatedPayload>(envelope.payload)
         }.getOrNull()
         val latestSeq = payload?.latestSeq ?: 0L
-        if (latestSeq > 0L) {
+        val didReset = reconcileServerEpochAndSeq(
+            serverId = serverId,
+            observedEpoch = payload?.dbEpoch,
+            remoteLatestSeq = payload?.latestSeq,
+            resetTargetSeq = latestSeq
+        )
+        if (!didReset && latestSeq > 0L) {
             serverDao.advanceLastAckedSeq(serverId, latestSeq)
+            appliedSeqCounter(serverId, latestSeq).accumulateAndGet(latestSeq) { prev, next ->
+                maxOf(prev, next)
+            }
         }
         val prefix = "$serverId::"
         val loadedSessionIds = mutableListOf<String>()
@@ -2770,8 +3191,7 @@ class AgyRepository(
             loadedSessionIds.add(key.removePrefix(prefix))
         }
         _syncTruncatedSignals.tryEmit(SyncTruncatedSignal(serverId = serverId, latestSeq = latestSeq))
-        repoScope.launch {
-            refreshServer(serverId)
+        launchServerRefresh(serverId) {
             for (sid in loadedSessionIds) {
                 syncSessionEvents(serverId, sid)
                 refreshSessionActivity(serverId, sid)
@@ -2974,6 +3394,21 @@ class AgyRepository(
             } else {
                 sessionWorktreePaths.remove(wtKey)
             }
+            if (summary.lastReadSeq > 0L ||
+                summary.latestSeq > 0L ||
+                summary.hasUnread ||
+                summary.pendingPermissionCount > 0 ||
+                summary.attentionState.isNotBlank()
+            ) {
+                sessionReadOverrides[wtKey] = MarkSessionReadResponse(
+                    sessionId = summary.sessionId,
+                    lastReadSeq = summary.lastReadSeq,
+                    latestSeq = summary.latestSeq,
+                    hasUnread = summary.hasUnread,
+                    pendingPermissionCount = summary.pendingPermissionCount,
+                    attentionState = summary.attentionState
+                )
+            }
             val parsedStatus = summary.parsedStatus
             val existingRow = existingById[summary.sessionId]
             val existingUsage = existingRow?.let { SessionEntity.decodeContextUsage(it.contextUsageJson) }
@@ -3022,10 +3457,12 @@ class AgyRepository(
 
     private fun addOrUpdatePendingPermission(permission: PendingPermission, notify: Boolean) {
         _allPendingPermissions.update { list ->
-            val filtered = list.filterNot { it.reqId == permission.reqId }
+            val filtered = list.filterNot {
+                it.serverId == permission.serverId && it.reqId == permission.reqId
+            }
             listOf(permission) + filtered
         }
-        if (notify && notifiedPermissionIds.add(permission.reqId)) {
+        if (notify && notifiedPermissionIds.add(sessionKey(permission.serverId, permission.reqId))) {
             NotificationHelper.showPermissionNotification(
                 context = appContext,
                 permission = permission,
@@ -3034,9 +3471,11 @@ class AgyRepository(
         }
     }
 
-    private fun removePendingPermission(reqId: String) {
-        notifiedPermissionIds.remove(reqId)
-        _allPendingPermissions.update { list -> list.filterNot { it.reqId == reqId } }
+    private fun removePendingPermission(serverId: String, reqId: String) {
+        notifiedPermissionIds.remove(sessionKey(serverId, reqId))
+        _allPendingPermissions.update { list ->
+            list.filterNot { it.serverId == serverId && it.reqId == reqId }
+        }
     }
 
     private fun replaceServerPendingPermissions(
@@ -3049,8 +3488,8 @@ class AgyRepository(
 
         for (old in currentForServer) {
             if (old.reqId !in newIds) {
-                notifiedPermissionIds.remove(old.reqId)
-                NotificationHelper.cancelPermissionNotification(appContext, old.reqId)
+                notifiedPermissionIds.remove(sessionKey(serverId, old.reqId))
+                NotificationHelper.cancelPermissionNotification(appContext, old.reqId, serverId = serverId)
             }
         }
 
@@ -3060,7 +3499,7 @@ class AgyRepository(
 
         if (notifyNew) {
             for (perm in newPermsForServer) {
-                if (notifiedPermissionIds.add(perm.reqId)) {
+                if (notifiedPermissionIds.add(sessionKey(serverId, perm.reqId))) {
                     NotificationHelper.showPermissionNotification(
                         context = appContext,
                         permission = perm,
@@ -3110,12 +3549,36 @@ class AgyRepository(
         private const val KEY_RECENT_THINKING_PREFIX = "recent_thinking_"
         private const val KEY_CONFIG_TEMPLATE_PREFIX = "config_template_v1_"
         private const val KEY_COMMAND_TEMPLATE_PREFIX = "command_template_v1_"
+        private const val KEY_DB_EPOCH_PREFIX = "db_epoch_v1_"
         private const val KEY_CHILD_SESSION_REGISTRY = "child_session_registry_v1"
         private const val CHILD_REGISTRY_SEPARATOR = "\u001F"
         private const val ATTACHMENT_PREVIEW_CACHE_DIR = "attachment_previews"
         private const val MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
         private const val FILE_INDEX_CACHE_TTL_MS = 30_000L
+        private const val EVENT_CACHE_TRIM_INTERVAL = 50
+        internal const val TOKEN_ROTATED_BANNER_MESSAGE = "认证令牌已轮换，请重新配对"
         internal const val STREAM_UI_THROTTLE_MS = 40L
+
+        /**
+         * Detects when a remote bridge SQLite database was recreated (`db_epoch` mismatch)
+         * or rewound to an earlier monotonic sequence epoch (`remoteLatestSeq < localSeq`).
+         */
+        internal fun shouldResetSequenceCursor(
+            storedEpoch: String?,
+            observedEpoch: String?,
+            localSeq: Long,
+            remoteLatestSeq: Long?
+        ): Boolean {
+            val cleanStored = storedEpoch?.trim().orEmpty()
+            val cleanObserved = observedEpoch?.trim().orEmpty()
+            if (cleanStored.isNotEmpty() && cleanObserved.isNotEmpty() && cleanStored != cleanObserved) {
+                return true
+            }
+            if (remoteLatestSeq != null && remoteLatestSeq >= 0L && localSeq > 0L && remoteLatestSeq < localSeq) {
+                return true
+            }
+            return false
+        }
         private val cachedTranscriptEventTypes = setOf(
             EventType.TURN_STARTED, EventType.SESSION_UPDATE, EventType.TURN_COMPLETED, EventType.TURN_FAILED
         )

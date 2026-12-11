@@ -1,12 +1,14 @@
 package com.agymobile.service
 
 import android.annotation.SuppressLint
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -65,6 +67,7 @@ class ActiveTaskMonitorService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var monitorJob: Job? = null
+    private var latestStartId: Int = 0
     private lateinit var graceController: IdleGraceStopController
 
     override fun onCreate() {
@@ -74,13 +77,18 @@ class ActiveTaskMonitorService : Service() {
             scope = serviceScope,
             gracePeriodMs = IdleGraceStopController.DEFAULT_GRACE_PERIOD_MS,
             onGraceElapsed = {
+                val repo = (application as? AgyMobileApplication)?.container?.repository
+                if (repo != null && (repo.globalRunningCount.value > 0 || repo.allPendingPermissions.value.isNotEmpty())) {
+                    return@IdleGraceStopController
+                }
                 stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                stopSelf(latestStartId)
             }
         )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId = startId
         val initialRunning = intent?.getIntExtra(EXTRA_RUNNING_COUNT, 0) ?: 0
         val initialPending = intent?.getIntExtra(EXTRA_PENDING_COUNT, 0) ?: 0
 
@@ -94,12 +102,25 @@ class ActiveTaskMonitorService : Service() {
         } else {
             0
         }
-        ServiceCompat.startForeground(
-            this,
-            NotificationHelper.MONITOR_NOTIFICATION_ID,
-            notification,
-            serviceType
-        )
+        try {
+            ServiceCompat.startForeground(
+                this,
+                NotificationHelper.MONITOR_NOTIFICATION_ID,
+                notification,
+                serviceType
+            )
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Unable to enter foreground monitor mode: ${e.message}")
+            stopSelf(startId)
+            return START_NOT_STICKY
+        } catch (e: IllegalStateException) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
+                Log.w(TAG, "Foreground monitor start disallowed by system: ${e.message}")
+                stopSelf(startId)
+                return START_NOT_STICKY
+            }
+            throw e
+        }
 
         startObservingRepository()
         return START_STICKY
@@ -145,6 +166,7 @@ class ActiveTaskMonitorService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
+        private const val TAG = "ActiveTaskMonitorSvc"
         private const val EXTRA_RUNNING_COUNT = "extra_running_count"
         private const val EXTRA_PENDING_COUNT = "extra_pending_count"
 

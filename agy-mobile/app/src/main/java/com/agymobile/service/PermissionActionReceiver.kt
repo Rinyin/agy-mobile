@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import com.agymobile.AgyMobileApplication
+import com.agymobile.model.BridgeApiException
 import com.agymobile.model.PendingPermission
 import com.agymobile.model.RiskLevel
 import kotlinx.coroutines.CoroutineScope
@@ -11,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Handles inline "允许一次" / "拒绝" quick-approval actions from LOW-risk notifications.
@@ -35,6 +37,8 @@ class PermissionActionReceiver : BroadcastReceiver() {
         if (riskLevel != RiskLevel.LOW) return
 
         val app = context.applicationContext as? AgyMobileApplication ?: return
+        val dedupKey = "$serverId::$reqId"
+        if (!inFlightKeys.add(dedupKey)) return
         val pendingResult = goAsync()
 
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
@@ -47,10 +51,11 @@ class PermissionActionReceiver : BroadcastReceiver() {
                         source = "notification"
                     )
                 }
-                if (result.isSuccess) {
-                    NotificationHelper.cancelPermissionNotification(context, reqId)
+                val error = result.exceptionOrNull()
+                if (result.isSuccess || isStalePermissionError(error)) {
+                    NotificationHelper.cancelPermissionNotification(context, reqId, serverId = serverId)
                 } else {
-                    val err = result.exceptionOrNull()?.message ?: "网络请求失败"
+                    val err = error?.message ?: "网络请求失败"
                     NotificationHelper.showPermissionActionFailedNotification(
                         context = context,
                         permission = PendingPermission(
@@ -69,23 +74,28 @@ class PermissionActionReceiver : BroadcastReceiver() {
                     )
                 }
             } catch (e: Exception) {
-                NotificationHelper.showPermissionActionFailedNotification(
-                    context = context,
-                    permission = PendingPermission(
-                        reqId = reqId,
-                        sessionId = sessionId,
-                        serverId = serverId,
-                        toolName = "",
-                        title = title,
-                        summary = "",
-                        commandOrPath = "",
-                        diffPreview = null,
-                        riskLevel = RiskLevel.LOW,
-                        options = emptyList()
-                    ),
-                    errorMessage = e.message ?: "请求超时"
-                )
+                if (isStalePermissionError(e)) {
+                    NotificationHelper.cancelPermissionNotification(context, reqId, serverId = serverId)
+                } else {
+                    NotificationHelper.showPermissionActionFailedNotification(
+                        context = context,
+                        permission = PendingPermission(
+                            reqId = reqId,
+                            sessionId = sessionId,
+                            serverId = serverId,
+                            toolName = "",
+                            title = title,
+                            summary = "",
+                            commandOrPath = "",
+                            diffPreview = null,
+                            riskLevel = RiskLevel.LOW,
+                            options = emptyList()
+                        ),
+                        errorMessage = e.message ?: "请求超时"
+                    )
+                }
             } finally {
+                inFlightKeys.remove(dedupKey)
                 pendingResult.finish()
             }
         }
@@ -101,5 +111,9 @@ class PermissionActionReceiver : BroadcastReceiver() {
         const val EXTRA_TITLE = "extra_title"
         // Keep safely under Android's ~10s BroadcastReceiver.goAsync() ANR window.
         internal const val ACTION_TIMEOUT_MS = 8_000L
+        private val inFlightKeys = ConcurrentHashMap.newKeySet<String>()
+
+        internal fun isStalePermissionError(error: Throwable?): Boolean =
+            error is BridgeApiException && error.httpStatus == 404
     }
 }

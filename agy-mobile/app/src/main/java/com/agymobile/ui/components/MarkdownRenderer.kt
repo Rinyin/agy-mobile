@@ -38,7 +38,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
@@ -69,7 +71,14 @@ fun MarkdownRenderer(
     isStreaming: Boolean = false,
     onLinkClick: ((String) -> Unit)? = null
 ) {
-    val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
+    val blocks = if (isStreaming) {
+        val split = remember(markdown) { splitStreamingMarkdown(markdown) }
+        val stableBlocks = remember(split.stablePrefix) { parseMarkdownBlocks(split.stablePrefix) }
+        val tailBlocks = remember(split.activeTail) { parseMarkdownBlocks(split.activeTail) }
+        remember(stableBlocks, tailBlocks) { stableBlocks + tailBlocks }
+    } else {
+        remember(markdown) { parseMarkdownBlocks(markdown) }
+    }
     val uriHandler = LocalUriHandler.current
     val currentOnLinkClick by rememberUpdatedState(onLinkClick)
     val onOpenUrl = remember(uriHandler) {
@@ -251,6 +260,7 @@ private fun MarkdownCodeBlock(
     val agyColors = AgyTheme.colors
     val codeTypo = AgyTheme.codeTypography
     val clipboard = LocalClipboardManager.current
+    val haptics = LocalHapticFeedback.current
     var copied by remember(code) { mutableStateOf(false) }
 
     if (copied) {
@@ -263,8 +273,9 @@ private fun MarkdownCodeBlock(
     val darkSyntaxPalette = remember(agyColors) {
         agyColors.toDarkSyntaxColors()
     }
-    // Defer highlighting on huge actively-streaming fences to maintain 60fps until closed
-    val shouldHighlight = !isUnclosed || code.length <= 3500
+    // Defer highlighting on huge actively-streaming fences and cap synchronous highlighting length
+    val shouldHighlight = (!isUnclosed || code.length <= 3500) &&
+        code.length <= SyntaxHighlighter.MAX_SYNC_HIGHLIGHT_CHARS
     val highlighted = remember(code, language, shouldHighlight, darkSyntaxPalette, agyColors.markdownCodeText) {
         if (shouldHighlight) {
             SyntaxHighlighter.highlight(
@@ -313,6 +324,7 @@ private fun MarkdownCodeBlock(
 
             TextButton(
                 onClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     clipboard.setText(AnnotatedString(code))
                     copied = true
                 }
@@ -453,6 +465,61 @@ private val bulletRegex = Regex("""^(\s*)([-*+])\s+(.*)$""")
 private val orderedRegex = Regex("""^(\s*)(\d+\.)\s+(.*)$""")
 private val hrRegex = Regex("""^\s*([-*_])\1{2,}\s*$""")
 private val tableSeparatorRegex = Regex("""^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$""")
+
+internal data class SplitStreamingMarkdown(
+    val stablePrefix: String,
+    val activeTail: String
+)
+
+/**
+ * Splits growing streaming Markdown at the last completed top-level block boundary
+ * (blank line outside a fenced code block, or right after a closing code fence) so
+ * completed blocks stay memoized instead of being re-parsed on every 40ms token frame.
+ */
+internal fun splitStreamingMarkdown(input: String): SplitStreamingMarkdown {
+    if (input.isEmpty()) return SplitStreamingMarkdown("", "")
+    val normalized = input.replace("\r\n", "\n")
+    val len = normalized.length
+    var offset = 0
+    var inFence = false
+    var fenceChar = '`'
+    var fenceLen = 0
+    var lastBoundary = 0
+
+    while (offset < len) {
+        val nl = normalized.indexOf('\n', offset)
+        val lineEnd = if (nl >= 0) nl else len
+        val nextOffset = if (nl >= 0) nl + 1 else len
+        val line = normalized.substring(offset, lineEnd)
+        val trimmedStart = line.trimStart()
+
+        if (!inFence) {
+            if (trimmedStart.startsWith("```") || trimmedStart.startsWith("~~~")) {
+                fenceChar = trimmedStart[0]
+                fenceLen = trimmedStart.takeWhile { it == fenceChar }.length
+                inFence = true
+            } else if (line.isBlank()) {
+                lastBoundary = nextOffset
+            }
+        } else {
+            val trimmed = line.trim()
+            if (trimmed.length >= fenceLen && trimmed.all { it == fenceChar }) {
+                inFence = false
+                lastBoundary = nextOffset
+            }
+        }
+        offset = nextOffset
+    }
+
+    return if (lastBoundary > 0) {
+        SplitStreamingMarkdown(
+            stablePrefix = normalized.substring(0, lastBoundary),
+            activeTail = normalized.substring(lastBoundary)
+        )
+    } else {
+        SplitStreamingMarkdown(stablePrefix = "", activeTail = normalized)
+    }
+}
 
 private fun parseMarkdownBlocks(input: String): List<MdBlock> {
     if (input.isEmpty()) return emptyList()

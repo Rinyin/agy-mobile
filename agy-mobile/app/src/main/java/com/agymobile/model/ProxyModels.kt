@@ -103,7 +103,10 @@ data class ProxyStatus(
     @JsonNames("updatedAt")
     val updatedAt: String = "",
     @SerialName("effective")
-    val effective: ProxyEffectiveSnapshot? = null
+    val effective: ProxyEffectiveSnapshot? = null,
+    @SerialName("manual_has_credentials")
+    @JsonNames("manualHasCredentials")
+    val manualHasCredentials: Boolean = false
 ) {
     val normalizedMode: String
         get() = when (mode.trim().lowercase()) {

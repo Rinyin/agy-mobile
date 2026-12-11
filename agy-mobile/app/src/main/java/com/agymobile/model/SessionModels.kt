@@ -910,7 +910,22 @@ data class SessionSummary(
     val createdAt: String = "",
     @SerialName("updated_at")
     @JsonNames("updatedAt")
-    val updatedAt: String = ""
+    val updatedAt: String = "",
+    @SerialName("last_read_seq")
+    @JsonNames("lastReadSeq")
+    val lastReadSeq: Long = 0L,
+    @SerialName("latest_seq")
+    @JsonNames("latestSeq")
+    val latestSeq: Long = 0L,
+    @SerialName("has_unread")
+    @JsonNames("hasUnread")
+    val hasUnread: Boolean = false,
+    @SerialName("pending_permission_count")
+    @JsonNames("pendingPermissionCount")
+    val pendingPermissionCount: Int = 0,
+    @SerialName("attention_state")
+    @JsonNames("attentionState")
+    val attentionState: String = ""
 ) {
     val parsedStatus: SessionStatus
         get() = SessionStatus.fromWire(status)
@@ -1201,7 +1216,10 @@ data class CreateSessionRequest(
     @SerialName("model")
     val model: String? = null,
     @SerialName("thinking_level")
-    val thinkingLevel: String? = null
+    val thinkingLevel: String? = null,
+    @SerialName("worktree_path")
+    @JsonNames("worktreePath")
+    val worktreePath: String? = null
 )
 
 @Serializable
@@ -1522,4 +1540,42 @@ data class BtwResponse(
     val durationMs: Long = 0L,
     @SerialName("usage")
     val usage: ContextUsage? = null
+)
+
+@Serializable
+data class MarkSessionReadRequest(
+    @SerialName("seq")
+    val seq: Long? = null
+)
+
+@Immutable
+@Serializable
+data class MarkSessionReadResponse(
+    @SerialName("session_id")
+    @JsonNames("sessionId")
+    val sessionId: String = "",
+    @SerialName("last_read_seq")
+    @JsonNames("lastReadSeq")
+    val lastReadSeq: Long = 0L,
+    @SerialName("latest_seq")
+    @JsonNames("latestSeq")
+    val latestSeq: Long = 0L,
+    @SerialName("has_unread")
+    @JsonNames("hasUnread")
+    val hasUnread: Boolean = false,
+    @SerialName("pending_permission_count")
+    @JsonNames("pendingPermissionCount")
+    val pendingPermissionCount: Int = 0,
+    @SerialName("attention_state")
+    @JsonNames("attentionState")
+    val attentionState: String = ""
+)
+
+@Immutable
+data class SessionExportResponse(
+    val sessionId: String,
+    val format: String,
+    val content: String,
+    val contentType: String = "",
+    val filename: String = ""
 )

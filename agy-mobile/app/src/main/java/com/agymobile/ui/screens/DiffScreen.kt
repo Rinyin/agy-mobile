@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -255,7 +256,7 @@ fun DiffScreen(
             when {
                 isProjectlessSession -> {
                     DiffEmptyState(
-                        title = "当前为无项目 (No Project) 会话",
+                        title = "当前为无项目会话",
                         subtitle = "未绑定代码仓库；如需查看 Diff 与文件树，请在新建会话时选择项目。",
                         onRefresh = null
                     )
@@ -408,11 +409,11 @@ private fun ChangedFilesFullList(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.surface)
     ) {
-        items(
+        itemsIndexed(
             items = files,
-            key = { it.path },
-            contentType = { "diff_file_row" }
-        ) { file ->
+            key = { idx, it -> "${idx}_${it.path}" },
+            contentType = { _, _ -> "diff_file_row" }
+        ) { _, file ->
             val selected = file.path == selectedPath
             val fileName = file.path.substringAfterLast('/')
             val parentDir = file.path.substringBeforeLast('/', "")

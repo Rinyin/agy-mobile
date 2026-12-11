@@ -1,7 +1,47 @@
 package com.agymobile.model
 
 import androidx.compose.runtime.Immutable
+import com.agymobile.ui.components.FileLinkResolver
 import kotlin.math.min
+
+/**
+ * Pinned virtual `@` context mentions matching Desktop (`agy-desktop/src/lib/mentionSearch.ts`).
+ */
+@Immutable
+enum class VirtualMentionKind(
+    val trigger: String,
+    val label: String,
+    val description: String,
+    val staged: Boolean
+) {
+    DIFF(
+        trigger = "diff",
+        label = "@diff",
+        description = "未暂存改动",
+        staged = false
+    ),
+    STAGED(
+        trigger = "staged",
+        label = "@staged",
+        description = "已暂存改动",
+        staged = true
+    )
+}
+
+@Immutable
+data class FilteredDiffResult(
+    val diff: String,
+    val filteredSectionCount: Int
+)
+
+@Immutable
+data class FormattedDiffContext(
+    val block: String,
+    val truncated: Boolean,
+    val omittedChars: Int,
+    val omittedLines: Int,
+    val filteredSectionCount: Int = 0
+)
 
 /**
  * Active `@` file mention span detected at the current caret position inside the composer.
@@ -45,6 +85,206 @@ object FileMentionMatcher {
 
     private val boundaryChars = charArrayOf('/', '\\', '_', '-', '.', ' ')
     private val validTriggerPredecessors = charArrayOf('(', '[', '{', '"', '\'', '`', ',', ';', '：', '（')
+    const val DIFF_CONTEXT_MAX_CHARS = 12_000
+    const val DIFF_CONTEXT_MAX_LINES = 300
+
+    /**
+     * Filters pinned virtual `@diff` and `@staged` context entries for [rawQuery].
+     */
+    fun filterVirtualMentions(rawQuery: String): List<VirtualMentionKind> {
+        val q = rawQuery.trim().lowercase()
+        if (q.isEmpty()) return VirtualMentionKind.entries
+        return VirtualMentionKind.entries.filter { opt ->
+            opt.trigger.startsWith(q) ||
+                scoreFuzzyCandidate(q, opt.trigger) != null ||
+                opt.description.contains(q)
+        }
+    }
+
+    /**
+     * Replaces [trigger] inside [text] with arbitrary formatted text (such as a fenced diff context block).
+     */
+    fun replaceMentionWithText(
+        text: String,
+        trigger: MentionTrigger,
+        replacement: String
+    ): Pair<String, Int> {
+        val safeStart = trigger.startIndex.coerceIn(0, text.length)
+        val safeEnd = trigger.endIndex.coerceIn(safeStart, text.length)
+        val updated = buildString(text.length - (safeEnd - safeStart) + replacement.length) {
+            append(text, 0, safeStart)
+            append(replacement)
+            append(text, safeEnd, text.length)
+        }
+        val nextCursor = (safeStart + replacement.length).coerceIn(0, updated.length)
+        return updated to nextCursor
+    }
+
+    /**
+     * Strips any file section from a unified diff touching a `.gemini` path segment
+     * (reusing [FileLinkResolver.isForbiddenGeminiSegment] for NTFS trailing dot/space & ADS parity).
+     */
+    fun filterGeminiFromUnifiedDiff(rawDiff: String): FilteredDiffResult {
+        if (rawDiff.isBlank()) return FilteredDiffResult(diff = "", filteredSectionCount = 0)
+        val lines = rawDiff.replace("\r\n", "\n").lines()
+        val sections = mutableListOf<MutableList<String>>()
+        for (line in lines) {
+            if (line.startsWith("diff --git ")) {
+                sections.add(mutableListOf(line))
+            } else {
+                if (sections.isEmpty()) {
+                    sections.add(mutableListOf())
+                }
+                sections.last().add(line)
+            }
+        }
+        val kept = mutableListOf<String>()
+        var filteredCount = 0
+        for (section in sections) {
+            if (sectionTouchesForbiddenGemini(section)) {
+                filteredCount++
+            } else {
+                kept.addAll(section)
+            }
+        }
+        return FilteredDiffResult(
+            diff = kept.joinToString("\n"),
+            filteredSectionCount = filteredCount
+        )
+    }
+
+    /**
+     * Formats a `.gemini`-filtered unified diff into a fenced Markdown context block capped at
+     * [maxLines] (default 300) and [maxChars] (default 12,000), matching Desktop.
+     */
+    fun formatDiffContextBlock(
+        kind: VirtualMentionKind,
+        rawDiff: String,
+        maxChars: Int = DIFF_CONTEXT_MAX_CHARS,
+        maxLines: Int = DIFF_CONTEXT_MAX_LINES,
+        bridgeTruncated: Boolean = false
+    ): FormattedDiffContext? {
+        val filtered = filterGeminiFromUnifiedDiff(rawDiff)
+        val normalized = filtered.diff.trimEnd()
+        if (normalized.isBlank()) return null
+
+        val safeMaxLines = maxLines.coerceAtLeast(1)
+        val safeMaxChars = maxChars.coerceAtLeast(1)
+        val allLines = normalized.split('\n')
+        var body = normalized
+        var omittedLines = 0
+
+        if (allLines.size > safeMaxLines) {
+            body = allLines.take(safeMaxLines).joinToString("\n")
+            omittedLines = allLines.size - safeMaxLines
+        }
+        if (body.length > safeMaxChars) {
+            body = sliceUtf16Safe(body, safeMaxChars)
+            val keptLines = body.split('\n').size
+            omittedLines = (allLines.size - keptLines).coerceAtLeast(0)
+        }
+
+        val omittedChars = (normalized.length - body.length).coerceAtLeast(0)
+        val truncated = omittedChars > 0 || omittedLines > 0 || bridgeTruncated
+        val noteParts = buildList {
+            if (omittedChars > 0) add("$omittedChars more chars")
+            if (omittedLines > 0) add("$omittedLines more lines")
+            if (isEmpty() && bridgeTruncated) add("bridge limit reached")
+        }
+        val note = if (truncated) "\n... (truncated, ${noteParts.joinToString(", ")})" else ""
+        val fence = if (body.contains("```")) "````" else "```"
+        val headerTag = if (kind.staged) "staged" else "working-tree"
+
+        return FormattedDiffContext(
+            block = "$fence" + "diff $headerTag\n$body$note\n$fence\n",
+            truncated = truncated,
+            omittedChars = omittedChars,
+            omittedLines = omittedLines,
+            filteredSectionCount = filtered.filteredSectionCount
+        )
+    }
+
+    private fun sliceUtf16Safe(input: String, maxUnits: Int): String {
+        if (input.length <= maxUnits) return input
+        var end = maxUnits
+        if (end > 0 && Character.isHighSurrogate(input[end - 1])) {
+            end -= 1
+        }
+        return input.substring(0, end)
+    }
+
+    private fun sectionTouchesForbiddenGemini(section: List<String>): Boolean {
+        for (line in section) {
+            val candidates: List<String> = when {
+                line.startsWith("diff --git ") -> extractDiffGitHeaderPaths(line.removePrefix("diff --git "))
+                line.startsWith("rename from ") -> listOf(line.removePrefix("rename from "))
+                line.startsWith("rename to ") -> listOf(line.removePrefix("rename to "))
+                line.startsWith("copy from ") -> listOf(line.removePrefix("copy from "))
+                line.startsWith("copy to ") -> listOf(line.removePrefix("copy to "))
+                line.startsWith("--- ") -> listOf(line.removePrefix("--- ").substringBefore('\t'))
+                line.startsWith("+++ ") -> listOf(line.removePrefix("+++ ").substringBefore('\t'))
+                else -> emptyList()
+            }
+            for (rawCandidate in candidates) {
+                if (pathHasForbiddenGeminiSegment(rawCandidate)) return true
+            }
+        }
+        return false
+    }
+
+    private fun extractDiffGitHeaderPaths(rest: String): List<String> {
+        val trimmed = rest.trim()
+        val result = mutableListOf<String>()
+        var i = 0
+        while (i < trimmed.length) {
+            while (i < trimmed.length && trimmed[i] == ' ') i++
+            if (i >= trimmed.length) break
+            if (trimmed[i] == '"') {
+                val sb = StringBuilder()
+                i++
+                while (i < trimmed.length) {
+                    val ch = trimmed[i]
+                    if (ch == '\\' && i + 1 < trimmed.length) {
+                        sb.append(trimmed[i + 1])
+                        i += 2
+                        continue
+                    }
+                    if (ch == '"') {
+                        i++
+                        break
+                    }
+                    sb.append(ch)
+                    i++
+                }
+                result.add(sb.toString())
+            } else {
+                val start = i
+                while (i < trimmed.length && trimmed[i] != ' ') i++
+                result.add(trimmed.substring(start, i))
+            }
+        }
+        // Also handle unquoted paths containing spaces via " b/" delimiter fallback.
+        val bSplit = trimmed.indexOf(" b/")
+        if (bSplit > 0) {
+            result.add(trimmed.substring(0, bSplit))
+            result.add(trimmed.substring(bSplit + 1))
+        }
+        return result
+    }
+
+    private fun pathHasForbiddenGeminiSegment(raw: String): Boolean {
+        val unquoted = raw.trim().removeSurrounding("\"")
+        if (unquoted.isEmpty() || unquoted == "/dev/null") return false
+        val slashNormalized = unquoted.replace('\\', '/')
+            .removePrefix("a/")
+            .removePrefix("b/")
+        if (slashNormalized.contains('\u0000') || slashNormalized.contains("%00", ignoreCase = true)) {
+            return true
+        }
+        return slashNormalized.split('/').any { seg ->
+            seg.isNotEmpty() && FileLinkResolver.isForbiddenGeminiSegment(seg)
+        }
+    }
 
     /**
      * Scans backwards from [cursorIndex] to detect an active `@query` mention token.

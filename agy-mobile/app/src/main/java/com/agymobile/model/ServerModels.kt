@@ -125,7 +125,70 @@ data class ServerInfo(
     val configTemplate: SessionConfigTemplate? = null,
     @SerialName("available_commands")
     @JsonNames("availableCommands")
-    val availableCommands: List<SlashCommandItem> = emptyList()
+    val availableCommands: List<SlashCommandItem> = emptyList(),
+    @SerialName("db_epoch")
+    @JsonNames("dbEpoch")
+    val dbEpoch: String = ""
+)
+
+/**
+ * Redacted SQLite storage counters returned inside `GET /api/v1/diagnostics`.
+ */
+@Immutable
+@Serializable
+data class DiagnosticsSqliteSummary(
+    @SerialName("db_bytes")
+    @JsonNames("dbBytes")
+    val dbBytes: Long = 0L,
+    @SerialName("wal_bytes")
+    @JsonNames("walBytes")
+    val walBytes: Long = 0L,
+    @SerialName("session_count")
+    @JsonNames("sessionCount")
+    val sessionCount: Int = 0,
+    @SerialName("event_count")
+    @JsonNames("eventCount")
+    val eventCount: Long = 0L,
+    @SerialName("pending_permissions")
+    @JsonNames("pendingPermissions")
+    val pendingPermissions: Int = 0
+)
+
+/**
+ * Redacted bridge operational telemetry returned by `GET /api/v1/diagnostics`.
+ */
+@Immutable
+@Serializable
+data class DiagnosticsSnapshot(
+    @SerialName("bridge_version")
+    @JsonNames("bridgeVersion")
+    val bridgeVersion: String = "",
+    @SerialName("db_epoch")
+    @JsonNames("dbEpoch")
+    val dbEpoch: String = "",
+    @SerialName("uptime_sec")
+    @JsonNames("uptimeSec")
+    val uptimeSec: Long = 0L,
+    @SerialName("go_version")
+    @JsonNames("goVersion")
+    val goVersion: String = "",
+    @SerialName("os")
+    val os: String = "",
+    @SerialName("arch")
+    val arch: String = "",
+    @SerialName("agy_ready")
+    @JsonNames("agyReady")
+    val agyReady: Boolean = false,
+    @SerialName("warm_pool")
+    @JsonNames("warmPool")
+    val warmPool: WarmPoolStatus? = null,
+    @SerialName("proxy")
+    val proxy: ProxyStatus? = null,
+    @SerialName("sqlite")
+    val sqlite: DiagnosticsSqliteSummary? = null,
+    @SerialName("ws_clients")
+    @JsonNames("wsClients")
+    val wsClients: Int = 0
 )
 
 /**
@@ -228,6 +291,7 @@ object ApiErrorCode {
     const val PATH_OUT_OF_BOUNDS = "PATH_OUT_OF_BOUNDS"
     const val UNAUTHORIZED = "UNAUTHORIZED"
     const val AGY_AUTH_REQUIRED = "AGY_AUTH_REQUIRED"
+    const val AGY_STARTING = "agy_starting"
     const val SESSION_BUSY = "SESSION_BUSY"
     const val NOT_FOUND = "NOT_FOUND"
     const val BAD_REQUEST = "BAD_REQUEST"

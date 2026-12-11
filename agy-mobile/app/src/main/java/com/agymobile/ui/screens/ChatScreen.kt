@@ -109,6 +109,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -117,6 +118,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextRange
@@ -127,6 +129,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.agymobile.R
@@ -137,6 +140,7 @@ import com.agymobile.model.AttachmentUploadState
 import com.agymobile.model.ChatItem
 import com.agymobile.model.ContextUsage
 import com.agymobile.model.FileMentionMatcher
+import com.agymobile.model.FormattedDiffContext
 import com.agymobile.model.PendingAttachment
 import com.agymobile.model.PendingPermission
 import com.agymobile.model.ProjectSummary
@@ -150,6 +154,7 @@ import com.agymobile.model.TurnMetrics
 import com.agymobile.model.TwoTapStopDecision
 import com.agymobile.model.TwoTapStopGuard
 import com.agymobile.model.TwoTapStopState
+import com.agymobile.model.VirtualMentionKind
 import com.agymobile.state.AgyUiState
 import com.agymobile.state.BtwCardState
 import com.agymobile.state.FileMentionState
@@ -184,6 +189,7 @@ import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -191,6 +197,7 @@ import kotlinx.coroutines.withContext
 @Composable
 fun ChatScreen(
     uiState: AgyUiState,
+    chatItemsFlow: StateFlow<List<ChatItem>>? = null,
     onUpdateSessionConfig: (model: String?, thinkingLevel: String?, mode: String?) -> Unit,
     onRefreshSessionConfig: () -> Unit,
     onSelectTab: (WorkspaceTab) -> Unit,
@@ -225,12 +232,19 @@ fun ChatScreen(
     onSelectDraftProject: (String?) -> Unit = {},
     onSwitchProjectForNewDraft: (String?) -> Unit = {},
     onFileMentionQueryChange: (projectId: String?, query: String?) -> Unit = { _, _ -> },
+    onResolveVirtualMention: (suspend (projectId: String, kind: VirtualMentionKind) -> Result<FormattedDiffContext?>)? = null,
     onSaveDraftText: (sessionKey: String, text: String) -> Unit = { _, _ -> },
+    onPersistTypingDraft: (sessionKey: String, text: String) -> Unit = { _, _ -> },
     onOpenNewSessionDialog: () -> Unit,
     onOpenDrawer: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val activeSession = uiState.activeSession
+    val chatItems by if (chatItemsFlow != null) {
+        chatItemsFlow.collectAsStateWithLifecycle()
+    } else {
+        rememberUpdatedState(uiState.chatItems)
+    }
     val sessionKey = "${uiState.activeServerId.orEmpty()}::${uiState.activeSessionId ?: "__draft__"}"
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
@@ -250,8 +264,8 @@ fun ChatScreen(
     }
 
     // Memoized timeline grouping consecutive Thought / ToolCall / Plan operations per turn
-    val timelineEntries = remember(uiState.chatItems, isTurnActive) {
-        buildChatTimelineEntries(uiState.chatItems, isSessionActive = isTurnActive)
+    val timelineEntries = remember(chatItems, isTurnActive) {
+        buildChatTimelineEntries(chatItems, isSessionActive = isTurnActive)
     }
 
     // Per-session user expand/collapse overrides for operation groups; auto-clears active group override on completion
@@ -454,7 +468,7 @@ fun ChatScreen(
                 .fillMaxWidth()
         ) {
             val pendingDraftText = uiState.pendingDraftPromptText?.takeIf { it.isNotBlank() }
-            if (pendingDraftText != null && (activeSession == null || uiState.chatItems.isEmpty())) {
+            if (pendingDraftText != null && (activeSession == null || chatItems.isEmpty())) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -487,7 +501,7 @@ fun ChatScreen(
                     onSelectDraftProject = onSelectDraftProject,
                     onCreateSession = onOpenNewSessionDialog
                 )
-            } else if (uiState.chatItems.isEmpty() && !uiState.isLoadingHistory) {
+            } else if (chatItems.isEmpty() && !uiState.isLoadingHistory) {
                 EmptyConversationPlaceholder(
                     session = activeSession,
                     projectName = uiState.activeProject?.name
@@ -689,7 +703,9 @@ fun ChatScreen(
             mentionContextProjectId = uiState.mentionContextProjectId,
             fileMentionState = uiState.fileMentionState,
             onFileMentionQueryChange = onFileMentionQueryChange,
+            onResolveVirtualMention = onResolveVirtualMention,
             onSaveDraftText = onSaveDraftText,
+            onPersistTypingDraft = onPersistTypingDraft,
             plusMenuPage = plusMenuPage,
             onPlusMenuPageChange = { plusMenuPage = it },
             onSelectModel = { onUpdateSessionConfig(it, null, null) },
@@ -1318,6 +1334,7 @@ private fun AgentMessageView(
     onForkFromHere: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
+    val haptics = LocalHapticFeedback.current
     var copied by remember(item.id) { mutableStateOf(false) }
     var showMetricsDetail by remember(item.id) { mutableStateOf(false) }
 
@@ -1362,6 +1379,7 @@ private fun AgentMessageView(
                 ) {
                     IconButton(
                         onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             clipboard.setText(AnnotatedString(item.text))
                             copied = true
                         },
@@ -1621,6 +1639,7 @@ private fun BtwFloatingCard(
     modifier: Modifier = Modifier
 ) {
     val clipboard = LocalClipboardManager.current
+    val haptics = LocalHapticFeedback.current
     var copied by remember(state.question, state.answer) { mutableStateOf(false) }
 
     if (copied) {
@@ -1739,6 +1758,7 @@ private fun BtwFloatingCard(
                     ) {
                         TextButton(
                             onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 clipboard.setText(AnnotatedString(state.answer))
                                 copied = true
                             },
@@ -1835,7 +1855,9 @@ private fun ChatComposerBar(
     mentionContextProjectId: String?,
     fileMentionState: FileMentionState,
     onFileMentionQueryChange: (projectId: String?, query: String?) -> Unit,
+    onResolveVirtualMention: (suspend (projectId: String, kind: VirtualMentionKind) -> Result<FormattedDiffContext?>)? = null,
     onSaveDraftText: (sessionKey: String, text: String) -> Unit,
+    onPersistTypingDraft: (sessionKey: String, text: String) -> Unit = { _, _ -> },
     plusMenuPage: ComposerPlusMenuPage?,
     onPlusMenuPageChange: (ComposerPlusMenuPage?) -> Unit,
     onSelectModel: (String) -> Unit,
@@ -1880,8 +1902,12 @@ private fun ChatComposerBar(
 ) {
     val agyColors = AgyTheme.colors
     val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val coroutineScope = rememberCoroutineScope()
+    val currentSessionKey by rememberUpdatedState(sessionKey)
+    var isResolvingVirtualMention by remember(sessionKey) { mutableStateOf(false) }
+    var hasObservedNonEmptyDraft by remember(sessionKey) { mutableStateOf(false) }
 
     val draftState = rememberSaveable(sessionKey, saver = TextFieldState.Saver) {
         TextFieldState()
@@ -1909,7 +1935,10 @@ private fun ChatComposerBar(
 
     DisposableEffect(sessionKey) {
         onDispose {
-            onSaveDraftText(sessionKey, draftState.text.toString())
+            val snapshot = draftState.text.toString()
+            if (hasObservedNonEmptyDraft || snapshot.isNotEmpty()) {
+                onSaveDraftText(sessionKey, snapshot)
+            }
         }
     }
 
@@ -1957,6 +1986,15 @@ private fun ChatComposerBar(
         if (slashPopoverDismissedForText != null && slashPopoverDismissedForText != draftText) {
             slashPopoverDismissedForText = null
         }
+    }
+    LaunchedEffect(sessionKey, draftText) {
+        if (draftText.isNotEmpty()) {
+            hasObservedNonEmptyDraft = true
+        } else if (!hasObservedNonEmptyDraft) {
+            return@LaunchedEffect
+        }
+        delay(300L)
+        onPersistTypingDraft(sessionKey, draftText)
     }
 
     val canCompose = hasSession || hasServer
@@ -2146,6 +2184,68 @@ private fun ChatComposerBar(
                     }
                     mentionPopoverDismissedForToken = null
                     onFileMentionQueryChange(null, null)
+                },
+                onSelectVirtual = if (onResolveVirtualMention != null && !mentionContextProjectId.isNullOrBlank()) {
+                    { kind ->
+                        if (!isResolvingVirtualMention) {
+                            val targetProjectId = mentionContextProjectId
+                            val originSessionKey = sessionKey
+                            val fallbackTrigger = activeMentionTrigger
+                            mentionPopoverDismissedForToken = null
+                            onFileMentionQueryChange(null, null)
+                            isResolvingVirtualMention = true
+                            coroutineScope.launch {
+                                try {
+                                    val result = onResolveVirtualMention(targetProjectId, kind)
+                                    if (currentSessionKey != originSessionKey) return@launch
+                                    result.onSuccess { formatted ->
+                                        if (formatted == null) {
+                                            onShowMessage(if (kind.staged) "当前没有已暂存改动" else "当前没有未暂存改动")
+                                        } else {
+                                            val currentText = draftState.text.toString()
+                                            val currentCursor = draftState.selection.end.coerceIn(0, currentText.length)
+                                            val liveTrigger = FileMentionMatcher.detectMentionTrigger(currentText, currentCursor)
+                                                ?: fallbackTrigger.takeIf {
+                                                    it.startIndex >= 0 &&
+                                                        it.endIndex <= currentText.length &&
+                                                        currentText.substring(it.startIndex, it.endIndex) == it.rawToken
+                                                }
+                                            val (updatedText, nextCursor) = if (liveTrigger != null) {
+                                                FileMentionMatcher.replaceMentionWithText(
+                                                    text = currentText,
+                                                    trigger = liveTrigger,
+                                                    replacement = formatted.block
+                                                )
+                                            } else {
+                                                val prefix = if (currentText.isEmpty() || currentText.endsWith("\n")) {
+                                                    currentText
+                                                } else {
+                                                    "$currentText\n"
+                                                }
+                                                val next = prefix + formatted.block
+                                                next to next.length
+                                            }
+                                            draftState.edit {
+                                                replace(0, length, updatedText)
+                                                selection = TextRange(nextCursor.coerceIn(0, length))
+                                            }
+                                            hasObservedNonEmptyDraft = true
+                                            onPersistTypingDraft(originSessionKey, updatedText)
+                                            if (formatted.truncated) {
+                                                onShowMessage("已插入 ${kind.label}（已截断至 300 行 / 12,000 字符内）")
+                                            }
+                                        }
+                                    }.onFailure { err ->
+                                        onShowMessage("获取 ${kind.label} 失败：${err.message ?: "请稍后重试"}")
+                                    }
+                                } finally {
+                                    isResolvingVirtualMention = false
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    null
                 },
                 onDismiss = {
                     mentionPopoverDismissedForToken = activeMentionTrigger.rawToken
@@ -2386,10 +2486,12 @@ private fun ChatComposerBar(
                                 .clickable {
                                     when (val decision = TwoTapStopGuard.onTap(twoTapStopState, System.currentTimeMillis())) {
                                         is TwoTapStopDecision.Armed -> {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             twoTapStopState = decision.nextState
                                             onShowMessage("再点一次停止当前任务")
                                         }
                                         is TwoTapStopDecision.Confirmed -> {
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                             twoTapStopState = decision.nextState
                                             onCancel()
                                         }
@@ -2772,7 +2874,7 @@ private fun EmptySessionPlaceholder(
             verticalAlignment = Alignment.CenterVertically
         ) {
             DraftWorkspaceChip(
-                label = "无项目 / No Project",
+                label = "无项目",
                 selected = selectedDraftProjectId == PROJECT_FILTER_NONE,
                 onClick = { onSelectDraftProject(PROJECT_FILTER_NONE) }
             )
@@ -2866,7 +2968,7 @@ private fun EmptyConversationPlaceholder(
         Spacer(modifier = Modifier.height(8.dp))
         val subtitle = buildList {
             if (session.isProjectless) {
-                add("无项目 / No Project")
+                add("无项目")
             } else if (!projectName.isNullOrBlank()) {
                 add(projectName)
             }

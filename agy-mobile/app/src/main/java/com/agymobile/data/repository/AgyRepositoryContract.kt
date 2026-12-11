@@ -15,6 +15,9 @@ import com.agymobile.model.CheckpointDiffResponse
 import com.agymobile.model.CheckpointListResponse
 import com.agymobile.model.CheckpointRestoreResponse
 import com.agymobile.model.ConnectionState
+import com.agymobile.model.CreateWorktreeRequest
+import com.agymobile.model.CreateWorktreeResponse
+import com.agymobile.model.DiagnosticsSnapshot
 import com.agymobile.model.FileContentResponse
 import com.agymobile.model.FileTreeResponse
 import com.agymobile.model.ForkSessionResponse
@@ -31,6 +34,7 @@ import com.agymobile.model.GitPathsRequest
 import com.agymobile.model.GitPathsStatusResponse
 import com.agymobile.model.GitShowResponse
 import com.agymobile.model.GitStatusResponse
+import com.agymobile.model.MarkSessionReadResponse
 import com.agymobile.model.McpListResponse
 import com.agymobile.model.PendingAttachment
 import com.agymobile.model.PendingPermission
@@ -49,12 +53,14 @@ import com.agymobile.model.ServerProfile
 import com.agymobile.model.SessionActivityResponse
 import com.agymobile.model.SessionBranchesResponse
 import com.agymobile.model.SessionConfigOptions
+import com.agymobile.model.SessionExportResponse
 import com.agymobile.model.SessionSearchResponse
 import com.agymobile.model.SessionSummary
 import com.agymobile.model.SlashCommandItem
 import com.agymobile.model.SystemPermissionsStatus
 import com.agymobile.model.UpdateProxyRequest
 import com.agymobile.model.WarmPoolStatus
+import com.agymobile.model.WorktreesListResponse
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -149,6 +155,14 @@ interface AgyRepositoryContract {
         sandbox: Boolean = false,
         title: String? = null
     ): Result<SessionSummary>
+
+    suspend fun createSession(
+        serverId: String,
+        projectId: String?,
+        sandbox: Boolean,
+        title: String?,
+        worktreePath: String?
+    ): Result<SessionSummary> = createSession(serverId, projectId, sandbox, title)
 
     /** Best-effort silent warm-pool hint; defaults to no-op for test doubles. */
     suspend fun prewarmSession(
@@ -409,6 +423,47 @@ interface AgyRepositoryContract {
     suspend fun uninstallPlugin(serverId: String, name: String): Result<Unit>
 
     suspend fun listAgents(serverId: String): Result<AgentListResponse>
+
+    suspend fun markSessionRead(
+        serverId: String,
+        sessionId: String,
+        seq: Long? = null
+    ): Result<BridgeOptionalResult<MarkSessionReadResponse>> =
+        Result.success(BridgeOptionalResult.Unsupported(404))
+
+    suspend fun exportSession(
+        serverId: String,
+        sessionId: String,
+        format: String = "markdown"
+    ): Result<BridgeOptionalResult<SessionExportResponse>> =
+        Result.success(BridgeOptionalResult.Unsupported(404))
+
+    suspend fun getDiagnostics(
+        serverId: String
+    ): Result<BridgeOptionalResult<DiagnosticsSnapshot>> =
+        Result.success(BridgeOptionalResult.Unsupported(404))
+
+    suspend fun listWorktrees(
+        serverId: String,
+        projectId: String
+    ): Result<BridgeOptionalResult<WorktreesListResponse>> =
+        Result.success(BridgeOptionalResult.Unsupported(404))
+
+    suspend fun createWorktree(
+        serverId: String,
+        projectId: String,
+        request: CreateWorktreeRequest
+    ): Result<BridgeOptionalResult<CreateWorktreeResponse>> =
+        Result.success(BridgeOptionalResult.Unsupported(404))
+
+    suspend fun deleteWorktree(
+        serverId: String,
+        projectId: String,
+        path: String,
+        force: Boolean = false,
+        deleteBranch: Boolean = false
+    ): Result<BridgeOptionalResult<Unit>> =
+        Result.success(BridgeOptionalResult.Unsupported(404))
 
     fun setHideLowRiskOnLockscreen(hide: Boolean)
 }

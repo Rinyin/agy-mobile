@@ -594,7 +594,7 @@ object FileLinkResolver {
         return null
     }
 
-    private fun isForbiddenGeminiSegment(segment: String): Boolean {
+    internal fun isForbiddenGeminiSegment(segment: String): Boolean {
         val baseWithoutAds = segment.substringBefore(':')
         val ntfsCleaned = baseWithoutAds.trimEnd('.', ' ')
         return ntfsCleaned.equals(".gemini", ignoreCase = true)
