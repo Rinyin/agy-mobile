@@ -398,8 +398,6 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at          DATETIME NOT NULL,
     updated_at          DATETIME NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_sessions_project_archived_updated ON sessions(project_id, archived, pinned DESC, updated_at DESC);
-CREATE INDEX IF NOT EXISTS idx_sessions_parent_branch ON sessions(parent_session_id, branch_from_seq);
 
 CREATE TABLE IF NOT EXISTS events (
     seq             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -455,6 +453,13 @@ CREATE TABLE IF NOT EXISTS retired_acp_sessions (
 	}
 	if err := s.migrateSessionsContextUsage(ctx); err != nil {
 		return err
+	}
+	const postMigrateIndexes = `
+CREATE INDEX IF NOT EXISTS idx_sessions_project_archived_updated ON sessions(project_id, archived, pinned DESC, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_parent_branch ON sessions(parent_session_id, branch_from_seq);
+`
+	if _, err := s.db.ExecContext(ctx, postMigrateIndexes); err != nil {
+		return fmt.Errorf("create migrated session indexes: %w", err)
 	}
 	if err := s.ensureDBEpoch(ctx); err != nil {
 		return err

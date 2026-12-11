@@ -28,7 +28,7 @@ func TestRedactProxyURLAndText(t *testing.T) {
 		}
 	}
 
-	if got := RedactProxyURL("http://alice:p@ss@proxy.example:8080?token=tok"); strings.Contains(got, "p@ss") || strings.Contains(got, "tok") {
+	if got := RedactProxyURL("http://alice:p@ss@proxy.example:8080?token=secretval"); strings.Contains(got, "p@ss") || strings.Contains(got, "secretval") {
 		t.Fatalf("fallback redaction leaked secret: %q", got)
 	}
 	if got := RedactText(`dial tcp via http://alice:topsecret@10.0.0.1:8080/p?token=my-tok; failed`); strings.Contains(got, "topsecret") || strings.Contains(got, "my-tok") {
