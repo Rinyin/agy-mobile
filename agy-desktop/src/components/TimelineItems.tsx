@@ -51,6 +51,7 @@ import type {
   TurnMetrics,
 } from '../types/models';
 import {
+  MIN_GENERATION_DURATION_MS,
   estimateStreamingTps,
   formatBytes,
   formatDurationMs,
@@ -633,10 +634,12 @@ export const CheckpointTurnFooter = memo(function CheckpointTurnFooter({
 
 function buildTurnMetricsTooltip(m: TurnMetrics): string {
   const lines: string[] = [];
-  if (m.generation_tps > 0 || m.tps > 0) {
-    lines.push(
-      `Speed: ${formatTps(m.generation_tps > 0 ? m.generation_tps : m.tps)} (gen) · ${formatTps(m.tps)} (overall)`
-    );
+  const hasGenTps = m.generation_ms >= MIN_GENERATION_DURATION_MS && m.generation_tps > 0;
+  if (hasGenTps || m.tps > 0) {
+    const speedParts: string[] = [];
+    if (hasGenTps) speedParts.push(`${formatTps(m.generation_tps)} (gen)`);
+    if (m.tps > 0) speedParts.push(`${formatTps(m.tps)} (overall)`);
+    lines.push(`Speed: ${speedParts.join(' · ')}`);
   }
   if (m.duration_ms > 0 || m.ttft_ms > 0) {
     const parts: string[] = [];
@@ -676,19 +679,37 @@ const AgentMessageRow = memo(function AgentMessageRow({
   const { copied, copy } = useTransientCopy();
 
   useEffect(() => {
-    if (!item.isStreaming || !item.streamStartedAtMs) return;
+    if (
+      !item.isStreaming ||
+      (!item.streamStartedAtMs && item.streamActiveDurationMs === undefined)
+    ) {
+      return;
+    }
     const timer = setInterval(() => setNowMs(Date.now()), 400);
     return () => clearInterval(timer);
-  }, [item.isStreaming, item.streamStartedAtMs]);
+  }, [item.isStreaming, item.streamStartedAtMs, item.streamActiveDurationMs]);
 
   const liveTps = item.isStreaming
-    ? estimateStreamingTps(item.text, item.streamStartedAtMs, nowMs)
+    ? estimateStreamingTps(
+        item.text,
+        item.streamStartedAtMs,
+        nowMs,
+        item.streamActiveDurationMs !== undefined || item.streamLastChunkAtMs !== undefined
+          ? {
+              activeDurationMs: item.streamActiveDurationMs,
+              lastChunkAtMs: item.streamLastChunkAtMs,
+            }
+          : undefined
+      )
     : null;
 
   const tm = !item.isStreaming ? item.turnMetrics : null;
   const footerParts: string[] = [];
   if (tm) {
-    const displayTps = tm.generation_tps > 0 ? tm.generation_tps : tm.tps;
+    const displayTps =
+      tm.generation_ms >= MIN_GENERATION_DURATION_MS && tm.generation_tps > 0
+        ? tm.generation_tps
+        : 0;
     if (displayTps > 0) {
       footerParts.push(formatTps(displayTps));
     }

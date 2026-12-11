@@ -110,6 +110,7 @@ export function ChatCanvas() {
   const checkpoints =
     useAppStore((s) => (key ? s.checkpointsBySession[key] : undefined)) ?? EMPTY_CHECKPOINTS;
   const pendingDraftMessage = useAppStore((s) => s.pendingDraftMessage);
+  const localPromptSend = useAppStore((s) => s.localPromptSend);
   const parkedFromStore = useAppStore((s) => (key ? Boolean(s.parkedBySession[key]) : false));
 
   const returnToParentSession = useAppStore((s) => s.returnToParentSession);
@@ -225,13 +226,15 @@ export function ChatCanvas() {
   const mainRef = useRef<HTMLElement>(null);
   const viewportHostRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const scrollContentRef = useRef<HTMLDivElement>(null);
   const footerDockRef = useRef<HTMLDivElement>(null);
   const approvalHostRef = useRef<HTMLDivElement>(null);
   const prevItemCountRef = useRef(displayItems.length);
   const prevTailLenRef = useRef(0);
-  const autoScrollRef = useRef(true);
+  const pendingInitialScrollKeyRef = useRef<string | null>(null);
+  const seenOptimisticIdsRef = useRef<Set<string>>(new Set());
+  const lastHandledSendNonceRef = useRef<number>(localPromptSend?.nonce ?? 0);
 
-  const [autoScroll, setAutoScroll] = useState(true);
   const [farFromBottom, setFarFromBottom] = useState(false);
   const [approvalPinnedVisible, setApprovalPinnedVisible] = useState(false);
   const [viewportWidth, setViewportWidth] = useState(0);
@@ -246,6 +249,19 @@ export function ChatCanvas() {
     if (rect.height <= 0) return false;
     return rect.top >= 0 && rect.bottom <= window.innerHeight + 4;
   }, []);
+
+  const syncScrollMetrics = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const atBottom = distanceFromBottom < 80;
+    const isFar = distanceFromBottom >= JUMP_PILL_MIN_SCROLL_DISTANCE_PX;
+    setFarFromBottom(isFar);
+    const nextH = Math.round(el.clientHeight);
+    setScrollClientHeight((prev) => (prev === nextH ? prev : nextH));
+    setApprovalPinnedVisible(measureApprovalVisible());
+    if (atBottom) setUnseenUpdates(0);
+  }, [measureApprovalVisible]);
 
   // Hydrate recorded checkpoints for live sessions (graceful no-op on 404/405 legacy bridges)
   useEffect(() => {
@@ -267,10 +283,14 @@ export function ChatCanvas() {
     loadCheckpoints,
   ]);
 
-  // Deterministically re-enable autoScroll & reset transient banners on session switch
+  // Schedule one-shot initial scroll & reset transient banners on session switch
   useEffect(() => {
-    autoScrollRef.current = true;
-    setAutoScroll(true);
+    pendingInitialScrollKeyRef.current = key || null;
+    seenOptimisticIdsRef.current = new Set(
+      displayItems
+        .filter((item) => item.kind === 'user_message' && item.id.startsWith('opt_'))
+        .map((item) => item.id)
+    );
     setFarFromBottom(false);
     setUnseenUpdates(0);
     setRewindNoticeVisible(false);
@@ -279,13 +299,16 @@ export function ChatCanvas() {
     const tail = displayItems[displayItems.length - 1];
     prevTailLenRef.current = tail && 'text' in tail ? tail.text.length : 0;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeServerId, activeSessionId]);
+  }, [key]);
 
-  // Expose live measured footer dock height as `--composer-height` and keep bottom anchor pinned when dock grows
+  const hasTimelineContent = entries.length > 0;
+
+  // Expose live measured footer dock height as `--composer-height` & recompute overflow without forcing scroll
   useEffect(() => {
     const mainEl = mainRef.current;
     const dockEl = footerDockRef.current;
     const hostEl = viewportHostRef.current;
+    const contentEl = scrollContentRef.current;
     if (!mainEl || !dockEl) return;
     const syncLayout = () => {
       mainEl.style.setProperty('--composer-height', `${Math.round(dockEl.getBoundingClientRect().height)}px`);
@@ -293,23 +316,16 @@ export function ChatCanvas() {
         const nextWidth = Math.round(hostEl.getBoundingClientRect().width);
         setViewportWidth((prev) => (prev === nextWidth ? prev : nextWidth));
       }
-      const scroller = scrollRef.current;
-      if (scroller) {
-        const nextH = Math.round(scroller.clientHeight);
-        setScrollClientHeight((prev) => (prev === nextH ? prev : nextH));
-        if (autoScrollRef.current) {
-          scroller.scrollTop = scroller.scrollHeight;
-        }
-      }
-      setApprovalPinnedVisible(measureApprovalVisible());
+      syncScrollMetrics();
     };
     syncLayout();
     if (typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(syncLayout);
     ro.observe(dockEl);
     if (hostEl) ro.observe(hostEl);
+    if (contentEl) ro.observe(contentEl);
     return () => ro.disconnect();
-  }, [measureApprovalVisible]);
+  }, [syncScrollMetrics, hasTimelineContent]);
 
   useEffect(() => {
     setApprovalPinnedVisible(measureApprovalVisible());
@@ -324,47 +340,107 @@ export function ChatCanvas() {
     const tail = displayItems[displayItems.length - 1];
     const tailLen = tail && 'text' in tail ? tail.text.length : 0;
     const added = Math.max(0, displayItems.length - prevItemCountRef.current);
-    const tailGrew = displayItems.length === prevItemCountRef.current && tailLen > prevTailLenRef.current;
+    const tailGrew =
+      displayItems.length === prevItemCountRef.current && tailLen > prevTailLenRef.current;
     prevItemCountRef.current = displayItems.length;
     prevTailLenRef.current = tailLen;
 
     const el = scrollRef.current;
-    if (autoScroll) {
-      if (el) el.scrollTop = el.scrollHeight;
+
+    // 1. One-shot initial load/hydration scroll for an opened/switched session
+    if (pendingInitialScrollKeyRef.current !== null && pendingInitialScrollKeyRef.current === key) {
+      if (displayItems.length > 0) {
+        pendingInitialScrollKeyRef.current = null;
+        for (const item of displayItems) {
+          if (item.kind === 'user_message' && item.id.startsWith('opt_')) {
+            seenOptimisticIdsRef.current.add(item.id);
+          }
+        }
+        if (localPromptSend && localPromptSend.key === key) {
+          lastHandledSendNonceRef.current = localPromptSend.nonce;
+        }
+        if (el) {
+          el.scrollTop = el.scrollHeight;
+        }
+        setFarFromBottom(false);
+        setUnseenUpdates(0);
+        setApprovalPinnedVisible(measureApprovalVisible());
+      }
       return;
     }
-    if (added > 0) {
+
+    // 2. Explicit local prompt send scroll (never triggered by async hydration or streaming)
+    let hasNewLocalOptimistic = false;
+    for (const item of displayItems) {
+      if (item.kind === 'user_message' && item.id.startsWith('opt_')) {
+        if (!seenOptimisticIdsRef.current.has(item.id)) {
+          hasNewLocalOptimistic = true;
+          seenOptimisticIdsRef.current.add(item.id);
+        }
+      }
+    }
+    const hasNewLocalSendSignal = Boolean(
+      localPromptSend &&
+        localPromptSend.key === key &&
+        localPromptSend.nonce !== lastHandledSendNonceRef.current
+    );
+    if (hasNewLocalSendSignal && localPromptSend) {
+      lastHandledSendNonceRef.current = localPromptSend.nonce;
+    }
+    if (hasNewLocalOptimistic || hasNewLocalSendSignal) {
+      if (el) {
+        el.scrollTop = el.scrollHeight;
+      }
+      setFarFromBottom(false);
+      setUnseenUpdates(0);
+      setApprovalPinnedVisible(measureApprovalVisible());
+      return;
+    }
+
+    // Streaming/output growth: never force-scroll; recompute overflow & unseen badge instead
+    if (el) {
+      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      const atBottom = distanceFromBottom < 80;
+      const isFar = distanceFromBottom >= JUMP_PILL_MIN_SCROLL_DISTANCE_PX;
+      setFarFromBottom(isFar);
+      const nextH = Math.round(el.clientHeight);
+      setScrollClientHeight((prev) => (prev === nextH ? prev : nextH));
+      setApprovalPinnedVisible(measureApprovalVisible());
+      if (atBottom) {
+        setUnseenUpdates(0);
+      } else if (added > 0) {
+        setUnseenUpdates((n) => n + added);
+      } else if (tailGrew) {
+        setUnseenUpdates((n) => Math.max(1, n));
+      }
+    } else if (added > 0) {
       setUnseenUpdates((n) => n + added);
     } else if (tailGrew) {
       setUnseenUpdates((n) => Math.max(1, n));
     }
-  }, [displayItems, entries, autoScroll, activeSessionId]);
+  }, [displayItems, entries, key, localPromptSend, measureApprovalVisible]);
+
+  const cancelPendingInitialScroll = useCallback(() => {
+    if (pendingInitialScrollKeyRef.current !== null) {
+      pendingInitialScrollKeyRef.current = null;
+    }
+  }, []);
 
   const handleScroll = useCallback(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const atBottom = distanceFromBottom < 80;
-    const isFar = distanceFromBottom >= JUMP_PILL_MIN_SCROLL_DISTANCE_PX;
-    autoScrollRef.current = atBottom;
-    setAutoScroll(atBottom);
-    setFarFromBottom(isFar);
-    setScrollClientHeight(Math.round(el.clientHeight));
-    setApprovalPinnedVisible(measureApprovalVisible());
-    if (atBottom) setUnseenUpdates(0);
-  }, [measureApprovalVisible]);
+    cancelPendingInitialScroll();
+    syncScrollMetrics();
+  }, [cancelPendingInitialScroll, syncScrollMetrics]);
 
   const scrollToBottom = useCallback(() => {
+    cancelPendingInitialScroll();
     const el = scrollRef.current;
     if (el) {
       el.scrollTo?.({ top: el.scrollHeight, behavior: 'smooth' });
       if (!el.scrollTo) el.scrollTop = el.scrollHeight;
     }
-    autoScrollRef.current = true;
-    setAutoScroll(true);
     setFarFromBottom(false);
     setUnseenUpdates(0);
-  }, []);
+  }, [cancelPendingInitialScroll]);
 
   const jumpToApproval = useCallback(() => {
     const stackEl = approvalHostRef.current?.querySelector<HTMLElement>('[data-approval-stack]');
@@ -429,7 +505,7 @@ export function ChatCanvas() {
   const proxyPendingReload = Boolean(activeServer?.proxyStatus?.reload_pending);
   const hasPendingApproval = activeSessionPerms.length > 0;
   const showApprovalJump = hasPendingApproval && !approvalPinnedVisible;
-  const showJumpPill = farFromBottom && !autoScroll && Boolean(activeSession) && entries.length > 0;
+  const showJumpPill = farFromBottom && Boolean(activeSession) && entries.length > 0;
   const isCompactScrollViewport = !stickyEnabled;
 
   return (
@@ -558,6 +634,8 @@ export function ChatCanvas() {
         <div
           ref={scrollRef}
           onScroll={handleScroll}
+          onWheel={cancelPendingInitialScroll}
+          onTouchMove={cancelPendingInitialScroll}
           className="relative min-h-0 flex-1 overflow-y-auto px-6 py-4"
         >
           {!activeSession && entries.length === 0 ? (
@@ -611,7 +689,7 @@ export function ChatCanvas() {
               </p>
             </div>
           ) : (
-            <div className="mx-auto max-w-[740px] space-y-2 pb-4">
+            <div ref={scrollContentRef} className="mx-auto max-w-[740px] space-y-2 pb-4">
               {turnSections.map((section) => {
                 const checkpoint = section.turnId
                   ? checkpointByTurnId.get(section.turnId) ?? null

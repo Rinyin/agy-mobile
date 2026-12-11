@@ -103,6 +103,7 @@ import {
 } from '../utils/clipboardPaste';
 import {
   EFFECTIVE_MAX_CONTEXT_WINDOW_TOKENS,
+  MIN_GENERATION_DURATION_MS,
   calculateCacheStats,
   formatBytes,
   formatDurationMs,
@@ -2426,12 +2427,11 @@ export function Composer() {
                       <Gauge className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
                       <span className="font-mono text-[11px]">
                         {resolvedMetrics &&
-                        (resolvedMetrics.last_generation_tps > 0 || resolvedMetrics.last_tps > 0)
-                          ? formatTps(
-                              resolvedMetrics.last_generation_tps > 0
-                                ? resolvedMetrics.last_generation_tps
-                                : resolvedMetrics.last_tps
-                            )
+                        resolvedMetrics.last_generation_tps > 0 &&
+                        (resolvedMetrics.total_generation_ms >= MIN_GENERATION_DURATION_MS ||
+                          (resolvedMetrics.samples?.generation_ms ?? 0) >=
+                            MIN_GENERATION_DURATION_MS)
+                          ? formatTps(resolvedMetrics.last_generation_tps)
                           : '统计'}
                       </span>
                     </>
@@ -2542,16 +2542,19 @@ function ContextPopover({
     ? metrics.total_uncached_input_tokens
     : fallbackCache?.uncached_input_tokens ?? usage?.input_tokens ?? 0;
 
-  const primaryLastTps = metrics
-    ? metrics.last_generation_tps > 0
+  const hasValidSessionGen = Boolean(
+    metrics &&
+      (metrics.total_generation_ms >= MIN_GENERATION_DURATION_MS ||
+        (metrics.samples?.generation_ms ?? 0) >= MIN_GENERATION_DURATION_MS)
+  );
+  const primaryLastTps =
+    hasValidSessionGen && metrics && metrics.last_generation_tps > 0
       ? metrics.last_generation_tps
-      : metrics.last_tps
-    : 0;
-  const primaryAvgTps = metrics
-    ? metrics.avg_generation_tps > 0
+      : 0;
+  const primaryAvgTps =
+    hasValidSessionGen && metrics && metrics.avg_generation_tps > 0
       ? metrics.avg_generation_tps
-      : metrics.avg_tps
-    : 0;
+      : 0;
 
   return (
     <div
@@ -2676,6 +2679,15 @@ function ContextPopover({
                 {formatTokenCount(uncachedInputTokens)}
               </span>
             </div>
+            {metrics && (metrics.last_tps > 0 || metrics.avg_tps > 0) && (
+              <div className="flex justify-between">
+                <span>Overall TPS</span>
+                <span className="font-mono text-[var(--ink-secondary)]">
+                  {metrics.last_tps > 0 ? formatTps(metrics.last_tps) : '—'}
+                  {metrics.avg_tps > 0 ? ` (avg ${metrics.avg_tps.toFixed(1)})` : ''}
+                </span>
+              </div>
+            )}
             {metrics && metrics.total_tokens > 0 && (
               <div className="flex justify-between border-t border-[var(--border-subtle)]/70 pt-1">
                 <span>Session total</span>

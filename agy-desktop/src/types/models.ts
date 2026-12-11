@@ -561,6 +561,8 @@ export type ChatItem =
       text: string;
       isStreaming: boolean;
       streamStartedAtMs?: number;
+      streamActiveDurationMs?: number;
+      streamLastChunkAtMs?: number;
       turnMetrics?: TurnMetrics | null;
     }
   | {

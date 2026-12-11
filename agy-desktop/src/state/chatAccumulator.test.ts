@@ -294,7 +294,7 @@ describe('IncrementalChatAccumulator & Operation Grouping', () => {
     expect(timeline.latestSessionMetrics?.avg_generation_tps).toBe(157.64);
   });
 
-  it('fallback-computes turnMetrics & latestSessionMetrics from usage when older bridge omits turn_metrics', () => {
+  it('fallback-computes turnMetrics & latestSessionMetrics from usage using capped active burst deltas (excluding tool waits & >2s gaps)', () => {
     const timeline = accumulateChatEvents([
       {
         seq: 1,
@@ -308,11 +308,46 @@ describe('IncrementalChatAccumulator & Operation Grouping', () => {
         ts: '2026-12-01T10:00:00.500Z',
         session_id: 's1',
         type: 'session.update',
-        payload: { kind: 'message_chunk', text: 'Legacy response' },
+        payload: { kind: 'message_chunk', text: 'Part 1 ' },
       },
       {
         seq: 3,
-        ts: '2026-12-01T10:00:02.500Z',
+        ts: '2026-12-01T10:00:01.500Z',
+        session_id: 's1',
+        type: 'session.update',
+        payload: { kind: 'message_chunk', text: 'Part 2' },
+      },
+      {
+        seq: 4,
+        ts: '2026-12-01T10:00:02.000Z',
+        session_id: 's1',
+        type: 'session.update',
+        payload: { kind: 'tool_call', tool_call_id: 'tc_wait', tool_name: 'run_command', title: 'Run test' },
+      },
+      {
+        seq: 5,
+        ts: '2026-12-01T10:00:10.000Z',
+        session_id: 's1',
+        type: 'session.update',
+        payload: { kind: 'tool_call_update', tool_call_id: 'tc_wait', status: 'completed', output: 'ok' },
+      },
+      {
+        seq: 6,
+        ts: '2026-12-01T10:00:11.000Z',
+        session_id: 's1',
+        type: 'session.update',
+        payload: { kind: 'message_chunk', text: 'Final ' },
+      },
+      {
+        seq: 7,
+        ts: '2026-12-01T10:00:12.000Z',
+        session_id: 's1',
+        type: 'session.update',
+        payload: { kind: 'message_chunk', text: 'response' },
+      },
+      {
+        seq: 8,
+        ts: '2026-12-01T10:00:12.500Z',
         session_id: 's1',
         type: 'turn.completed',
         payload: {
@@ -328,15 +363,94 @@ describe('IncrementalChatAccumulator & Operation Grouping', () => {
       },
     ]);
 
-    const agentMsg = timeline.items.find((i) => i.kind === 'agent_message');
-    if (agentMsg?.kind === 'agent_message') {
-      expect(agentMsg.turnMetrics?.duration_ms).toBe(2500);
-      expect(agentMsg.turnMetrics?.ttft_ms).toBe(500);
-      expect(agentMsg.turnMetrics?.generation_tps).toBe(100);
-      expect(agentMsg.turnMetrics?.cache_hit_percent).toBe(80);
+    const agentMsgs = timeline.items.filter((i) => i.kind === 'agent_message');
+    const finalMsg = agentMsgs[agentMsgs.length - 1];
+    expect(finalMsg?.kind).toBe('agent_message');
+    if (finalMsg?.kind === 'agent_message') {
+      expect(finalMsg.turnMetrics?.duration_ms).toBe(12500);
+      expect(finalMsg.turnMetrics?.ttft_ms).toBe(500);
+      // Active bursts: 1000ms (seq 2->3) + 1000ms (seq 6->7) = 2000ms (tool wait excluded!)
+      expect(finalMsg.turnMetrics?.generation_ms).toBe(2000);
+      expect(finalMsg.turnMetrics?.generation_tps).toBe(100);
+      expect(finalMsg.turnMetrics?.cache_hit_percent).toBe(80);
     }
     expect(timeline.latestSessionMetrics?.turn_count).toBe(1);
     expect(timeline.latestSessionMetrics?.cache_hit_percent).toBe(80);
+
+    // Single-chunk legacy replay does NOT fabricate generation_tps from completedTs - firstChunkTs
+    const singleChunk = accumulateChatEvents([
+      {
+        seq: 1,
+        ts: '2026-12-01T10:00:00.000Z',
+        session_id: 's2',
+        type: 'turn.started',
+        payload: { turn_id: 't2', user_message: 'One chunk' },
+      },
+      {
+        seq: 2,
+        ts: '2026-12-01T10:00:00.500Z',
+        session_id: 's2',
+        type: 'session.update',
+        payload: { kind: 'message_chunk', text: 'Short reply' },
+      },
+      {
+        seq: 3,
+        ts: '2026-12-01T10:00:10.500Z',
+        session_id: 's2',
+        type: 'turn.completed',
+        payload: {
+          turn_id: 't2',
+          stop_reason: 'end_turn',
+          usage: { input_tokens: 1000, output_tokens: 50, total_tokens: 1050 },
+        },
+      },
+    ]);
+    const singleMsg = singleChunk.items.find((i) => i.kind === 'agent_message');
+    if (singleMsg?.kind === 'agent_message') {
+      expect(singleMsg.turnMetrics?.generation_ms).toBe(0);
+      expect(singleMsg.turnMetrics?.generation_tps).toBe(0);
+      expect(singleMsg.turnMetrics?.tps).toBeGreaterThan(0);
+    }
+  });
+
+  it('tracks live streamActiveDurationMs while ignoring >2s inter-chunk pauses', () => {
+    const acc = new IncrementalChatAccumulator();
+    acc.appendAll([
+      {
+        seq: 1,
+        ts: '2026-12-01T10:00:00.000Z',
+        session_id: 's3',
+        type: 'session.update',
+        payload: { kind: 'agent_message_chunk', text: 'First ' },
+      },
+      {
+        seq: 2,
+        ts: '2026-12-01T10:00:00.400Z',
+        session_id: 's3',
+        type: 'session.update',
+        payload: { kind: 'agent_message_chunk', text: 'burst ' },
+      },
+      {
+        seq: 3,
+        ts: '2026-12-01T10:00:05.400Z', // 5s pause > 2s cap -> ignored
+        session_id: 's3',
+        type: 'session.update',
+        payload: { kind: 'agent_message_chunk', text: 'after pause ' },
+      },
+      {
+        seq: 4,
+        ts: '2026-12-01T10:00:05.750Z', // +350ms active
+        session_id: 's3',
+        type: 'session.update',
+        payload: { kind: 'agent_message_chunk', text: 'done' },
+      },
+    ]);
+    const msg = acc.snapshot().items[0];
+    expect(msg.kind).toBe('agent_message');
+    if (msg.kind === 'agent_message') {
+      expect(msg.streamActiveDurationMs).toBe(750);
+      expect(msg.streamLastChunkAtMs).toBe(Date.parse('2026-12-01T10:00:05.750Z'));
+    }
   });
 
   it('settles dangling tool calls cleanly on session_status parked_waiting_subagents and resumes on next chunk', () => {

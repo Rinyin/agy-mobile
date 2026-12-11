@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   accumulateSessionMetrics,
   calculateCacheStats,
+  calculateGeneratedTokens,
   calculateTps,
   computeTurnMetricsFromUsage,
   estimateStreamingTps,
@@ -41,15 +42,58 @@ describe('TPS & Cache Analytics (#61 exact contract)', () => {
     expect(res.cache_saved_tokens).toBe(9_200);
   });
 
-  it('computes exact overall TPS and generation TPS with max(output, thought)', () => {
+  it('computes exact overall TPS and generation TPS with disjoint vs inclusive generated tokens and >=150ms floor', () => {
     const exact = calculateTps(320, 90, 2_450, 2_030);
     expect(exact.tps).toBe(130.61);
     expect(exact.generation_tps).toBe(157.64);
 
-    // When thought_tokens > output_tokens, generated_tokens uses max(output, thought)
+    // When generationMs < 150ms (including 0), generation_tps does NOT fall back to overall tps
     const thoughtHeavy = calculateTps(100, 400, 2_000, 0);
     expect(thoughtHeavy.tps).toBe(200);
-    expect(thoughtHeavy.generation_tps).toBe(200);
+    expect(thoughtHeavy.generation_tps).toBe(0);
+
+    const subThreshold = calculateTps(100, 0, 2_000, 149);
+    expect(subThreshold.tps).toBe(50);
+    expect(subThreshold.generation_tps).toBe(0);
+
+    const atThreshold = calculateTps(150, 0, 2_000, 150);
+    expect(atThreshold.generation_tps).toBe(1000);
+
+    // Gemini inclusive (11250 + 33 = 11283, thought=31) -> max(33, 31) = 33
+    expect(calculateGeneratedTokens(33, 31, 11_250, 11_283)).toBe(33);
+    // Disjoint output + thought (10000 + 200 + 300 = 10500) -> 500
+    expect(calculateGeneratedTokens(200, 300, 10_000, 10_500)).toBe(500);
+
+    // Disjoint Anthropic with cache read/write
+    const anthropicDisjoint = computeTurnMetricsFromUsage(
+      {
+        input_tokens: 2_050,
+        output_tokens: 320,
+        thought_tokens: 400,
+        cached_read_tokens: 9_200,
+        cached_write_tokens: 1_100,
+        total_tokens: 13_070,
+      },
+      { duration_ms: 4_000, ttft_ms: 400, generation_ms: 2_000 }
+    );
+    expect(anthropicDisjoint?.tps).toBe(180); // 720 / 4s
+    expect(anthropicDisjoint?.generation_tps).toBe(360); // 720 / 2s
+
+    // Disjoint Gemini with cached_read included in input_tokens
+    const geminiDisjoint = computeTurnMetricsFromUsage(
+      {
+        input_tokens: 10_000,
+        output_tokens: 200,
+        thought_tokens: 300,
+        cached_read_tokens: 8_000,
+        cached_write_tokens: 0,
+        total_tokens: 10_500,
+      },
+      { duration_ms: 2_500, ttft_ms: 500, generation_ms: 2_000 }
+    );
+    expect(geminiDisjoint?.cache_hit_percent).toBe(80);
+    expect(geminiDisjoint?.tps).toBe(200); // 500 / 2.5s
+    expect(geminiDisjoint?.generation_tps).toBe(250); // 500 / 2s
   });
 
   it('computes fallback TurnMetrics from usage and accumulates SessionMetrics cleanly', () => {
@@ -103,9 +147,25 @@ describe('TPS & Cache Analytics (#61 exact contract)', () => {
     expect(formatDurationMs(65_000)).toBe('1m 5s');
 
     expect(estimateStreamingTps('hi', 1000, 2000)).toBeNull();
-    expect(estimateStreamingTps('hello world streaming text', 1000, 1100)).toBeNull();
+    expect(estimateStreamingTps('hello world streaming text', 1000, 1149)).toBeNull();
     const est = estimateStreamingTps('a'.repeat(160), 1_000, 2_000); // 40 tokens in 1s -> 40.0
     expect(est).toBe(40);
+
+    // Hangul + Kana + CJK Ext-A weighted as 0.65 tok/char; >2s idle gap ignored instead of decaying over wall clock
+    const hangulText = '안녕하세요반갑습니다こんにちはカタカナ㐀'; // 20 chars * 0.65 = 13 tokens
+    const activeEst = estimateStreamingTps(hangulText, 1_000, 12_000, {
+      activeDurationMs: 500,
+      lastChunkAtMs: 2_000,
+    });
+    expect(activeEst).toBe(26); // 13 / 0.5s = 26.0 (10s pause ignored!)
+
+    // Requires >= 150ms active decode
+    expect(
+      estimateStreamingTps(hangulText, 1_000, 5_000, {
+        activeDurationMs: 120,
+        lastChunkAtMs: 1_120,
+      })
+    ).toBeNull();
   });
 
   it('round-trips sampled token and duration pairs without counting unavailable usage', () => {

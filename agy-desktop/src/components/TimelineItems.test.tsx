@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   IncrementalChatAccumulator,
@@ -11,6 +11,7 @@ import {
 import { useAppStore } from '../state/useAppStore';
 import type { ChatItem, CheckpointInfo, PendingPermission } from '../types/models';
 import { ChatCanvas } from './ChatCanvas';
+import { Composer } from './Composer';
 import { DiffStatLabel } from './DiffStatLabel';
 import { PermissionBar } from './PermissionBar';
 import { CheckpointInlinePanel, TimelineEntryView } from './TimelineItems';
@@ -339,5 +340,287 @@ describe('ChatCanvas dynamic jump pill', () => {
     fireEvent.scroll(scroller);
 
     expect(screen.getByTestId('jump-to-approval-pill')).toHaveTextContent('Jump to approval');
+  });
+
+  it('does NOT force-scroll on streaming updates or ResizeObserver and reveals jump-to-bottom pill on overflow', () => {
+    const origRO = globalThis.ResizeObserver;
+    const roCallbacks: Array<() => void> = [];
+    globalThis.ResizeObserver = class {
+      constructor(cb: ResizeObserverCallback) {
+        roCallbacks.push(() => cb([], this as unknown as ResizeObserver));
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
+
+    try {
+      useAppStore.getState().dispose();
+      const baseSession = {
+        session_id: 'sess_stream',
+        project_id: 'proj_1',
+        cwd: '/repo',
+        pool: 'standard',
+        title: 'Streaming Thread',
+        status: 'running' as const,
+        model: 'm',
+        thinking_level: 'medium',
+        mode: 'default',
+        subagent_count: 0,
+        running_subagent_count: 0,
+        has_swarm: false,
+        swarm_working_count: 0,
+        swarm_member_count: 0,
+        created_at: '2026-12-11T00:00:00Z',
+        updated_at: '2026-12-11T00:00:00Z',
+      };
+      const initialItems: ChatItem[] = [
+        {
+          kind: 'user_message',
+          id: 'u1',
+          seq: 1,
+          timestamp: '2026-12-11T00:00:00Z',
+          turnId: 't1',
+          text: 'Write a long answer',
+          attachments: [],
+        },
+        {
+          kind: 'agent_message',
+          id: 'a1',
+          seq: 2,
+          timestamp: '2026-12-11T00:00:01Z',
+          text: 'Starting answer...',
+          isStreaming: true,
+          streamStartedAtMs: 1_000,
+          streamActiveDurationMs: 200,
+          streamLastChunkAtMs: 1_200,
+        },
+      ];
+
+      useAppStore.setState({
+        demoMode: true,
+        activeServerId: 'local',
+        activeSessionId: 'sess_stream',
+        sessionsByServer: { local: [baseSession] },
+        chatItemsBySession: { 'local::sess_stream': initialItems },
+        pendingPermissions: [],
+        checkpointsBySession: {},
+      });
+
+      const { container } = render(<ChatCanvas />);
+      const scroller = container.querySelector('.overflow-y-auto') as HTMLDivElement;
+
+      let mockScrollHeight = 400;
+      const mockClientHeight = 400;
+      let currentScrollTop = 0;
+      const scrollTopSetter = vi.fn((v: number) => {
+        currentScrollTop = v;
+      });
+      Object.defineProperty(scroller, 'scrollHeight', {
+        configurable: true,
+        get: () => mockScrollHeight,
+      });
+      Object.defineProperty(scroller, 'clientHeight', {
+        configurable: true,
+        get: () => mockClientHeight,
+      });
+      Object.defineProperty(scroller, 'scrollTop', {
+        configurable: true,
+        get: () => currentScrollTop,
+        set: scrollTopSetter,
+      });
+
+      // Stream grows content past viewport while user is reading at top (scrollTop = 0)
+      mockScrollHeight = 960;
+      act(() => {
+        useAppStore.setState({
+          chatItemsBySession: {
+            'local::sess_stream': [
+              initialItems[0],
+              {
+                ...(initialItems[1] as Extract<ChatItem, { kind: 'agent_message' }>),
+                text: 'Starting answer...\n'.repeat(30),
+              },
+            ],
+          },
+        });
+      });
+
+      // Must NOT force-scroll during streaming output
+      expect(scrollTopSetter).not.toHaveBeenCalled();
+      expect(currentScrollTop).toBe(0);
+      // Calm jump-to-bottom pill surfaces automatically with unread count
+      expect(screen.getByTestId('scroll-to-bottom-pill')).toBeInTheDocument();
+      expect(screen.getByTestId('scroll-unread-count')).toHaveTextContent('1');
+
+      // ResizeObserver growth must also NOT force-scroll
+      mockScrollHeight = 1200;
+      act(() => {
+        roCallbacks.forEach((fn) => fn());
+      });
+      expect(scrollTopSetter).not.toHaveBeenCalled();
+      expect(currentScrollTop).toBe(0);
+
+      // Explicit local optimistic prompt send DOES scroll to bottom
+      act(() => {
+        useAppStore.setState({
+          chatItemsBySession: {
+            'local::sess_stream': [
+              ...useAppStore.getState().chatItemsBySession['local::sess_stream'],
+              {
+                kind: 'user_message',
+                id: 'opt_local_send_1',
+                seq: Number.MAX_SAFE_INTEGER - 1,
+                timestamp: '2026-12-11T00:00:05Z',
+                turnId: '',
+                text: 'Follow up question',
+                attachments: [],
+              },
+            ],
+          },
+        });
+      });
+      expect(scrollTopSetter).toHaveBeenCalledWith(1200);
+      expect(currentScrollTop).toBe(1200);
+      expect(screen.queryByTestId('scroll-to-bottom-pill')).not.toBeInTheDocument();
+
+      // Switching to an unhydrated session and scrolling manually cancels pending initial hydration scroll
+      scrollTopSetter.mockClear();
+      currentScrollTop = 0;
+      act(() => {
+        useAppStore.setState({
+          activeSessionId: 'sess_async',
+          sessionsByServer: {
+            local: [baseSession, { ...baseSession, session_id: 'sess_async', status: 'idle' }],
+          },
+          chatItemsBySession: {
+            'local::sess_stream': useAppStore.getState().chatItemsBySession['local::sess_stream'],
+          },
+        });
+      });
+      fireEvent.scroll(scroller);
+      mockScrollHeight = 1400;
+      act(() => {
+        useAppStore.setState({
+          chatItemsBySession: {
+            'local::sess_stream': useAppStore.getState().chatItemsBySession['local::sess_stream'],
+            'local::sess_async': [
+              {
+                kind: 'user_message',
+                id: 'u_hist',
+                seq: 1,
+                timestamp: '2026-12-11T00:00:00Z',
+                turnId: 't_hist',
+                text: 'Hydrated prompt',
+                attachments: [],
+              },
+            ],
+          },
+        });
+      });
+      expect(scrollTopSetter).not.toHaveBeenCalled();
+    } finally {
+      globalThis.ResizeObserver = origRO;
+    }
+  });
+});
+
+describe('Completed TPS badges do not fall back to overall TPS when generation_ms < 150', () => {
+  it('omits primary tok/s in TimelineItems when generation_ms < 150 while keeping overall TPS labeled in tooltip', () => {
+    const item: Extract<ChatItem, { kind: 'agent_message' }> = {
+      kind: 'agent_message',
+      id: 'a_short',
+      seq: 5,
+      timestamp: '2026-12-11T00:00:05Z',
+      text: 'Quick reply',
+      isStreaming: false,
+      turnMetrics: {
+        has_usage: true,
+        duration_ms: 6_200,
+        ttft_ms: 6_100,
+        generation_ms: 80,
+        input_tokens: 11_250,
+        output_tokens: 33,
+        thought_tokens: 31,
+        cached_read_tokens: 0,
+        cached_write_tokens: 0,
+        uncached_input_tokens: 11_250,
+        total_tokens: 11_283,
+        tps: 5.32,
+        generation_tps: 412.5,
+        cache_hit_percent: 0,
+        cache_saved_tokens: 0,
+      },
+    };
+
+    render(<TimelineEntryView entry={{ type: 'single', stableKey: 'a_short', item }} />);
+    const footer = screen.getByTestId('turn-metrics-footer');
+    expect(footer).not.toHaveTextContent('tok/s');
+    expect(footer).toHaveTextContent('6.2s');
+    expect(footer.getAttribute('title')).toContain('5.3 tok/s (overall)');
+    expect(footer.getAttribute('title')).not.toContain('(gen)');
+  });
+
+  it('omits primary tok/s fallback in Composer badge and shows Overall TPS clearly in popover', () => {
+    useAppStore.getState().dispose();
+    useAppStore.setState({
+      demoMode: true,
+      activeServerId: 'local',
+      activeSessionId: 'sess_tps',
+      sessionsByServer: {
+        local: [
+          {
+            session_id: 'sess_tps',
+            project_id: 'proj_1',
+            cwd: '/repo',
+            pool: 'standard',
+            title: 'TPS session',
+            status: 'idle',
+            model: 'm',
+            thinking_level: 'medium',
+            mode: 'default',
+            subagent_count: 0,
+            running_subagent_count: 0,
+            has_swarm: false,
+            swarm_working_count: 0,
+            swarm_member_count: 0,
+            created_at: '2026-12-11T00:00:00Z',
+            updated_at: '2026-12-11T00:00:00Z',
+            metrics: {
+              turn_count: 1,
+              total_input_tokens: 11_250,
+              total_output_tokens: 33,
+              total_thought_tokens: 31,
+              total_cached_read_tokens: 0,
+              total_cached_write_tokens: 0,
+              total_uncached_input_tokens: 11_250,
+              total_tokens: 11_283,
+              total_duration_ms: 6_200,
+              total_generation_ms: 0,
+              last_tps: 5.32,
+              last_generation_tps: 0,
+              avg_tps: 5.32,
+              avg_generation_tps: 0,
+              last_ttft_ms: 6_100,
+              last_cache_hit_percent: 0,
+              cache_hit_percent: 0,
+            },
+          },
+        ],
+      },
+      contextUsageBySession: {},
+      metricsBySession: {},
+    });
+
+    render(<Composer />);
+    const btn = screen.getByRole('button', { name: 'Context and performance analytics' });
+    // Must NOT fall back to 5.3 tok/s in primary pill
+    expect(btn).toHaveTextContent('统计');
+    expect(btn).not.toHaveTextContent('5.3 tok/s');
+
+    fireEvent.click(btn);
+    const popover = screen.getByTestId('context-popover');
+    expect(popover).toHaveTextContent('Overall TPS');
+    expect(popover).toHaveTextContent('5.3 tok/s');
   });
 });

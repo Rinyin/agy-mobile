@@ -1025,6 +1025,7 @@ export interface AppState {
   stagedAttachments: StagedAttachment[];
   pendingDraftMessage: PendingDraftMessage | null;
   isSendingPrompt: boolean;
+  localPromptSend: { key: string; nonce: number } | null;
 
   // Right pane data (for active project)
   gitStatus: GitStatusResponse | null;
@@ -2683,6 +2684,7 @@ export const useAppStore = create<AppState>((set, get) => {
     stagedAttachments: [],
     pendingDraftMessage: null,
     isSendingPrompt: false,
+    localPromptSend: null,
 
     gitStatus: null,
     diffFiles: [],
@@ -3030,6 +3032,7 @@ export const useAppStore = create<AppState>((set, get) => {
       snapshotSeqByServer.clear();
       legacySessionRefreshes.clear();
       wsBatcher?.clear();
+      set({ localPromptSend: null });
       initialized = false;
     },
 
@@ -4900,7 +4903,10 @@ export const useAppStore = create<AppState>((set, get) => {
             baselineMaxSeq: existingAcc.currentMaxSeq(),
             timestamp: optimisticTimestamp,
           };
-          set({ isSendingPrompt: true });
+          set((s) => ({
+            isSendingPrompt: true,
+            localPromptSend: { key: existingKey, nonce: (s.localPromptSend?.nonce ?? 0) + 1 },
+          }));
           upsertOptimisticMessage(activeServerId, resolvedSessionId, optMsg);
         }
       }
@@ -5030,6 +5036,7 @@ export const useAppStore = create<AppState>((set, get) => {
         set((s) => ({
           stagedAttachments: [],
           isSendingPrompt: false,
+          localPromptSend: { key, nonce: (s.localPromptSend?.nonce ?? 0) + 1 },
           chatItemsBySession: { ...s.chatItemsBySession, [key]: acc.snapshot([], false).items },
           sessionsByServer: updateSessionStatusInMap(
             s.sessionsByServer,

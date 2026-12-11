@@ -1,8 +1,12 @@
 import type { ContextUsage, SessionMetrics, SessionMetricSamples, TurnMetrics } from '../types/models';
 
+export const MIN_GENERATION_DURATION_MS = 150;
+export const MAX_STREAM_CHUNK_GAP_MS = 2000;
+
 export interface CacheStatsInput {
   input_tokens: number;
   output_tokens?: number;
+  thought_tokens?: number;
   cached_read_tokens: number;
   cached_write_tokens?: number;
   total_tokens?: number;
@@ -47,6 +51,7 @@ function safeNonNegNum(v: unknown): number {
 export function calculateCacheStats(input: CacheStatsInput): CacheStatsResult {
   const inputTokens = safeNonNegInt(input.input_tokens);
   const outputTokens = safeNonNegInt(input.output_tokens ?? 0);
+  const thoughtTokens = safeNonNegInt(input.thought_tokens ?? 0);
   const cachedRead = safeNonNegInt(input.cached_read_tokens);
   const cachedWrite = safeNonNegInt(input.cached_write_tokens ?? 0);
   const totalTokens = safeNonNegInt(input.total_tokens ?? 0);
@@ -54,9 +59,16 @@ export function calculateCacheStats(input: CacheStatsInput): CacheStatsResult {
   let promptTotal: number;
   let uncachedInputTokens: number;
 
+  const isGeminiInclusive = totalTokens > 0 && inputTokens + outputTokens >= totalTokens - 4;
+  const isGeminiDisjoint =
+    totalTokens > 0 &&
+    thoughtTokens > 0 &&
+    inputTokens + outputTokens + thoughtTokens >= totalTokens - 4 &&
+    inputTokens + cachedRead + cachedWrite + Math.max(outputTokens, thoughtTokens) > totalTokens + 4;
+
   if (
     cachedRead <= inputTokens &&
-    (totalTokens > 0 ? inputTokens + outputTokens >= totalTokens - 4 : cachedRead > 0)
+    (totalTokens > 0 ? isGeminiInclusive || isGeminiDisjoint : cachedRead > 0)
   ) {
     // Gemini-style: input_tokens already includes cached_read_tokens
     promptTotal = inputTokens;
@@ -79,22 +91,46 @@ export function calculateCacheStats(input: CacheStatsInput): CacheStatsResult {
 }
 
 /**
- * Exact shared TPS Calculation Rule (#61):
- * - `generated_tokens = max(output_tokens, thought_tokens)`
+ * Matches bridge's generated-token accounting:
+ * - Disjoint output + thought when `total >= promptTotal + output + thought - 4`
+ * - Otherwise inclusive `max(output, thought)`
+ */
+export function calculateGeneratedTokens(
+  outputTokens: number,
+  thoughtTokens: number,
+  promptTotal = 0,
+  totalTokens = 0
+): number {
+  const output = safeNonNegInt(outputTokens);
+  const thought = safeNonNegInt(thoughtTokens);
+  const prompt = safeNonNegInt(promptTotal);
+  const total = safeNonNegInt(totalTokens);
+  if (total > 0 && output > 0 && thought > 0 && total >= prompt + output + thought - 4) {
+    return output + thought;
+  }
+  return Math.max(output, thought);
+}
+
+/**
+ * Exact shared TPS Calculation Rule:
+ * - `generated_tokens = calculateGeneratedTokens(output, thought, promptTotal, total)`
  * - `tps = round2(generated_tokens / (duration_ms / 1000))` when `duration_ms > 0`
- * - `generation_tps = round2(generated_tokens / (generation_ms / 1000))` when `generation_ms > 0` else `tps`
+ * - `generation_tps = round2(generated_tokens / (generation_ms / 1000))` when `generation_ms >= 150` else `0`
  */
 export function calculateTps(
   outputTokens: number,
   thoughtTokens: number,
   durationMs: number,
-  generationMs = 0
+  generationMs = 0,
+  promptTotal = 0,
+  totalTokens = 0
 ): { tps: number; generation_tps: number } {
-  const generated = Math.max(safeNonNegInt(outputTokens), safeNonNegInt(thoughtTokens));
+  const generated = calculateGeneratedTokens(outputTokens, thoughtTokens, promptTotal, totalTokens);
   const dur = safeNonNegInt(durationMs);
   const gen = safeNonNegInt(generationMs);
   const tps = dur > 0 ? round2(generated / (dur / 1000)) : 0;
-  const generation_tps = gen > 0 ? round2(generated / (gen / 1000)) : tps;
+  const generation_tps =
+    gen >= MIN_GENERATION_DURATION_MS ? round2(generated / (gen / 1000)) : 0;
   return { tps, generation_tps };
 }
 
@@ -121,9 +157,8 @@ export function computeTurnMetricsFromUsage(
   const totalTokens = safeNonNegInt(usage.total_tokens);
   const durationMs = safeNonNegInt(timing?.duration_ms ?? 0);
   const ttftMs = safeNonNegInt(timing?.ttft_ms ?? 0);
-  const generationMs =
-    safeNonNegInt(timing?.generation_ms ?? 0) ||
-    (durationMs > ttftMs ? durationMs - ttftMs : durationMs);
+  const rawGenerationMs = safeNonNegInt(timing?.generation_ms ?? 0);
+  const generationMs = rawGenerationMs >= MIN_GENERATION_DURATION_MS ? rawGenerationMs : 0;
 
   if (
     inputTokens === 0 &&
@@ -140,11 +175,19 @@ export function computeTurnMetricsFromUsage(
   const cache = calculateCacheStats({
     input_tokens: inputTokens,
     output_tokens: outputTokens,
+    thought_tokens: thoughtTokens,
     cached_read_tokens: cachedRead,
     cached_write_tokens: cachedWrite,
     total_tokens: totalTokens,
   });
-  const { tps, generation_tps } = calculateTps(outputTokens, thoughtTokens, durationMs, generationMs);
+  const { tps, generation_tps } = calculateTps(
+    outputTokens,
+    thoughtTokens,
+    durationMs,
+    generationMs,
+    cache.prompt_total,
+    totalTokens
+  );
 
   return {
     has_usage: true,
@@ -192,11 +235,19 @@ export function parseTurnMetrics(raw: unknown): TurnMetrics | null {
   const computedCache = calculateCacheStats({
     input_tokens,
     output_tokens,
+    thought_tokens,
     cached_read_tokens,
     cached_write_tokens,
     total_tokens,
   });
-  const computedTps = calculateTps(output_tokens, thought_tokens, duration_ms, generation_ms);
+  const computedTps = calculateTps(
+    output_tokens,
+    thought_tokens,
+    duration_ms,
+    generation_ms,
+    computedCache.prompt_total,
+    total_tokens
+  );
 
   const rawUncached = readNum(o, 'uncached_input_tokens', 'uncachedInputTokens');
   const rawTps = readNum(o, 'tps');
@@ -207,10 +258,12 @@ export function parseTurnMetrics(raw: unknown): TurnMetrics | null {
   const uncached_input_tokens =
     rawUncached !== undefined ? safeNonNegInt(rawUncached) : computedCache.uncached_input_tokens;
   const tps = rawTps !== undefined ? round2(safeNonNegNum(rawTps)) : computedTps.tps;
-  const estimatedGenerationTps =
-    has_usage !== undefined && generation_ms === 0 ? 0 : computedTps.generation_tps;
   const generation_tps =
-    rawGenTps !== undefined ? round2(safeNonNegNum(rawGenTps)) : estimatedGenerationTps;
+    rawGenTps !== undefined
+      ? generation_ms >= MIN_GENERATION_DURATION_MS
+        ? round2(safeNonNegNum(rawGenTps))
+        : 0
+      : computedTps.generation_tps;
   const cache_hit_percent =
     rawCacheHit !== undefined
       ? round1(clamp(rawCacheHit, 0, 100))
@@ -286,6 +339,7 @@ export function parseSessionMetrics(raw: unknown): SessionMetrics | null {
   const computedCache = calculateCacheStats({
     input_tokens: total_input_tokens,
     output_tokens: total_output_tokens,
+    thought_tokens: total_thought_tokens,
     cached_read_tokens: total_cached_read_tokens,
     cached_write_tokens: total_cached_write_tokens,
     total_tokens,
@@ -355,20 +409,32 @@ export function accumulateSessionMetrics(
   const total_duration_ms = (prev?.total_duration_ms ?? 0) + turn.duration_ms;
   const total_generation_ms = (prev?.total_generation_ms ?? 0) + turn.generation_ms;
 
-  const previousGenerated = Math.max(prev?.total_output_tokens ?? 0, prev?.total_thought_tokens ?? 0);
   const previousPrompt = prev && !prev.samples ? calculateCacheStats({
     input_tokens: prev.total_input_tokens,
     output_tokens: prev.total_output_tokens,
+    thought_tokens: prev.total_thought_tokens,
     cached_read_tokens: prev.total_cached_read_tokens,
     cached_write_tokens: prev.total_cached_write_tokens,
     total_tokens: prev.total_tokens,
   }).prompt_total : 0;
+  const previousGenerated = prev
+    ? calculateGeneratedTokens(
+        prev.total_output_tokens,
+        prev.total_thought_tokens,
+        previousPrompt,
+        prev.total_tokens
+      )
+    : 0;
   const samples: SessionMetricSamples = prev?.samples ? { ...prev.samples } : {
     overall_tokens: previousGenerated,
     overall_ms: prev?.total_duration_ms ?? 0,
     generation_tokens: previousGenerated,
-    generation_ms: prev?.total_generation_ms ||
-      ((prev?.avg_generation_tps ?? 0) > 0 ? prev?.total_duration_ms ?? 0 : 0),
+    generation_ms:
+      (prev?.total_generation_ms ?? 0) >= MIN_GENERATION_DURATION_MS
+        ? prev?.total_generation_ms ?? 0
+        : (prev?.avg_generation_tps ?? 0) > 0
+          ? prev?.total_duration_ms ?? 0
+          : 0,
     prompt_tokens: previousPrompt,
   };
   const hasUsage = turn.has_usage ?? (
@@ -376,20 +442,31 @@ export function accumulateSessionMetrics(
     turn.cached_read_tokens > 0 || turn.cached_write_tokens > 0 || turn.total_tokens > 0
   );
   const hasOverallSample = hasUsage && turn.duration_ms > 0;
+  const hasActiveGenSample =
+    hasUsage && turn.generation_ms >= MIN_GENERATION_DURATION_MS && turn.generation_tps > 0;
   if (hasUsage) {
-    const generated = Math.max(turn.output_tokens, turn.thought_tokens);
+    const turnPrompt = calculateCacheStats(turn).prompt_total;
+    const generated = calculateGeneratedTokens(
+      turn.output_tokens,
+      turn.thought_tokens,
+      turnPrompt,
+      turn.total_tokens
+    );
     if (hasOverallSample) {
       samples.overall_tokens += generated;
       samples.overall_ms += turn.duration_ms;
     }
-    const generationMs = turn.generation_ms || (
-      turn.has_usage === undefined && turn.generation_tps > 0 ? turn.duration_ms : 0
-    );
-    if (generationMs > 0) {
+    const generationMs =
+      turn.generation_ms >= MIN_GENERATION_DURATION_MS
+        ? turn.generation_ms
+        : turn.has_usage === undefined && turn.generation_ms === 0 && turn.generation_tps > 0
+          ? turn.duration_ms
+          : 0;
+    if (generationMs >= MIN_GENERATION_DURATION_MS) {
       samples.generation_tokens += generated;
       samples.generation_ms += generationMs;
     }
-    samples.prompt_tokens += calculateCacheStats(turn).prompt_total;
+    samples.prompt_tokens += turnPrompt;
   }
 
   return {
@@ -404,9 +481,18 @@ export function accumulateSessionMetrics(
     total_duration_ms,
     total_generation_ms,
     last_tps: hasOverallSample ? turn.tps : prev?.last_tps ?? 0,
-    last_generation_tps: hasOverallSample ? turn.generation_tps : prev?.last_generation_tps ?? 0,
+    last_generation_tps: hasActiveGenSample
+      ? turn.generation_tps
+      : hasOverallSample
+        ? 0
+        : prev?.last_generation_tps ?? 0,
     avg_tps: calculateTps(samples.overall_tokens, 0, samples.overall_ms).tps,
-    avg_generation_tps: calculateTps(samples.generation_tokens, 0, samples.generation_ms).tps,
+    avg_generation_tps: calculateTps(
+      samples.generation_tokens,
+      0,
+      samples.generation_ms,
+      samples.generation_ms
+    ).generation_tps,
     last_ttft_ms: hasOverallSample ? turn.ttft_ms : prev?.last_ttft_ms ?? 0,
     last_cache_hit_percent: hasUsage ? turn.cache_hit_percent : prev?.last_cache_hit_percent ?? 0,
     cache_hit_percent: samples.prompt_tokens > 0
@@ -445,24 +531,51 @@ export function formatDurationMs(ms: number): string {
   return remSec > 0 ? `${mins}m ${remSec}s` : `${mins}m`;
 }
 
+function isCjkOrKanaOrHangul(code: number): boolean {
+  return (
+    (code >= 0x3040 && code <= 0x30ff) ||
+    (code >= 0x3400 && code <= 0x4dbf) ||
+    (code >= 0x4e00 && code <= 0x9fff) ||
+    (code >= 0xac00 && code <= 0xd7af) ||
+    (code >= 0xf900 && code <= 0xfaff)
+  );
+}
+
+export interface StreamingTpsTiming {
+  activeDurationMs?: number;
+  lastChunkAtMs?: number;
+}
+
 /**
  * Estimates live streaming tokens/sec while an Agent message is generating.
- * Uses CJK-aware rough token estimation (~1.5 chars/token for CJK, ~4 chars/token for Latin).
+ * Uses CJK/Kana/Hangul-aware rough token estimation (~1.5 chars/token vs ~4 chars/token)
+ * over active chunk intervals (ignoring >2000ms pause gaps) and requires >=150ms active decode.
  */
 export function estimateStreamingTps(
   text: string,
   startedAtMs: number | undefined,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  timing?: StreamingTpsTiming
 ): number | null {
-  if (!startedAtMs || !text || text.length < 4) return null;
-  const elapsedMs = nowMs - startedAtMs;
-  if (elapsedMs < 250) return null;
+  if (!text || text.length < 4) return null;
+
+  let elapsedMs = 0;
+  if (timing && (timing.activeDurationMs !== undefined || timing.lastChunkAtMs !== undefined)) {
+    const active = safeNonNegInt(timing.activeDurationMs ?? 0);
+    const lastTs = timing.lastChunkAtMs ?? startedAtMs;
+    const tailGap = lastTs !== undefined ? nowMs - lastTs : 0;
+    const boundedTail = tailGap > 0 && tailGap <= MAX_STREAM_CHUNK_GAP_MS ? tailGap : 0;
+    elapsedMs = active + boundedTail;
+  } else {
+    if (!startedAtMs) return null;
+    const wall = nowMs - startedAtMs;
+    elapsedMs = wall > 0 && wall <= MAX_STREAM_CHUNK_GAP_MS ? wall : 0;
+  }
+  if (elapsedMs < MIN_GENERATION_DURATION_MS) return null;
 
   let estimatedTokens = 0;
   for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    // CJK Unified Ideographs / Hiragana / Katakana / Hangul rough weight
-    estimatedTokens += code >= 0x2e80 && code <= 0x9fff ? 0.65 : 0.25;
+    estimatedTokens += isCjkOrKanaOrHangul(text.charCodeAt(i)) ? 0.65 : 0.25;
   }
   const tokens = Math.max(1, estimatedTokens);
   const tps = tokens / (elapsedMs / 1000);

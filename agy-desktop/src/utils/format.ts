@@ -1,7 +1,10 @@
 import type { ChatItem, ContextUsage, SessionSummary } from '../types/models';
 export {
+  MAX_STREAM_CHUNK_GAP_MS,
+  MIN_GENERATION_DURATION_MS,
   accumulateSessionMetrics,
   calculateCacheStats,
+  calculateGeneratedTokens,
   calculateTps,
   computeTurnMetricsFromUsage,
   estimateStreamingTps,

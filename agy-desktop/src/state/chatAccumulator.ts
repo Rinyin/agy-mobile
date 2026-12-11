@@ -18,6 +18,8 @@ import type {
 import { normalizeSlashCommands, parseSessionConfigOptions } from '../api/bridgeClient';
 import { formatDurationMs, mergeContextUsage, normalizeContextUsage } from '../utils/format';
 import {
+  MAX_STREAM_CHUNK_GAP_MS,
+  MIN_GENERATION_DURATION_MS,
   accumulateSessionMetrics,
   computeTurnMetricsFromUsage,
   parseSessionMetrics,
@@ -554,6 +556,8 @@ export class IncrementalChatAccumulator {
   private currentTurnPlanIndex: number | null = null;
   private currentTurnStartedAtMs: number | null = null;
   private currentTurnFirstChunkAtMs: number | null = null;
+  private currentTurnLastChunkAtMs: number | null = null;
+  private currentTurnActiveGenMs = 0;
   private initialConfigSnapshot: SessionConfigOptions | null;
 
   latestConfig: SessionConfigOptions | null;
@@ -711,6 +715,8 @@ export class IncrementalChatAccumulator {
     this.currentTurnPlanIndex = null;
     this.currentTurnStartedAtMs = null;
     this.currentTurnFirstChunkAtMs = null;
+    this.currentTurnLastChunkAtMs = null;
+    this.currentTurnActiveGenMs = 0;
     this.latestConfig = this.initialConfigSnapshot;
     this.latestTitle = null;
     this.latestContextUsage = null;
@@ -728,6 +734,22 @@ export class IncrementalChatAccumulator {
     }
     for (const ev of this.zeroSeqEvents) {
       this.applySingleEvent(ev);
+    }
+  }
+
+  private observeTurnChunk(chunkTs: number | null) {
+    if (chunkTs === null) return;
+    if (this.currentTurnFirstChunkAtMs === null) {
+      this.currentTurnFirstChunkAtMs = chunkTs;
+    }
+    if (this.currentTurnLastChunkAtMs !== null) {
+      const delta = chunkTs - this.currentTurnLastChunkAtMs;
+      if (delta > 0 && delta <= MAX_STREAM_CHUNK_GAP_MS) {
+        this.currentTurnActiveGenMs += delta;
+      }
+    }
+    if (this.currentTurnLastChunkAtMs === null || chunkTs > this.currentTurnLastChunkAtMs) {
+      this.currentTurnLastChunkAtMs = chunkTs;
     }
   }
 
@@ -787,8 +809,10 @@ export class IncrementalChatAccumulator {
         this.finalizeStreamingItems();
         this.settleNonTerminalToolCalls('completed', eventTsMs);
         this.currentTurnPlanIndex = null;
-        this.currentTurnStartedAtMs = eventTsMs ?? Date.now();
+        this.currentTurnStartedAtMs = eventTsMs;
         this.currentTurnFirstChunkAtMs = null;
+        this.currentTurnLastChunkAtMs = null;
+        this.currentTurnActiveGenMs = 0;
         this.latestSessionStatus = { status: 'running', parkedWaitingSubagents: false };
         const turnId = strField(payload, 'turn_id', 'turnId') ?? '';
         const { text, attachments } = extractUserMessage(payload);
@@ -858,13 +882,22 @@ export class IncrementalChatAccumulator {
             if (this.latestSessionStatus?.parkedWaitingSubagents) {
               this.latestSessionStatus = { status: 'running', parkedWaitingSubagents: false };
             }
-            const chunkTs = parseTimestampMs(env.ts) ?? Date.now();
-            if (this.currentTurnFirstChunkAtMs === null) {
-              this.currentTurnFirstChunkAtMs = chunkTs;
-            }
+            const parsedChunkTs = parseTimestampMs(env.ts);
+            this.observeTurnChunk(parsedChunkTs);
+            const chunkTs = parsedChunkTs ?? Date.now();
             const last = this.items[this.items.length - 1];
             if (last && last.kind === 'agent_message' && last.isStreaming) {
-              this.items[this.items.length - 1] = { ...last, text: last.text + delta };
+              const prevLastTs = last.streamLastChunkAtMs ?? last.streamStartedAtMs ?? chunkTs;
+              const deltaMs = chunkTs - prevLastTs;
+              const nextActiveMs =
+                (last.streamActiveDurationMs ?? 0) +
+                (deltaMs > 0 && deltaMs <= MAX_STREAM_CHUNK_GAP_MS ? deltaMs : 0);
+              this.items[this.items.length - 1] = {
+                ...last,
+                text: last.text + delta,
+                streamActiveDurationMs: nextActiveMs,
+                streamLastChunkAtMs: Math.max(prevLastTs, chunkTs),
+              };
             } else {
               this.finalizeStreamingItems();
               this.settleNonTerminalToolCalls('completed', chunkTs);
@@ -876,6 +909,8 @@ export class IncrementalChatAccumulator {
                 text: delta,
                 isStreaming: true,
                 streamStartedAtMs: chunkTs,
+                streamActiveDurationMs: 0,
+                streamLastChunkAtMs: chunkTs,
               });
             }
             break;
@@ -888,9 +923,7 @@ export class IncrementalChatAccumulator {
             if (this.latestSessionStatus?.parkedWaitingSubagents) {
               this.latestSessionStatus = { status: 'running', parkedWaitingSubagents: false };
             }
-            if (this.currentTurnFirstChunkAtMs === null) {
-              this.currentTurnFirstChunkAtMs = parseTimestampMs(env.ts) ?? Date.now();
-            }
+            this.observeTurnChunk(parseTimestampMs(env.ts));
             const last = this.items[this.items.length - 1];
             if (last && last.kind === 'thought_block' && last.isStreaming) {
               this.items[this.items.length - 1] = { ...last, text: last.text + delta };
@@ -911,6 +944,7 @@ export class IncrementalChatAccumulator {
 
           case 'tool_call':
           case 'tool_call_update': {
+            this.currentTurnLastChunkAtMs = null;
             const toolId =
               strField(body, 'tool_call_id', 'toolCallId', 'call_id', 'callId', 'id') ??
               strField(payload, 'tool_call_id', 'toolCallId', 'call_id', 'callId', 'id') ??
@@ -1128,6 +1162,7 @@ export class IncrementalChatAccumulator {
             const nextStatus: SessionStatus = parsedStatus ?? (parked ? 'idle' : 'running');
             this.latestSessionStatus = { status: nextStatus, parkedWaitingSubagents: parked };
             if (nextStatus === 'idle' || parked) {
+              this.currentTurnLastChunkAtMs = null;
               this.finalizeStreamingItems();
               this.settleNonTerminalToolCalls('completed');
             }
@@ -1183,13 +1218,9 @@ export class IncrementalChatAccumulator {
               ? this.currentTurnFirstChunkAtMs - this.currentTurnStartedAtMs
               : 0;
           const generationMs =
-            completedTs &&
-            this.currentTurnFirstChunkAtMs &&
-            completedTs > this.currentTurnFirstChunkAtMs
-              ? completedTs - this.currentTurnFirstChunkAtMs
-              : durationMs > ttftMs
-                ? durationMs - ttftMs
-                : 0;
+            this.currentTurnActiveGenMs >= MIN_GENERATION_DURATION_MS
+              ? this.currentTurnActiveGenMs
+              : 0;
           turnMetrics = computeTurnMetricsFromUsage(usage, {
             duration_ms: durationMs,
             ttft_ms: ttftMs,
@@ -1223,6 +1254,8 @@ export class IncrementalChatAccumulator {
 
         this.currentTurnStartedAtMs = null;
         this.currentTurnFirstChunkAtMs = null;
+        this.currentTurnLastChunkAtMs = null;
+        this.currentTurnActiveGenMs = 0;
 
         if (isCancelled) {
           this.items.push({
@@ -1258,6 +1291,10 @@ export class IncrementalChatAccumulator {
           errorCode,
           message,
         });
+        this.currentTurnStartedAtMs = null;
+        this.currentTurnFirstChunkAtMs = null;
+        this.currentTurnLastChunkAtMs = null;
+        this.currentTurnActiveGenMs = 0;
         break;
       }
     }
