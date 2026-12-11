@@ -32,9 +32,11 @@ const (
 )
 
 type cachedFileIndex struct {
-	files     []IndexedFile
-	truncated bool
-	expiresAt time.Time
+	files      []IndexedFile
+	truncated  bool
+	dirModTime time.Time
+	dirSize    int64
+	expiresAt  time.Time
 }
 
 var fileIndexCache = struct {
@@ -402,6 +404,8 @@ func ListFilesWithOptions(ctx context.Context, projectRoot, relPath, query strin
 	if !info.IsDir() {
 		return nil, fmt.Errorf("%w: %s", ErrNotDirectory, relPath)
 	}
+	dirModTime := info.ModTime()
+	dirSize := info.Size()
 	if limit <= 0 {
 		limit = DefaultFileIndexLimit
 	}
@@ -421,6 +425,9 @@ func ListFilesWithOptions(ctx context.Context, projectRoot, relPath, query strin
 	if cleanRelDir == "." {
 		cleanRelDir = ""
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	cacheKey := canonicalRootKey(realRoot) + "\x00" + cleanRelDir
 	now := time.Now()
 
@@ -429,7 +436,7 @@ func ListFilesWithOptions(ctx context.Context, projectRoot, relPath, query strin
 	if !refresh {
 		fileIndexCache.mu.Lock()
 		if cached, ok := fileIndexCache.entries[cacheKey]; ok {
-			if now.Before(cached.expiresAt) {
+			if now.Before(cached.expiresAt) && cached.dirModTime.Equal(dirModTime) && cached.dirSize == dirSize {
 				entry = cached
 				hit = true
 			} else {
@@ -507,9 +514,11 @@ func ListFilesWithOptions(ctx context.Context, projectRoot, relPath, query strin
 			return files[i].Path < files[j].Path
 		})
 		entry = cachedFileIndex{
-			files:     files,
-			truncated: truncated,
-			expiresAt: time.Now().Add(DefaultFileIndexCacheTTL),
+			files:      files,
+			truncated:  truncated,
+			dirModTime: dirModTime,
+			dirSize:    dirSize,
+			expiresAt:  time.Now().Add(DefaultFileIndexCacheTTL),
 		}
 		fileIndexCache.mu.Lock()
 		if len(fileIndexCache.entries) >= maxFileIndexCacheEntries {

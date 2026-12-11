@@ -6,13 +6,18 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestListFilesCacheRefreshInvalidateAndGeminiFilter(t *testing.T) {
 	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
 	ctx := context.Background()
 
-	if err := os.WriteFile(filepath.Join(root, "alpha.go"), []byte("package a\n"), 0600); err != nil {
+	if err := os.MkdirAll(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "alpha.go"), []byte("package a\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(root, ".gemini"), 0700); err != nil {
@@ -26,11 +31,18 @@ func TestListFilesCacheRefreshInvalidateAndGeminiFilter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res1.Total != 1 || res1.Files[0].Path != "alpha.go" {
+	if res1.Total != 1 || res1.Files[0].Path != "sub/alpha.go" {
 		t.Fatalf("unexpected initial ListFiles result: %+v", res1)
 	}
 
-	if err := os.WriteFile(filepath.Join(root, "beta.go"), []byte("package a\n"), 0600); err != nil {
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := ListFiles(canceledCtx, root, "", "", 100); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on warm cache, got %v", err)
+	}
+
+	// Mutating inside an existing subdirectory keeps root directory stat unchanged so TTL caching applies.
+	if err := os.WriteFile(filepath.Join(sub, "beta.go"), []byte("package a\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	resCached, err := ListFiles(ctx, root, "", "", 100)
@@ -49,7 +61,7 @@ func TestListFilesCacheRefreshInvalidateAndGeminiFilter(t *testing.T) {
 		t.Fatalf("expected refreshed count 2, got %+v", resRefreshed)
 	}
 
-	if err := os.WriteFile(filepath.Join(root, "gamma.go"), []byte("package a\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(sub, "gamma.go"), []byte("package a\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	InvalidateFileIndexCache(root)
@@ -59,6 +71,21 @@ func TestListFilesCacheRefreshInvalidateAndGeminiFilter(t *testing.T) {
 	}
 	if resAfterInvalidate.Total != 3 {
 		t.Fatalf("expected count 3 after InvalidateFileIndexCache, got %+v", resAfterInvalidate)
+	}
+
+	if err := os.WriteFile(filepath.Join(root, "top.go"), []byte("package main\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(root, future, future); err != nil {
+		t.Fatal(err)
+	}
+	resAfterRootChange, err := ListFiles(ctx, root, "", "", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resAfterRootChange.Total != 4 {
+		t.Fatalf("expected count 4 after root directory mtime update, got %+v", resAfterRootChange)
 	}
 
 	if _, err := SafeResolvePath(filepath.Join(root, ".gemini"), "."); !errors.Is(err, ErrPathOutOfBounds) {

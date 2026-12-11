@@ -444,10 +444,15 @@ func setupGitWorkspace(t *testing.T) string {
 }
 
 func TestSafeResolvePath_CredentialSegmentsAndAuthorizedRoot(t *testing.T) {
-	root := filepath.Join(t.TempDir(), ".gemini", "authorized-project")
+	forbiddenRoot := filepath.Join(t.TempDir(), ".gemini", "authorized-project")
+	writeWorkspaceFile(t, forbiddenRoot, "safe.txt", []byte("safe\n"))
+	if _, err := SafeResolvePath(forbiddenRoot, "safe.txt"); !errors.Is(err, ErrPathOutOfBounds) {
+		t.Fatalf("project root below credential-named ancestor = %v, want ErrPathOutOfBounds", err)
+	}
+	root := filepath.Join(t.TempDir(), "authorized-project")
 	writeWorkspaceFile(t, root, "safe.txt", []byte("safe\n"))
 	if _, err := SafeResolvePath(root, "safe.txt"); err != nil {
-		t.Fatalf("authorized project below credential-named ancestor: %v", err)
+		t.Fatalf("authorized project root: %v", err)
 	}
 	for _, p := range []string{".gemini/token", ".GEMINI/token", "a/.GeMiNi. /token", `a\.gemini..\token`, ".gemini/../safe.txt"} {
 		if _, err := SafeResolvePath(root, p); !errors.Is(err, ErrPathOutOfBounds) {

@@ -2010,7 +2010,7 @@ func (s *Store) MarkSessionRead(ctx context.Context, sessionID string, requested
 
 	var latestSeq int64
 	if err := tx.QueryRowContext(ctx,
-		`SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id = ? AND type NOT IN ('session.created', 'session.deleted', 'session.read');`,
+		`SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id = ? AND type NOT IN ('session.created', 'session.updated', 'session.deleted', 'session.read');`,
 		sessionID,
 	).Scan(&latestSeq); err != nil {
 		return SessionReadState{}, fmt.Errorf("query session latest seq: %w", err)
@@ -2076,7 +2076,7 @@ func (s *Store) PopulateSessionAttention(ctx context.Context, sessions []Session
 		sid := sessions[0].SessionID
 		var latest, completed int64
 		if err := rdb.QueryRowContext(ctx,
-			`SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id = ? AND type NOT IN ('session.created', 'session.deleted', 'session.read');`,
+			`SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id = ? AND type NOT IN ('session.created', 'session.updated', 'session.deleted', 'session.read');`,
 			sid,
 		).Scan(&latest); err != nil {
 			return err
@@ -2091,7 +2091,7 @@ func (s *Store) PopulateSessionAttention(ctx context.Context, sessions []Session
 		completionBySession[sid] = completed
 	} else {
 		rows, err := rdb.QueryContext(ctx,
-			`SELECT session_id, COALESCE(MAX(seq), 0) FROM events WHERE type NOT IN ('session.created', 'session.deleted', 'session.read') GROUP BY session_id;`,
+			`SELECT session_id, COALESCE(MAX(seq), 0) FROM events WHERE type NOT IN ('session.created', 'session.updated', 'session.deleted', 'session.read') GROUP BY session_id;`,
 		)
 		if err != nil {
 			return err
