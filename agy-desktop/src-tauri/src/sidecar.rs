@@ -51,8 +51,9 @@ impl Default for LocalBridgeInfo {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct BridgeConfigYaml {
+    #[serde(default)]
     server: BridgeServerYaml,
     #[serde(default)]
     proxy: BridgeProxyYaml,
@@ -66,14 +67,17 @@ struct BridgeConfigYaml {
     extra: BTreeMap<String, serde_yaml::Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct BridgeServerYaml {
-    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default)]
     listen: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     extra_listen: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     local_listen: String,
+    #[serde(default)]
     token_sha256: String,
     #[serde(default, flatten)]
     extra: BTreeMap<String, serde_yaml::Value>,
@@ -303,6 +307,8 @@ struct SidecarInner {
     info: LocalBridgeInfo,
     running: Option<RunningSidecar>,
     last_stderr: Arc<Mutex<Vec<String>>>,
+    stop_epoch: u64,
+    shutting_down: bool,
 }
 
 pub struct SidecarManager {
@@ -321,6 +327,8 @@ impl SidecarManager {
                 },
                 running: None,
                 last_stderr: Arc::new(Mutex::new(Vec::new())),
+                stop_epoch: 0,
+                shutting_down: false,
             }),
             lifecycle_lock: tokio::sync::Mutex::new(()),
             vault_lock,
@@ -381,26 +389,55 @@ impl SidecarManager {
     }
 
     pub fn shutdown(&self) {
-        self.stop_locked();
+        self.stop_inner(true);
     }
 
     fn stop_locked(&self) {
-        let mut guard = self.inner.lock().expect("sidecar lock poisoned");
-        if let Some(mut running) = guard.running.take() {
+        self.stop_inner(false);
+    }
+
+    fn stop_inner(&self, mark_shutting_down: bool) {
+        let running = {
+            let mut guard = self.inner.lock().expect("sidecar lock poisoned");
+            guard.stop_epoch = guard.stop_epoch.wrapping_add(1);
+            if mark_shutting_down {
+                guard.shutting_down = true;
+            }
+            guard.info.status = "stopped".to_string();
+            guard.running.take()
+        };
+        if let Some(mut running) = running {
             let _ = running.child.kill();
             let _ = running.child.wait();
             // Dropping `_job` closes the Windows Job Object handle, terminating any remaining child tree
             drop(running);
         }
-        guard.info.status = "stopped".to_string();
+    }
+
+    fn begin_start_attempt(&self) -> Result<u64, LocalBridgeInfo> {
+        let mut guard = self.inner.lock().expect("sidecar lock poisoned");
+        if guard.shutting_down {
+            guard.info.status = "stopped".to_string();
+            return Err(guard.info.clone());
+        }
+        guard.info.status = "starting".to_string();
+        guard.info.error = None;
+        Ok(guard.stop_epoch)
+    }
+
+    fn can_continue_start(&self, start_epoch: u64) -> Result<(), LocalBridgeInfo> {
+        let guard = self.inner.lock().expect("sidecar lock poisoned");
+        if guard.shutting_down || guard.stop_epoch != start_epoch {
+            return Err(guard.info.clone());
+        }
+        Ok(())
     }
 
     async fn start_locked(&self) -> LocalBridgeInfo {
-        {
-            let mut guard = self.inner.lock().expect("sidecar lock poisoned");
-            guard.info.status = "starting".to_string();
-            guard.info.error = None;
-        }
+        let start_epoch = match self.begin_start_attempt() {
+            Ok(ep) => ep,
+            Err(info) => return info,
+        };
 
         let setup = {
             let _vlock = self
@@ -411,17 +448,18 @@ impl SidecarManager {
                 Ok(_g) => match prepare_config_and_token() {
                     Ok(s) => s,
                     Err(err) => {
-                        return self.record_error(err);
+                        return self.record_error_if_epoch(start_epoch, err);
                     }
                 },
-                Err(err) => return self.record_error(err),
+                Err(err) => return self.record_error_if_epoch(start_epoch, err),
             }
         };
 
         let bin_path = match locate_sidecar_binary() {
             Ok(p) => p,
             Err(err) => {
-                return self.record_error_with_context(
+                return self.record_error_with_context_if_epoch(
+                    start_epoch,
                     err,
                     setup.local_url,
                     setup.remote_url,
@@ -433,13 +471,18 @@ impl SidecarManager {
             }
         };
 
+        if let Err(info) = self.can_continue_start(start_epoch) {
+            return info;
+        }
+
         let stderr_ring: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let mut cmd = build_sidecar_command(&bin_path, &setup.config_path, &setup.default_cwd);
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(err) => {
-                return self.record_error_with_context(
+                return self.record_error_with_context_if_epoch(
+                    start_epoch,
                     format!("Failed to launch agy-bridge at {}: {err}", bin_path.display()),
                     setup.local_url,
                     setup.remote_url,
@@ -455,13 +498,61 @@ impl SidecarManager {
         let job = match JobObjectGuard::create_and_assign(&child) {
             Ok(j) => Some(j),
             Err(err) => {
-                tracing::warn!("Could not assign sidecar to Windows Job Object: {err}");
-                None
+                tracing::error!(
+                    "Failed to assign sidecar to Windows Job Object; terminating child: {err}"
+                );
+                let _ = child.kill();
+                let _ = child.wait();
+                return self.record_error_with_context_if_epoch(
+                    start_epoch,
+                    format!("Failed to assign local agy-bridge to Windows Job Object: {err}"),
+                    setup.local_url,
+                    setup.remote_url,
+                    setup.remote_urls,
+                    setup.raw_token,
+                    setup.server_name,
+                    setup.pairing_uri,
+                );
             }
         };
 
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+
+        let running_sidecar = RunningSidecar {
+            child,
+            #[cfg(windows)]
+            _job: job,
+        };
+        let commit_res: Result<(), (RunningSidecar, LocalBridgeInfo)> = {
+            let mut guard = self.inner.lock().expect("sidecar lock poisoned");
+            if guard.shutting_down || guard.stop_epoch != start_epoch {
+                Err((running_sidecar, guard.info.clone()))
+            } else {
+                guard.running = Some(running_sidecar);
+                guard.last_stderr = Arc::clone(&stderr_ring);
+                guard.info = LocalBridgeInfo {
+                    status: "starting".to_string(),
+                    local_url: setup.local_url.clone(),
+                    remote_url: setup.remote_url.clone(),
+                    remote_urls: setup.remote_urls.clone(),
+                    token: setup.raw_token.clone(),
+                    server_name: setup.server_name.clone(),
+                    pairing_uri: setup.pairing_uri.clone(),
+                    error: None,
+                };
+                Ok(())
+            }
+        };
+        if let Err((mut aborted, info)) = commit_res {
+            let _ = aborted.child.kill();
+            let _ = aborted.child.wait();
+            drop(aborted);
+            return info;
+        }
+
         // Drain stdout & stderr so child pipes never block (redacting embedded URL secrets).
-        if let Some(stdout) = child.stdout.take() {
+        if let Some(stdout) = stdout_pipe {
             std::thread::spawn(move || {
                 let reader = BufReader::new(stdout);
                 for line in reader.lines().map_while(Result::ok) {
@@ -470,7 +561,7 @@ impl SidecarManager {
                 }
             });
         }
-        if let Some(stderr) = child.stderr.take() {
+        if let Some(stderr) = stderr_pipe {
             let ring = Arc::clone(&stderr_ring);
             std::thread::spawn(move || {
                 let reader = BufReader::new(stderr);
@@ -487,26 +578,6 @@ impl SidecarManager {
             });
         }
 
-        {
-            let mut guard = self.inner.lock().expect("sidecar lock poisoned");
-            guard.running = Some(RunningSidecar {
-                child,
-                #[cfg(windows)]
-                _job: job,
-            });
-            guard.last_stderr = Arc::clone(&stderr_ring);
-            guard.info = LocalBridgeInfo {
-                status: "starting".to_string(),
-                local_url: setup.local_url.clone(),
-                remote_url: setup.remote_url.clone(),
-                remote_urls: setup.remote_urls.clone(),
-                token: setup.raw_token.clone(),
-                server_name: setup.server_name.clone(),
-                pairing_uri: setup.pairing_uri.clone(),
-                error: None,
-            };
-        }
-
         // Wait for GET http://127.0.0.1:<local_port>/api/v1/health
         let health_url = format!("{}/api/v1/health", setup.local_url);
         let client = reqwest::Client::builder()
@@ -517,9 +588,13 @@ impl SidecarManager {
 
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
-            // Check if process crashed early
+            // Check if shutdown/stop superseded this startup or process crashed early
             {
                 let mut guard = self.inner.lock().expect("sidecar lock poisoned");
+                if guard.shutting_down || guard.stop_epoch != start_epoch || guard.running.is_none()
+                {
+                    return guard.info.clone();
+                }
                 if let Some(ref mut running) = guard.running {
                     if let Ok(Some(code)) = running.child.try_wait() {
                         let tail = stderr_ring
@@ -541,6 +616,12 @@ impl SidecarManager {
             if let Ok(resp) = client.get(&health_url).send().await {
                 if resp.status().is_success() {
                     let mut guard = self.inner.lock().expect("sidecar lock poisoned");
+                    if guard.shutting_down
+                        || guard.stop_epoch != start_epoch
+                        || guard.running.is_none()
+                    {
+                        return guard.info.clone();
+                    }
                     guard.info.status = "running".to_string();
                     guard.info.error = None;
                     tracing::info!(
@@ -554,24 +635,33 @@ impl SidecarManager {
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
 
+        if let Err(info) = self.can_continue_start(start_epoch) {
+            return info;
+        }
         self.stop_locked();
         let tail = stderr_ring
             .lock()
             .map(|v| v.join(" | "))
             .unwrap_or_default();
-        self.record_error_with_context(
-            if tail.is_empty() {
+        let mut guard = self.inner.lock().expect("sidecar lock poisoned");
+        if guard.shutting_down {
+            return guard.info.clone();
+        }
+        guard.info = LocalBridgeInfo {
+            status: "error".to_string(),
+            local_url: setup.local_url,
+            remote_url: setup.remote_url,
+            remote_urls: setup.remote_urls,
+            token: setup.raw_token,
+            server_name: setup.server_name,
+            pairing_uri: setup.pairing_uri,
+            error: Some(if tail.is_empty() {
                 format!("Timed out waiting for local agy-bridge health at {health_url}.")
             } else {
                 format!("Timed out waiting for agy-bridge health: {tail}")
-            },
-            setup.local_url,
-            setup.remote_url,
-            setup.remote_urls,
-            setup.raw_token,
-            setup.server_name,
-            setup.pairing_uri,
-        )
+            }),
+        };
+        guard.info.clone()
     }
 
     pub async fn rotate_token(&self) -> Result<LocalBridgeInfo, String> {
@@ -682,15 +772,20 @@ impl SidecarManager {
         Ok(())
     }
 
-    fn record_error(&self, err: String) -> LocalBridgeInfo {
+    fn record_error_if_epoch(&self, start_epoch: u64, err: String) -> LocalBridgeInfo {
         let mut guard = self.inner.lock().expect("sidecar lock poisoned");
+        if guard.shutting_down || guard.stop_epoch != start_epoch {
+            return guard.info.clone();
+        }
         guard.info.status = "error".to_string();
         guard.info.error = Some(err);
         guard.info.clone()
     }
 
-    fn record_error_with_context(
+    #[allow(clippy::too_many_arguments)]
+    fn record_error_with_context_if_epoch(
         &self,
+        start_epoch: u64,
         err: String,
         local_url: String,
         remote_url: String,
@@ -700,6 +795,9 @@ impl SidecarManager {
         pairing_uri: String,
     ) -> LocalBridgeInfo {
         let mut guard = self.inner.lock().expect("sidecar lock poisoned");
+        if guard.shutting_down || guard.stop_epoch != start_epoch {
+            return guard.info.clone();
+        }
         guard.info = LocalBridgeInfo {
             status: "error".to_string(),
             local_url,
@@ -716,7 +814,7 @@ impl SidecarManager {
 
 impl Drop for SidecarManager {
     fn drop(&mut self) {
-        self.stop_locked();
+        self.shutdown();
     }
 }
 
@@ -750,6 +848,31 @@ fn build_sidecar_command(bin_path: &Path, config_path: &Path, working_dir: &Path
     cmd
 }
 
+fn load_existing_bridge_config(config_path: &Path) -> Result<Option<BridgeConfigYaml>, String> {
+    let raw = match fs::read_to_string(config_path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!(
+                "Failed to read existing {} at {} (refusing to overwrite with defaults): {err}",
+                CONFIG_FILE_NAME,
+                config_path.display()
+            ));
+        }
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let parsed: BridgeConfigYaml = serde_yaml::from_str(&raw).map_err(|err| {
+        format!(
+            "Failed to parse existing {} at {} (refusing to overwrite with defaults): {err}",
+            CONFIG_FILE_NAME,
+            config_path.display()
+        )
+    })?;
+    Ok(Some(parsed))
+}
+
 fn prepare_config_and_token() -> Result<PreparedSidecarSetup, String> {
     let base_dir = app_data_dir()?;
     fs::create_dir_all(&base_dir).map_err(|e| format!("Failed to create app data dir: {e}"))?;
@@ -762,13 +885,7 @@ fn prepare_config_and_token() -> Result<PreparedSidecarSetup, String> {
     fs::create_dir_all(&upload_dir).map_err(|e| format!("Create bridge-uploads failed: {e}"))?;
     fs::create_dir_all(&default_cwd).map_err(|e| format!("Create workspace failed: {e}"))?;
 
-    let existing_cfg: Option<BridgeConfigYaml> = if config_path.exists() {
-        fs::read_to_string(&config_path)
-            .ok()
-            .and_then(|raw| serde_yaml::from_str::<BridgeConfigYaml>(&raw).ok())
-    } else {
-        None
-    };
+    let existing_cfg = load_existing_bridge_config(&config_path)?;
 
     let mut vault = load_vault()?;
     let (raw_token, token_sha256) = match (&vault.local_bridge_token, &existing_cfg) {
@@ -840,7 +957,13 @@ fn prepare_config_and_token() -> Result<PreparedSidecarSetup, String> {
 
     let local_url = format!("http://{local_listen}");
     let remote_url = format!("http://{remote_listen}");
-    let pairing_uri = build_pairing_uri(&cfg.server.name, &remote_url, &raw_token);
+    let server_name = cfg
+        .server
+        .name
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(default_hostname);
+    let pairing_uri = build_pairing_uri(&server_name, &remote_url, &raw_token);
 
     Ok(PreparedSidecarSetup {
         config_path,
@@ -849,7 +972,7 @@ fn prepare_config_and_token() -> Result<PreparedSidecarSetup, String> {
         remote_url,
         remote_urls,
         raw_token,
-        server_name: cfg.server.name,
+        server_name,
         pairing_uri,
     })
 }
@@ -867,7 +990,7 @@ fn build_or_migrate_bridge_config(
 ) -> BridgeConfigYaml {
     let mut cfg = existing_cfg.unwrap_or_else(|| BridgeConfigYaml {
         server: BridgeServerYaml {
-            name: default_hostname(),
+            name: Some(default_hostname()),
             listen: remote_listen.to_string(),
             extra_listen: extra_listen.clone(),
             local_listen: local_listen.to_string(),
@@ -898,8 +1021,15 @@ fn build_or_migrate_bridge_config(
         extra: BTreeMap::new(),
     });
 
-    if cfg.server.name.trim().is_empty() {
-        cfg.server.name = default_hostname();
+    if cfg
+        .server
+        .name
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
+        cfg.server.name = Some(default_hostname());
     }
     cfg.server.listen = remote_listen.to_string();
     cfg.server.extra_listen = extra_listen;
@@ -1238,7 +1368,7 @@ projects:
             vec!["antigravity-cli".to_string()]
         );
         // Existing token, server name, proxy, extra_env, telemetry, and projects MUST be preserved.
-        assert_eq!(migrated.server.name, "My-Win-PC");
+        assert_eq!(migrated.server.name.as_deref(), Some("My-Win-PC"));
         assert_eq!(
             migrated.server.token_sha256,
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -1432,5 +1562,101 @@ future_top_level: "top-keep"
         assert!(validate_safe_user_path(r"C:\Users\Alice\.gemini").is_err());
         assert!(validate_safe_user_path(r"\\.\C:\Users\Alice\.gemini.").is_err());
         assert!(validate_safe_user_path(r"C:\Users\Alice\.gemini:$DATA").is_err());
+    }
+
+    #[test]
+    fn loads_go_valid_yaml_without_server_name_and_preserves_settings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join(CONFIG_FILE_NAME);
+        let go_valid_yaml = r#"
+server:
+  listen: "100.64.0.10:8787"
+  token_sha256: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+proxy:
+  mode: "direct"
+projects:
+  - id: "p1"
+    name: "Repo"
+    path: "C:\\Work\\Repo"
+"#;
+        fs::write(&cfg_path, go_valid_yaml).expect("write go-valid yaml");
+
+        let loaded = load_existing_bridge_config(&cfg_path)
+            .expect("missing server.name must parse cleanly")
+            .expect("existing config should return Some");
+        assert!(loaded.server.name.is_none());
+        assert_eq!(loaded.proxy.mode, "direct");
+        assert_eq!(loaded.projects.len(), 1);
+
+        let migrated = build_or_migrate_bridge_config(
+            Some(loaded),
+            "100.64.0.10:8787",
+            Vec::new(),
+            "127.0.0.1:8791",
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            Path::new("C:\\data"),
+            Path::new("C:\\uploads"),
+            Path::new("C:\\workspace"),
+        );
+        assert!(migrated
+            .server
+            .name
+            .as_deref()
+            .is_some_and(|n| !n.trim().is_empty()));
+        assert_eq!(migrated.proxy.mode, "direct");
+        assert_eq!(migrated.projects.len(), 1);
+    }
+
+    #[test]
+    fn load_existing_bridge_config_refuses_malformed_yaml_without_overwriting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_path = dir.path().join("missing-config.yaml");
+        assert!(load_existing_bridge_config(&missing_path)
+            .expect("missing file initializes defaults")
+            .is_none());
+
+        let blank_path = dir.path().join("blank-config.yaml");
+        fs::write(&blank_path, "   \n\t\n").expect("write blank file");
+        assert!(load_existing_bridge_config(&blank_path)
+            .expect("whitespace-only file initializes defaults")
+            .is_none());
+
+        let corrupt_path = dir.path().join(CONFIG_FILE_NAME);
+        let corrupt_bytes = b"server:\n  listen: [unterminated\nprojects: : invalid\n";
+        fs::write(&corrupt_path, corrupt_bytes).expect("write malformed yaml");
+        let err = load_existing_bridge_config(&corrupt_path)
+            .expect_err("malformed existing bridge-config.yaml must return Err");
+        assert!(err.contains(CONFIG_FILE_NAME));
+        assert_eq!(
+            fs::read(&corrupt_path).expect("read back malformed yaml"),
+            corrupt_bytes
+        );
+    }
+
+    #[test]
+    fn sidecar_shutdown_invalidates_racing_start_epoch() {
+        let mgr = SidecarManager::new(Arc::new(Mutex::new(())));
+        let epoch = mgr
+            .begin_start_attempt()
+            .expect("initial start attempt should obtain epoch");
+        assert!(mgr.can_continue_start(epoch).is_ok());
+
+        // Concurrent shutdown during startup must invalidate the captured start epoch and block further starts.
+        mgr.shutdown();
+        let aborted = mgr
+            .can_continue_start(epoch)
+            .expect_err("shutdown must invalidate in-flight start epoch");
+        assert_eq!(aborted.status, "stopped");
+
+        // Error recording from the superseded attempt must not clobber stopped status.
+        let after_err = mgr.record_error_if_epoch(epoch, "late error".to_string());
+        assert_eq!(after_err.status, "stopped");
+        assert!(after_err.error.is_none());
+
+        // Subsequent start attempts after shutdown are refused cleanly.
+        let refused = mgr
+            .begin_start_attempt()
+            .expect_err("start after shutdown must be refused");
+        assert_eq!(refused.status, "stopped");
     }
 }

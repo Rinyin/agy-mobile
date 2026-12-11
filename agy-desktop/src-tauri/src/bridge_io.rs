@@ -393,42 +393,27 @@ impl WsManager {
             other => return Err(format!("Unsupported WebSocket scheme {other:?}")),
         }
 
-        let generation = self.next_gen.fetch_add(1, Ordering::SeqCst);
-        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
-
-        // Cancel any previous connection for this server_id
-        {
-            let mut map = self.conns.lock().expect("ws map poisoned");
-            if let Some(mut old) = map.remove(&server_id) {
-                if let Some(tx) = old.cancel_tx.take() {
-                    let _ = tx.send(());
-                }
-            }
-            map.insert(
-                server_id.clone(),
-                ActiveWsConnection {
-                    generation,
-                    cancel_tx: Some(cancel_tx),
-                },
-            );
-        }
+        let (generation, mut cancel_rx) = self.register_connection(&server_id);
 
         let manager = std::sync::Arc::clone(self);
         let token = req.token.trim().to_string();
 
         tauri::async_runtime::spawn(async move {
-            emit_ws_state(&app, &server_id, "connecting", None);
+            if !manager.emit_ws_state_if_current(&app, &server_id, generation, "connecting", None) {
+                return;
+            }
 
             let mut client_req = match ws_url.as_str().into_client_request() {
                 Ok(r) => r,
                 Err(err) => {
-                    manager.finish_if_current(&server_id, generation);
-                    emit_ws_state(
-                        &app,
-                        &server_id,
-                        "error",
-                        Some(format!("Invalid WS request: {err}")),
-                    );
+                    manager.finish_and_run_if_current(&server_id, generation, || {
+                        emit_ws_state(
+                            &app,
+                            &server_id,
+                            "error",
+                            Some(format!("Invalid WS request: {err}")),
+                        );
+                    });
                     return;
                 }
             };
@@ -439,14 +424,14 @@ impl WsManager {
                         client_req.headers_mut().insert("Authorization", val);
                     }
                     Err(_) => {
-                        if manager.finish_if_current(&server_id, generation) {
+                        manager.finish_and_run_if_current(&server_id, generation, || {
                             emit_ws_state(
                                 &app,
                                 &server_id,
                                 "error",
                                 Some("Invalid WebSocket Authorization header.".to_string()),
                             );
-                        }
+                        });
                         return;
                     }
                 }
@@ -456,6 +441,7 @@ impl WsManager {
             // bypasses Windows HTTP system proxy for ultra-low-latency LAN & Tailscale streaming.
             let connect_fut = tokio_tungstenite::connect_async_with_config(client_req, None, true);
             let ws_stream = tokio::select! {
+                biased;
                 _ = &mut cancel_rx => {
                     return;
                 }
@@ -463,25 +449,24 @@ impl WsManager {
                     match res {
                         Ok(Ok((stream, _resp))) => stream,
                         Ok(Err(err)) => {
-                            if manager.finish_if_current(&server_id, generation) {
+                            manager.finish_and_run_if_current(&server_id, generation, || {
                                 emit_ws_state(&app, &server_id, "error", Some(format!("WebSocket connect failed: {err}")));
-                            }
+                            });
                             return;
                         }
                         Err(_) => {
-                            if manager.finish_if_current(&server_id, generation) {
+                            manager.finish_and_run_if_current(&server_id, generation, || {
                                 emit_ws_state(&app, &server_id, "error", Some("WebSocket connect timed out.".to_string()));
-                            }
+                            });
                             return;
                         }
                     }
                 }
             };
 
-            if !manager.is_current(&server_id, generation) {
+            if !manager.emit_ws_state_if_current(&app, &server_id, generation, "connected", None) {
                 return;
             }
-            emit_ws_state(&app, &server_id, "connected", None);
 
             let (mut write, mut read) = ws_stream.split();
             let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
@@ -493,11 +478,15 @@ impl WsManager {
 
             loop {
                 tokio::select! {
+                    biased;
                     _ = &mut cancel_rx => {
                         let _ = write.send(Message::Close(None)).await;
                         break;
                     }
                     _ = ping_interval.tick() => {
+                        if !manager.is_current(&server_id, generation) {
+                            break;
+                        }
                         if let Err(err) = write.send(Message::Ping(Vec::new().into())).await {
                             close_error = Some(format!("WebSocket ping failed: {err}"));
                             break;
@@ -506,27 +495,22 @@ impl WsManager {
                     maybe_msg = read.next() => {
                         match maybe_msg {
                             Some(Ok(Message::Text(text))) => {
-                                let _ = app.emit(
-                                    "bridge-ws-event",
-                                    BridgeWsEventPayload {
-                                        server_id: server_id.clone(),
-                                        data: text.to_string(),
-                                    },
-                                );
+                                if !manager.emit_ws_event_if_current(&app, &server_id, generation, text.to_string()) {
+                                    break;
+                                }
                             }
                             Some(Ok(Message::Ping(payload))) => {
+                                if !manager.is_current(&server_id, generation) {
+                                    break;
+                                }
                                 let _ = write.send(Message::Pong(payload)).await;
                             }
                             Some(Ok(Message::Pong(_))) => {}
                             Some(Ok(Message::Binary(bin))) => {
                                 if let Ok(text) = String::from_utf8(bin.to_vec()) {
-                                    let _ = app.emit(
-                                        "bridge-ws-event",
-                                        BridgeWsEventPayload {
-                                            server_id: server_id.clone(),
-                                            data: text,
-                                        },
-                                    );
+                                    if !manager.emit_ws_event_if_current(&app, &server_id, generation, text) {
+                                        break;
+                                    }
                                 }
                             }
                             Some(Ok(msg @ Message::Close(_))) => {
@@ -549,7 +533,7 @@ impl WsManager {
                 }
             }
 
-            if manager.finish_if_current(&server_id, generation) {
+            manager.finish_and_run_if_current(&server_id, generation, || {
                 if let Some(err) = close_error {
                     emit_ws_state(&app, &server_id, "error", Some(err));
                 } else {
@@ -562,7 +546,7 @@ impl WsManager {
                         close_reason,
                     );
                 }
-            }
+            });
         });
 
         Ok(())
@@ -590,6 +574,72 @@ impl WsManager {
         }
     }
 
+    fn register_connection(&self, server_id: &str) -> (u64, oneshot::Receiver<()>) {
+        let generation = self.next_gen.fetch_add(1, Ordering::SeqCst);
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+
+        // Cancel any previous connection for this server_id
+        let mut map = self.conns.lock().expect("ws map poisoned");
+        if let Some(mut old) = map.remove(server_id) {
+            if let Some(tx) = old.cancel_tx.take() {
+                let _ = tx.send(());
+            }
+        }
+        map.insert(
+            server_id.to_string(),
+            ActiveWsConnection {
+                generation,
+                cancel_tx: Some(cancel_tx),
+            },
+        );
+        (generation, cancel_rx)
+    }
+
+    fn run_if_current<F: FnOnce()>(&self, server_id: &str, generation: u64, f: F) -> bool {
+        let map = self.conns.lock().expect("ws map poisoned");
+        if map
+            .get(server_id)
+            .map(|c| c.generation == generation)
+            .unwrap_or(false)
+        {
+            f();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn emit_ws_event_if_current(
+        &self,
+        app: &AppHandle,
+        server_id: &str,
+        generation: u64,
+        data: String,
+    ) -> bool {
+        self.run_if_current(server_id, generation, || {
+            let _ = app.emit(
+                "bridge-ws-event",
+                BridgeWsEventPayload {
+                    server_id: server_id.to_string(),
+                    data,
+                },
+            );
+        })
+    }
+
+    fn emit_ws_state_if_current(
+        &self,
+        app: &AppHandle,
+        server_id: &str,
+        generation: u64,
+        state: &str,
+        error: Option<String>,
+    ) -> bool {
+        self.run_if_current(server_id, generation, || {
+            emit_ws_state(app, server_id, state, error);
+        })
+    }
+
     fn is_current(&self, server_id: &str, generation: u64) -> bool {
         let map = self.conns.lock().expect("ws map poisoned");
         map.get(server_id)
@@ -597,7 +647,12 @@ impl WsManager {
             .unwrap_or(false)
     }
 
-    fn finish_if_current(&self, server_id: &str, generation: u64) -> bool {
+    fn finish_and_run_if_current<F: FnOnce()>(
+        &self,
+        server_id: &str,
+        generation: u64,
+        f: F,
+    ) -> bool {
         let mut map = self.conns.lock().expect("ws map poisoned");
         if map
             .get(server_id)
@@ -605,6 +660,7 @@ impl WsManager {
             .unwrap_or(false)
         {
             map.remove(server_id);
+            f();
             true
         } else {
             false
@@ -872,5 +928,41 @@ mod tests {
         let plain_json = serde_json::to_value(&plain).expect("serialize plain payload");
         assert!(plain_json.get("code").is_none());
         assert!(plain_json.get("reason").is_none());
+    }
+
+    #[test]
+    fn ws_manager_generation_fence_suppresses_stale_emissions_and_disconnects() {
+        let mgr = WsManager::new();
+        let (gen1, mut cancel1) = mgr.register_connection("srv-1");
+        assert!(mgr.is_current("srv-1", gen1));
+
+        let mut emitted: Vec<&str> = Vec::new();
+        assert!(mgr.run_if_current("srv-1", gen1, || emitted.push("gen1-frame")));
+
+        // Replacing srv-1 cancels gen1 and advances active generation to gen2.
+        let (gen2, _cancel2) = mgr.register_connection("srv-1");
+        assert!(gen2 > gen1);
+        assert!(cancel1.try_recv().is_ok());
+        assert!(!mgr.is_current("srv-1", gen1));
+        assert!(mgr.is_current("srv-1", gen2));
+
+        // Stale gen1 frame and terminal disconnect MUST be suppressed without removing gen2.
+        assert!(!mgr.run_if_current("srv-1", gen1, || emitted.push("stale-gen1-frame")));
+        assert!(!mgr.finish_and_run_if_current("srv-1", gen1, || {
+            emitted.push("stale-gen1-disconnect")
+        }));
+        assert!(mgr.is_current("srv-1", gen2));
+
+        // Active gen2 emits and finishes cleanly once.
+        assert!(mgr.run_if_current("srv-1", gen2, || emitted.push("gen2-frame")));
+        assert!(mgr.finish_and_run_if_current("srv-1", gen2, || {
+            emitted.push("gen2-disconnect")
+        }));
+        assert!(!mgr.is_current("srv-1", gen2));
+        assert!(!mgr.finish_and_run_if_current("srv-1", gen2, || {
+            emitted.push("gen2-dup-disconnect")
+        }));
+
+        assert_eq!(emitted, vec!["gen1-frame", "gen2-frame", "gen2-disconnect"]);
     }
 }
