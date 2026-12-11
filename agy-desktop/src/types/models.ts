@@ -192,6 +192,12 @@ export interface RecentModelConfig {
   thinking_level?: string;
 }
 
+export interface SessionConfigTemplate {
+  config_options?: ConfigOption[];
+  modes?: ModeOption[];
+  current_mode_id?: string | null;
+}
+
 export interface WarmPoolSlotStatus {
   pool: string;
   project_id: string;
@@ -231,6 +237,7 @@ export interface ServerInfo {
   remote_listen?: string;
   proxy?: ProxyStatus | null;
   recent_config?: RecentModelConfig | null;
+  config_template?: SessionConfigTemplate | null;
   warm_pool?: WarmPoolStatus;
 }
 

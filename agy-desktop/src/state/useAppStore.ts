@@ -155,6 +155,8 @@ export const PROJECT_FILTER_ALL = '__all__';
 export const PROJECT_FILTER_NONE = '__none__';
 export const LAST_PROJECT_STORAGE_KEY = 'agy-desktop-last-project-v1';
 export const LAST_MODEL_CONFIG_STORAGE_KEY = 'agy-desktop-last-model-config-v1';
+export const CONFIG_TEMPLATE_STORAGE_KEY = 'tern:config-template:v1';
+export const MAX_PERSISTED_CONFIG_TEMPLATES = 20;
 export const DRAFT_PREWARM_DEBOUNCE_MS = 300;
 
 export const MODEL_CONFIG_KEYS = ['model'] as const;
@@ -213,23 +215,25 @@ export function applyRecentConfigToTemplate(
   const nextOptions = template.config_options.map((opt) => {
     const idLow = (opt.id || '').toLowerCase();
     const catLow = (opt.category || '').toLowerCase();
-    if (
-      recent?.model &&
-      (MODEL_CONFIG_KEYS as readonly string[]).some((k) => k === idLow || k === catLow)
-    ) {
-      const matched = matchConfigOptionValue(opt, recent.model);
-      if (matched) {
-        return { ...opt, current_value: matched };
+    if ((MODEL_CONFIG_KEYS as readonly string[]).some((k) => k === idLow || k === catLow)) {
+      const matchedRecent = recent?.model ? matchConfigOptionValue(opt, recent.model) : null;
+      if (matchedRecent) {
+        return { ...opt, current_value: matchedRecent };
       }
+      const matchedCurrent = matchConfigOptionValue(opt, opt.current_value);
+      const fallbackValue = matchedCurrent ?? opt.options[0]?.value ?? '';
+      return fallbackValue !== opt.current_value ? { ...opt, current_value: fallbackValue } : opt;
     }
-    if (
-      recent?.thinking_level &&
-      (THINKING_CONFIG_KEYS as readonly string[]).some((k) => k === idLow || k === catLow)
-    ) {
-      const matched = matchConfigOptionValue(opt, recent.thinking_level);
-      if (matched) {
-        return { ...opt, current_value: matched };
+    if ((THINKING_CONFIG_KEYS as readonly string[]).some((k) => k === idLow || k === catLow)) {
+      const matchedRecent = recent?.thinking_level
+        ? matchConfigOptionValue(opt, recent.thinking_level)
+        : null;
+      if (matchedRecent) {
+        return { ...opt, current_value: matchedRecent };
       }
+      const matchedCurrent = matchConfigOptionValue(opt, opt.current_value);
+      const fallbackValue = matchedCurrent ?? opt.options[0]?.value ?? '';
+      return fallbackValue !== opt.current_value ? { ...opt, current_value: fallbackValue } : opt;
     }
     return opt;
   });
@@ -237,6 +241,191 @@ export function applyRecentConfigToTemplate(
     ...template,
     config_options: nextOptions,
   };
+}
+
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
+export function normalizeConfigTemplate(raw: unknown): SessionConfigOptions | null {
+  if (!isPlainRecord(raw)) return null;
+
+  const rawConfigs = raw.config_options ?? raw.configOptions;
+  if (rawConfigs !== undefined && rawConfigs !== null && !Array.isArray(rawConfigs)) {
+    return null;
+  }
+
+  const config_options: ConfigOption[] = [];
+  if (Array.isArray(rawConfigs)) {
+    for (const entry of rawConfigs) {
+      if (!isPlainRecord(entry)) continue;
+      const rawId = entry.id ?? entry.config_id ?? entry.configId;
+      const id = typeof rawId === 'string' ? rawId.trim() : '';
+      if (!id) continue;
+      const rawChoices = entry.options ?? entry.values ?? entry.choices;
+      if (rawChoices !== undefined && rawChoices !== null && !Array.isArray(rawChoices)) {
+        continue;
+      }
+      const options: ConfigOption['options'] = [];
+      if (Array.isArray(rawChoices)) {
+        for (const choice of rawChoices) {
+          if (!isPlainRecord(choice)) continue;
+          const rawVal = choice.value ?? choice.id;
+          const value = typeof rawVal === 'string' ? rawVal.trim() : '';
+          if (!value) continue;
+          const rawLabel = choice.label ?? choice.name;
+          const label = typeof rawLabel === 'string' && rawLabel.trim() ? rawLabel : value;
+          const description = typeof choice.description === 'string' ? choice.description : '';
+          options.push({ value, label, description });
+        }
+      }
+      const rawName = entry.name ?? entry.label;
+      const name = typeof rawName === 'string' && rawName.trim() ? rawName : id;
+      const category = typeof entry.category === 'string' ? entry.category : '';
+      const rawCurrent = entry.current_value ?? entry.currentValue ?? entry.value;
+      const current_value = typeof rawCurrent === 'string' ? rawCurrent : '';
+      config_options.push({ id, name, category, current_value, options });
+    }
+  }
+
+  const rawCurrentMode = raw.current_mode_id ?? raw.currentModeId ?? raw.current_mode;
+  if (
+    rawCurrentMode !== undefined &&
+    rawCurrentMode !== null &&
+    typeof rawCurrentMode !== 'string'
+  ) {
+    return null;
+  }
+  let currentModeId: string | null =
+    typeof rawCurrentMode === 'string' && rawCurrentMode.trim() ? rawCurrentMode.trim() : null;
+
+  const modesRaw = raw.modes ?? raw.availableModes ?? raw.available_modes;
+  let modesSource: unknown[] | null = null;
+  if (modesRaw === undefined || modesRaw === null) {
+    modesSource = [];
+  } else if (Array.isArray(modesRaw)) {
+    modesSource = modesRaw;
+  } else if (isPlainRecord(modesRaw)) {
+    const avail = modesRaw.availableModes ?? modesRaw.available_modes ?? modesRaw.modes;
+    if (!Array.isArray(avail)) return null;
+    modesSource = avail;
+    if (!currentModeId) {
+      const m = modesRaw.currentModeId ?? modesRaw.current_mode_id;
+      if (typeof m === 'string' && m.trim()) currentModeId = m.trim();
+    }
+  } else {
+    return null;
+  }
+
+  const modes: SessionConfigOptions['modes'] = [];
+  for (const item of modesSource) {
+    if (!isPlainRecord(item)) continue;
+    const rawId = item.id ?? item.mode_id ?? item.modeId;
+    const id = typeof rawId === 'string' ? rawId.trim() : '';
+    if (!id) continue;
+    const rawName = item.name ?? item.label;
+    const name = typeof rawName === 'string' && rawName.trim() ? rawName : id;
+    const description = typeof item.description === 'string' ? item.description : '';
+    modes.push({ id, name, description });
+  }
+
+  const modeCfg = config_options.find(
+    (c) => c.category.toLowerCase() === 'mode' || c.id.toLowerCase() === 'mode'
+  );
+  if (modes.length === 0 && modeCfg && modeCfg.options.length > 0) {
+    for (const o of modeCfg.options) {
+      modes.push({ id: o.value, name: o.label, description: o.description });
+    }
+  }
+  if (!currentModeId && modeCfg?.current_value?.trim()) {
+    currentModeId = modeCfg.current_value.trim();
+  }
+  if (
+    currentModeId &&
+    ['bypass', 'allow-all', 'auto_approve_all'].includes(currentModeId.toLowerCase())
+  ) {
+    currentModeId = null;
+  }
+
+  if (config_options.length === 0 && modes.length === 0) {
+    return null;
+  }
+
+  return {
+    config_options,
+    modes,
+    current_mode_id: currentModeId,
+  };
+}
+
+function capConfigTemplateMap(
+  map: Record<string, SessionConfigOptions>
+): Record<string, SessionConfigOptions> {
+  const entries = Object.entries(map);
+  if (entries.length <= MAX_PERSISTED_CONFIG_TEMPLATES) return map;
+  const trimmed: Record<string, SessionConfigOptions> = {};
+  for (const [k, v] of entries.slice(-MAX_PERSISTED_CONFIG_TEMPLATES)) {
+    trimmed[k] = v;
+  }
+  return trimmed;
+}
+
+function areConfigTemplatesEqual(
+  a: SessionConfigOptions | undefined,
+  b: SessionConfigOptions
+): boolean {
+  if (!a) return false;
+  if (a === b) return true;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+export function loadConfigTemplateByServer(): Record<string, SessionConfigOptions> {
+  if (typeof window === 'undefined' || !window.localStorage) return {};
+  try {
+    const raw = window.localStorage.getItem(CONFIG_TEMPLATE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isPlainRecord(parsed)) return {};
+    const validEntries: [string, SessionConfigOptions][] = [];
+    for (const [k, v] of Object.entries(parsed)) {
+      const serverId = k.trim();
+      if (!serverId) continue;
+      const normalized = normalizeConfigTemplate(v);
+      if (normalized) {
+        validEntries.push([serverId, normalized]);
+      }
+    }
+    const out: Record<string, SessionConfigOptions> = {};
+    for (const [k, v] of validEntries.slice(-MAX_PERSISTED_CONFIG_TEMPLATES)) {
+      out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveConfigTemplateByServer(map: Record<string, SessionConfigOptions>): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const sanitized: Record<string, SessionConfigOptions> = {};
+    for (const [k, v] of Object.entries(map)) {
+      const serverId = k.trim();
+      if (!serverId) continue;
+      const normalized = normalizeConfigTemplate(v);
+      if (normalized) {
+        sanitized[serverId] = normalized;
+      }
+    }
+    const capped = capConfigTemplateMap(sanitized);
+    if (Object.keys(capped).length === 0) {
+      window.localStorage.removeItem(CONFIG_TEMPLATE_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(CONFIG_TEMPLATE_STORAGE_KEY, JSON.stringify(capped));
+    }
+  } catch {
+    // ignore storage quota / privacy errors
+  }
 }
 
 export function loadLastModelConfigByServer(): Record<string, RecentModelConfig> {
@@ -1444,6 +1633,7 @@ export const useAppStore = create<AppState>((set, get) => {
       set((s) => {
         const shouldActivate =
           s.activeServerId === serverId && (!initialOptimistic || s.activeSessionId === null);
+        const nextTemplates = persistConfigTemplate(serverId, finalConfig, s.configTemplateByServer);
         return {
           lastProjectByServer: nextLast,
           draftProjectId: toDraftProjectValue(finalSession?.project_id ?? normalizedProjectId),
@@ -1469,13 +1659,8 @@ export const useAppStore = create<AppState>((set, get) => {
             [key]: promotedChatItems ?? s.chatItemsBySession[key] ?? [],
           },
           configBySession: { ...s.configBySession, [key]: finalConfig },
-          ...(finalConfig.config_options.length > 0
-            ? {
-                configTemplateByServer: {
-                  ...s.configTemplateByServer,
-                  [serverId]: finalConfig,
-                },
-              }
+          ...(nextTemplates !== s.configTemplateByServer
+            ? { configTemplateByServer: nextTemplates }
             : {}),
           commandsBySession: { ...s.commandsBySession, [key]: finalCommands },
         };
@@ -1522,6 +1707,58 @@ export const useAppStore = create<AppState>((set, get) => {
     };
     const nextMap = { ...prevMap, [serverId]: nextEntry };
     saveLastModelConfigByServer(nextMap);
+    return nextMap;
+  };
+
+  const persistConfigTemplate = (
+    serverId: string,
+    rawTemplate: unknown,
+    baseMap?: Record<string, SessionConfigOptions>
+  ): Record<string, SessionConfigOptions> => {
+    const prevMap = baseMap ?? get().configTemplateByServer;
+    const cleanId = serverId.trim();
+    if (!cleanId) return prevMap;
+    const normalized = normalizeConfigTemplate(rawTemplate);
+    if (!normalized) return prevMap;
+    if (areConfigTemplatesEqual(prevMap[cleanId], normalized)) {
+      return prevMap;
+    }
+    const nextMap: Record<string, SessionConfigOptions> = {};
+    for (const [k, v] of Object.entries(prevMap)) {
+      if (k !== cleanId) nextMap[k] = v;
+    }
+    nextMap[cleanId] = normalized;
+    const capped = capConfigTemplateMap(nextMap);
+    if (!get().demoMode) {
+      saveConfigTemplateByServer(capped);
+    }
+    return capped;
+  };
+
+  const pruneConfigTemplate = (
+    serverId: string,
+    baseMap?: Record<string, SessionConfigOptions>
+  ): Record<string, SessionConfigOptions> => {
+    const prevMap = baseMap ?? get().configTemplateByServer;
+    const cleanId = serverId.trim();
+    if (!cleanId) return prevMap;
+    const hasInMemory = cleanId in prevMap;
+    let nextMap = prevMap;
+    if (hasInMemory) {
+      nextMap = { ...prevMap };
+      delete nextMap[cleanId];
+    }
+    if (!get().demoMode) {
+      if (hasInMemory) {
+        saveConfigTemplateByServer(nextMap);
+      } else {
+        const persisted = loadConfigTemplateByServer();
+        if (cleanId in persisted) {
+          delete persisted[cleanId];
+          saveConfigTemplateByServer(persisted);
+        }
+      }
+    }
     return nextMap;
   };
 
@@ -2143,12 +2380,17 @@ export const useAppStore = create<AppState>((set, get) => {
         nextItems[key] = snap.items;
         if (snap.latestConfig) {
           nextConfigs[key] = snap.latestConfig;
-          if (snap.latestConfig.config_options.length > 0 && srvId) {
-            if (!templatesChanged) {
-              nextTemplates = { ...nextTemplates };
+          if (srvId) {
+            const normalizedTpl = normalizeConfigTemplate(snap.latestConfig);
+            if (normalizedTpl && !areConfigTemplatesEqual(nextTemplates[srvId], normalizedTpl)) {
+              const updated: Record<string, SessionConfigOptions> = {};
+              for (const [k, v] of Object.entries(nextTemplates)) {
+                if (k !== srvId) updated[k] = v;
+              }
+              updated[srvId] = normalizedTpl;
+              nextTemplates = capConfigTemplateMap(updated);
               templatesChanged = true;
             }
-            nextTemplates[srvId] = snap.latestConfig;
           }
         }
         if (snap.latestCommands) nextCommands[key] = snap.latestCommands;
@@ -2172,6 +2414,9 @@ export const useAppStore = create<AppState>((set, get) => {
       patch.configBySession = nextConfigs;
       if (templatesChanged) {
         patch.configTemplateByServer = nextTemplates;
+        if (!state.demoMode) {
+          saveConfigTemplateByServer(nextTemplates);
+        }
       }
       patch.commandsBySession = nextCommands;
       patch.contextUsageBySession = nextUsage;
@@ -2400,7 +2645,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
     lastProjectByServer: loadLastProjectByServer(),
     lastModelConfigByServer: loadLastModelConfigByServer(),
-    configTemplateByServer: {},
+    configTemplateByServer: loadConfigTemplateByServer(),
     draftProjectId: PROJECT_FILTER_NONE,
     draftProjectManuallySelected: false,
     draftModelManuallySelected: false,
@@ -2477,6 +2722,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const demo = tauri.isDemoMode();
       const persistedLastProject = loadLastProjectByServer();
       const persistedLastModelConfig = loadLastModelConfigByServer();
+      const persistedConfigTemplates = loadConfigTemplateByServer();
       const prefs = await tauri.getAppPreferences();
       const urlTheme =
         typeof window !== 'undefined'
@@ -2496,6 +2742,7 @@ export const useAppStore = create<AppState>((set, get) => {
         resolvedTheme: resolved,
         lastProjectByServer: persistedLastProject,
         lastModelConfigByServer: persistedLastModelConfig,
+        configTemplateByServer: persistedConfigTemplates,
       });
 
       // Listen for system color-scheme changes
@@ -3066,6 +3313,9 @@ export const useAppStore = create<AppState>((set, get) => {
                 s.lastModelConfigByServer
               )
             : s.lastModelConfigByServer;
+          const nextConfigTemplates = info.config_template
+            ? persistConfigTemplate(serverId, info.config_template, s.configTemplateByServer)
+            : s.configTemplateByServer;
           return {
             servers: s.servers.map((srv) =>
               srv.id === serverId
@@ -3085,6 +3335,9 @@ export const useAppStore = create<AppState>((set, get) => {
             metricsBySession: metrics,
             ...(nextLastModelConfig !== s.lastModelConfigByServer
               ? { lastModelConfigByServer: nextLastModelConfig }
+              : {}),
+            ...(nextConfigTemplates !== s.configTemplateByServer
+              ? { configTemplateByServer: nextConfigTemplates }
               : {}),
             pendingPermissions: [
               ...s.pendingPermissions.filter((p) => p.server_id !== serverId),
@@ -3309,11 +3562,17 @@ export const useAppStore = create<AppState>((set, get) => {
         await tauri.bridgeWsDisconnect(serverId).catch(() => {});
         await tauri.deleteRemoteServer(serverId);
       }
-      set((s) => ({
-        servers: s.servers.filter((x) => x.id !== serverId),
-        activeServerId: s.activeServerId === serverId ? 'local' : s.activeServerId,
-        pendingPermissions: s.pendingPermissions.filter((p) => p.server_id !== serverId),
-      }));
+      set((s) => {
+        const nextTemplates = pruneConfigTemplate(serverId, s.configTemplateByServer);
+        return {
+          servers: s.servers.filter((x) => x.id !== serverId),
+          activeServerId: s.activeServerId === serverId ? 'local' : s.activeServerId,
+          pendingPermissions: s.pendingPermissions.filter((p) => p.server_id !== serverId),
+          ...(nextTemplates !== s.configTemplateByServer
+            ? { configTemplateByServer: nextTemplates }
+            : {}),
+        };
+      });
       get().pushToast({ kind: 'info', title: 'Removed remote server' });
     },
 
@@ -3960,7 +4219,9 @@ export const useAppStore = create<AppState>((set, get) => {
           : null;
 
         const resolvedConfig = snap.latestConfig ?? activated.config;
-        set((s) => ({
+        set((s) => {
+          const nextTemplates = persistConfigTemplate(serverId, resolvedConfig, s.configTemplateByServer);
+          return {
           lastProjectByServer: nextLast,
           ...(!opts?.asChildOf && normalizedSess
             ? {
@@ -3984,13 +4245,8 @@ export const useAppStore = create<AppState>((set, get) => {
             ...s.configBySession,
             [key]: resolvedConfig,
           },
-          ...(resolvedConfig.config_options.length > 0
-            ? {
-                configTemplateByServer: {
-                  ...s.configTemplateByServer,
-                  [serverId]: resolvedConfig,
-                },
-              }
+          ...(nextTemplates !== s.configTemplateByServer
+            ? { configTemplateByServer: nextTemplates }
             : {}),
           commandsBySession: {
             ...s.commandsBySession,
@@ -4015,7 +4271,8 @@ export const useAppStore = create<AppState>((set, get) => {
             ...s.queuedPromptsBySession,
             [key]: actRes.queued_prompts,
           },
-        }));
+          };
+        });
 
         void get().refreshSessionBranches(serverId, sessionId);
 
@@ -4356,16 +4613,17 @@ export const useAppStore = create<AppState>((set, get) => {
                 thinking_level: persistedThinking,
               })
             : get().lastModelConfigByServer;
-        set((s) => ({
+        set((s) => {
+          const nextTemplates = persistConfigTemplate(
+            activeServerId,
+            res.config,
+            s.configTemplateByServer
+          );
+          return {
           lastModelConfigByServer: nextLastModelConfig,
           configBySession: { ...s.configBySession, [key]: res.config },
-          ...(res.config.config_options.length > 0
-            ? {
-                configTemplateByServer: {
-                  ...s.configTemplateByServer,
-                  [activeServerId]: res.config,
-                },
-              }
+          ...(nextTemplates !== s.configTemplateByServer
+            ? { configTemplateByServer: nextTemplates }
             : {}),
           sessionsByServer: res.session
             ? {
@@ -4395,7 +4653,8 @@ export const useAppStore = create<AppState>((set, get) => {
                   (p) => !(p.server_id === activeServerId && p.session_id === activeSessionId)
                 )
               : s.pendingPermissions,
-        }));
+          };
+        });
         if (finalAutoApprove === true) {
           syncTrayFromState(get());
         }

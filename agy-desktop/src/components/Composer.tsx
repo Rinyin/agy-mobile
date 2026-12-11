@@ -1249,7 +1249,7 @@ export function Composer() {
       activeSession?.mode === 'bypass' ||
       config?.current_mode_id === 'bypass'
     : draftAutoApproveAll || draftMode === 'bypass' || draftMode === 'auto_approve_all';
-  const currentModeId = isBypassActive
+  const rawModeId = isBypassActive
     ? 'bypass'
     : activeSessionId
       ? config?.current_mode_id || activeSession?.mode || 'default'
@@ -1272,7 +1272,8 @@ export function Composer() {
   }, [modes]);
 
   const activeModeObj =
-    modeOptions.find((m) => m.id === currentModeId) ?? modeOptions[0];
+    modeOptions.find((m) => m.id === rawModeId) ?? modeOptions[0];
+  const currentModeId = activeModeObj?.id ?? rawModeId;
   const activeModeDisplay = formatModeLabel(currentModeId, activeModeObj?.name || '默认');
 
   const activeModelChoice = modelOption?.options.find(
@@ -2122,7 +2123,9 @@ export function Composer() {
                     <span className="truncate font-normal text-[var(--ink-secondary)]">
                       {activeModelChoice?.label ||
                         activeSession?.model ||
-                        recentModelConfig?.model ||
+                        (modelOption && modelOption.options.length > 0
+                          ? modelOption.options[0].label
+                          : recentModelConfig?.model) ||
                         'Model'}
                     </span>
                     {activeThinkingChoice && (
