@@ -115,10 +115,10 @@ class Wave2MobileParityTest {
         assertTrue(diff.left.any { !it.changed && it.text.contains("val ") })
 
         val lines = listOf(
-            DiffLine(DiffLineType.CONTEXT, "fun main() {"),
-            DiffLine(DiffLineType.DELETE, "    val oldVal = 1"),
-            DiffLine(DiffLineType.ADD, "    val newVal = 2"),
-            DiffLine(DiffLineType.CONTEXT, "}")
+            DiffLine(DiffLineType.CONTEXT, 1, 1, "fun main() {"),
+            DiffLine(DiffLineType.DELETE, 2, null, "    val oldVal = 1"),
+            DiffLine(DiffLineType.ADD, null, 2, "    val newVal = 2"),
+            DiffLine(DiffLineType.CONTEXT, 3, 3, "}")
         )
         val blockDiffs = WordDiff.computeLineBlockWordDiffs(lines)
         assertEquals(setOf(1, 2), blockDiffs.keys)
@@ -572,7 +572,7 @@ class Wave2MobileParityTest {
         assertNotNull(FileLinkResolver.validateProjectRegistrationPath("~/.gemini"))
         assertNotNull(FileLinkResolver.validateProjectRegistrationPath("/home/user/.gemini/antigravity"))
         assertNotNull(FileLinkResolver.validateProjectRegistrationPath("""C:\Users\dev\.gemini."""))
-        assertNotNull(FileLinkResolver.validateProjectRegistrationPath("""C:\Users\dev\.gemini :$DATA"""))
+        assertNotNull(FileLinkResolver.validateProjectRegistrationPath("C:\\Users\\dev\\.gemini :\$DATA"))
         assertNotNull(FileLinkResolver.validateProjectRegistrationPath("/tmp/%2egemini/sub"))
 
         assertNull(FileLinkResolver.validateProjectRegistrationPath("/home/dev/agy-mobile"))

@@ -1324,17 +1324,19 @@ private fun FloatingTopOverlay(
 
         // Top-Right Floating Controls: optional calm overflow menu in active CHAT + primary New Session / Back ball
         val isSecondaryTab = uiState.servers.isNotEmpty() && uiState.selectedTab != WorkspaceTab.CHAT
-        val activeSession = uiState.activeSession
-        val showChatOverflow = uiState.servers.isNotEmpty() &&
-            uiState.selectedTab == WorkspaceTab.CHAT &&
-            activeSession != null
+        val activeChatSession = if (uiState.servers.isNotEmpty() && uiState.selectedTab == WorkspaceTab.CHAT) {
+            uiState.activeSession
+        } else {
+            null
+        }
 
         Row(
             modifier = Modifier.align(Alignment.CenterEnd),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            if (showChatOverflow && activeSession != null) {
+            if (activeChatSession != null) {
+                val activeSession = activeChatSession
                 Box {
                     Surface(
                         shape = CircleShape,

@@ -573,7 +573,7 @@ class AgyMainViewModel(
                     scheduleMarkSessionReadIfNeeded(serverId, nextSessionObj)
                 } else if (nextSession != null) {
                     scheduleMarkSessionReadIfNeeded(serverId, nextSessionObj)
-                } else if (nextSession == null) {
+                } else {
                     if (currentSession != null) {
                         repository.markDraftConfigManuallySelected(serverId, false)
                         switchDraftScope(
