@@ -78,9 +78,9 @@ func applyToolEventWithState(act *AgentActivity, ev ToolEvent, now time.Time, me
 	case "post_message":
 		changed = applyPostMessage(act, ev, inMap, outMap, outText, ts, memberBriefs)
 	case "read_board":
-		changed = applyReadBoard(act, ev, inMap, outMap, outText, ts, memberBriefs)
+		changed = applyReadBoard(act, ev, inMap, outMap, outText, ts, memberBriefs, idx)
 	case "swarm_wait":
-		changed = applySwarmWait(act, ev, inMap, outMap, outText, ts, memberBriefs)
+		changed = applySwarmWait(act, ev, inMap, outMap, outText, ts, memberBriefs, idx)
 	case "write_plan":
 		changed = applyWritePlan(act, ev, inMap, outText, ts)
 	default:
@@ -1058,7 +1058,7 @@ func applyPostMessage(act *AgentActivity, ev ToolEvent, inMap, outMap map[string
 	return changed
 }
 
-func applyReadBoard(act *AgentActivity, ev ToolEvent, inMap map[string]any, outMap map[string]any, _ string, ts string, memberBriefs map[string]string) bool {
+func applyReadBoard(act *AgentActivity, ev ToolEvent, inMap map[string]any, outMap map[string]any, _ string, ts string, memberBriefs map[string]string, tIdx *trackerIndexes) bool {
 	if outMap == nil {
 		// During session/load replay, agy acp may omit rawOutput on read_board;
 		// still advance BoardHead if rawInput.since proves a higher seq existed.
@@ -1084,7 +1084,7 @@ func applyReadBoard(act *AgentActivity, ev ToolEvent, inMap map[string]any, outM
 	changed := false
 
 	if hasMembers {
-		if applySwarmStatus(sw, outMap, nil, ev.ParentSessionID, ts) {
+		if applySwarmStatus(sw, outMap, nil, ev.ParentSessionID, ts, tIdx) {
 			changed = true
 		}
 	}
@@ -1162,11 +1162,11 @@ func applyReadBoard(act *AgentActivity, ev ToolEvent, inMap map[string]any, outM
 	return changed
 }
 
-func applySwarmWait(act *AgentActivity, ev ToolEvent, inMap, outMap map[string]any, _ string, ts string, memberBriefs map[string]string) bool {
+func applySwarmWait(act *AgentActivity, ev ToolEvent, inMap, outMap map[string]any, _ string, ts string, memberBriefs map[string]string, tIdx *trackerIndexes) bool {
 	// If swarm_wait output carries messages or head (wakeup payload), ingest them just like read_board.
 	if outMap != nil {
 		if _, hasMsgs := getSlice(outMap, "messages"); hasMsgs {
-			return applyReadBoard(act, ev, inMap, outMap, "", ts, memberBriefs)
+			return applyReadBoard(act, ev, inMap, outMap, "", ts, memberBriefs, tIdx)
 		}
 		if head := getInt(outMap, "head", "board_head", "boardHead"); head > 0 {
 			sw := ensureSwarm(act, ts)
