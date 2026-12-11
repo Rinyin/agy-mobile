@@ -157,6 +157,8 @@ export const LAST_PROJECT_STORAGE_KEY = 'agy-desktop-last-project-v1';
 export const LAST_MODEL_CONFIG_STORAGE_KEY = 'agy-desktop-last-model-config-v1';
 export const CONFIG_TEMPLATE_STORAGE_KEY = 'tern:config-template:v1';
 export const MAX_PERSISTED_CONFIG_TEMPLATES = 20;
+export const COMMANDS_TEMPLATE_STORAGE_KEY = 'tern:commands-template:v1';
+export const MAX_PERSISTED_COMMANDS_TEMPLATES = 20;
 export const DRAFT_PREWARM_DEBOUNCE_MS = 300;
 
 export const MODEL_CONFIG_KEYS = ['model'] as const;
@@ -422,6 +424,91 @@ export function saveConfigTemplateByServer(map: Record<string, SessionConfigOpti
       window.localStorage.removeItem(CONFIG_TEMPLATE_STORAGE_KEY);
     } else {
       window.localStorage.setItem(CONFIG_TEMPLATE_STORAGE_KEY, JSON.stringify(capped));
+    }
+  } catch {
+    // ignore storage quota / privacy errors
+  }
+}
+
+export function normalizeCommandsTemplate(raw: unknown): SlashCommandItem[] | null {
+  const normalized = normalizeSlashCommands(raw);
+  return normalized.length > 0 ? normalized : null;
+}
+
+function capCommandsTemplateMap(
+  map: Record<string, SlashCommandItem[]>
+): Record<string, SlashCommandItem[]> {
+  const entries = Object.entries(map);
+  if (entries.length <= MAX_PERSISTED_COMMANDS_TEMPLATES) return map;
+  const trimmed: Record<string, SlashCommandItem[]> = {};
+  for (const [k, v] of entries.slice(-MAX_PERSISTED_COMMANDS_TEMPLATES)) {
+    trimmed[k] = v;
+  }
+  return trimmed;
+}
+
+function areCommandsTemplatesEqual(
+  a: SlashCommandItem[] | undefined,
+  b: SlashCommandItem[]
+): boolean {
+  if (!a) return false;
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (
+      a[i].name !== b[i].name ||
+      a[i].description !== b[i].description ||
+      a[i].source !== b[i].source
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function loadCommandsTemplateByServer(): Record<string, SlashCommandItem[]> {
+  if (typeof window === 'undefined' || !window.localStorage) return {};
+  try {
+    const raw = window.localStorage.getItem(COMMANDS_TEMPLATE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isPlainRecord(parsed)) return {};
+    const validEntries: [string, SlashCommandItem[]][] = [];
+    for (const [k, v] of Object.entries(parsed)) {
+      const serverId = k.trim();
+      if (!serverId) continue;
+      const normalized = normalizeCommandsTemplate(v);
+      if (normalized) {
+        validEntries.push([serverId, normalized]);
+      }
+    }
+    const out: Record<string, SlashCommandItem[]> = {};
+    for (const [k, v] of validEntries.slice(-MAX_PERSISTED_COMMANDS_TEMPLATES)) {
+      out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveCommandsTemplateByServer(map: Record<string, SlashCommandItem[]>): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const sanitized: Record<string, SlashCommandItem[]> = {};
+    for (const [k, v] of Object.entries(map)) {
+      const serverId = k.trim();
+      if (!serverId) continue;
+      const normalized = normalizeCommandsTemplate(v);
+      if (normalized) {
+        sanitized[serverId] = normalized;
+      }
+    }
+    const capped = capCommandsTemplateMap(sanitized);
+    if (Object.keys(capped).length === 0) {
+      window.localStorage.removeItem(COMMANDS_TEMPLATE_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(COMMANDS_TEMPLATE_STORAGE_KEY, JSON.stringify(capped));
     }
   } catch {
     // ignore storage quota / privacy errors
@@ -986,6 +1073,7 @@ export interface AppState {
   lastProjectByServer: Record<string, string>;
   lastModelConfigByServer: Record<string, RecentModelConfig>;
   configTemplateByServer: Record<string, SessionConfigOptions>;
+  commandsTemplateByServer: Record<string, SlashCommandItem[]>;
   draftProjectId: string; // '__none__' | projectId
   draftProjectManuallySelected: boolean;
   draftModelManuallySelected: boolean;
@@ -1524,6 +1612,7 @@ export const useAppStore = create<AppState>((set, get) => {
         chatItemsBySession: { ...s.chatItemsBySession, [key]: s.chatItemsBySession[key] ?? [] },
         configBySession: { ...s.configBySession, [key]: resolvedDemoConfig },
         configTemplateByServer: { ...s.configTemplateByServer, [serverId]: resolvedDemoConfig },
+        commandsTemplateByServer: { ...s.commandsTemplateByServer, [serverId]: demo.DEMO_SLASH_COMMANDS },
         commandsBySession: { ...s.commandsBySession, [key]: demo.DEMO_SLASH_COMMANDS },
       }));
       return newSess;
@@ -1631,10 +1720,25 @@ export const useAppStore = create<AppState>((set, get) => {
         promotedChatItems = acc.snapshot(remaining, false).items;
       }
 
+      const accLatestCommands = accumulators.get(key)?.latestCommands;
       set((s) => {
         const shouldActivate =
           s.activeServerId === serverId && (!initialOptimistic || s.activeSessionId === null);
+        const existingSessionCommands = s.commandsBySession[key];
+        const resolvedCommands =
+          finalCommands.length > 0
+            ? finalCommands
+            : accLatestCommands && accLatestCommands.length > 0
+              ? accLatestCommands
+              : existingSessionCommands && existingSessionCommands.length > 0
+                ? existingSessionCommands
+                : [];
         const nextTemplates = persistConfigTemplate(serverId, finalConfig, s.configTemplateByServer);
+        const nextCommandsTemplates = persistCommandsTemplate(
+          serverId,
+          resolvedCommands,
+          s.commandsTemplateByServer
+        );
         return {
           lastProjectByServer: nextLast,
           draftProjectId: toDraftProjectValue(finalSession?.project_id ?? normalizedProjectId),
@@ -1663,7 +1767,10 @@ export const useAppStore = create<AppState>((set, get) => {
           ...(nextTemplates !== s.configTemplateByServer
             ? { configTemplateByServer: nextTemplates }
             : {}),
-          commandsBySession: { ...s.commandsBySession, [key]: finalCommands },
+          ...(nextCommandsTemplates !== s.commandsTemplateByServer
+            ? { commandsTemplateByServer: nextCommandsTemplates }
+            : {}),
+          commandsBySession: { ...s.commandsBySession, [key]: resolvedCommands },
         };
       });
       if (get().rightPaneOpen) void get().refreshRightPane();
@@ -1757,6 +1864,58 @@ export const useAppStore = create<AppState>((set, get) => {
         if (cleanId in persisted) {
           delete persisted[cleanId];
           saveConfigTemplateByServer(persisted);
+        }
+      }
+    }
+    return nextMap;
+  };
+
+  const persistCommandsTemplate = (
+    serverId: string,
+    rawCommands: unknown,
+    baseMap?: Record<string, SlashCommandItem[]>
+  ): Record<string, SlashCommandItem[]> => {
+    const prevMap = baseMap ?? get().commandsTemplateByServer;
+    const cleanId = serverId.trim();
+    if (!cleanId) return prevMap;
+    const normalized = normalizeCommandsTemplate(rawCommands);
+    if (!normalized) return prevMap;
+    if (areCommandsTemplatesEqual(prevMap[cleanId], normalized)) {
+      return prevMap;
+    }
+    const nextMap: Record<string, SlashCommandItem[]> = {};
+    for (const [k, v] of Object.entries(prevMap)) {
+      if (k !== cleanId) nextMap[k] = v;
+    }
+    nextMap[cleanId] = normalized;
+    const capped = capCommandsTemplateMap(nextMap);
+    if (!get().demoMode) {
+      saveCommandsTemplateByServer(capped);
+    }
+    return capped;
+  };
+
+  const pruneCommandsTemplate = (
+    serverId: string,
+    baseMap?: Record<string, SlashCommandItem[]>
+  ): Record<string, SlashCommandItem[]> => {
+    const prevMap = baseMap ?? get().commandsTemplateByServer;
+    const cleanId = serverId.trim();
+    if (!cleanId) return prevMap;
+    const hasInMemory = cleanId in prevMap;
+    let nextMap = prevMap;
+    if (hasInMemory) {
+      nextMap = { ...prevMap };
+      delete nextMap[cleanId];
+    }
+    if (!get().demoMode) {
+      if (hasInMemory) {
+        saveCommandsTemplateByServer(nextMap);
+      } else {
+        const persisted = loadCommandsTemplateByServer();
+        if (cleanId in persisted) {
+          delete persisted[cleanId];
+          saveCommandsTemplateByServer(persisted);
         }
       }
     }
@@ -2338,6 +2497,8 @@ export const useAppStore = create<AppState>((set, get) => {
       const nextConfigs = { ...state.configBySession };
       let nextTemplates = state.configTemplateByServer;
       let templatesChanged = false;
+      let nextCommandsTemplates = state.commandsTemplateByServer;
+      let commandsTemplatesChanged = false;
       const nextCommands = { ...state.commandsBySession };
       const nextUsage = { ...state.contextUsageBySession };
       const nextMetrics = { ...(patch.metricsBySession ?? state.metricsBySession) };
@@ -2394,7 +2555,24 @@ export const useAppStore = create<AppState>((set, get) => {
             }
           }
         }
-        if (snap.latestCommands) nextCommands[key] = snap.latestCommands;
+        if (snap.latestCommands && snap.latestCommands.length > 0) {
+          nextCommands[key] = snap.latestCommands;
+          if (srvId) {
+            const normalizedCmds = normalizeCommandsTemplate(snap.latestCommands);
+            if (
+              normalizedCmds &&
+              !areCommandsTemplatesEqual(nextCommandsTemplates[srvId], normalizedCmds)
+            ) {
+              const updated: Record<string, SlashCommandItem[]> = {};
+              for (const [k, v] of Object.entries(nextCommandsTemplates)) {
+                if (k !== srvId) updated[k] = v;
+              }
+              updated[srvId] = normalizedCmds;
+              nextCommandsTemplates = capCommandsTemplateMap(updated);
+              commandsTemplatesChanged = true;
+            }
+          }
+        }
         if (snap.latestContextUsage) nextUsage[key] = snap.latestContextUsage;
         else if (acc.hasRewindUsage) delete nextUsage[key];
         if (snap.latestSessionMetrics) nextMetrics[key] = snap.latestSessionMetrics;
@@ -2417,6 +2595,12 @@ export const useAppStore = create<AppState>((set, get) => {
         patch.configTemplateByServer = nextTemplates;
         if (!state.demoMode) {
           saveConfigTemplateByServer(nextTemplates);
+        }
+      }
+      if (commandsTemplatesChanged) {
+        patch.commandsTemplateByServer = nextCommandsTemplates;
+        if (!state.demoMode) {
+          saveCommandsTemplateByServer(nextCommandsTemplates);
         }
       }
       patch.commandsBySession = nextCommands;
@@ -2647,6 +2831,7 @@ export const useAppStore = create<AppState>((set, get) => {
     lastProjectByServer: loadLastProjectByServer(),
     lastModelConfigByServer: loadLastModelConfigByServer(),
     configTemplateByServer: loadConfigTemplateByServer(),
+    commandsTemplateByServer: loadCommandsTemplateByServer(),
     draftProjectId: PROJECT_FILTER_NONE,
     draftProjectManuallySelected: false,
     draftModelManuallySelected: false,
@@ -2725,6 +2910,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const persistedLastProject = loadLastProjectByServer();
       const persistedLastModelConfig = loadLastModelConfigByServer();
       const persistedConfigTemplates = loadConfigTemplateByServer();
+      const persistedCommandsTemplates = loadCommandsTemplateByServer();
       const prefs = await tauri.getAppPreferences();
       const urlTheme =
         typeof window !== 'undefined'
@@ -2745,6 +2931,7 @@ export const useAppStore = create<AppState>((set, get) => {
         lastProjectByServer: persistedLastProject,
         lastModelConfigByServer: persistedLastModelConfig,
         configTemplateByServer: persistedConfigTemplates,
+        commandsTemplateByServer: persistedCommandsTemplates,
       });
 
       // Listen for system color-scheme changes
@@ -2829,8 +3016,10 @@ export const useAppStore = create<AppState>((set, get) => {
         );
 
         const demoTemplates: Record<string, SessionConfigOptions> = {};
+        const demoCommandsTemplates: Record<string, SlashCommandItem[]> = {};
         for (const srv of DEMO_SERVERS) {
           demoTemplates[srv.id] = DEMO_CONFIG_OPTIONS;
+          demoCommandsTemplates[srv.id] = DEMO_SLASH_COMMANDS;
         }
 
         set({
@@ -2852,6 +3041,7 @@ export const useAppStore = create<AppState>((set, get) => {
           chatItemsBySession,
           configBySession,
           configTemplateByServer: demoTemplates,
+          commandsTemplateByServer: demoCommandsTemplates,
           commandsBySession,
           contextUsageBySession,
           metricsBySession,
@@ -3319,6 +3509,13 @@ export const useAppStore = create<AppState>((set, get) => {
           const nextConfigTemplates = info.config_template
             ? persistConfigTemplate(serverId, info.config_template, s.configTemplateByServer)
             : s.configTemplateByServer;
+          const nextCommandsTemplates = info.available_commands
+            ? persistCommandsTemplate(
+                serverId,
+                info.available_commands,
+                s.commandsTemplateByServer
+              )
+            : s.commandsTemplateByServer;
           return {
             servers: s.servers.map((srv) =>
               srv.id === serverId
@@ -3341,6 +3538,9 @@ export const useAppStore = create<AppState>((set, get) => {
               : {}),
             ...(nextConfigTemplates !== s.configTemplateByServer
               ? { configTemplateByServer: nextConfigTemplates }
+              : {}),
+            ...(nextCommandsTemplates !== s.commandsTemplateByServer
+              ? { commandsTemplateByServer: nextCommandsTemplates }
               : {}),
             pendingPermissions: [
               ...s.pendingPermissions.filter((p) => p.server_id !== serverId),
@@ -3567,12 +3767,19 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       set((s) => {
         const nextTemplates = pruneConfigTemplate(serverId, s.configTemplateByServer);
+        const nextCommandsTemplates = pruneCommandsTemplate(
+          serverId,
+          s.commandsTemplateByServer
+        );
         return {
           servers: s.servers.filter((x) => x.id !== serverId),
           activeServerId: s.activeServerId === serverId ? 'local' : s.activeServerId,
           pendingPermissions: s.pendingPermissions.filter((p) => p.server_id !== serverId),
           ...(nextTemplates !== s.configTemplateByServer
             ? { configTemplateByServer: nextTemplates }
+            : {}),
+          ...(nextCommandsTemplates !== s.commandsTemplateByServer
+            ? { commandsTemplateByServer: nextCommandsTemplates }
             : {}),
         };
       });
@@ -3824,6 +4031,22 @@ export const useAppStore = create<AppState>((set, get) => {
           .then((res) => {
             if (res?.unsupported) {
               prewarmUnsupportedServers.add(targetServerId);
+              return;
+            }
+            if (res?.available_commands && res.available_commands.length > 0) {
+              set((s) => {
+                if (s.demoMode || !s.servers.some((srv) => srv.id === targetServerId)) {
+                  return {};
+                }
+                const next = persistCommandsTemplate(
+                  targetServerId,
+                  res.available_commands,
+                  s.commandsTemplateByServer
+                );
+                return next !== s.commandsTemplateByServer
+                  ? { commandsTemplateByServer: next }
+                  : {};
+              });
             }
           })
           .catch(() => {
@@ -4224,6 +4447,11 @@ export const useAppStore = create<AppState>((set, get) => {
         const resolvedConfig = snap.latestConfig ?? activated.config;
         set((s) => {
           const nextTemplates = persistConfigTemplate(serverId, resolvedConfig, s.configTemplateByServer);
+          const nextCommandsTemplates = persistCommandsTemplate(
+            serverId,
+            resolvedCmds,
+            s.commandsTemplateByServer
+          );
           return {
           lastProjectByServer: nextLast,
           ...(!opts?.asChildOf && normalizedSess
@@ -4250,6 +4478,9 @@ export const useAppStore = create<AppState>((set, get) => {
           },
           ...(nextTemplates !== s.configTemplateByServer
             ? { configTemplateByServer: nextTemplates }
+            : {}),
+          ...(nextCommandsTemplates !== s.commandsTemplateByServer
+            ? { commandsTemplateByServer: nextCommandsTemplates }
             : {}),
           commandsBySession: {
             ...s.commandsBySession,
@@ -4622,11 +4853,30 @@ export const useAppStore = create<AppState>((set, get) => {
             res.config,
             s.configTemplateByServer
           );
+          const hasUpdatedCommands = res.available_commands.length > 0;
+          const nextCommandsTemplates = hasUpdatedCommands
+            ? persistCommandsTemplate(
+                activeServerId,
+                res.available_commands,
+                s.commandsTemplateByServer
+              )
+            : s.commandsTemplateByServer;
           return {
           lastModelConfigByServer: nextLastModelConfig,
           configBySession: { ...s.configBySession, [key]: res.config },
           ...(nextTemplates !== s.configTemplateByServer
             ? { configTemplateByServer: nextTemplates }
+            : {}),
+          ...(nextCommandsTemplates !== s.commandsTemplateByServer
+            ? { commandsTemplateByServer: nextCommandsTemplates }
+            : {}),
+          ...(hasUpdatedCommands
+            ? {
+                commandsBySession: {
+                  ...s.commandsBySession,
+                  [key]: res.available_commands,
+                },
+              }
             : {}),
           sessionsByServer: res.session
             ? {
@@ -4799,6 +5049,11 @@ export const useAppStore = create<AppState>((set, get) => {
             title: '请输入侧边问题',
             detail: '用法：/btw <问题>（不打断主任务、不污染主对话上下文）',
           });
+          return false;
+        }
+        const { demoMode, activeSessionId } = get();
+        if (!demoMode && !activeSessionId) {
+          void get().askBtw(question);
           return false;
         }
         void get().askBtw(question);
@@ -5814,6 +6069,20 @@ export const useAppStore = create<AppState>((set, get) => {
       const { activeServerId, activeSessionId, demoMode } = get();
       const cardId = `btw_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
 
+      if (!demoMode && !activeSessionId) {
+        set({
+          btwCard: {
+            id: cardId,
+            sessionId: '',
+            question: clean,
+            answer: '',
+            status: 'error',
+            error: '请先打开或开始一个会话后再使用 /btw 侧边提问。',
+          },
+        });
+        return;
+      }
+
       set({
         btwCard: {
           id: cardId,
@@ -5840,19 +6109,7 @@ export const useAppStore = create<AppState>((set, get) => {
         return;
       }
 
-      if (!activeSessionId) {
-        set({
-          btwCard: {
-            id: cardId,
-            sessionId: '',
-            question: clean,
-            answer: '',
-            status: 'error',
-            error: '请先打开或开始一个会话后再使用 /btw 侧边提问。',
-          },
-        });
-        return;
-      }
+      if (!activeSessionId) return;
 
       const target = getTarget(get().servers, activeServerId);
       if (!target) {

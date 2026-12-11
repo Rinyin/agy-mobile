@@ -238,6 +238,7 @@ export interface ServerInfo {
   proxy?: ProxyStatus | null;
   recent_config?: RecentModelConfig | null;
   config_template?: SessionConfigTemplate | null;
+  available_commands?: SlashCommandItem[] | null;
   warm_pool?: WarmPoolStatus;
 }
 

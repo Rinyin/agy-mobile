@@ -347,16 +347,23 @@ export function normalizePermission(
 
 export function normalizeSlashCommands(raw: unknown): SlashCommandItem[] {
   if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
   const out: SlashCommandItem[] = [];
   for (const entry of raw) {
-    if (!entry || typeof entry !== 'object') continue;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
     const o = entry as Record<string, unknown>;
-    const rawName = String(o.name ?? o.command ?? '').trim();
-    if (!rawName) continue;
-    const name = rawName.startsWith('/') ? rawName.slice(1) : rawName;
+    const nameCandidate = o.name ?? o.command;
+    if (typeof nameCandidate !== 'string') continue;
+    const name = nameCandidate.trim().replace(/^\/+/, '').trim();
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const descCandidate = o.description ?? o.hint;
+    const description = typeof descCandidate === 'string' ? descCandidate.trim() : '';
     out.push({
       name,
-      description: String(o.description ?? o.hint ?? '').trim(),
+      description,
       source: 'session',
     });
   }
@@ -370,7 +377,12 @@ export const bridgeClient = {
     const start = performance.now();
     const raw = await requestJson<ServerInfo>(target, 'GET', ['api', 'v1', 'info']);
     const latencyMs = Math.max(1, Math.round(performance.now() - start));
-    return { info: raw, latencyMs };
+    const availableCommands = normalizeSlashCommands(
+      (raw as unknown as Record<string, unknown>).available_commands
+    );
+    const info: ServerInfo =
+      availableCommands.length > 0 ? { ...raw, available_commands: availableCommands } : raw;
+    return { info, latencyMs };
   },
 
   async getQuota(target: BridgeTarget, refresh = false): Promise<QuotaSnapshot> {
@@ -503,13 +515,13 @@ export const bridgeClient = {
     target: BridgeTarget,
     projectId: string,
     sandbox: boolean
-  ): Promise<{ unsupported?: boolean }> {
+  ): Promise<{ unsupported?: boolean; available_commands?: SlashCommandItem[] }> {
     const normalizedProjectId =
       !projectId || projectId === '__all__' || projectId === '__none__' || projectId === '__cli__'
         ? ''
         : projectId;
     try {
-      await requestJson<Record<string, unknown>>(
+      const raw = await requestJson<Record<string, unknown>>(
         target,
         'POST',
         ['api', 'v1', 'sessions', 'prewarm'],
@@ -520,7 +532,8 @@ export const bridgeClient = {
           },
         }
       );
-      return {};
+      const availableCommands = normalizeSlashCommands(raw?.available_commands);
+      return availableCommands.length > 0 ? { available_commands: availableCommands } : {};
     } catch (err) {
       if (err instanceof BridgeApiError && (err.status === 404 || err.status === 405)) {
         return { unsupported: true };

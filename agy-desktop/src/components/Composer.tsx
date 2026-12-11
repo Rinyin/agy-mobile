@@ -173,7 +173,14 @@ export function Composer() {
   const recentModelConfig = useAppStore(
     (s) => s.lastModelConfigByServer[s.activeServerId]
   );
-  const liveCommands = useAppStore((s) => (key ? s.commandsBySession[key] : undefined)) ?? EMPTY_COMMANDS;
+  const sessionCommands = useAppStore((s) => (key ? s.commandsBySession[key] : undefined));
+  const templateCommands = useAppStore((s) => s.commandsTemplateByServer[s.activeServerId]);
+  const liveCommands =
+    sessionCommands && sessionCommands.length > 0
+      ? sessionCommands
+      : templateCommands && templateCommands.length > 0
+        ? templateCommands
+        : EMPTY_COMMANDS;
   const contextUsage = useAppStore((s) => (key ? s.contextUsageBySession[key] : undefined)) ?? null;
   const sessionMetrics = useAppStore((s) => (key ? s.metricsBySession[key] : undefined)) ?? null;
   const queuedPrompts = useAppStore((s) => (key ? s.queuedPromptsBySession[key] : undefined)) ?? EMPTY_QUEUED;
@@ -574,10 +581,11 @@ export function Composer() {
     }
   }, [confirmBypassInMenu]);
 
-  const slashMatches = useMemo(
-    () => (slashTrigger ? filterVisibleSlashCommands(liveCommands, slashTrigger.query) : []),
-    [slashTrigger, liveCommands]
-  );
+  const slashMatches = useMemo(() => {
+    if (!slashTrigger) return [];
+    const visible = filterVisibleSlashCommands(liveCommands, slashTrigger.query);
+    return activeSessionId ? visible : visible.filter((cmd) => cmd.name.toLowerCase() !== 'btw');
+  }, [slashTrigger, liveCommands, activeSessionId]);
   const liveCommandNames = useMemo(
     () => new Set(liveCommands.map((c) => c.name.trim().toLowerCase())),
     [liveCommands]
@@ -657,7 +665,10 @@ export function Composer() {
             mentionSearch.error ||
             (mentionTrigger.query.trim().length > 0 && !mentionSearch.isStale))))
   );
-  const showSlashPopover = Boolean(slashTrigger && totalSlashEntries > 0);
+  const showEmptySlashHint = Boolean(
+    slashTrigger && slashTrigger.query === '' && totalSlashEntries === 0
+  );
+  const showSlashPopover = Boolean(slashTrigger && (totalSlashEntries > 0 || showEmptySlashHint));
   const isAutocompleteOpen = showSlashPopover || showMentionPopover;
 
   const activeListCount = showSlashPopover
@@ -675,19 +686,22 @@ export function Composer() {
     acOptionRefs.current[selectedAcIndex]?.scrollIntoView({ block: 'nearest' });
   }, [selectedAcIndex, activeListCount]);
 
-  const applySlashCompletion = (name: string) => {
-    if (!slashTrigger) return;
-    const next = `/${name} ${text.slice(slashTrigger.endIndex).trimStart()}`;
+  const replaceDraftText = useCallback((next: string, nextPos = next.length) => {
     historyNavRef.current = INITIAL_HISTORY_NAV;
     setDismissedTrigger(null);
     liveDraftRef.current.text = next;
     setText(next);
-    const nextPos = name.length + 2;
     setCursorPos(nextPos);
     requestAnimationFrame(() => {
       textareaRef.current?.focus();
       textareaRef.current?.setSelectionRange(nextPos, nextPos);
     });
+  }, []);
+
+  const applySlashCompletion = (name: string) => {
+    if (!slashTrigger) return;
+    const next = `/${name} ${text.slice(slashTrigger.endIndex).trimStart()}`;
+    replaceDraftText(next, name.length + 2);
   };
 
   const applySnippetCompletion = (snippet: PromptSnippet) => {
@@ -992,6 +1006,29 @@ export function Composer() {
     if (!trimmed && !hasReadyAttachment) return;
     const toSend = text;
     const submitThreadKey = threadKey;
+    const submitDraftMode = draftMode;
+    const submitDraftAutoApproveAll = draftAutoApproveAll;
+    if (isBtw) {
+      const ok = await sendPrompt(toSend, 'auto');
+      if (ok) {
+        historyNavRef.current = INITIAL_HISTORY_NAV;
+        setDismissedTrigger(null);
+        disarmEsc();
+        if (
+          liveDraftRef.current.threadKey === submitThreadKey &&
+          liveDraftRef.current.text === toSend
+        ) {
+          liveDraftRef.current.text = '';
+          setText('');
+          setCursorPos(0);
+          clearComposerDraft(submitThreadKey);
+        }
+        if (trimmed) {
+          appendPromptHistory(submitThreadKey, trimmed);
+        }
+      }
+      return;
+    }
     historyNavRef.current = INITIAL_HISTORY_NAV;
     setDismissedTrigger(null);
     disarmEsc();
@@ -1008,14 +1045,28 @@ export function Composer() {
       return;
     }
     if (liveDraftRef.current.threadKey === submitThreadKey) {
-      setText((prev) => {
-        const restored = prev || toSend;
-        liveDraftRef.current.text = restored;
-        return restored;
-      });
+      if (!liveDraftRef.current.text) {
+        liveDraftRef.current.text = toSend;
+        setText(toSend);
+        setCursorPos(toSend.length);
+        requestAnimationFrame(() => {
+          textareaRef.current?.setSelectionRange(toSend.length, toSend.length);
+        });
+      }
     } else {
-      const otherExisting = loadComposerDraft(submitThreadKey)?.text ?? '';
-      saveComposerDraftImmediate(submitThreadKey, { text: otherExisting || toSend });
+      const existingStored = loadComposerDraft(submitThreadKey);
+      const otherExisting = existingStored?.text ?? '';
+      const wasUnsavedDraft = submitThreadKey.endsWith('::__draft__');
+      saveComposerDraftImmediate(
+        submitThreadKey,
+        wasUnsavedDraft
+          ? {
+              text: otherExisting || toSend,
+              mode: existingStored?.mode ?? submitDraftMode,
+              autoApproveAll: existingStored?.autoApproveAll ?? submitDraftAutoApproveAll,
+            }
+          : { text: otherExisting || toSend }
+      );
     }
   };
 
@@ -1462,6 +1513,19 @@ export function Composer() {
             aria-label="Slash commands"
             className="absolute bottom-full -left-1 -right-1 z-30 mb-2 max-h-64 overflow-y-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 shadow-2xl ring-1 ring-[var(--border-strong)]/50"
           >
+            {showEmptySlashHint && (
+              <div
+                data-testid="slash-empty-hint"
+                className="flex items-center gap-2 px-2.5 py-2 text-[12px] text-[var(--ink-faint)]"
+              >
+                <Slash className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {activeSessionId
+                    ? '当前会话暂未返回可用斜杠命令，仍可直接输入命令发送。'
+                    : '暂未缓存动态斜杠命令；发送首条消息创建会话后将自动同步。'}
+                </span>
+              </div>
+            )}
             {slashMatches.length > 0 && (
               <>
                 <div className="mb-1 flex items-center gap-1.5 px-2.5 text-[11px] font-medium text-[var(--ink-faint)]">
@@ -1829,8 +1893,8 @@ export function Composer() {
                     : activeSessionId
                       ? '随心输入…（/ 命令 · /btw 侧边提问 · @ 文件）'
                       : draftProject
-                        ? `在 ${draftProject.name} 中随心输入…`
-                        : '随心输入…'
+                        ? `在 ${draftProject.name} 中随心输入…（/ 命令 · @ 文件）`
+                        : '随心输入…（/ 命令 · @ 文件）'
               }
               className="max-h-[180px] min-h-[44px] w-full resize-none bg-transparent text-[14px] leading-[1.6] text-[var(--ink-primary)] placeholder:text-[var(--ink-faint)] focus:outline-none"
             />
@@ -1866,7 +1930,7 @@ export function Composer() {
                     setModelMenuOpen(false);
                     setPlusMenuOpen((v) => !v);
                   }}
-                  title="附件、/btw 与会话选项"
+                  title={activeSessionId ? '附件、/ 命令、/btw 与会话选项' : '附件、/ 命令与会话选项'}
                   className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--ink-secondary)] transition hover:bg-black/[0.05] hover:text-[var(--ink-primary)] dark:hover:bg-white/[0.07]"
                 >
                   <Plus className="h-[18px] w-[18px]" strokeWidth={1.8} />
@@ -1891,21 +1955,55 @@ export function Composer() {
 
                     <button
                       type="button"
+                      data-testid="composer-plus-slash"
                       onClick={() => {
                         setPlusMenuOpen(false);
-                        setText((prev) => (prev.trimStart().startsWith('/btw') ? prev : `/btw ${prev}`));
-                        requestAnimationFrame(() => textareaRef.current?.focus());
+                        const current = liveDraftRef.current.text;
+                        const trimmedStart = current.trimStart();
+                        if (trimmedStart.startsWith('/')) {
+                          const firstSpace = trimmedStart.search(/\s/);
+                          const pos = firstSpace === -1 ? trimmedStart.length : firstSpace;
+                          replaceDraftText(trimmedStart, pos);
+                        } else {
+                          const next = trimmedStart ? `/${trimmedStart}` : '/';
+                          replaceDraftText(next, 1);
+                        }
                       }}
                       className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[12.5px] text-[var(--ink-primary)] transition hover:bg-[var(--bg-surface-hover)]"
                     >
-                      <MessageSquarePlus className="h-4 w-4 text-[var(--accent)]" strokeWidth={1.7} />
+                      <Slash className="h-4 w-4 text-[var(--accent)]" strokeWidth={1.7} />
                       <div className="min-w-0">
-                        <div className="leading-tight">临时侧边提问 (/btw)</div>
+                        <div className="leading-tight">斜杠命令 (/)</div>
                         <div className="text-[10.5px] text-[var(--ink-faint)]">
-                          不打断主任务、不污染主上下文
+                          插入 / 浏览可用命令与片段
                         </div>
                       </div>
                     </button>
+
+                    {activeSessionId && (
+                      <button
+                        type="button"
+                        data-testid="composer-plus-btw"
+                        onClick={() => {
+                          setPlusMenuOpen(false);
+                          const current = liveDraftRef.current.text;
+                          const trimmedStart = current.trimStart();
+                          const next = /^\/btw(?:\s|$)/i.test(trimmedStart)
+                            ? trimmedStart
+                            : `/btw ${current}`;
+                          replaceDraftText(next, next.length);
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[12.5px] text-[var(--ink-primary)] transition hover:bg-[var(--bg-surface-hover)]"
+                      >
+                        <MessageSquarePlus className="h-4 w-4 text-[var(--accent)]" strokeWidth={1.7} />
+                        <div className="min-w-0">
+                          <div className="leading-tight">临时侧边提问 (/btw)</div>
+                          <div className="text-[10.5px] text-[var(--ink-faint)]">
+                            不打断主任务、不污染主上下文
+                          </div>
+                        </div>
+                      </button>
+                    )}
 
                     {!activeSessionId && (
                       <>
