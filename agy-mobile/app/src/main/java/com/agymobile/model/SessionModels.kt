@@ -346,15 +346,20 @@ data class TurnMetrics(
     val hasUsage: Boolean? = null
 ) {
     val generatedTokens: Long
-        get() = maxOf(outputTokens.coerceAtLeast(0L), thoughtTokens.coerceAtLeast(0L))
+        get() = computeGeneratedTokens(
+            inputTokens = inputTokens,
+            outputTokens = outputTokens,
+            thoughtTokens = thoughtTokens,
+            cachedReadTokens = cachedReadTokens,
+            cachedWriteTokens = cachedWriteTokens,
+            totalTokens = totalTokens
+        )
 
     val effectiveTps: Double
-        get() = when {
-            generationTps > 0.0 -> generationTps
-            tps > 0.0 -> tps
-            generationMs > 0L -> computeTps(generatedTokens, generationMs)
-            durationMs > 0L -> computeTps(generatedTokens, durationMs)
-            else -> 0.0
+        get() = if (generationMs >= MIN_GENERATION_MS_FOR_TPS && generationTps > 0.0) {
+            generationTps
+        } else {
+            0.0
         }
 
     internal val hasUsageSample: Boolean
@@ -476,6 +481,35 @@ data class TurnMetrics(
             )
         }
 
+        const val MIN_GENERATION_MS_FOR_TPS: Long = 150L
+        const val MAX_LIVE_STREAM_IDLE_GAP_MS: Long = 2_000L
+
+        fun computeGeneratedTokens(
+            inputTokens: Long,
+            outputTokens: Long,
+            thoughtTokens: Long,
+            cachedReadTokens: Long = 0L,
+            cachedWriteTokens: Long = 0L,
+            totalTokens: Long = 0L
+        ): Long {
+            val safeOut = outputTokens.coerceAtLeast(0L)
+            val safeThought = thoughtTokens.coerceAtLeast(0L)
+            val safeTotal = totalTokens.coerceAtLeast(0L)
+            if (safeTotal > 0L && safeOut > 0L && safeThought > 0L) {
+                val promptTotal = computeCacheStats(
+                    inputTokens = inputTokens,
+                    outputTokens = safeOut,
+                    cachedReadTokens = cachedReadTokens,
+                    cachedWriteTokens = cachedWriteTokens,
+                    totalTokens = safeTotal
+                ).promptTotal
+                if (safeTotal >= promptTotal + safeOut + safeThought - 4L) {
+                    return safeOut + safeThought
+                }
+            }
+            return maxOf(safeOut, safeThought)
+        }
+
         fun computeTps(generatedTokens: Long, durationMs: Long): Double {
             if (generatedTokens <= 0L || durationMs <= 0L) return 0.0
             val raw = generatedTokens.toDouble() / (durationMs.toDouble() / 1000.0)
@@ -499,13 +533,25 @@ data class TurnMetrics(
             } else {
                 durationMs
             }
-            val genTokens = maxOf(usage.outputTokens.coerceAtLeast(0L), usage.thoughtTokens.coerceAtLeast(0L))
+            val effectiveGenMs = if (genMs >= MIN_GENERATION_MS_FOR_TPS) genMs else 0L
+            val genTokens = computeGeneratedTokens(
+                inputTokens = usage.inputTokens,
+                outputTokens = usage.outputTokens,
+                thoughtTokens = usage.thoughtTokens,
+                cachedReadTokens = usage.cachedReadTokens,
+                cachedWriteTokens = usage.cachedWriteTokens,
+                totalTokens = usage.totalTokens
+            )
             val overallTps = computeTps(genTokens, durationMs)
-            val genTps = if (genMs > 0L) computeTps(genTokens, genMs) else overallTps
+            val genTps = if (effectiveGenMs >= MIN_GENERATION_MS_FOR_TPS) {
+                computeTps(genTokens, effectiveGenMs)
+            } else {
+                0.0
+            }
             return TurnMetrics(
                 durationMs = durationMs.coerceAtLeast(0L),
                 ttftMs = ttftMs.coerceAtLeast(0L),
-                generationMs = genMs.coerceAtLeast(0L),
+                generationMs = effectiveGenMs,
                 inputTokens = usage.inputTokens.coerceAtLeast(0L),
                 outputTokens = usage.outputTokens.coerceAtLeast(0L),
                 thoughtTokens = usage.thoughtTokens.coerceAtLeast(0L),
@@ -544,6 +590,13 @@ data class TurnMetrics(
             return String.format(Locale.US, "%.1f%%", clamped)
         }
 
+        private fun isCjkOrHangul(code: Int): Boolean =
+            code in 0x3040..0x30FF ||
+                code in 0x3400..0x4DBF ||
+                code in 0x4E00..0x9FFF ||
+                code in 0xAC00..0xD7AF ||
+                code in 0xF900..0xFAFF
+
         /**
          * Lightweight heuristic token estimator used solely for live streaming speed (`~tok/s`)
          * before the authoritative `turn_metrics` arrives on `turn.completed`.
@@ -553,10 +606,34 @@ data class TurnMetrics(
             var cjkCount = 0
             var otherCount = 0
             for (ch in text) {
-                if (ch.code >= 0x2E80) cjkCount++ else otherCount++
+                if (isCjkOrHangul(ch.code)) cjkCount++ else otherCount++
             }
             val est = (cjkCount * 0.65) + (otherCount * 0.25)
             return est.toLong().coerceAtLeast(1L)
+        }
+
+        /**
+         * Accumulates active streaming decode duration across chunk timestamps, ignoring
+         * idle gaps longer than [maxIdleGapMs] so live `~tok/s` stays anchored to decode bursts.
+         */
+        fun accumulateActiveStreamMs(
+            prevActiveMs: Long,
+            prevChunkAtMs: Long?,
+            nextChunkAtMs: Long?,
+            maxIdleGapMs: Long = MAX_LIVE_STREAM_IDLE_GAP_MS
+        ): Pair<Long, Long?> {
+            val safePrevActive = prevActiveMs.coerceAtLeast(0L)
+            if (nextChunkAtMs == null) return safePrevActive to prevChunkAtMs
+            if (prevChunkAtMs == null) return safePrevActive to nextChunkAtMs
+            val delta = nextChunkAtMs - prevChunkAtMs
+            if (delta <= 0L) return safePrevActive to prevChunkAtMs
+            val nextActive = if (delta <= maxIdleGapMs) safePrevActive + delta else safePrevActive
+            return nextActive to nextChunkAtMs
+        }
+
+        fun computeLiveTps(text: String, activeElapsedMs: Long): Double {
+            if (text.isBlank() || activeElapsedMs < MIN_GENERATION_MS_FOR_TPS) return 0.0
+            return computeTps(estimateTokensFromText(text), activeElapsedMs)
         }
     }
 }
@@ -645,10 +722,10 @@ data class SessionMetrics(
             lastGenerationTps > 0.0
 
     val effectiveLastTps: Double
-        get() = if (lastGenerationTps > 0.0) lastGenerationTps else lastTps
+        get() = lastGenerationTps.coerceAtLeast(0.0)
 
     val effectiveAvgTps: Double
-        get() = if (avgGenerationTps > 0.0) avgGenerationTps else avgTps
+        get() = avgGenerationTps.coerceAtLeast(0.0)
 
     val effectiveCacheHitPercent: Double
         get() = if (cacheHitPercent > 0.0) {
@@ -720,7 +797,14 @@ data class SessionMetrics(
     }
 
     private fun legacySamples(): SessionMetricSamples {
-        val generated = maxOf(totalOutputTokens, totalThoughtTokens)
+        val generated = TurnMetrics.computeGeneratedTokens(
+            inputTokens = totalInputTokens,
+            outputTokens = totalOutputTokens,
+            thoughtTokens = totalThoughtTokens,
+            cachedReadTokens = totalCachedReadTokens,
+            cachedWriteTokens = totalCachedWriteTokens,
+            totalTokens = totalTokens
+        )
         val prompt = TurnMetrics.computeCacheStats(
             totalInputTokens, totalOutputTokens, totalCachedReadTokens, totalCachedWriteTokens, totalTokens
         ).promptTotal

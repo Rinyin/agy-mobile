@@ -263,7 +263,9 @@ sealed interface ChatItem {
         override val timestamp: String,
         val text: String,
         val isStreaming: Boolean = false,
-        val turnMetrics: TurnMetrics? = null
+        val turnMetrics: TurnMetrics? = null,
+        val activeStreamMs: Long = 0L,
+        val lastChunkAtMs: Long? = null
     ) : ChatItem
 
     @Immutable

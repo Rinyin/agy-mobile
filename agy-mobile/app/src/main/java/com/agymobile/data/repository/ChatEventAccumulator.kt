@@ -378,14 +378,24 @@ class IncrementalChatAccumulator(
                         if (delta.isNotEmpty()) {
                             parkedWaitingSubagents = false
                             latestStatusOverride = "running"
+                            val chunkAtMs = ToolDurationFormatter.parseEpochMillis(env.ts)
                             val last = items.lastOrNull()
                             if (last is ChatItem.AgentMessage && last.isStreaming) {
-                                items[items.lastIndex] = last.copy(text = last.text + delta)
+                                val (nextActiveMs, nextLastChunkAtMs) = TurnMetrics.accumulateActiveStreamMs(
+                                    prevActiveMs = last.activeStreamMs,
+                                    prevChunkAtMs = last.lastChunkAtMs,
+                                    nextChunkAtMs = chunkAtMs
+                                )
+                                items[items.lastIndex] = last.copy(
+                                    text = last.text + delta,
+                                    activeStreamMs = nextActiveMs,
+                                    lastChunkAtMs = nextLastChunkAtMs
+                                )
                             } else {
                                 finalizeStreamingItems()
                                 settleNonTerminalToolCalls(
                                     ToolCallStatus.COMPLETED,
-                                    settledAtMs = ToolDurationFormatter.parseEpochMillis(env.ts)
+                                    settledAtMs = chunkAtMs
                                 )
                                 items.add(
                                     ChatItem.AgentMessage(
@@ -393,7 +403,9 @@ class IncrementalChatAccumulator(
                                         seq = env.seq,
                                         timestamp = env.ts,
                                         text = delta,
-                                        isStreaming = true
+                                        isStreaming = true,
+                                        activeStreamMs = 0L,
+                                        lastChunkAtMs = chunkAtMs
                                     )
                                 )
                             }

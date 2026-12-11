@@ -5,7 +5,11 @@ import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -104,6 +108,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextRange
@@ -257,58 +262,74 @@ fun ChatScreen(
         lastActiveGroupId = currentActiveGroupId
     }
 
-    val isNearBottom by remember {
+    val density = LocalDensity.current
+    val bottomScrollThresholdPx = remember(density) { with(density) { 24.dp.roundToPx() } }
+    // `ChatTimelineList` appends a 6.dp `bottom_spacer` with 16.dp `spacedBy` arrangement (22.dp total).
+    val trailingSpacerPx = remember(density) { with(density) { 22.dp.roundToPx() } }
+
+    val canScrollToBottom by remember(bottomScrollThresholdPx, trailingSpacerPx) {
         derivedStateOf {
-            val total = listState.layoutInfo.totalItemsCount
-            if (total == 0) return@derivedStateOf true
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            lastVisible >= total - 2
+            val layoutInfo = listState.layoutInfo
+            val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()
+            hasScrollableTailOverflow(
+                canScrollForward = listState.canScrollForward,
+                totalItemsCount = layoutInfo.totalItemsCount,
+                lastVisibleIndex = lastVisible?.index,
+                lastVisibleBottomPx = lastVisible?.let { it.offset + it.size },
+                viewportEndOffsetPx = layoutInfo.viewportEndOffset,
+                afterContentPaddingPx = layoutInfo.afterContentPadding,
+                trailingSpacerPx = trailingSpacerPx,
+                thresholdPx = bottomScrollThresholdPx
+            )
         }
     }
 
-    // Auto-scroll to bottom when opening / switching to a session (without fighting manual scroll-up)
+    // Scroll to bottom ONLY on: (1) initial session open (at most once, aborted if user dragged),
+    // (2) explicit local send action, and (3) jump FAB tap. Never auto-scroll during streaming.
     var didInitialScroll by remember(sessionKey) { mutableStateOf(false) }
+    var userScrolledBeforeInitialScroll by remember(sessionKey) { mutableStateOf(false) }
+    var pendingSendScroll by remember(sessionKey) { mutableStateOf(false) }
 
     LaunchedEffect(listState.isScrollInProgress, sessionKey) {
         if (listState.isScrollInProgress) {
+            userScrolledBeforeInitialScroll = true
             didInitialScroll = true
         }
     }
 
     LaunchedEffect(sessionKey, timelineEntries.size, uiState.isLoadingHistory) {
-        if (timelineEntries.isEmpty()) return@LaunchedEffect
-        if (!didInitialScroll) {
-            listState.scrollToItem(timelineEntries.size)
-            if (!uiState.isLoadingHistory) {
-                didInitialScroll = true
-            }
+        if (timelineEntries.isEmpty() || didInitialScroll || userScrolledBeforeInitialScroll) {
+            return@LaunchedEffect
         }
+        if (listState.isScrollInProgress) {
+            userScrolledBeforeInitialScroll = true
+            didInitialScroll = true
+            return@LaunchedEffect
+        }
+        listState.scrollToItem(timelineEntries.size)
+        didInitialScroll = true
     }
 
     val lastUserMessageId = remember(uiState.chatItems) {
         uiState.chatItems.lastOrNull { it is ChatItem.UserMessage }?.id
     }
+    var seenLastUserMessageId by remember(sessionKey) { mutableStateOf<String?>(null) }
 
-    // Always jump to bottom immediately when the user sends a new message
-    LaunchedEffect(lastUserMessageId, sessionKey) {
-        if (lastUserMessageId != null && timelineEntries.isNotEmpty()) {
-            listState.scrollToItem(timelineEntries.size)
+    LaunchedEffect(lastUserMessageId, pendingSendScroll, sessionKey) {
+        val isNewUserMessage = lastUserMessageId != null && lastUserMessageId != seenLastUserMessageId
+        if (isNewUserMessage) {
+            seenLastUserMessageId = lastUserMessageId
+            if (pendingSendScroll && timelineEntries.isNotEmpty()) {
+                pendingSendScroll = false
+                listState.scrollToItem(timelineEntries.size)
+            }
         }
     }
 
-    val lastItemSignature = uiState.chatItems.lastOrNull()?.let { item ->
-        when (item) {
-            is ChatItem.AgentMessage -> "${item.id}:${item.text.length}"
-            is ChatItem.ThoughtBlock -> "${item.id}:${item.text.length}"
-            is ChatItem.ToolCallCard -> "${item.id}:${item.status}:${item.output.length}"
-            else -> item.id
-        }
-    }
-
-    // Smooth 60fps follow during streaming: non-animated scrollToItem ONLY when near bottom
-    LaunchedEffect(timelineEntries.size, lastItemSignature) {
-        if (timelineEntries.isNotEmpty() && isNearBottom) {
-            listState.scrollToItem(timelineEntries.size)
+    LaunchedEffect(pendingSendScroll, uiState.isSendingPrompt, sessionKey) {
+        if (pendingSendScroll && !uiState.isSendingPrompt) {
+            delay(400)
+            pendingSendScroll = false
         }
     }
 
@@ -402,7 +423,7 @@ fun ChatScreen(
                 )
 
                 val pendingPermissions = uiState.activeSessionPendingPermissions
-                if (!isNearBottom && (timelineEntries.size > 2 || pendingPermissions.isNotEmpty())) {
+                if (canScrollToBottom) {
                     if (pendingPermissions.isNotEmpty()) {
                         val agyColors = AgyTheme.colors
                         Surface(
@@ -446,7 +467,9 @@ fun ChatScreen(
                         SmallFloatingActionButton(
                             onClick = {
                                 coroutineScope.launch {
-                                    listState.scrollToItem(timelineEntries.size)
+                                    if (timelineEntries.isNotEmpty()) {
+                                        listState.scrollToItem(timelineEntries.size)
+                                    }
                                 }
                             },
                             containerColor = MaterialTheme.colorScheme.surface,
@@ -456,11 +479,40 @@ fun ChatScreen(
                                 .align(Alignment.BottomEnd)
                                 .padding(end = 16.dp, bottom = 12.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.KeyboardArrowDown,
-                                contentDescription = "回到底部",
-                                modifier = Modifier.size(18.dp)
-                            )
+                            Box(
+                                modifier = Modifier.size(40.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.KeyboardArrowDown,
+                                    contentDescription = if (isTurnActive) {
+                                        "回到底部（有新内容输出中）"
+                                    } else {
+                                        "回到底部"
+                                    },
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                if (isTurnActive) {
+                                    val dotTransition = rememberInfiniteTransition(label = "jump_fab_live_dot")
+                                    val dotAlpha by dotTransition.animateFloat(
+                                        initialValue = 0.35f,
+                                        targetValue = 1f,
+                                        animationSpec = infiniteRepeatable(
+                                            animation = tween(durationMillis = 900),
+                                            repeatMode = RepeatMode.Reverse
+                                        ),
+                                        label = "jump_fab_live_dot_alpha"
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(top = 7.dp, end = 7.dp)
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(AgyTheme.colors.running.copy(alpha = dotAlpha))
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -495,7 +547,11 @@ fun ChatScreen(
         if (uiState.queuedPrompts.isNotEmpty()) {
             QueuedPromptsStrip(
                 queuedPrompts = uiState.queuedPrompts,
-                onSendQueuedNow = { item -> onSendQueuedPromptNow(item.queueId) },
+                onSendQueuedNow = { item ->
+                    pendingSendScroll = true
+                    didInitialScroll = true
+                    onSendQueuedPromptNow(item.queueId)
+                },
                 onCancelQueued = onCancelQueuedPrompt,
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
             )
@@ -602,13 +658,21 @@ fun ChatScreen(
             onShowMessage = onShowMessage,
             onRemoveAttachment = onRemoveStagedAttachment,
             onSend = { text, mode ->
+                val isBtwCommand = uiState.stagedAttachments.isEmpty() &&
+                    SlashCommandMatcher.parseBtwQuestion(text.trim()) != null
                 onSendPrompt(text, mode)
-                if (timelineEntries.isNotEmpty()) {
-                    coroutineScope.launch { listState.scrollToItem(timelineEntries.size) }
+                if (!isBtwCommand) {
+                    pendingSendScroll = true
+                    didInitialScroll = true
+                    if (timelineEntries.isNotEmpty()) {
+                        coroutineScope.launch { listState.scrollToItem(timelineEntries.size) }
+                    }
                 }
             },
             onInterruptAndSend = { text ->
                 onInterruptAndSend(text)
+                pendingSendScroll = true
+                didInitialScroll = true
                 if (timelineEntries.isNotEmpty()) {
                     coroutineScope.launch { listState.scrollToItem(timelineEntries.size) }
                 }
@@ -643,6 +707,8 @@ fun ChatScreen(
             initialText = editingMsg.text,
             onConfirm = { newText ->
                 editingUserMessage = null
+                pendingSendScroll = true
+                didInitialScroll = true
                 onRewindAndEdit(editingMsg.seq, newText)
             },
             onDismiss = { editingUserMessage = null }
@@ -1162,18 +1228,6 @@ private fun AgentMessageView(
     var copied by remember(item.id) { mutableStateOf(false) }
     var showMetricsDetail by remember(item.id) { mutableStateOf(false) }
 
-    val streamStartMs = remember(item.id) { System.currentTimeMillis() }
-    var liveNowMs by remember(item.id) { mutableStateOf(streamStartMs) }
-
-    if (item.isStreaming) {
-        LaunchedEffect(item.id, item.isStreaming) {
-            while (true) {
-                delay(350)
-                liveNowMs = System.currentTimeMillis()
-            }
-        }
-    }
-
     if (copied) {
         LaunchedEffect(Unit) {
             delay(1600)
@@ -1192,9 +1246,7 @@ private fun AgentMessageView(
         )
 
         if (item.isStreaming && item.text.isNotBlank()) {
-            val elapsedMs = (liveNowMs - streamStartMs).coerceAtLeast(1L)
-            val estTokens = TurnMetrics.estimateTokensFromText(item.text)
-            val liveTps = if (elapsedMs >= 300L) TurnMetrics.computeTps(estTokens, elapsedMs) else 0.0
+            val liveTps = TurnMetrics.computeLiveTps(item.text, item.activeStreamMs)
             if (liveTps > 0.0) {
                 Text(
                     text = "~${TurnMetrics.formatTps(liveTps)}",
@@ -2717,6 +2769,31 @@ private fun EmptyConversationPlaceholder(
             )
         }
     }
+}
+
+internal fun hasScrollableTailOverflow(
+    canScrollForward: Boolean,
+    totalItemsCount: Int,
+    lastVisibleIndex: Int?,
+    lastVisibleBottomPx: Int?,
+    viewportEndOffsetPx: Int,
+    afterContentPaddingPx: Int,
+    trailingSpacerPx: Int,
+    thresholdPx: Int
+): Boolean {
+    if (!canScrollForward || totalItemsCount <= 0 || lastVisibleIndex == null || lastVisibleBottomPx == null) {
+        return false
+    }
+    if (lastVisibleIndex < totalItemsCount - 2) {
+        return true
+    }
+    val contentEndPx = viewportEndOffsetPx - afterContentPaddingPx
+    val tailBottomPx = if (lastVisibleIndex == totalItemsCount - 2) {
+        lastVisibleBottomPx + trailingSpacerPx
+    } else {
+        lastVisibleBottomPx
+    }
+    return tailBottomPx - contentEndPx > thresholdPx
 }
 
 internal fun formatFileSize(bytes: Long): String {
