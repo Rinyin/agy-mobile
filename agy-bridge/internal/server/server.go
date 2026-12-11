@@ -596,9 +596,9 @@ func (s *Server) registerRoutes() {
 	authed := func(fn http.HandlerFunc) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			tokenHash, tokenGen := s.currentTokenSnapshot()
-			BearerAuthMiddleware(tokenHash, func(w http.ResponseWriter, r *http.Request) {
+			BearerAuthMiddleware(tokenHash, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				fn(w, r.WithContext(withAuthTokenGen(r.Context(), tokenGen)))
-			}).ServeHTTP(w, r)
+			})).ServeHTTP(w, r)
 		})
 	}
 
