@@ -83,6 +83,10 @@ pub struct BridgeWsStatePayload {
     pub server_id: String,
     pub state: String,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 pub struct HttpClients {
@@ -484,6 +488,8 @@ impl WsManager {
             ping_interval.tick().await; // consume immediate first tick
 
             let mut close_error: Option<String> = None;
+            let mut close_code: Option<u16> = None;
+            let mut close_reason: Option<String> = None;
 
             loop {
                 tokio::select! {
@@ -523,7 +529,11 @@ impl WsManager {
                                     );
                                 }
                             }
-                            Some(Ok(Message::Close(_))) => {
+                            Some(Ok(msg @ Message::Close(_))) => {
+                                if let Some((code, reason)) = extract_ws_close_info(&msg) {
+                                    close_code = code;
+                                    close_reason = reason;
+                                }
                                 break;
                             }
                             Some(Ok(Message::Frame(_))) => {}
@@ -543,7 +553,14 @@ impl WsManager {
                 if let Some(err) = close_error {
                     emit_ws_state(&app, &server_id, "error", Some(err));
                 } else {
-                    emit_ws_state(&app, &server_id, "disconnected", None);
+                    emit_ws_state_with_close(
+                        &app,
+                        &server_id,
+                        "disconnected",
+                        None,
+                        close_code,
+                        close_reason,
+                    );
                 }
             }
         });
@@ -595,13 +612,37 @@ impl WsManager {
     }
 }
 
+fn extract_ws_close_info(msg: &Message) -> Option<(Option<u16>, Option<String>)> {
+    match msg {
+        Message::Close(frame) => {
+            let code = frame.as_ref().map(|f| u16::from(f.code));
+            let reason = frame.as_ref().map(|f| f.reason.to_string());
+            Some((code, reason))
+        }
+        _ => None,
+    }
+}
+
 fn emit_ws_state(app: &AppHandle, server_id: &str, state: &str, error: Option<String>) {
+    emit_ws_state_with_close(app, server_id, state, error, None, None);
+}
+
+fn emit_ws_state_with_close(
+    app: &AppHandle,
+    server_id: &str,
+    state: &str,
+    error: Option<String>,
+    code: Option<u16>,
+    reason: Option<String>,
+) {
     let _ = app.emit(
         "bridge-ws-state",
         BridgeWsStatePayload {
             server_id: server_id.to_string(),
             state: state.to_string(),
             error,
+            code,
+            reason,
         },
     );
 }
@@ -786,5 +827,50 @@ mod tests {
         assert_eq!(bytes.len(), 16);
 
         let _ = server_task.await;
+    }
+
+    #[test]
+    fn extracts_and_serializes_ws_close_frame_code_and_reason() {
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+        let close_msg = Message::Close(Some(CloseFrame {
+            code: CloseCode::from(4401u16),
+            reason: "token rotated".into(),
+        }));
+        assert_eq!(
+            extract_ws_close_info(&close_msg),
+            Some((Some(4401), Some("token rotated".to_string())))
+        );
+        assert_eq!(
+            extract_ws_close_info(&Message::Close(None)),
+            Some((None, None))
+        );
+        assert_eq!(
+            extract_ws_close_info(&Message::Ping(Vec::new().into())),
+            None
+        );
+
+        let payload = BridgeWsStatePayload {
+            server_id: "srv-1".to_string(),
+            state: "disconnected".to_string(),
+            error: None,
+            code: Some(4401),
+            reason: Some("token rotated".to_string()),
+        };
+        let json = serde_json::to_value(&payload).expect("serialize close payload");
+        assert_eq!(json["code"], 4401);
+        assert_eq!(json["reason"], "token rotated");
+
+        let plain = BridgeWsStatePayload {
+            server_id: "srv-1".to_string(),
+            state: "connected".to_string(),
+            error: None,
+            code: None,
+            reason: None,
+        };
+        let plain_json = serde_json::to_value(&plain).expect("serialize plain payload");
+        assert!(plain_json.get("code").is_none());
+        assert!(plain_json.get("reason").is_none());
     }
 }
