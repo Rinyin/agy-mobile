@@ -479,10 +479,10 @@ private fun DiffLineRow(
             DiffLineType.DELETE -> agyColors.diffDeleteText.copy(alpha = if (isDark) 0.30f else 0.18f)
             else -> Color.Transparent
         }
-        val hasChangedSpan = wordSpans != null && wordSpans.any { it.changed }
-        if (hasChangedSpan && wordSpans != null) {
-            val annotated = remember(wordSpans, inlineHighlightBg) {
-                WordDiff.buildHighlightedAnnotatedString(wordSpans, inlineHighlightBg)
+        val effectiveSpans = wordSpans?.takeIf { spans -> spans.any { it.changed } }
+        if (effectiveSpans != null) {
+            val annotated = remember(effectiveSpans, inlineHighlightBg) {
+                WordDiff.buildHighlightedAnnotatedString(effectiveSpans, inlineHighlightBg)
             }
             Text(
                 text = annotated,
