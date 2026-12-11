@@ -63,10 +63,15 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
+import com.agymobile.data.repository.RecentSessionConfigHelper
 import com.agymobile.model.ConfigOptionChoice
 import com.agymobile.model.SessionConfigOptions
 import com.agymobile.model.SessionSummary
@@ -95,7 +100,7 @@ fun resolveComposerModelSummary(
     activeSession: SessionSummary?
 ): ComposerModelSummary {
     val modelOpt = sessionConfig.modelOption
-    val thinkingOpt = sessionConfig.thinkingOption
+    val thinkingOpt = RecentSessionConfigHelper.resolveThinkingOption(sessionConfig)
     val modelValue = modelOpt?.currentValue?.ifBlank { null }
         ?: activeSession?.model?.ifBlank { null }
     val modelLabel = modelOpt?.options?.firstOrNull { it.value == modelValue }?.label
@@ -110,6 +115,85 @@ fun resolveComposerModelSummary(
         thinkingValue = thinkingValue,
         thinkingLabel = thinkingLabel
     )
+}
+
+data class ComposerModeSummary(
+    val modeId: String?,
+    val modeLabel: String?,
+    val isAutoApproveAll: Boolean
+)
+
+fun resolveComposerModeSummary(
+    hasSession: Boolean,
+    sessionConfig: SessionConfigOptions,
+    activeSession: SessionSummary?,
+    draftMode: String? = null,
+    draftAutoApproveAll: Boolean = false
+): ComposerModeSummary {
+    val isAutoApproveAll = if (hasSession) {
+        activeSession?.autoApproveAll == true
+    } else {
+        draftAutoApproveAll
+    }
+    val rawModeId = if (hasSession) {
+        sessionConfig.resolvedCurrentModeId ?: activeSession?.mode?.ifBlank { null }
+    } else {
+        draftMode?.trim()?.ifBlank { null } ?: sessionConfig.resolvedCurrentModeId
+    }
+    val currentModeId = if (isAutoApproveAll) "bypass" else rawModeId
+    val currentModeLabel = if (isAutoApproveAll) {
+        "全部允许"
+    } else {
+        sessionConfig.resolvedModes.firstOrNull { it.id == currentModeId }?.name ?: currentModeId
+    }
+    return ComposerModeSummary(
+        modeId = currentModeId,
+        modeLabel = currentModeLabel,
+        isAutoApproveAll = isAutoApproveAll
+    )
+}
+
+internal const val COLD_DRAFT_EMPTY_HINT = "暂无可用运行参数，请点击右上角刷新或发送首条消息同步。"
+
+internal fun resolveSubPageEmptyHint(
+    page: ComposerPlusMenuPage,
+    hasSession: Boolean,
+    hasAnyTemplateData: Boolean
+): String = when (page) {
+    ComposerPlusMenuPage.MODEL -> if (!hasSession) {
+        COLD_DRAFT_EMPTY_HINT
+    } else {
+        "正在同步服务端可用模型列表…"
+    }
+    ComposerPlusMenuPage.THINKING -> if (!hasSession && !hasAnyTemplateData) {
+        COLD_DRAFT_EMPTY_HINT
+    } else {
+        "当前模型暂无可调思考强度选项"
+    }
+    ComposerPlusMenuPage.MODE -> if (!hasSession) {
+        COLD_DRAFT_EMPTY_HINT
+    } else {
+        "正在同步服务端可用执行模式…"
+    }
+    ComposerPlusMenuPage.ROOT -> ""
+}
+
+internal fun computeComposerPopupOffset(
+    anchorBounds: IntRect,
+    windowSize: IntSize,
+    layoutDirection: LayoutDirection,
+    popupContentSize: IntSize,
+    gapPx: Int
+): IntOffset {
+    val maxX = (windowSize.width - popupContentSize.width).coerceAtLeast(0)
+    val x = if (layoutDirection == LayoutDirection.Rtl) {
+        (anchorBounds.right - popupContentSize.width).coerceIn(0, maxX)
+    } else {
+        anchorBounds.left.coerceIn(0, maxX)
+    }
+    val maxY = (windowSize.height - popupContentSize.height).coerceAtLeast(0)
+    val y = (anchorBounds.top - popupContentSize.height - gapPx).coerceIn(0, maxY)
+    return IntOffset(x = x, y = y)
 }
 
 /**
@@ -127,6 +211,8 @@ fun ComposerPlusMenuPopup(
     canAttach: Boolean = hasSession,
     activeSession: SessionSummary?,
     sessionConfig: SessionConfigOptions,
+    draftMode: String? = null,
+    draftAutoApproveAll: Boolean = false,
     onPickImage: () -> Unit,
     onPickFile: () -> Unit,
     onSelectModel: (String) -> Unit,
@@ -148,7 +234,23 @@ fun ComposerPlusMenuPopup(
     onDismiss: () -> Unit
 ) {
     val density = LocalDensity.current
-    val yOffsetPx = remember(density) { with(density) { 52.dp.roundToPx() } }
+    val gapPx = remember(density) { with(density) { 8.dp.roundToPx() } }
+    val positionProvider = remember(gapPx) {
+        object : PopupPositionProvider {
+            override fun calculatePosition(
+                anchorBounds: IntRect,
+                windowSize: IntSize,
+                layoutDirection: LayoutDirection,
+                popupContentSize: IntSize
+            ): IntOffset = computeComposerPopupOffset(
+                anchorBounds = anchorBounds,
+                windowSize = windowSize,
+                layoutDirection = layoutDirection,
+                popupContentSize = popupContentSize,
+                gapPx = gapPx
+            )
+        }
+    }
 
     var page by remember(initialPage) { mutableStateOf(initialPage) }
     var entered by remember { mutableStateOf(false) }
@@ -171,8 +273,9 @@ fun ComposerPlusMenuPopup(
     val agyColors = AgyTheme.colors
 
     val modelOpt = sessionConfig.modelOption
-    val thinkingOpt = sessionConfig.thinkingOption
+    val thinkingOpt = RecentSessionConfigHelper.resolveThinkingOption(sessionConfig)
     val modeOptions = sessionConfig.resolvedModes
+    val hasAnyTemplateData = sessionConfig.configOptions.isNotEmpty() || modeOptions.isNotEmpty()
 
     val modelSummary = resolveComposerModelSummary(sessionConfig, activeSession)
     val currentModelValue = modelSummary.modelValue
@@ -180,19 +283,18 @@ fun ComposerPlusMenuPopup(
     val currentThinkingValue = modelSummary.thinkingValue
     val currentThinkingLabel = modelSummary.thinkingLabel
 
-    val isAutoApproveAll = activeSession?.autoApproveAll == true
-    val rawModeId = sessionConfig.resolvedCurrentModeId
-        ?: activeSession?.mode?.ifBlank { null }
-    val currentModeId = if (isAutoApproveAll) "bypass" else rawModeId
-    val currentModeLabel = if (isAutoApproveAll) {
-        "全部允许"
-    } else {
-        modeOptions.firstOrNull { it.id == currentModeId }?.name ?: currentModeId
-    }
+    val modeSummary = resolveComposerModeSummary(
+        hasSession = hasSession,
+        sessionConfig = sessionConfig,
+        activeSession = activeSession,
+        draftMode = draftMode,
+        draftAutoApproveAll = draftAutoApproveAll
+    )
+    val currentModeId = modeSummary.modeId
+    val currentModeLabel = modeSummary.modeLabel
 
     Popup(
-        alignment = Alignment.BottomStart,
-        offset = IntOffset(x = 0, y = -yOffsetPx),
+        popupPositionProvider = positionProvider,
         onDismissRequest = onDismiss,
         properties = PopupProperties(
             focusable = true,
@@ -262,7 +364,7 @@ fun ComposerPlusMenuPopup(
                             PlusMenuRootRow(
                                 icon = Icons.Outlined.AutoAwesome,
                                 label = "模型",
-                                trailingValue = currentModelLabel ?: if (!hasSession) "未选会话" else null,
+                                trailingValue = currentModelLabel ?: "默认模型",
                                 showChevron = true,
                                 enabled = true,
                                 onClick = { page = ComposerPlusMenuPage.MODEL }
@@ -365,7 +467,11 @@ fun ComposerPlusMenuPopup(
                         PlusMenuOptionSubPage(
                             title = modelOpt?.name?.ifBlank { "选择模型" } ?: "选择模型",
                             hasSession = hasSession,
-                            emptyHint = "正在同步服务端可用模型列表…",
+                            emptyHint = resolveSubPageEmptyHint(
+                                page = ComposerPlusMenuPage.MODEL,
+                                hasSession = hasSession,
+                                hasAnyTemplateData = hasAnyTemplateData
+                            ),
                             currentValue = currentModelValue,
                             choices = modelOpt?.options.orEmpty(),
                             onBack = { page = ComposerPlusMenuPage.ROOT },
@@ -388,7 +494,11 @@ fun ComposerPlusMenuPopup(
                         PlusMenuOptionSubPage(
                             title = thinkingOpt?.name?.ifBlank { "思考深度" } ?: "思考深度",
                             hasSession = hasSession,
-                            emptyHint = "当前模型暂无可调思考强度选项",
+                            emptyHint = resolveSubPageEmptyHint(
+                                page = ComposerPlusMenuPage.THINKING,
+                                hasSession = hasSession,
+                                hasAnyTemplateData = hasAnyTemplateData
+                            ),
                             currentValue = currentThinkingValue,
                             choices = thinkingOpt?.options.orEmpty(),
                             onBack = { page = ComposerPlusMenuPage.ROOT },
@@ -427,7 +537,11 @@ fun ComposerPlusMenuPopup(
                         PlusMenuOptionSubPage(
                             title = "执行模式",
                             hasSession = hasSession,
-                            emptyHint = "正在同步服务端可用执行模式…",
+                            emptyHint = resolveSubPageEmptyHint(
+                                page = ComposerPlusMenuPage.MODE,
+                                hasSession = hasSession,
+                                hasAnyTemplateData = hasAnyTemplateData
+                            ),
                             currentValue = currentModeId,
                             choices = modeChoices,
                             onBack = { page = ComposerPlusMenuPage.ROOT },
@@ -656,7 +770,7 @@ private fun PlusMenuOptionSubPage(
                 modifier = Modifier.weight(1f)
             )
 
-            if (hasSession && choices.isEmpty()) {
+            if (!hasSession || choices.isEmpty()) {
                 IconButton(
                     onClick = onRefresh,
                     modifier = Modifier.size(30.dp)
@@ -676,14 +790,7 @@ private fun PlusMenuOptionSubPage(
             color = MaterialTheme.colorScheme.outlineVariant
         )
 
-        if (!hasSession) {
-            Text(
-                text = "请先新建或选择一个会话，再调整运行参数。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 14.dp)
-            )
-        } else if (choices.isEmpty()) {
+        if (choices.isEmpty()) {
             Text(
                 text = emptyHint,
                 style = MaterialTheme.typography.bodySmall,

@@ -179,9 +179,11 @@ object RecentSessionConfigHelper {
             }
             if (modelIdx >= 0) {
                 val opt = options[modelIdx]
-                if (opt.options.isEmpty() || opt.options.any { it.value == desiredModel }) {
-                    modelDiffersFromTemplate = opt.currentValue != desiredModel
-                    options[modelIdx] = opt.copy(currentValue = desiredModel)
+                val matchedModel = matchOptionValue(opt, desiredModel)
+                if (opt.options.isEmpty() || matchedModel != null) {
+                    val appliedModel = matchedModel ?: desiredModel
+                    modelDiffersFromTemplate = opt.currentValue != appliedModel
+                    options[modelIdx] = opt.copy(currentValue = appliedModel)
                 }
             } else {
                 modelDiffersFromTemplate = true
@@ -204,8 +206,9 @@ object RecentSessionConfigHelper {
             }
             if (thinkingIdx >= 0) {
                 val opt = options[thinkingIdx]
-                if (opt.options.isEmpty() || modelDiffersFromTemplate || opt.options.any { it.value == desiredThinking }) {
-                    options[thinkingIdx] = opt.copy(currentValue = desiredThinking)
+                val matchedThinking = matchOptionValue(opt, desiredThinking)
+                if (opt.options.isEmpty() || modelDiffersFromTemplate || matchedThinking != null) {
+                    options[thinkingIdx] = opt.copy(currentValue = matchedThinking ?: desiredThinking)
                 }
             } else {
                 options.add(

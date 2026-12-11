@@ -81,10 +81,12 @@ import com.agymobile.model.ReloadProxyRequest
 import com.agymobile.model.RespondPermissionResponse
 import com.agymobile.model.RewindSessionRequest
 import com.agymobile.model.RewindSessionResponse
+import com.agymobile.model.ServerInfo
 import com.agymobile.model.ServerProfile
 import com.agymobile.model.SessionActivityResponse
 import com.agymobile.model.SessionBranchesResponse
 import com.agymobile.model.SessionConfigOptions
+import com.agymobile.model.SessionConfigTemplate
 import com.agymobile.model.SessionMetrics
 import com.agymobile.model.SessionSearchResponse
 import com.agymobile.model.SessionStatus
@@ -166,8 +168,11 @@ class AgyRepository(
     private val sessionIndexMutex = Mutex()
     private val sessionIndexRevisions = mutableMapOf<String, Long>()
     private val sessionConfigs = ConcurrentHashMap<String, MutableStateFlow<SessionConfigOptions>>()
-    private val serverConfigTemplates = ConcurrentHashMap<String, SessionConfigOptions>()
+    private val serverConfigTemplates = ConcurrentHashMap<String, SessionConfigOptions>(
+        loadConfigTemplatesFromPrefs(appPrefs)
+    )
     private val serverDraftConfigs = ConcurrentHashMap<String, MutableStateFlow<SessionConfigOptions>>()
+    private val draftManuallySelectedServers = ConcurrentHashMap.newKeySet<String>()
     private val sessionCommands = ConcurrentHashMap<String, MutableStateFlow<List<SlashCommandItem>>>()
     private val sessionStreams = ConcurrentHashMap<String, SessionStreamController>()
     private val notifiedPermissionIds = ConcurrentHashMap.newKeySet<String>()
@@ -396,9 +401,33 @@ class AgyRepository(
     }
 
     private fun recordServerConfigTemplate(serverId: String, cfg: SessionConfigOptions) {
-        if (cfg.configOptions.isEmpty() && cfg.modes.isEmpty() && cfg.currentModeId == null) return
-        serverConfigTemplates[serverId] = cfg
-        refreshDraftConfigFlow(serverId)
+        if (cfg.configOptions.isEmpty() && cfg.modes.isEmpty()) return
+        val cleanServerId = serverId.trim()
+        if (cleanServerId.isEmpty()) return
+        val existing = serverConfigTemplates[cleanServerId]
+        val merged = if (existing == null) {
+            cfg
+        } else {
+            SessionConfigOptions(
+                configOptions = cfg.configOptions.ifEmpty { existing.configOptions },
+                modes = cfg.modes.ifEmpty { existing.modes },
+                currentModeId = cfg.currentModeId?.trim()?.ifBlank { null } ?: existing.currentModeId
+            )
+        }
+        if (merged == existing) return
+        serverConfigTemplates[cleanServerId] = merged
+        persistConfigTemplateToPrefs(appPrefs, cleanServerId, merged)
+        refreshDraftConfigFlow(cleanServerId)
+    }
+
+    override fun markDraftConfigManuallySelected(serverId: String, selected: Boolean) {
+        val clean = serverId.trim()
+        if (clean.isEmpty()) return
+        if (selected) {
+            draftManuallySelectedServers.add(clean)
+        } else {
+            draftManuallySelectedServers.remove(clean)
+        }
     }
 
     private fun setLastConnectedServerId(serverId: String?) {
@@ -449,9 +478,11 @@ class AgyRepository(
         _recentSessionConfigs.update { it - serverId }
         serverConfigTemplates.remove(serverId)
         serverDraftConfigs.remove(serverId)
+        draftManuallySelectedServers.remove(serverId)
         appPrefs.edit()
             .remove("$KEY_RECENT_MODEL_PREFIX$serverId")
             .remove("$KEY_RECENT_THINKING_PREFIX$serverId")
+            .remove("$KEY_CONFIG_TEMPLATE_PREFIX$serverId")
             .apply()
     }
 
@@ -777,13 +808,19 @@ class AgyRepository(
                     _proxyStatuses.update { it + (serverId to info.proxy) }
                 }
                 _warmPoolStatuses.update { it + (serverId to info.warmPool) }
-                info.recentConfig?.takeIf { it.hasAny }?.let { serverRecent ->
-                    saveRecentSessionConfig(
-                        serverId = serverId,
-                        model = serverRecent.normalizedModel,
-                        thinkingLevel = serverRecent.normalizedThinkingLevel
-                    )
-                }
+                applyServerInfoConfig(
+                    serverId = serverId,
+                    info = info,
+                    manuallySelectedServers = draftManuallySelectedServers,
+                    onRecordTemplate = { cfg -> recordServerConfigTemplate(serverId, cfg) },
+                    onSaveRecentConfig = { model, thinking ->
+                        saveRecentSessionConfig(
+                            serverId = serverId,
+                            model = model,
+                            thinkingLevel = thinking
+                        )
+                    }
+                )
                 updateAuthBannerFromStatus(serverId, info.authStatus)
             }
             .onFailure { handleAuthErrorIfNeeded(serverId, it) }
@@ -874,13 +911,19 @@ class AgyRepository(
             _proxyStatuses.update { it + (serverId to info.proxy) }
         }
         _warmPoolStatuses.update { it + (serverId to info.warmPool) }
-        info.recentConfig?.takeIf { it.hasAny }?.let { serverRecent ->
-            saveRecentSessionConfig(
-                serverId = serverId,
-                model = serverRecent.normalizedModel,
-                thinkingLevel = serverRecent.normalizedThinkingLevel
-            )
-        }
+        applyServerInfoConfig(
+            serverId = serverId,
+            info = info,
+            manuallySelectedServers = draftManuallySelectedServers,
+            onRecordTemplate = { cfg -> recordServerConfigTemplate(serverId, cfg) },
+            onSaveRecentConfig = { model, thinking ->
+                saveRecentSessionConfig(
+                    serverId = serverId,
+                    model = model,
+                    thinkingLevel = thinking
+                )
+            }
+        )
         updateAuthBannerFromStatus(serverId, info.authStatus)
 
         // Restart WS and clear cached prewarm capability if credentials/endpoint changed
@@ -2999,6 +3042,7 @@ class AgyRepository(
         private const val KEY_LAST_CONNECTED_SERVER_ID = "last_connected_server_id"
         private const val KEY_RECENT_MODEL_PREFIX = "recent_model_"
         private const val KEY_RECENT_THINKING_PREFIX = "recent_thinking_"
+        private const val KEY_CONFIG_TEMPLATE_PREFIX = "config_template_v1_"
         private const val KEY_CHILD_SESSION_REGISTRY = "child_session_registry_v1"
         private const val CHILD_REGISTRY_SEPARATOR = "\u001F"
         private const val ATTACHMENT_PREVIEW_CACHE_DIR = "attachment_previews"
@@ -3079,6 +3123,73 @@ class AgyRepository(
                     .mapValues { (_, list) -> list.sortedBy { it.position } }
             }
             else -> emptyMap()
+        }
+
+        internal fun loadConfigTemplatesFromPrefs(prefs: SharedPreferences): Map<String, SessionConfigOptions> {
+            val all = runCatching { prefs.all }.getOrNull().orEmpty()
+            if (all.isEmpty()) return emptyMap()
+            return buildMap {
+                for ((key, value) in all) {
+                    if (!key.startsWith(KEY_CONFIG_TEMPLATE_PREFIX)) continue
+                    val serverId = key.removePrefix(KEY_CONFIG_TEMPLATE_PREFIX).trim()
+                    if (serverId.isEmpty()) continue
+                    val rawJson = value as? String ?: continue
+                    val decoded = runCatching {
+                        AgyJson.decodeFromString(SessionConfigTemplate.serializer(), rawJson)
+                    }.getOrNull() ?: continue
+                    if (decoded.hasAnyOptions) {
+                        put(serverId, decoded.toSessionConfigOptions())
+                    }
+                }
+            }
+        }
+
+        internal fun persistConfigTemplateToPrefs(
+            prefs: SharedPreferences,
+            serverId: String,
+            config: SessionConfigOptions
+        ) {
+            val cleanServerId = serverId.trim()
+            if (cleanServerId.isEmpty()) return
+            if (config.configOptions.isEmpty() && config.modes.isEmpty()) return
+            val encoded = runCatching {
+                AgyJson.encodeToString(
+                    SessionConfigTemplate.serializer(),
+                    SessionConfigTemplate.fromSessionConfigOptions(config)
+                )
+            }.getOrNull() ?: return
+            prefs.edit().putString("$KEY_CONFIG_TEMPLATE_PREFIX$cleanServerId", encoded).apply()
+        }
+
+        internal fun removeConfigTemplateFromPrefs(prefs: SharedPreferences, serverId: String) {
+            val cleanServerId = serverId.trim()
+            if (cleanServerId.isEmpty()) return
+            prefs.edit().remove("$KEY_CONFIG_TEMPLATE_PREFIX$cleanServerId").apply()
+        }
+
+        internal fun shouldSyncRecentConfigFromServer(
+            serverId: String,
+            manuallySelectedServers: Set<String>
+        ): Boolean = serverId.trim() !in manuallySelectedServers
+
+        internal fun applyServerInfoConfig(
+            serverId: String,
+            info: ServerInfo,
+            manuallySelectedServers: Set<String>,
+            onRecordTemplate: (SessionConfigOptions) -> Unit,
+            onSaveRecentConfig: (model: String?, thinkingLevel: String?) -> Unit
+        ) {
+            info.configTemplate?.takeIf { it.hasAnyOptions }?.let { template ->
+                onRecordTemplate(template.toSessionConfigOptions())
+            }
+            info.recentConfig?.takeIf { it.hasAny }?.let { serverRecent ->
+                if (shouldSyncRecentConfigFromServer(serverId, manuallySelectedServers)) {
+                    onSaveRecentConfig(
+                        serverRecent.normalizedModel,
+                        serverRecent.normalizedThinkingLevel
+                    )
+                }
+            }
         }
 
         fun create(

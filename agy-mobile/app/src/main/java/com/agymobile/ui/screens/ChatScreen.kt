@@ -535,6 +535,8 @@ fun ChatScreen(
             sessionKey = sessionKey,
             activeSession = activeSession,
             sessionConfig = uiState.activeSessionConfig,
+            draftMode = uiState.draftMode,
+            draftAutoApproveAll = uiState.draftAutoApproveAll,
             availableCommands = uiState.availableCommands,
             mentionContextProjectId = uiState.mentionContextProjectId,
             fileMentionState = uiState.fileMentionState,
@@ -1682,6 +1684,8 @@ private fun ChatComposerBar(
     sessionKey: String,
     activeSession: SessionSummary?,
     sessionConfig: SessionConfigOptions,
+    draftMode: String? = null,
+    draftAutoApproveAll: Boolean = false,
     availableCommands: List<SlashCommandItem>,
     mentionContextProjectId: String?,
     fileMentionState: FileMentionState,
@@ -2090,12 +2094,13 @@ private fun ChatComposerBar(
             resolveComposerModelSummary(sessionConfig, activeSession)
         }
 
-        Surface(
-            shape = RoundedCornerShape(24.dp),
-            color = agyColors.composerBackground,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-            modifier = Modifier.fillMaxWidth()
-        ) {
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = agyColors.composerBackground,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2148,62 +2153,32 @@ private fun ChatComposerBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    // Leading `+` button anchored to floating tactile rounded card popover
-                    Box {
-                        Surface(
-                            shape = CircleShape,
-                            color = if (isPlusMenuOpen) {
-                                MaterialTheme.colorScheme.surfaceContainerHigh
-                            } else {
-                                MaterialTheme.colorScheme.surface.copy(alpha = 0f)
-                            },
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .clickable(enabled = !isSending) {
-                                    onPlusMenuPageChange(
-                                        if (isPlusMenuOpen) null else ComposerPlusMenuPage.ROOT
-                                    )
-                                }
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Filled.Add,
-                                    contentDescription = if (isPlusMenuOpen) "关闭扩展菜单" else "附件、模型与更多选项",
-                                    modifier = Modifier
-                                        .size(22.dp)
-                                        .graphicsLayer { rotationZ = plusRotation },
-                                    tint = MaterialTheme.colorScheme.onSurface
+                    // Leading `+` button; popover is anchored to the outer composer container Box so it
+                    // opens cleanly above the input field without covering the placeholder/text row.
+                    Surface(
+                        shape = CircleShape,
+                        color = if (isPlusMenuOpen) {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        } else {
+                            MaterialTheme.colorScheme.surface.copy(alpha = 0f)
+                        },
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .clickable(enabled = !isSending) {
+                                onPlusMenuPageChange(
+                                    if (isPlusMenuOpen) null else ComposerPlusMenuPage.ROOT
                                 )
                             }
-                        }
-
-                        if (plusMenuPage != null) {
-                            ComposerPlusMenuPopup(
-                                initialPage = plusMenuPage,
-                                hasSession = hasSession,
-                                canAttach = canCompose,
-                                activeSession = activeSession,
-                                sessionConfig = sessionConfig,
-                                onPickImage = onPickImage,
-                                onPickFile = onPickFile,
-                                onSelectModel = onSelectModel,
-                                onSelectThinking = onSelectThinking,
-                                onSelectMode = onSelectMode,
-                                onRefreshOptions = onRefreshConfig,
-                                onOpenQuota = onOpenQuota,
-                                hasProject = hasProject,
-                                dirtyCount = dirtyCount,
-                                hasBranches = hasBranches,
-                                branchCount = branchCount,
-                                checkpointsCount = checkpointsCount,
-                                contextLabel = contextLabel,
-                                onOpenDiff = onOpenDiff,
-                                onOpenFiles = onOpenFiles,
-                                onOpenBranches = onOpenBranches,
-                                onOpenCheckpoints = onOpenCheckpoints,
-                                onOpenContextUsage = if (hasSession) onOpenContextUsage else null,
-                                onDismiss = { onPlusMenuPageChange(null) }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Filled.Add,
+                                contentDescription = if (isPlusMenuOpen) "关闭扩展菜单" else "附件、模型与更多选项",
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .graphicsLayer { rotationZ = plusRotation },
+                                tint = MaterialTheme.colorScheme.onSurface
                             )
                         }
                     }
@@ -2341,6 +2316,38 @@ private fun ChatComposerBar(
                         }
                     }
                 }
+            }
+            }
+
+            if (plusMenuPage != null) {
+                ComposerPlusMenuPopup(
+                    initialPage = plusMenuPage,
+                    hasSession = hasSession,
+                    canAttach = canCompose,
+                    activeSession = activeSession,
+                    sessionConfig = sessionConfig,
+                    draftMode = draftMode,
+                    draftAutoApproveAll = draftAutoApproveAll,
+                    onPickImage = onPickImage,
+                    onPickFile = onPickFile,
+                    onSelectModel = onSelectModel,
+                    onSelectThinking = onSelectThinking,
+                    onSelectMode = onSelectMode,
+                    onRefreshOptions = onRefreshConfig,
+                    onOpenQuota = onOpenQuota,
+                    hasProject = hasProject,
+                    dirtyCount = dirtyCount,
+                    hasBranches = hasBranches,
+                    branchCount = branchCount,
+                    checkpointsCount = checkpointsCount,
+                    contextLabel = contextLabel,
+                    onOpenDiff = onOpenDiff,
+                    onOpenFiles = onOpenFiles,
+                    onOpenBranches = onOpenBranches,
+                    onOpenCheckpoints = onOpenCheckpoints,
+                    onOpenContextUsage = if (hasSession) onOpenContextUsage else null,
+                    onDismiss = { onPlusMenuPageChange(null) }
+                )
             }
         }
     }

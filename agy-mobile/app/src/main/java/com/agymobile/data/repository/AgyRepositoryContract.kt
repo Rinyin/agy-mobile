@@ -128,6 +128,12 @@ interface AgyRepositoryContract {
         thinkingLevel: String? = null
     )
 
+    /**
+     * Marks whether the user explicitly chose draft model/thinking on [serverId] so background
+     * `GET /api/v1/info` `recent_config` sync does not clobber the active draft choice.
+     */
+    fun markDraftConfigManuallySelected(serverId: String, selected: Boolean) {}
+
     suspend fun pairServerFromUri(rawUri: String): Result<ServerProfile>
     suspend fun pairServerManual(name: String, baseUrl: String, token: String): Result<ServerProfile>
     suspend fun removeServer(serverId: String)

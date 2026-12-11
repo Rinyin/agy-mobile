@@ -1015,6 +1015,54 @@ data class SessionConfigOptions(
         get() = currentModeId?.ifBlank { null } ?: modeOption?.currentValue?.ifBlank { null }
 }
 
+/**
+ * Dynamic ACP configuration template advertised by `GET /api/v1/info` (`config_template`)
+ * and cached per server so zero-session draft pickers work on cold app start.
+ */
+@Immutable
+@Serializable
+data class SessionConfigTemplate(
+    @SerialName("config_options")
+    @JsonNames("configOptions")
+    val configOptions: List<ConfigOption> = emptyList(),
+    @SerialName("modes")
+    @JsonNames("availableModes", "available_modes")
+    val modes: List<ModeOption> = emptyList(),
+    @SerialName("current_mode_id")
+    @JsonNames("currentModeId", "current_mode")
+    val currentModeId: String? = null
+) {
+    val hasAnyOptions: Boolean
+        get() = configOptions.isNotEmpty() || modes.isNotEmpty()
+
+    fun toSessionConfigOptions(): SessionConfigOptions {
+        val modeCfg = configOptions.firstOrNull {
+            it.category.equals("mode", ignoreCase = true) || it.id.equals("mode", ignoreCase = true)
+        }
+        val resolvedModesList = modes.ifEmpty {
+            modeCfg?.options?.map { choice ->
+                ModeOption(id = choice.value, name = choice.label, description = choice.description)
+            }.orEmpty()
+        }
+        val resolvedModeId = currentModeId?.trim()?.ifBlank { null }
+            ?: modeCfg?.currentValue?.trim()?.ifBlank { null }
+        return SessionConfigOptions(
+            configOptions = configOptions,
+            modes = resolvedModesList,
+            currentModeId = resolvedModeId
+        )
+    }
+
+    companion object {
+        fun fromSessionConfigOptions(cfg: SessionConfigOptions): SessionConfigTemplate =
+            SessionConfigTemplate(
+                configOptions = cfg.configOptions,
+                modes = cfg.modes,
+                currentModeId = cfg.currentModeId?.trim()?.ifBlank { null }
+            )
+    }
+}
+
 internal fun parseModesElement(
     modesElement: JsonElement?,
     explicitCurrentModeId: String?,

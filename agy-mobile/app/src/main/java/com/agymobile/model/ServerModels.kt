@@ -119,7 +119,10 @@ data class ServerInfo(
     val recentConfig: RecentSessionConfig? = null,
     @SerialName("warm_pool")
     @JsonNames("warmPool")
-    val warmPool: WarmPoolStatus? = null
+    val warmPool: WarmPoolStatus? = null,
+    @SerialName("config_template")
+    @JsonNames("configTemplate")
+    val configTemplate: SessionConfigTemplate? = null
 )
 
 /**

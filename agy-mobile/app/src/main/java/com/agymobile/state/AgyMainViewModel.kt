@@ -33,6 +33,7 @@ import com.agymobile.model.SlashCommandMatcher
 import com.agymobile.model.UpdateProxyRequest
 import com.agymobile.ui.components.FileLinkResolution
 import com.agymobile.ui.components.FileLinkResolver
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -278,6 +279,7 @@ class AgyMainViewModel(
     private fun bindActiveServer(serverId: String) {
         cancelDraftPrewarm()
         clearFileMention()
+        repository.markDraftConfigManuallySelected(serverId, false)
         projectsJob?.cancel()
         sessionsJob?.cancel()
         chatJob?.cancel()
@@ -309,6 +311,9 @@ class AgyMainViewModel(
                 drawerSearchRemoteError = null,
                 activeSessionConfig = repository.observeServerDraftConfig(serverId).value,
                 recentSessionConfig = repository.recentSessionConfigs.value[serverId],
+                draftMode = null,
+                draftAutoApproveAll = false,
+                draftModelManuallySelected = false,
                 childInspector = null,
                 childSessionRegistry = repository.childSessionRegistry.value[serverId].orEmpty(),
                 availableCommands = emptyList(),
@@ -440,6 +445,7 @@ class AgyMainViewModel(
                     bindActiveSession(serverId, nextSession)
                 } else if (nextSession == null) {
                     if (currentSession != null) {
+                        repository.markDraftConfigManuallySelected(serverId, false)
                         switchDraftScope(
                             fromKey = sessionDraftKey(serverId, currentSession),
                             toKey = sessionDraftKey(serverId, null)
@@ -454,7 +460,10 @@ class AgyMainViewModel(
                             chatItems = emptyList(),
                             availableCommands = emptyList(),
                             activeAgentActivity = null,
-                            queuedPrompts = emptyList()
+                            queuedPrompts = emptyList(),
+                            draftMode = if (currentSession != null) null else it.draftMode,
+                            draftAutoApproveAll = if (currentSession != null) false else it.draftAutoApproveAll,
+                            draftModelManuallySelected = if (currentSession != null) false else it.draftModelManuallySelected
                         )
                     }
                     bindDraftConfig(serverId)
@@ -493,6 +502,7 @@ class AgyMainViewModel(
 
     private fun clearServerBindings() {
         val prevKey = currentDraftKey()
+        _uiState.value.activeServerId?.let { repository.markDraftConfigManuallySelected(it, false) }
         cancelDraftPrewarm()
         clearPendingDraftPrompt()
         clearFileMention()
@@ -547,6 +557,9 @@ class AgyMainViewModel(
                 activeSessionId = null,
                 activeSessionConfig = SessionConfigOptions(),
                 recentSessionConfig = null,
+                draftMode = null,
+                draftAutoApproveAll = false,
+                draftModelManuallySelected = false,
                 availableCommands = emptyList(),
                 parentSessionBreadcrumb = null,
                 sessionBranches = emptyList(),
@@ -625,6 +638,7 @@ class AgyMainViewModel(
         cancelDraftPrewarm()
         clearFileMention()
         closeChildInspector()
+        repository.markDraftConfigManuallySelected(serverId, false)
         chatJob?.cancel()
         configJob?.cancel()
         commandsJob?.cancel()
@@ -648,6 +662,9 @@ class AgyMainViewModel(
             it.copy(
                 attachmentPreview = null,
                 fileLinkPreview = null,
+                draftMode = null,
+                draftAutoApproveAll = false,
+                draftModelManuallySelected = false,
                 availableCommands = emptyList(),
                 sessionBranches = emptyList(),
                 rootBranchSessionId = "",
@@ -756,6 +773,8 @@ class AgyMainViewModel(
         if (currentServerId == serverId) return
         val fromKey = sessionDraftKey(currentServerId, _uiState.value.activeSessionId)
         val toKey = sessionDraftKey(serverId, null)
+        currentServerId?.let { repository.markDraftConfigManuallySelected(it, false) }
+        repository.markDraftConfigManuallySelected(serverId, false)
         inExplicitDraftMode = false
         cancelDraftPrewarm()
         clearPendingDraftPrompt()
@@ -802,6 +821,9 @@ class AgyMainViewModel(
                 activeSessionId = null,
                 activeSessionConfig = repository.observeServerDraftConfig(serverId).value,
                 recentSessionConfig = repository.recentSessionConfigs.value[serverId],
+                draftMode = null,
+                draftAutoApproveAll = false,
+                draftModelManuallySelected = false,
                 availableCommands = emptyList(),
                 parentSessionBreadcrumb = null,
                 sessionBranches = emptyList(),
@@ -1068,6 +1090,7 @@ class AgyMainViewModel(
         val fromKey = currentDraftKey()
         val toKey = sessionDraftKey(serverId, null)
         inExplicitDraftMode = true
+        serverId?.let { repository.markDraftConfigManuallySelected(it, false) }
         cancelDraftPrewarm()
         clearPendingDraftPrompt()
         clearFileMention()
@@ -1100,6 +1123,9 @@ class AgyMainViewModel(
                 btwCard = null,
                 selectedTab = WorkspaceTab.CHAT,
                 draftProjectId = null,
+                draftMode = null,
+                draftAutoApproveAll = false,
+                draftModelManuallySelected = false,
                 chatItems = emptyList(),
                 availableCommands = emptyList(),
                 activeAgentActivity = null,
@@ -1421,6 +1447,8 @@ class AgyMainViewModel(
         val serverId = _uiState.value.activeServerId ?: return
         cancelDraftPrewarm()
         val wasDraft = _uiState.value.activeSessionId == null
+        val pendingDraftMode = if (wasDraft) _uiState.value.draftMode?.trim()?.ifBlank { null } else null
+        val pendingDraftAutoApproveAll = if (wasDraft) _uiState.value.draftAutoApproveAll else false
         val prevExplicitDraftMode = inExplicitDraftMode
         if (wasDraft) {
             inExplicitDraftMode = true
@@ -1455,6 +1483,9 @@ class AgyMainViewModel(
                             parentSessionBreadcrumb = null,
                             selectedTab = WorkspaceTab.CHAT,
                             draftProjectId = null,
+                            draftMode = null,
+                            draftAutoApproveAll = false,
+                            draftModelManuallySelected = false,
                             lastProjectByServer = it.lastProjectByServer + (
                                 serverId to session.projectId.ifBlank { PROJECT_FILTER_NONE }
                                 ),
@@ -1468,6 +1499,14 @@ class AgyMainViewModel(
                         )
                     }
                     bindActiveSession(serverId, session.sessionId, skipActivate = true)
+                    if (wasDraft) {
+                        applyDraftModeToCreatedSession(
+                            serverId = serverId,
+                            sessionId = session.sessionId,
+                            draftMode = pendingDraftMode,
+                            draftAutoApproveAll = pendingDraftAutoApproveAll
+                        )
+                    }
                 }.onFailure { err ->
                     if (wasDraft && _uiState.value.activeSessionId == null) {
                         inExplicitDraftMode = prevExplicitDraftMode
@@ -1695,20 +1734,41 @@ class AgyMainViewModel(
         val sessionId = _uiState.value.activeSessionId
         val requestedModel = model?.trim()?.ifBlank { null }
         val requestedThinking = thinkingLevel?.trim()?.ifBlank { null }
+        val requestedMode = mode?.trim()?.ifBlank { null }
+        val resolvedAutoApprove = autoApproveAll ?: when (requestedMode?.lowercase()) {
+            in BYPASS_MODE_IDS -> true
+            null -> null
+            else -> false
+        }
         if (sessionId == null) {
             if (requestedModel != null || requestedThinking != null) {
+                repository.markDraftConfigManuallySelected(serverId, true)
                 repository.saveRecentSessionConfig(
                     serverId = serverId,
                     model = requestedModel,
                     thinkingLevel = requestedThinking
                 )
             }
+            _uiState.update { state ->
+                var next = state
+                if (requestedModel != null || requestedThinking != null) {
+                    next = next.copy(draftModelManuallySelected = true)
+                }
+                if (requestedMode != null || resolvedAutoApprove != null) {
+                    val nextAutoApprove = resolvedAutoApprove ?: next.draftAutoApproveAll
+                    val nextDraftMode = when {
+                        requestedMode != null -> requestedMode
+                        resolvedAutoApprove == false && next.draftMode?.lowercase() in BYPASS_MODE_IDS -> null
+                        else -> next.draftMode
+                    }
+                    next = next.copy(
+                        draftMode = nextDraftMode,
+                        draftAutoApproveAll = nextAutoApprove
+                    )
+                }
+                next
+            }
             return
-        }
-        val resolvedAutoApprove = autoApproveAll ?: when (mode?.trim()?.lowercase()) {
-            "bypass", "allow-all", "auto_approve_all" -> true
-            null, "" -> null
-            else -> false
         }
         viewModelScope.launch {
             repository.updateSessionConfig(
@@ -2346,6 +2406,9 @@ class AgyMainViewModel(
         // preserving active-session steering/queuing behavior.
         if (isDraftSend && state.isSendingPrompt) return
 
+        val pendingDraftMode = if (isDraftSend) state.draftMode?.trim()?.ifBlank { null } else null
+        val pendingDraftAutoApproveAll = if (isDraftSend) state.draftAutoApproveAll else false
+
         clearFileMention()
         cancelDraftPrewarm()
         val prevExplicitDraftMode = inExplicitDraftMode
@@ -2395,6 +2458,7 @@ class AgyMainViewModel(
                     }
                     val created = createRes.getOrThrow()
                     inExplicitDraftMode = false
+                    repository.markDraftConfigManuallySelected(serverId, false)
                     originDraftKey?.let { draftsBySessionKey.remove(it) }
                     targetDraftKey = sessionDraftKey(serverId, created.sessionId)
                     if (currentDraftKey() == originDraftKey) {
@@ -2404,6 +2468,9 @@ class AgyMainViewModel(
                                 parentSessionBreadcrumb = null,
                                 selectedTab = WorkspaceTab.CHAT,
                                 draftProjectId = null,
+                                draftMode = null,
+                                draftAutoApproveAll = false,
+                                draftModelManuallySelected = false,
                                 lastProjectByServer = it.lastProjectByServer + (
                                     serverId to created.projectId.ifBlank { PROJECT_FILTER_NONE }
                                     ),
@@ -2417,6 +2484,12 @@ class AgyMainViewModel(
                         }
                         bindActiveSession(serverId, created.sessionId, skipActivate = true)
                     }
+                    applyDraftModeToCreatedSession(
+                        serverId = serverId,
+                        sessionId = created.sessionId,
+                        draftMode = pendingDraftMode,
+                        draftAutoApproveAll = pendingDraftAutoApproveAll
+                    )
                     created.sessionId
                 }
 
@@ -4347,11 +4420,53 @@ class AgyMainViewModel(
         }
     }
 
+    private suspend fun applyDraftModeToCreatedSession(
+        serverId: String,
+        sessionId: String,
+        draftMode: String?,
+        draftAutoApproveAll: Boolean
+    ) {
+        val cleanMode = draftMode?.trim()?.ifBlank { null }
+        if (cleanMode == null && !draftAutoApproveAll) return
+        val isBypass = cleanMode?.lowercase() in BYPASS_MODE_IDS
+        val createdCfg = repository.observeSessionConfig(serverId, sessionId).value
+        val resolvedMode = when {
+            cleanMode == null -> null
+            isBypass -> cleanMode
+            createdCfg.resolvedModes.isEmpty() -> cleanMode
+            else -> createdCfg.resolvedModes.firstOrNull {
+                it.id.equals(cleanMode, ignoreCase = true)
+            }?.id
+        }
+        val resolvedAutoApprove = when {
+            draftAutoApproveAll -> true
+            resolvedMode != null -> false
+            else -> null
+        }
+        if (resolvedMode == null && resolvedAutoApprove == null) return
+        try {
+            repository.updateSessionConfig(
+                serverId = serverId,
+                sessionId = sessionId,
+                model = null,
+                thinkingLevel = null,
+                mode = resolvedMode,
+                autoApproveAll = resolvedAutoApprove
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Post-create draft mode/bypass sync is best-effort and must never drop the first prompt.
+        }
+    }
+
     fun consumeSnackbar() {
         _uiState.update { it.copy(snackbarMessage = null) }
     }
 
     companion object {
+        private val BYPASS_MODE_IDS = setOf("bypass", "allow-all", "allow_all", "auto_approve_all")
+
         /** Safety-net re-sync interval for the in-panel child transcript while the child is working. */
         private const val CHILD_INSPECTOR_POLL_MS = 4_000L
 
