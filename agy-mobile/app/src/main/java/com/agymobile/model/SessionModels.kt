@@ -45,6 +45,103 @@ data class ProjectsListResponse(
     val projects: List<ProjectSummary> = emptyList()
 )
 
+enum class SessionAttentionState(
+    val wireValue: String,
+    val priority: Int,
+    val needsAttention: Boolean
+) {
+    PERMISSION_PENDING("permission_pending", priority = 0, needsAttention = true),
+    ERROR("error", priority = 1, needsAttention = true),
+    RUNNING("running", priority = 2, needsAttention = false),
+    UNREAD_DONE("unread_done", priority = 3, needsAttention = true),
+    IDLE("idle", priority = 4, needsAttention = false);
+
+    companion object {
+        fun fromWire(value: String?): SessionAttentionState? = when (value?.trim()?.lowercase()) {
+            "permission_pending" -> PERMISSION_PENDING
+            "error" -> ERROR
+            "running" -> RUNNING
+            "unread_done" -> UNREAD_DONE
+            "idle" -> IDLE
+            else -> null
+        }
+
+        fun compute(
+            pendingPermissionCount: Int,
+            status: SessionStatus,
+            hasUnread: Boolean
+        ): SessionAttentionState = when {
+            pendingPermissionCount > 0 || status == SessionStatus.WAITING_PERMISSION -> PERMISSION_PENDING
+            status == SessionStatus.ERROR -> ERROR
+            status == SessionStatus.RUNNING -> RUNNING
+            hasUnread -> UNREAD_DONE
+            else -> IDLE
+        }
+    }
+}
+
+enum class DrawerSortMode(
+    val storageValue: String,
+    val displayLabel: String
+) {
+    ACTIVITY("activity", "按活跃"),
+    RECENT("recent", "按最近");
+
+    companion object {
+        fun fromStorage(raw: String?): DrawerSortMode = when (raw?.trim()?.lowercase()) {
+            "recent" -> RECENT
+            else -> ACTIVITY
+        }
+    }
+}
+
+@Immutable
+data class DrawerProjectGroup(
+    val groupKey: String,
+    val title: String,
+    val project: ProjectSummary?,
+    val sessions: List<SessionSummary>,
+    val isCollapsed: Boolean,
+    val highestAttention: SessionAttentionState
+)
+
+fun groupRegularDrawerSessions(
+    regularSessions: List<SessionSummary>,
+    projectsById: Map<String, ProjectSummary>,
+    collapsedProjectKeys: Set<String>,
+    autoExpand: Boolean,
+    pendingCountBySessionId: Map<String, Int> = emptyMap(),
+    projectlessKey: String = "__none__"
+): List<DrawerProjectGroup> {
+    if (regularSessions.isEmpty()) return emptyList()
+    val grouped = LinkedHashMap<String, MutableList<SessionSummary>>()
+    for (session in regularSessions) {
+        val key = session.projectId.trim().ifBlank { projectlessKey }
+        grouped.getOrPut(key) { mutableListOf() }.add(session)
+    }
+    return grouped.entries.map { (key, list) ->
+        val project = if (key == projectlessKey) null else projectsById[key]
+        val title = when {
+            key == projectlessKey -> "无项目"
+            project != null && project.name.isNotBlank() -> project.name
+            else -> key
+        }
+        val highest = list.minOfOrNull { s ->
+            s.effectiveAttentionState(pendingCountBySessionId[s.sessionId]).priority
+        }?.let { prio ->
+            SessionAttentionState.entries.firstOrNull { it.priority == prio }
+        } ?: SessionAttentionState.IDLE
+        DrawerProjectGroup(
+            groupKey = key,
+            title = title,
+            project = project,
+            sessions = list,
+            isCollapsed = !autoExpand && key in collapsedProjectKeys,
+            highestAttention = highest
+        )
+    }
+}
+
 enum class SessionStatus(val wireValue: String) {
     IDLE("idle"),
     RUNNING("running"),
@@ -957,6 +1054,47 @@ data class SessionSummary(
     /** Normalizes Go zero-time ("0001-01-01T00:00:00Z") to empty string for safe sorting/UI display. */
     val safeUpdatedAt: String
         get() = if (updatedAt.startsWith("0001-")) "" else updatedAt
+
+    /**
+     * Effective cross-device unread status respecting server `has_unread` and `attention_state`
+     * while staying reactive to local read-cursor updates.
+     */
+    val effectiveHasUnread: Boolean
+        get() = when {
+            hasUnread -> true
+            attentionState.equals("unread_done", ignoreCase = true) -> true
+            attentionState.isNotBlank() -> false
+            else -> latestSeq > 0L && latestSeq > lastReadSeq
+        }
+
+    /** True when opening or finishing a turn on this session should sync the read cursor to the bridge. */
+    val needsReadCursorSync: Boolean
+        get() = effectiveHasUnread || (latestSeq > 0L && latestSeq > lastReadSeq)
+
+    /**
+     * Canonical attention state adhering strictly to precedence:
+     * `permission_pending` > `error` > `running` > `unread_done` > `idle`.
+     */
+    fun effectiveAttentionState(pendingCountOverride: Int? = null): SessionAttentionState {
+        val effectivePending = pendingCountOverride ?: pendingPermissionCount
+        val st = parsedStatus
+        return when {
+            effectivePending > 0 || st == SessionStatus.WAITING_PERMISSION ->
+                SessionAttentionState.PERMISSION_PENDING
+            pendingCountOverride == null && attentionState.equals("permission_pending", ignoreCase = true) ->
+                SessionAttentionState.PERMISSION_PENDING
+            st == SessionStatus.ERROR ->
+                SessionAttentionState.ERROR
+            st == SessionStatus.IDLE && attentionState.equals("error", ignoreCase = true) ->
+                SessionAttentionState.ERROR
+            st == SessionStatus.RUNNING ->
+                SessionAttentionState.RUNNING
+            effectiveHasUnread ->
+                SessionAttentionState.UNREAD_DONE
+            else ->
+                SessionAttentionState.IDLE
+        }
+    }
 }
 
 /**

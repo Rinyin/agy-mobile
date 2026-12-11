@@ -17,10 +17,13 @@ import com.agymobile.model.CancelSessionResponse
 import com.agymobile.model.CheckpointDiffResponse
 import com.agymobile.model.CheckpointListResponse
 import com.agymobile.model.CheckpointRestoreResponse
+import com.agymobile.model.CreateProjectRequest
+import com.agymobile.model.CreateProjectResponse
 import com.agymobile.model.CreateSessionRequest
 import com.agymobile.model.CreateSessionResponse
 import com.agymobile.model.CreateWorktreeRequest
 import com.agymobile.model.CreateWorktreeResponse
+import com.agymobile.model.DeleteProjectResponse
 import com.agymobile.model.DiagnosticsSnapshot
 import com.agymobile.model.EventEnvelope
 import com.agymobile.model.EventsListResponse
@@ -46,6 +49,8 @@ import com.agymobile.model.InstallPluginRequest
 import com.agymobile.model.MarkSessionReadRequest
 import com.agymobile.model.MarkSessionReadResponse
 import com.agymobile.model.McpListResponse
+import com.agymobile.model.PairingInfoResponse
+import com.agymobile.model.PairingRotateResponse
 import com.agymobile.model.PatchSessionConfigRequest
 import com.agymobile.model.PatchSessionMetaRequest
 import com.agymobile.model.PatchSessionMetaResponse
@@ -188,6 +193,82 @@ class BridgeRestClient(
         } else {
             AgyJson.decodeFromString(ProjectsListResponse.serializer(), trimmed).projects
         }
+    }
+
+    suspend fun createProject(
+        baseUrl: String,
+        token: String,
+        request: CreateProjectRequest
+    ): ProjectSummary {
+        val url = buildUrl(baseUrl, "api", "v1", "projects")
+        val payload = AgyJson.encodeToString(
+            CreateProjectRequest.serializer(),
+            request.copy(
+                path = request.path.trim(),
+                name = request.name.trim(),
+                id = request.id.trim()
+            )
+        )
+        val body = executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build()
+        )
+        return AgyJson.decodeFromString(CreateProjectResponse.serializer(), body).project
+    }
+
+    suspend fun deleteProject(
+        baseUrl: String,
+        token: String,
+        projectId: String
+    ): DeleteProjectResponse {
+        val cleanId = projectId.trim()
+        require(cleanId.isNotEmpty()) { "项目 ID 不能为空" }
+        val url = buildUrl(baseUrl, "api", "v1", "projects", cleanId)
+        val body = executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .delete()
+                .bearer(token)
+                .build()
+        )
+        return if (body.isBlank()) {
+            DeleteProjectResponse(deleted = true, id = cleanId)
+        } else {
+            AgyJson.decodeFromString(DeleteProjectResponse.serializer(), body)
+        }
+    }
+
+    suspend fun getPairingInfo(
+        baseUrl: String,
+        token: String
+    ): BridgeOptionalResult<PairingInfoResponse> = executeOptional {
+        val url = buildUrl(baseUrl, "api", "v1", "pairing")
+        val body = executeJsonRequest(
+            Request.Builder().url(url).get().bearer(token).build()
+        )
+        if (body.isBlank()) {
+            PairingInfoResponse()
+        } else {
+            AgyJson.decodeFromString(PairingInfoResponse.serializer(), body)
+        }
+    }
+
+    suspend fun rotatePairingToken(
+        baseUrl: String,
+        token: String
+    ): BridgeOptionalResult<PairingRotateResponse> = executeOptional {
+        val url = buildUrl(baseUrl, "api", "v1", "pairing", "rotate")
+        val body = executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .post("{}".toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build()
+        )
+        AgyJson.decodeFromString(PairingRotateResponse.serializer(), body)
     }
 
     suspend fun listSessions(

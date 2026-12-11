@@ -39,10 +39,12 @@ import com.agymobile.model.CheckpointListResponse
 import com.agymobile.model.CheckpointRestoreResponse
 import com.agymobile.model.ConnectionState
 import com.agymobile.model.ContextUsage
+import com.agymobile.model.CreateProjectRequest
 import com.agymobile.model.CreateSessionRequest
 import com.agymobile.model.CreateWorktreeRequest
 import com.agymobile.model.CreateWorktreeResponse
 import com.agymobile.model.DiagnosticsSnapshot
+import com.agymobile.model.DrawerSortMode
 import com.agymobile.model.EventEnvelope
 import com.agymobile.model.EventType
 import com.agymobile.model.FileContentResponse
@@ -66,6 +68,8 @@ import com.agymobile.model.IndexedFile
 import com.agymobile.model.InstallPluginRequest
 import com.agymobile.model.MarkSessionReadResponse
 import com.agymobile.model.McpListResponse
+import com.agymobile.model.PairingInfoResponse
+import com.agymobile.model.PairingRotateResponse
 import com.agymobile.model.PatchSessionConfigRequest
 import com.agymobile.model.PatchSessionMetaRequest
 import com.agymobile.model.PendingAttachment
@@ -88,6 +92,7 @@ import com.agymobile.model.RewindSessionResponse
 import com.agymobile.model.ServerInfo
 import com.agymobile.model.ServerProfile
 import com.agymobile.model.SessionActivityResponse
+import com.agymobile.model.SessionAttentionState
 import com.agymobile.model.SessionBranchesResponse
 import com.agymobile.model.SessionConfigOptions
 import com.agymobile.model.SessionConfigTemplate
@@ -100,6 +105,7 @@ import com.agymobile.model.SessionUpdateKind
 import com.agymobile.model.SlashCommandItem
 import com.agymobile.model.SyncTruncatedPayload
 import com.agymobile.model.SystemPermissionsStatus
+import com.agymobile.model.ThemeMode
 import com.agymobile.model.ToolCallStatus
 import com.agymobile.model.TurnMetrics
 import com.agymobile.model.UpdateProxyRequest
@@ -108,6 +114,7 @@ import com.agymobile.model.WorktreesListResponse
 import com.agymobile.service.ActiveTaskMonitorService
 import com.agymobile.service.NotificationHelper
 import com.agymobile.state.PROJECT_FILTER_NONE
+import com.agymobile.ui.components.FileLinkResolver
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -139,6 +146,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.longOrNull
 import okhttp3.OkHttpClient
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.time.Instant
@@ -200,7 +208,11 @@ class AgyRepository(
     private val sessionWorktreePaths = ConcurrentHashMap<String, String>()
     private val sessionReadOverrides = ConcurrentHashMap<String, MarkSessionReadResponse>()
     private val sessionReadVersion = MutableStateFlow(0L)
+    private val rotatingTokenServerIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val hideLowRiskMutated = AtomicBoolean(false)
+    private val themeModeMutated = AtomicBoolean(false)
+    private val drawerSortModeMutated = AtomicBoolean(false)
+    private val drawerCollapsedMutated = AtomicBoolean(false)
     private val lastConnectedMutated = AtomicBoolean(false)
 
     private data class CachedProjectFileIndex(
@@ -225,6 +237,15 @@ class AgyRepository(
 
     private val _hideLowRiskOnLockscreen = MutableStateFlow(true)
     override val hideLowRiskOnLockscreen: StateFlow<Boolean> = _hideLowRiskOnLockscreen.asStateFlow()
+
+    private val _themeMode = MutableStateFlow(ThemeMode.SYSTEM)
+    override val themeMode: StateFlow<ThemeMode> = _themeMode.asStateFlow()
+
+    private val _drawerSortMode = MutableStateFlow(DrawerSortMode.ACTIVITY)
+    override val drawerSortMode: StateFlow<DrawerSortMode> = _drawerSortMode.asStateFlow()
+
+    private val _drawerCollapsedProjects = MutableStateFlow<Set<String>>(emptySet())
+    override val drawerCollapsedProjects: StateFlow<Set<String>> = _drawerCollapsedProjects.asStateFlow()
 
     private val _proxyStatuses = MutableStateFlow<Map<String, ProxyStatus?>>(emptyMap())
     override val proxyStatuses: StateFlow<Map<String, ProxyStatus?>> = _proxyStatuses.asStateFlow()
@@ -278,6 +299,30 @@ class AgyRepository(
         }.getOrDefault(true)
         if (!hideLowRiskMutated.get()) {
             _hideLowRiskOnLockscreen.value = loadedHideLowRisk
+        }
+
+        val loadedTheme = runCatching {
+            ThemeMode.fromStorage(appPrefs.getString(KEY_THEME_MODE, null))
+        }.getOrDefault(ThemeMode.SYSTEM)
+        if (!themeModeMutated.get()) {
+            _themeMode.value = loadedTheme
+        }
+
+        val loadedSortMode = runCatching {
+            DrawerSortMode.fromStorage(appPrefs.getString(KEY_DRAWER_SORT_MODE, null))
+        }.getOrDefault(DrawerSortMode.ACTIVITY)
+        if (!drawerSortModeMutated.get()) {
+            _drawerSortMode.value = loadedSortMode
+        }
+
+        val loadedCollapsed = runCatching {
+            appPrefs.getStringSet(KEY_DRAWER_COLLAPSED_PROJECTS, emptySet())
+                ?.mapNotNull { it.trim().ifBlank { null } }
+                ?.toSet()
+                .orEmpty()
+        }.getOrDefault(emptySet())
+        if (!drawerCollapsedMutated.get()) {
+            _drawerCollapsedProjects.value = loadedCollapsed
         }
 
         val loadedLastConnected = runCatching {
@@ -715,6 +760,25 @@ class AgyRepository(
             }
         }
 
+        suspend fun resetForEpochReset() {
+            withContext(Dispatchers.Default) {
+                mutex.withLock {
+                    uiFlushJob?.cancel()
+                    uiFlushJob = null
+                    hydrated = false
+                    hasSyncedHistory = false
+                    optimisticMessages.clear()
+                    accumulator.reset(
+                        events = emptyList(),
+                        initialConfig = configFlowFor(serverId, sessionId).value
+                    )
+                    chatItems.value = emptyList()
+                    agentActivity.value = null
+                    queuedPrompts.value = emptyList()
+                }
+            }
+        }
+
         suspend fun resetAfterRewind(events: List<EventEnvelope>): AccumulatedSessionTimeline {
             return withContext(Dispatchers.Default) {
                 mutex.withLock {
@@ -911,8 +975,17 @@ class AgyRepository(
             val prefix = "$serverId::"
             for ((key, controller) in sessionStreams.entries) {
                 if (key.startsWith(prefix)) {
-                    controller.hasSyncedHistory = false
+                    controller.resetForEpochReset()
                 }
+            }
+            var clearedReadOverride = false
+            for (key in sessionReadOverrides.keys.toList()) {
+                if (key.startsWith(prefix) && sessionReadOverrides.remove(key) != null) {
+                    clearedReadOverride = true
+                }
+            }
+            if (clearedReadOverride) {
+                sessionReadVersion.update { it + 1L }
             }
             Log.i("AgyRepository", "Reset durable seq cursor for server $serverId from $effectiveLocalSeq to $target")
         }
@@ -941,9 +1014,11 @@ class AgyRepository(
             scope = repoScope,
             baseHttpClient = restClient.directBaseClient,
             onTokenRotated = {
-                _authBanners.update { it + (serverId to TOKEN_ROTATED_BANNER_MESSAGE) }
-                repoScope.launch {
-                    serverDao.updateOnlineState(serverId, false)
+                if (serverId !in rotatingTokenServerIds) {
+                    _authBanners.update { it + (serverId to TOKEN_ROTATED_BANNER_MESSAGE) }
+                    repoScope.launch {
+                        serverDao.updateOnlineState(serverId, false)
+                    }
                 }
             }
         )
@@ -1807,11 +1882,19 @@ class AgyRepository(
             val (server, token) = requireServerCredentials(serverId)
             val uri = Uri.parse(attachment.uriString)
             val bytes = appContext.contentResolver.openInputStream(uri)?.use { stream ->
-                val data = stream.readBytes()
-                if (data.size > MAX_ATTACHMENT_BYTES) {
-                    throw IllegalArgumentException("附件超过 20 MB 上限")
+                val out = ByteArrayOutputStream()
+                val buffer = ByteArray(16 * 1024)
+                var total = 0
+                while (true) {
+                    val read = stream.read(buffer)
+                    if (read <= 0) break
+                    total += read
+                    if (total > MAX_ATTACHMENT_BYTES) {
+                        throw IllegalArgumentException("附件超过 20 MB 上限")
+                    }
+                    out.write(buffer, 0, read)
                 }
-                data
+                out.toByteArray()
             } ?: throw IllegalStateException("无法读取所选附件内容")
 
             restClient.uploadAttachment(
@@ -2691,8 +2774,7 @@ class AgyRepository(
             if (res is BridgeOptionalResult.Success) {
                 val sid = res.data.sessionId.ifBlank { sessionId }
                 if (sid.isNotBlank()) {
-                    sessionReadOverrides[sessionKey(serverId, sid)] = res.data.copy(sessionId = sid)
-                    sessionReadVersion.update { it + 1L }
+                    applyMonotonicSessionReadOverride(serverId, sid, res.data.copy(sessionId = sid))
                 }
             }
         }
@@ -2748,6 +2830,132 @@ class AgyRepository(
         hideLowRiskMutated.set(true)
         _hideLowRiskOnLockscreen.value = hide
         appPrefs.edit().putBoolean(KEY_HIDE_LOW_RISK_LOCKSCREEN, hide).apply()
+    }
+
+    override fun setThemeMode(mode: ThemeMode) {
+        themeModeMutated.set(true)
+        _themeMode.value = mode
+        appPrefs.edit().putString(KEY_THEME_MODE, mode.storageValue).apply()
+    }
+
+    override fun setDrawerSortMode(mode: DrawerSortMode) {
+        drawerSortModeMutated.set(true)
+        _drawerSortMode.value = mode
+        appPrefs.edit().putString(KEY_DRAWER_SORT_MODE, mode.storageValue).apply()
+    }
+
+    override fun setDrawerCollapsedProjects(keys: Set<String>) {
+        val clean = keys.mapNotNull { it.trim().ifBlank { null } }.toSet()
+        drawerCollapsedMutated.set(true)
+        _drawerCollapsedProjects.value = clean
+        appPrefs.edit().putStringSet(KEY_DRAWER_COLLAPSED_PROJECTS, clean).apply()
+    }
+
+    override fun getCachedChatItemsSnapshot(serverId: String, sessionId: String): List<ChatItem> =
+        sessionStreams[sessionKey(serverId, sessionId)]?.chatItems?.value.orEmpty()
+
+    override suspend fun createProject(
+        serverId: String,
+        path: String,
+        name: String
+    ): Result<ProjectSummary> = runCatching {
+        val blockReason = FileLinkResolver.validateProjectRegistrationPath(path)
+        require(blockReason == null) { blockReason ?: "无效路径" }
+        val (server, token) = requireServerCredentials(serverId)
+        val created = restClient.createProject(
+            baseUrl = server.baseUrl,
+            token = token,
+            request = CreateProjectRequest(path = path.trim(), name = name.trim())
+        )
+        projectDao.upsert(ProjectEntity.fromDomain(serverId, created))
+        clearProjectFileIndexCache(serverId)
+        created
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun deleteProject(
+        serverId: String,
+        projectId: String
+    ): Result<Unit> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        restClient.deleteProject(server.baseUrl, token, projectId)
+        projectDao.deleteById(serverId, projectId)
+        clearProjectFileIndexCache(serverId)
+        Unit
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun getPairingInfo(
+        serverId: String
+    ): Result<BridgeOptionalResult<PairingInfoResponse>> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        restClient.getPairingInfo(server.baseUrl, token)
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    override suspend fun rotatePairingToken(
+        serverId: String
+    ): Result<BridgeOptionalResult<PairingRotateResponse>> = runCatching {
+        val (server, token) = requireServerCredentials(serverId)
+        rotatingTokenServerIds.add(serverId)
+        try {
+            val result = restClient.rotatePairingToken(server.baseUrl, token)
+            if (result is BridgeOptionalResult.Success && result.data.rawToken.isNotBlank()) {
+                tokenVault.saveToken(serverId, result.data.rawToken.trim())
+                _authBanners.update { current ->
+                    if (current[serverId] == TOKEN_ROTATED_BANNER_MESSAGE) {
+                        current - serverId
+                    } else {
+                        current
+                    }
+                }
+                reconnectServerNow(serverId)
+            }
+            result
+        } finally {
+            rotatingTokenServerIds.remove(serverId)
+        }
+    }.onFailure { handleAuthErrorIfNeeded(serverId, it) }
+
+    private fun applyMonotonicSessionReadOverride(
+        serverId: String,
+        sessionId: String,
+        incoming: MarkSessionReadResponse,
+        bumpVersion: Boolean = true
+    ) {
+        val key = sessionKey(serverId, sessionId)
+        val merged = mergeSessionReadCursor(sessionReadOverrides[key], incoming.copy(sessionId = sessionId))
+        sessionReadOverrides[key] = merged
+        if (bumpVersion) {
+            sessionReadVersion.update { it + 1L }
+        }
+    }
+
+    private fun recordLiveSessionTurnOutcome(
+        serverId: String,
+        sessionId: String,
+        eventSeq: Long,
+        status: SessionStatus
+    ) {
+        val key = sessionKey(serverId, sessionId)
+        val prev = sessionReadOverrides[key]
+        val nextLatest = maxOf(prev?.latestSeq ?: 0L, eventSeq.coerceAtLeast(0L))
+        val prevRead = prev?.lastReadSeq ?: 0L
+        val nextUnread = if (nextLatest > 0L) nextLatest > prevRead else (prev?.hasUnread == true)
+        val pendingCount = _allPendingPermissions.value.count {
+            it.serverId == serverId && it.sessionId == sessionId
+        }
+        val nextAttention = SessionAttentionState.compute(
+            pendingPermissionCount = pendingCount,
+            status = status,
+            hasUnread = nextUnread
+        )
+        sessionReadOverrides[key] = MarkSessionReadResponse(
+            sessionId = sessionId,
+            lastReadSeq = prevRead,
+            latestSeq = nextLatest,
+            hasUnread = nextUnread,
+            pendingPermissionCount = pendingCount,
+            attentionState = nextAttention.wireValue
+        )
+        sessionReadVersion.update { it + 1L }
     }
 
     // -------------------------------------------------------------------------
@@ -2981,6 +3189,12 @@ class AgyRepository(
                         status = "idle",
                         updatedAt = ts
                     )
+                    recordLiveSessionTurnOutcome(
+                        serverId = serverId,
+                        sessionId = envelope.sessionId,
+                        eventSeq = envelope.seq,
+                        status = SessionStatus.IDLE
+                    )
                     reconcileSessionActivityOnIdle(serverId, envelope.sessionId, controller, ts)
                     val parsedUsage = ChatEventAccumulator.extractContextUsage(envelope.payload, ts)
                     parsedUsage?.let { usage ->
@@ -3037,6 +3251,14 @@ class AgyRepository(
                         status = if (isCancelled) "idle" else "error",
                         updatedAt = ts
                     )
+                    if (!isCancelled) {
+                        recordLiveSessionTurnOutcome(
+                            serverId = serverId,
+                            sessionId = envelope.sessionId,
+                            eventSeq = envelope.seq,
+                            status = SessionStatus.ERROR
+                        )
+                    }
                     reconcileSessionActivityOnIdle(serverId, envelope.sessionId, controller, ts)
                     if (errorCode == ApiErrorCode.AGY_AUTH_REQUIRED) {
                         updateAuthBannerFromStatus(serverId, "unauthenticated")
@@ -3069,8 +3291,7 @@ class AgyRepository(
                 }.getOrNull()
                 val sid = parsed?.sessionId?.ifBlank { envelope.sessionId } ?: envelope.sessionId
                 if (parsed != null && sid.isNotBlank()) {
-                    sessionReadOverrides[sessionKey(serverId, sid)] = parsed.copy(sessionId = sid)
-                    sessionReadVersion.update { it + 1L }
+                    applyMonotonicSessionReadOverride(serverId, sid, parsed.copy(sessionId = sid))
                 }
             }
 
@@ -3111,7 +3332,7 @@ class AgyRepository(
             ?.let { (it as? JsonPrimitive)?.contentOrNull }
         val snapshotLatestSeq = (payload["latest_seq"] ?: payload["latestSeq"])
             ?.let { (it as? JsonPrimitive)?.longOrNull }
-        reconcileServerEpochAndSeq(
+        val didReset = reconcileServerEpochAndSeq(
             serverId = serverId,
             observedEpoch = snapshotEpoch,
             remoteLatestSeq = snapshotLatestSeq,
@@ -3163,6 +3384,20 @@ class AgyRepository(
         }
         for ((sid, items) in grouped) {
             streamFor(serverId, sid).replaceQueuedPrompts(items)
+        }
+        if (didReset && serverId !in removedServerIds) {
+            val activeStreamIds = sessionStreams.keys
+                .filter { it.startsWith(prefix) }
+                .map { it.removePrefix(prefix) }
+            wsClients[serverId]?.reconnectNow()
+            if (activeStreamIds.isNotEmpty()) {
+                launchServerRefresh(serverId) {
+                    for (sid in activeStreamIds) {
+                        syncSessionEvents(serverId, sid)
+                        refreshSessionActivity(serverId, sid)
+                    }
+                }
+            }
         }
     }
 
@@ -3400,13 +3635,18 @@ class AgyRepository(
                 summary.pendingPermissionCount > 0 ||
                 summary.attentionState.isNotBlank()
             ) {
-                sessionReadOverrides[wtKey] = MarkSessionReadResponse(
+                applyMonotonicSessionReadOverride(
+                    serverId = serverId,
                     sessionId = summary.sessionId,
-                    lastReadSeq = summary.lastReadSeq,
-                    latestSeq = summary.latestSeq,
-                    hasUnread = summary.hasUnread,
-                    pendingPermissionCount = summary.pendingPermissionCount,
-                    attentionState = summary.attentionState
+                    incoming = MarkSessionReadResponse(
+                        sessionId = summary.sessionId,
+                        lastReadSeq = summary.lastReadSeq,
+                        latestSeq = summary.latestSeq,
+                        hasUnread = summary.hasUnread,
+                        pendingPermissionCount = summary.pendingPermissionCount,
+                        attentionState = summary.attentionState
+                    ),
+                    bumpVersion = false
                 )
             }
             val parsedStatus = summary.parsedStatus
@@ -3544,6 +3784,9 @@ class AgyRepository(
     companion object {
         private const val PREFS_NAME = "agy_mobile_settings"
         private const val KEY_HIDE_LOW_RISK_LOCKSCREEN = "hide_low_risk_lockscreen"
+        internal const val KEY_THEME_MODE = "tern_theme_mode"
+        internal const val KEY_DRAWER_SORT_MODE = "tern_drawer_sort_mode"
+        internal const val KEY_DRAWER_COLLAPSED_PROJECTS = "tern_drawer_collapsed_projects"
         private const val KEY_LAST_CONNECTED_SERVER_ID = "last_connected_server_id"
         private const val KEY_RECENT_MODEL_PREFIX = "recent_model_"
         private const val KEY_RECENT_THINKING_PREFIX = "recent_thinking_"
@@ -3558,6 +3801,43 @@ class AgyRepository(
         private const val EVENT_CACHE_TRIM_INTERVAL = 50
         internal const val TOKEN_ROTATED_BANNER_MESSAGE = "认证令牌已轮换，请重新配对"
         internal const val STREAM_UI_THROTTLE_MS = 40L
+
+        /**
+         * Monotonically merges an incoming read-cursor/attention snapshot with an existing in-memory
+         * override so a slower in-flight `refreshServer()` cannot roll back a newer `markSessionRead`
+         * or live `session.read` WebSocket update and resurrect cleared unread dots.
+         */
+        internal fun mergeSessionReadCursor(
+            existing: MarkSessionReadResponse?,
+            incoming: MarkSessionReadResponse
+        ): MarkSessionReadResponse {
+            if (existing == null) return incoming
+            val nextLastRead = maxOf(existing.lastReadSeq, incoming.lastReadSeq)
+            val nextLatest = maxOf(existing.latestSeq, incoming.latestSeq)
+            val incomingIsStrictlyOlder = incoming.latestSeq < existing.latestSeq &&
+                incoming.lastReadSeq <= existing.lastReadSeq
+            val nextHasUnread = when {
+                nextLatest > 0L && nextLatest <= nextLastRead -> false
+                incomingIsStrictlyOlder -> existing.hasUnread
+                else -> incoming.hasUnread
+            }
+            val rawAttention = if (incomingIsStrictlyOlder) {
+                existing.attentionState.ifBlank { incoming.attentionState }
+            } else {
+                incoming.attentionState.ifBlank { existing.attentionState }
+            }
+            val nextAttention = if (!nextHasUnread && rawAttention.equals("unread_done", ignoreCase = true)) {
+                SessionAttentionState.IDLE.wireValue
+            } else {
+                rawAttention
+            }
+            return incoming.copy(
+                lastReadSeq = nextLastRead,
+                latestSeq = nextLatest,
+                hasUnread = nextHasUnread,
+                attentionState = nextAttention
+            )
+        }
 
         /**
          * Detects when a remote bridge SQLite database was recreated (`db_epoch` mismatch)

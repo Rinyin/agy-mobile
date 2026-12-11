@@ -4,7 +4,9 @@ import android.app.Application
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import com.agymobile.data.local.ComposerDraftStore
+import com.agymobile.data.local.PromptSnippetStore
 import com.agymobile.data.local.SharedPrefsComposerDraftStore
+import com.agymobile.data.local.SharedPrefsPromptSnippetStore
 import com.agymobile.data.remote.BridgeRestClient
 import com.agymobile.data.repository.AgyRepository
 import com.agymobile.data.repository.AgyRepositoryContract
@@ -47,4 +49,6 @@ class AppContainer(application: Application) {
     )
 
     val composerDraftStore: ComposerDraftStore = SharedPrefsComposerDraftStore.create(application)
+
+    val promptSnippetStore: PromptSnippetStore = SharedPrefsPromptSnippetStore.create(application)
 }

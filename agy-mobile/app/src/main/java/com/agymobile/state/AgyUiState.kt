@@ -1,6 +1,8 @@
 package com.agymobile.state
 
 import androidx.compose.runtime.Immutable
+import com.agymobile.data.local.PromptSnippet
+import com.agymobile.data.local.PromptSnippetHelper
 import com.agymobile.model.AgentActivity
 import com.agymobile.model.AgentItem
 import com.agymobile.model.AgentListResponse
@@ -10,6 +12,8 @@ import com.agymobile.model.CheckpointDiffResponse
 import com.agymobile.model.CheckpointInfo
 import com.agymobile.model.ConnectionState
 import com.agymobile.model.ContextUsage
+import com.agymobile.model.DiagnosticsSnapshot
+import com.agymobile.model.DrawerSortMode
 import com.agymobile.model.FileContentResponse
 import com.agymobile.model.FileTreeEntry
 import com.agymobile.model.GitBranchesResponse
@@ -20,6 +24,8 @@ import com.agymobile.model.GitStatusResponse
 import com.agymobile.model.IndexedFileMatch
 import com.agymobile.model.McpListResponse
 import com.agymobile.model.McpServerItem
+import com.agymobile.model.PairingInfoResponse
+import com.agymobile.model.PairingRotateResponse
 import com.agymobile.model.PendingAttachment
 import com.agymobile.model.PendingPermission
 import com.agymobile.model.PluginItem
@@ -31,12 +37,15 @@ import com.agymobile.model.QuotaSnapshot
 import com.agymobile.model.RecentSessionConfig
 import com.agymobile.model.ServerProfile
 import com.agymobile.model.SessionConfigOptions
+import com.agymobile.model.SessionExportResponse
 import com.agymobile.model.SessionMetrics
 import com.agymobile.model.SessionSearchHit
 import com.agymobile.model.SessionStatus
 import com.agymobile.model.SessionSummary
 import com.agymobile.model.SlashCommandItem
+import com.agymobile.model.ThemeMode
 import com.agymobile.model.WarmPoolStatus
+import com.agymobile.model.WorktreeInfo
 import com.agymobile.model.WorktreePathHelper
 
 enum class WorkspaceTab {
@@ -195,6 +204,8 @@ data class AgyUiState(
     val projects: List<ProjectSummary> = emptyList(),
     val selectedProjectId: String? = null,
     val draftProjectId: String? = null,
+    val draftWorktreePath: String? = null,
+    val gitWorktreeOverridePath: String? = null,
     val lastProjectByServer: Map<String, String> = emptyMap(),
     val sessions: List<SessionSummary> = emptyList(),
     val drawerSearchQuery: String = "",
@@ -203,6 +214,9 @@ data class AgyUiState(
     val sessionSearchUnsupported: Boolean = false,
     val drawerSearchRemoteError: String? = null,
     val showArchivedSessions: Boolean = false,
+    val drawerAttentionOnly: Boolean = false,
+    val drawerSortMode: DrawerSortMode = DrawerSortMode.ACTIVITY,
+    val drawerCollapsedProjects: Set<String> = emptySet(),
     val activeSessionId: String? = null,
     val activeSessionConfig: SessionConfigOptions = SessionConfigOptions(),
     val recentSessionConfig: RecentSessionConfig? = null,
@@ -210,6 +224,9 @@ data class AgyUiState(
     val draftAutoApproveAll: Boolean = false,
     val draftModelManuallySelected: Boolean = false,
     val availableCommands: List<SlashCommandItem> = emptyList(),
+    val promptSnippets: List<PromptSnippet> = PromptSnippetHelper.DEFAULT_SNIPPETS,
+    val isExportingSession: Boolean = false,
+    val pendingSessionExport: SessionExportResponse? = null,
     val parentSessionBreadcrumb: ParentSessionBreadcrumb? = null,
     val sessionBranches: List<SessionSummary> = emptyList(),
     val rootBranchSessionId: String = "",
@@ -280,6 +297,14 @@ data class AgyUiState(
     val checkpointDiffError: String? = null,
     val isRestoringCheckpoint: Boolean = false,
 
+    // Git Worktrees sheet
+    val worktreesProjectId: String? = null,
+    val worktrees: List<WorktreeInfo> = emptyList(),
+    val isLoadingWorktrees: Boolean = false,
+    val isMutatingWorktree: Boolean = false,
+    val worktreesError: String? = null,
+    val worktreesUnsupported: Boolean = false,
+
     // Account quota & AI credits
     val quotaSnapshot: QuotaSnapshot? = null,
     val isLoadingQuota: Boolean = false,
@@ -315,9 +340,22 @@ data class AgyUiState(
     val agentsUnsupported: Boolean = false,
 
     // Pairing & settings
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val isPairingInProgress: Boolean = false,
     val pairingError: String? = null,
     val pairingSuccessServerName: String? = null,
+    val pairingInfo: PairingInfoResponse? = null,
+    val isLoadingPairingInfo: Boolean = false,
+    val pairingInfoError: String? = null,
+    val pairingInfoUnsupported: Boolean = false,
+    val isRotatingPairingToken: Boolean = false,
+    val rotatedPairingResult: PairingRotateResponse? = null,
+    val isMutatingProject: Boolean = false,
+    val projectMutationError: String? = null,
+    val diagnosticsSnapshot: DiagnosticsSnapshot? = null,
+    val isLoadingDiagnostics: Boolean = false,
+    val diagnosticsError: String? = null,
+    val diagnosticsUnsupported: Boolean = false,
     val hideLowRiskActionsOnLockscreen: Boolean = true,
     val globalAutoApproveAll: Boolean = false,
     val isLoadingSystemPermissions: Boolean = false,
@@ -362,10 +400,14 @@ data class AgyUiState(
         }
 
     val activeSessionWorktreePath: String?
-        get() = WorktreePathHelper.deriveSessionWorktreePath(activeSession, activeProject?.path)
+        get() = gitWorktreeOverridePath?.trim()?.ifBlank { null }
+            ?: WorktreePathHelper.deriveSessionWorktreePath(activeSession, activeProject?.path)
 
     val activeSessionWorktreeSlug: String?
-        get() = WorktreePathHelper.deriveWorktreeSlug(activeSession, activeProject?.path)
+        get() = activeSessionWorktreePath?.let { WorktreePathHelper.slugFromWorktreePath(it) }
+
+    val draftWorktreeSlug: String?
+        get() = WorktreePathHelper.slugFromWorktreePath(draftWorktreePath)
 
     val activeBranchName: String?
         get() = gitBranches?.current?.ifBlank { null }
@@ -456,20 +498,52 @@ data class AgyUiState(
     val archivedCountInScope: Int
         get() = projectScopedTopLevelSessions.count { it.archived }
 
+    private fun pendingCountsForActiveServer(): Map<String, Int> {
+        val srvId = activeServerId ?: return emptyMap()
+        if (allPendingPermissions.isEmpty()) return emptyMap()
+        return allPendingPermissions
+            .asSequence()
+            .filter { it.serverId == srvId }
+            .groupingBy { it.sessionId }
+            .eachCount()
+    }
+
+    val attentionCountInScope: Int
+        get() {
+            val pendingBySession = pendingCountsForActiveServer()
+            return projectScopedTopLevelSessions.count { session ->
+                if (session.archived) return@count false
+                val livePending = maxOf(session.pendingPermissionCount, pendingBySession[session.sessionId] ?: 0)
+                session.effectiveAttentionState(livePending).needsAttention
+            }
+        }
+
+    val unreadCountInScope: Int
+        get() = projectScopedTopLevelSessions.count { !it.archived && it.effectiveHasUnread }
+
     val filteredSessions: List<SessionSummary>
         get() {
             val base = projectScopedTopLevelSessions
+            val pendingBySession = pendingCountsForActiveServer()
             val afterArchive = if (showArchivedSessions) {
                 base
             } else {
                 base.filterNot { it.archived }
             }
-            val q = drawerSearchQuery.trim().lowercase()
-            val afterSearch = if (q.isEmpty()) {
+            val afterAttention = if (!drawerAttentionOnly) {
                 afterArchive
             } else {
-                val projectsById = projects.associateBy { it.id }
                 afterArchive.filter { session ->
+                    val livePending = maxOf(session.pendingPermissionCount, pendingBySession[session.sessionId] ?: 0)
+                    session.effectiveAttentionState(livePending).needsAttention
+                }
+            }
+            val q = drawerSearchQuery.trim().lowercase()
+            val afterSearch = if (q.isEmpty()) {
+                afterAttention
+            } else {
+                val projectsById = projects.associateBy { it.id }
+                afterAttention.filter { session ->
                     val proj = projectsById[session.projectId]
                     session.title.contains(q, ignoreCase = true) ||
                         session.displayTitle.contains(q, ignoreCase = true) ||
@@ -483,20 +557,21 @@ data class AgyUiState(
                             ))
                 }
             }
-            return afterSearch.sortedWith(
-                compareBy<SessionSummary> { it.archived }
-                    .thenBy {
-                        when (it.parsedStatus) {
-                            SessionStatus.WAITING_PERMISSION -> 0
-                            SessionStatus.ERROR -> 1
-                            SessionStatus.RUNNING -> 2
-                            SessionStatus.IDLE -> 3
-                        }
+            val comparator = when (drawerSortMode) {
+                DrawerSortMode.RECENT -> compareBy<SessionSummary> { it.archived }
+                    .thenByDescending { it.pinned }
+                    .thenByDescending { it.pinnedAt }
+                    .thenByDescending { it.safeUpdatedAt }
+                DrawerSortMode.ACTIVITY -> compareBy<SessionSummary> { it.archived }
+                    .thenBy { session ->
+                        val livePending = maxOf(session.pendingPermissionCount, pendingBySession[session.sessionId] ?: 0)
+                        session.effectiveAttentionState(livePending).priority
                     }
                     .thenByDescending { it.pinned }
                     .thenByDescending { it.pinnedAt }
                     .thenByDescending { it.safeUpdatedAt }
-            )
+            }
+            return afterSearch.sortedWith(comparator)
         }
 
     val drawerMessageMatches: List<SessionSearchHit>
