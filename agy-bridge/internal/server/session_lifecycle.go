@@ -151,7 +151,7 @@ func (s *Server) scheduleSyncAfterSessionCreate(observedEpoch uint64) {
 		s.acpAliasMu.Unlock()
 		return
 	}
-	if s.inFlightSessionCreates > 0 {
+	if s.inFlightSessionCreates > 0 || (s.acpMgr != nil && s.acpMgr.HasAnyUnresolvedCreates()) {
 		s.syncDeferredAfterCreate = true
 		s.acpAliasMu.Unlock()
 		return

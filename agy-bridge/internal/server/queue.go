@@ -38,6 +38,17 @@ func newPromptQueue() *promptQueue {
 	}
 }
 
+func promptBlocksBytes(blocks []acp.PromptBlock) int64 {
+	var total int64
+	for _, b := range blocks {
+		total += int64(len(b.Text)) + int64(len(b.Data))
+		if b.Resource != nil {
+			total += int64(len(b.Resource.Text)) + int64(len(b.Resource.URI))
+		}
+	}
+	return total
+}
+
 func (q *promptQueue) Enqueue(entry *queuedPromptEntry) int {
 	if entry.CreatedAt == "" {
 		entry.CreatedAt = time.Now().UTC().Format(time.RFC3339Nano)
@@ -45,6 +56,43 @@ func (q *promptQueue) Enqueue(entry *queuedPromptEntry) int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	list := append(q.bySession[entry.SessionID], entry)
+	q.bySession[entry.SessionID] = list
+	return len(list)
+}
+
+func (q *promptQueue) EnqueueWithBudget(entry *queuedPromptEntry, maxBytes int64) (int, bool) {
+	if entry.CreatedAt == "" {
+		entry.CreatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if maxBytes > 0 {
+		var cur int64
+		for _, item := range q.bySession[entry.SessionID] {
+			cur += promptBlocksBytes(item.Blocks)
+		}
+		if cur+promptBlocksBytes(entry.Blocks) > maxBytes {
+			return 0, false
+		}
+	}
+	list := append(q.bySession[entry.SessionID], entry)
+	q.bySession[entry.SessionID] = list
+	return len(list), true
+}
+
+func (q *promptQueue) Prepend(entry *queuedPromptEntry) int {
+	if entry == nil {
+		return 0
+	}
+	if entry.CreatedAt == "" {
+		entry.CreatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	existing := q.bySession[entry.SessionID]
+	list := make([]*queuedPromptEntry, 0, len(existing)+1)
+	list = append(list, entry)
+	list = append(list, existing...)
 	q.bySession[entry.SessionID] = list
 	return len(list)
 }

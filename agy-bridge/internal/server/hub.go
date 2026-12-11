@@ -53,10 +53,27 @@ type Hub struct {
 	clients map[*wsClient]struct{}
 }
 
+type authTokenGenContextKey struct{}
+
+func withAuthTokenGen(ctx context.Context, gen uint64) context.Context {
+	return context.WithValue(ctx, authTokenGenContextKey{}, gen)
+}
+
+func authTokenGenFromContext(ctx context.Context) uint64 {
+	if ctx == nil {
+		return 0
+	}
+	if gen, ok := ctx.Value(authTokenGenContextKey{}).(uint64); ok {
+		return gen
+	}
+	return 0
+}
+
 type wsClient struct {
 	conn      *websocket.Conn
 	send      chan wsOutboundMsg
 	done      chan struct{}
+	authGen   uint64
 	closeOnce sync.Once
 	doneOnce  sync.Once
 }
@@ -137,6 +154,30 @@ func (h *Hub) CloseAllWithStatus(code websocket.StatusCode, reason string) {
 	}
 }
 
+// CloseBeforeGenWithStatus disconnects active WebSocket subscribers authenticated under a token
+// generation strictly older than minGen without disrupting clients already connected with a newer token.
+func (h *Hub) CloseBeforeGenWithStatus(minGen uint64, code websocket.StatusCode, reason string) {
+	if minGen == 0 {
+		return
+	}
+	h.mu.Lock()
+	var stale []*wsClient
+	for cl := range h.clients {
+		if cl.authGen < minGen {
+			stale = append(stale, cl)
+			delete(h.clients, cl)
+		}
+	}
+	h.mu.Unlock()
+
+	for _, cl := range stale {
+		c := cl
+		c.closeOnce.Do(func() {
+			_ = c.conn.Close(code, reason)
+		})
+	}
+}
+
 // ServeWS upgrades an authenticated HTTP request to WebSocket, sends sync.snapshot,
 // replays missed events with seq > after_seq, and streams live broadcasts.
 func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
@@ -164,9 +205,10 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 
 	// Register client BEFORE reading snapshot/replay so no live events are lost in the gap.
 	cl := &wsClient{
-		conn: conn,
-		send: make(chan wsOutboundMsg, wsClientBuf),
-		done: make(chan struct{}),
+		conn:    conn,
+		send:    make(chan wsOutboundMsg, wsClientBuf),
+		done:    make(chan struct{}),
+		authGen: authTokenGenFromContext(r.Context()),
 	}
 	h.addClient(cl)
 	defer h.removeClient(cl)

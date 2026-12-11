@@ -668,8 +668,11 @@ func (m *PoolManager) NewSessionInPoolWithHooks(ctx context.Context, pool, cwd s
 	var raw map[string]json.RawMessage
 	detached, err := cl.CallWithLateHandler(callCtx, "session/new", params, &raw, func(resp rpcResponse) {
 		var lateRaw map[string]json.RawMessage
+		var decodeErr error
 		if resp.Err == nil {
-			_ = json.Unmarshal(resp.Result, &lateRaw)
+			if len(resp.Result) > 0 && strings.TrimSpace(string(resp.Result)) != "null" {
+				decodeErr = json.Unmarshal(resp.Result, &lateRaw)
+			}
 		}
 		meta := parseSessionMetaRaw(lateRaw)
 		completedSID, abandoned = meta.SessionID, true
@@ -687,7 +690,10 @@ func (m *PoolManager) NewSessionInPoolWithHooks(ctx context.Context, pool, cwd s
 			}
 			cleanupCancel()
 		}
-		settle(resp.Sent && resp.StreamEnded && meta.SessionID == "")
+		// Quarantine discovery whenever a possibly-sent create finishes without a usable sessionId
+		// (stream EOF, malformed/non-object JSON result, or empty-ID success such as {} / [] / null).
+		uncertain := resp.Sent && meta.SessionID == "" && (resp.StreamEnded || resp.Err == nil || decodeErr != nil)
+		settle(uncertain)
 	})
 	if err != nil {
 		if !detached {
@@ -697,7 +703,7 @@ func (m *PoolManager) NewSessionInPoolWithHooks(ctx context.Context, pool, cwd s
 	}
 	meta := parseSessionMetaRaw(raw)
 	if meta.SessionID == "" {
-		settle(false)
+		settle(true)
 		return nil, gen, errors.New("acp session/new returned empty sessionId")
 	}
 	if m.opts.OnSessionCreated != nil {

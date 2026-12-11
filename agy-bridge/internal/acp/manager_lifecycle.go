@@ -374,6 +374,17 @@ func (m *PoolManager) HasUnresolvedCreates(pool string) bool {
 	return m.hasUnresolvedCreatesLocked(pool)
 }
 
+func (m *PoolManager) HasAnyUnresolvedCreates() bool {
+	m.metaMu.RLock()
+	defer m.metaMu.RUnlock()
+	for _, count := range m.unresolvedCreates {
+		if count > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *PoolManager) IsDiscoveryQuarantined(pool string) bool {
 	pool = m.normalizePool(pool)
 	m.metaMu.RLock()

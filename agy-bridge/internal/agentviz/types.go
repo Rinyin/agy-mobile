@@ -5,8 +5,18 @@ import (
 	"strings"
 )
 
-// MaxBoardMessages caps the retained Swarm board messages in SwarmState (keeping the newest by seq).
-const MaxBoardMessages = 200
+const (
+	// MaxBoardMessages caps the retained Swarm board messages in SwarmState (keeping the newest by seq).
+	MaxBoardMessages = 200
+	// MaxSwarmMembers caps the retained Swarm roster members in SwarmState.
+	MaxSwarmMembers = 200
+	// MaxSubagents caps the retained subagent records in AgentActivity.
+	MaxSubagents = 200
+	// MaxTrackedBriefs caps the retained in-memory member briefs in Tracker.
+	MaxTrackedBriefs = 200
+	// MaxBriefBytes caps the retained UTF-8 byte length of each member brief.
+	MaxBriefBytes = 8192
+)
 
 // AgentActivity captures live subagent and swarm activity reconstructed purely
 // from official ACP session/update tool_call and tool_call_update events.

@@ -199,6 +199,29 @@ func (s *Server) applyProxyReload(force bool) (reloaded bool, pending bool) {
 	}
 }
 
+func (s *Server) resolveBackingSessionID(ctx context.Context, logicalID string) string {
+	logicalID = strings.TrimSpace(logicalID)
+	if logicalID == "" {
+		return ""
+	}
+	if s.store != nil {
+		if sess, err := s.store.GetSession(ctx, logicalID); err == nil && sess != nil {
+			if backing := effectiveACPSessionID(sess); backing != "" {
+				return backing
+			}
+		}
+	}
+	s.acpAliasMu.RLock()
+	for acpID, mappedLogical := range s.acpToLogical {
+		if mappedLogical == logicalID && strings.TrimSpace(acpID) != "" {
+			s.acpAliasMu.RUnlock()
+			return strings.TrimSpace(acpID)
+		}
+	}
+	s.acpAliasMu.RUnlock()
+	return logicalID
+}
+
 func (s *Server) cancelAllActiveTurns() {
 	s.turnsMu.Lock()
 	sessionIDs := make([]string, 0, len(s.activeTurns))
@@ -215,7 +238,8 @@ func (s *Server) cancelAllActiveTurns() {
 	for _, sid := range sessionIDs {
 		s.permQueue.CancelSession(sid)
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = s.acpMgr.Cancel(ctx, sid)
+		backingID := s.resolveBackingSessionID(ctx, sid)
+		_ = s.acpMgr.Cancel(ctx, backingID)
 		cancel()
 	}
 	for _, c := range cancels {
