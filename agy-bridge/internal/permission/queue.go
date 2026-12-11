@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -87,8 +88,10 @@ func (h HookFuncs) OnPermissionResolved(req *Request, decision Decision) error {
 }
 
 type queueEntry struct {
-	req    Request
-	waiter chan Decision
+	req          Request
+	waiter       chan Decision
+	created      chan struct{}
+	createFailed atomic.Bool
 }
 
 // Queue manages pending ACP session/request_permission requests safely across goroutines.
@@ -131,8 +134,9 @@ func (q *Queue) Register(req Request) (*Request, <-chan Decision, error) {
 	req.RawPayload = cloneBytes(req.RawPayload)
 
 	entry := &queueEntry{
-		req:    req,
-		waiter: make(chan Decision, 1),
+		req:     req,
+		waiter:  make(chan Decision, 1),
+		created: make(chan struct{}),
 	}
 
 	q.mu.Lock()
@@ -140,20 +144,27 @@ func (q *Queue) Register(req Request) (*Request, <-chan Decision, error) {
 		q.mu.Unlock()
 		return nil, nil, fmt.Errorf("%w: %s", ErrDuplicateRequest, req.ReqID)
 	}
+	hooks := q.hooks
+	if hooks == nil {
+		close(entry.created)
+	}
 	q.entries[req.ReqID] = entry
 	snap := cloneRequest(&entry.req)
-	hooks := q.hooks
 	q.mu.Unlock()
 
 	if hooks != nil {
-		if err := hooks.OnPermissionCreated(snap); err != nil {
+		err := hooks.OnPermissionCreated(snap)
+		if err != nil {
+			entry.createFailed.Store(true)
 			q.mu.Lock()
 			if cur, ok := q.entries[req.ReqID]; ok && cur == entry && cur.req.Status == StatusPending {
 				delete(q.entries, req.ReqID)
 			}
 			q.mu.Unlock()
+			close(entry.created)
 			return nil, nil, err
 		}
+		close(entry.created)
 	}
 
 	return snap, entry.waiter, nil
@@ -231,11 +242,15 @@ func (q *Queue) Respond(reqID, optionID, source string) (Decision, bool, error) 
 
 	snap := cloneRequest(&entry.req)
 	hooks := q.hooks
+	created := entry.created
 	q.mu.Unlock()
 
 	var hookErr error
 	if hooks != nil {
-		hookErr = hooks.OnPermissionResolved(snap, dec)
+		<-created
+		if !entry.createFailed.Load() {
+			hookErr = hooks.OnPermissionResolved(snap, dec)
+		}
 	}
 	return dec, false, hookErr
 }
@@ -278,17 +293,21 @@ func (q *Queue) Cancel(reqID, reason string) (Decision, bool, error) {
 
 	snap := cloneRequest(&entry.req)
 	hooks := q.hooks
+	created := entry.created
 	q.mu.Unlock()
 
 	var hookErr error
 	if hooks != nil {
-		hookErr = hooks.OnPermissionResolved(snap, dec)
+		<-created
+		if !entry.createFailed.Load() {
+			hookErr = hooks.OnPermissionResolved(snap, dec)
+		}
 	}
 	return dec, false, hookErr
 }
 
-// SelectAutoAllowOptionID picks the best official ACP allow option from opts
-// (allow_always -> allow_once -> first allow-like option). Returns "" if opts is non-empty
+// SelectAutoAllowOptionID picks the least-privileged official ACP allow option from opts
+// (allow_once -> allow_always -> first allow-like option). Returns "" if opts is non-empty
 // and contains no safe allow option.
 func SelectAutoAllowOptionID(opts []Option) string {
 	if len(opts) == 0 {
@@ -299,14 +318,14 @@ func SelectAutoAllowOptionID(opts []Option) string {
 		return strings.Contains(low, "reject") || strings.Contains(low, "deny") || strings.Contains(low, "cancel") || strings.Contains(low, "abort")
 	}
 	for _, o := range opts {
-		if strings.EqualFold(strings.TrimSpace(o.Kind), "allow_always") || strings.EqualFold(strings.TrimSpace(o.OptionID), "allow_always") {
+		if strings.EqualFold(strings.TrimSpace(o.Kind), "allow_once") || strings.EqualFold(strings.TrimSpace(o.OptionID), "allow_once") {
 			if strings.TrimSpace(o.OptionID) != "" {
 				return strings.TrimSpace(o.OptionID)
 			}
 		}
 	}
 	for _, o := range opts {
-		if strings.EqualFold(strings.TrimSpace(o.Kind), "allow_once") || strings.EqualFold(strings.TrimSpace(o.OptionID), "allow_once") {
+		if strings.EqualFold(strings.TrimSpace(o.Kind), "allow_always") || strings.EqualFold(strings.TrimSpace(o.OptionID), "allow_always") {
 			if strings.TrimSpace(o.OptionID) != "" {
 				return strings.TrimSpace(o.OptionID)
 			}
@@ -365,8 +384,9 @@ func (q *Queue) CancelAll(reason string) []Decision {
 
 func (q *Queue) cancelMatching(match func(*Request) bool, reason string) []Decision {
 	type cancelledItem struct {
-		snap *Request
-		dec  Decision
+		entry *queueEntry
+		snap  *Request
+		dec   Decision
 	}
 
 	q.mu.Lock()
@@ -391,8 +411,9 @@ func (q *Queue) cancelMatching(match func(*Request) bool, reason string) []Decis
 		entry.waiter <- dec
 		close(entry.waiter)
 		items = append(items, cancelledItem{
-			snap: cloneRequest(&entry.req),
-			dec:  dec,
+			entry: entry,
+			snap:  cloneRequest(&entry.req),
+			dec:   dec,
 		})
 	}
 	hooks := q.hooks
@@ -408,7 +429,10 @@ func (q *Queue) cancelMatching(match func(*Request) bool, reason string) []Decis
 	decisions := make([]Decision, 0, len(items))
 	for _, it := range items {
 		if hooks != nil {
-			_ = hooks.OnPermissionResolved(it.snap, it.dec)
+			<-it.entry.created
+			if !it.entry.createFailed.Load() {
+				_ = hooks.OnPermissionResolved(it.snap, it.dec)
+			}
 		}
 		decisions = append(decisions, it.dec)
 	}

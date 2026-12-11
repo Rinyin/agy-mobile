@@ -146,6 +146,16 @@ func (m *PoolManager) initializeFlight(ps *poolState, f *poolInitFlight) {
 					delete(m.activePool, sid)
 				}
 			}
+			for sid, cl := range m.sessionClients {
+				if cl == exitedClient {
+					delete(m.sessionClients, sid)
+					delete(m.sessionGens, sid)
+					delete(m.sessionPools, sid)
+					delete(m.sessionMetas, sid)
+					delete(m.sessionCommands, sid)
+					delete(m.commandsRev, sid)
+				}
+			}
 			delete(m.clientGenerations, exitedClient)
 			for sid, cl := range m.forgottenSessions {
 				if cl == exitedClient {
@@ -180,6 +190,7 @@ func (m *PoolManager) initializeFlight(ps *poolState, f *poolInitFlight) {
 	}
 	ps.mu.Lock()
 	valid := ps.flight == f && ps.epoch == f.epoch && !f.exited && f.ctx.Err() == nil && cl != nil && cl.Alive()
+	authEligible := ps.flight == f && ps.epoch == f.epoch && f.ctx.Err() == nil
 	var dispatch bool
 	if err == nil && valid {
 		f.published = true
@@ -195,7 +206,7 @@ func (m *PoolManager) initializeFlight(ps *poolState, f *poolInitFlight) {
 		if init.AgentInfo.Name != "" && (pool == PoolStandard || m.agentName == "") {
 			m.agentName = init.AgentInfo.Name
 		}
-		if pool == PoolStandard || pool == PoolSandbox {
+		if pool == PoolStandard {
 			dispatch = m.enqueueStatusLocked(true, m.authStatus)
 		}
 		m.statusMu.Unlock()
@@ -211,6 +222,9 @@ func (m *PoolManager) initializeFlight(ps *poolState, f *poolInitFlight) {
 		}
 	}
 	ps.mu.Unlock()
+	if f.err != nil && IsAuthRequiredError(err) && authEligible {
+		m.updateClientStatus(ps, nil, f.generation, false, AuthStatusUnauthenticated)
+	}
 	if f.err != nil && cl != nil {
 		f.intentional.Store(true)
 		_ = cl.Close()
@@ -218,9 +232,6 @@ func (m *PoolManager) initializeFlight(ps *poolState, f *poolInitFlight) {
 	close(f.done)
 	if dispatch {
 		m.drainStatuses()
-	}
-	if f.err != nil && IsAuthRequiredError(err) && valid {
-		m.updateClientStatus(ps, nil, f.generation, false, AuthStatusUnauthenticated)
 	}
 }
 
@@ -472,6 +483,9 @@ func (m *PoolManager) drainStatuses() {
 		status := m.statusQueue[0]
 		m.statusQueue[0] = managerStatus{}
 		m.statusQueue = m.statusQueue[1:]
+		if len(m.statusQueue) == 0 {
+			m.statusQueue = nil
+		}
 		m.statusMu.Unlock()
 		if m.opts.OnServerStatusSeq != nil {
 			m.opts.OnServerStatusSeq(status.ready, status.auth, status.seq)

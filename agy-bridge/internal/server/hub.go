@@ -20,6 +20,9 @@ const (
 	wsPingTimeout     = 10 * time.Second
 	wsClientBuf       = 1024
 	wsMaxReplayEvents = 2000
+
+	// WSCloseTokenRotated notifies WebSocket peers that the bridge bearer token rotated.
+	WSCloseTokenRotated websocket.StatusCode = 4401
 )
 
 // SnapshotProvider supplies initial sync.snapshot data for newly connected WebSocket clients.
@@ -27,11 +30,17 @@ type SnapshotProvider func(ctx context.Context) (SyncSnapshotPayload, error)
 
 // SyncSnapshotPayload matches Section 4.3 `sync.snapshot` payload.
 type SyncSnapshotPayload struct {
+	DBEpoch            string                `json:"db_epoch,omitempty"`
 	LatestSeq          int64                 `json:"latest_seq"`
 	ActiveTaskCount    int                   `json:"active_task_count"`
 	PendingPermissions []any                 `json:"pending_permissions"`
 	SessionsSummary    []store.Session       `json:"sessions_summary"`
 	QueuedPrompts      []QueuedPromptSummary `json:"queued_prompts,omitempty"`
+}
+
+type wsOutboundMsg struct {
+	seq  int64
+	data []byte
 }
 
 // Hub manages active WebSocket subscribers and broadcasts monotonic events.
@@ -46,7 +55,7 @@ type Hub struct {
 
 type wsClient struct {
 	conn      *websocket.Conn
-	send      chan []byte
+	send      chan wsOutboundMsg
 	done      chan struct{}
 	closeOnce sync.Once
 	doneOnce  sync.Once
@@ -81,11 +90,12 @@ func (h *Hub) Broadcast(ev store.Event) {
 		return
 	}
 
+	msg := wsOutboundMsg{seq: ev.Seq, data: data}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	for cl := range h.clients {
 		select {
-		case cl.send <- data:
+		case cl.send <- msg:
 		default:
 			// Slow consumer: drop connection so it reconnects cleanly with after_seq.
 			cl.closeSlow()
@@ -93,8 +103,24 @@ func (h *Hub) Broadcast(ev store.Event) {
 	}
 }
 
+// ClientCount returns the number of currently connected WebSocket subscribers.
+func (h *Hub) ClientCount() int {
+	if h == nil {
+		return 0
+	}
+	h.mu.RLock()
+	n := len(h.clients)
+	h.mu.RUnlock()
+	return n
+}
+
 // CloseAll closes all active WebSocket client connections (used during graceful server shutdown).
 func (h *Hub) CloseAll() {
+	h.CloseAllWithStatus(websocket.StatusGoingAway, "server shutting down")
+}
+
+// CloseAllWithStatus disconnects every active WebSocket subscriber using the specified RFC 6455 close code and reason.
+func (h *Hub) CloseAllWithStatus(code websocket.StatusCode, reason string) {
 	h.mu.Lock()
 	clients := make([]*wsClient, 0, len(h.clients))
 	for cl := range h.clients {
@@ -104,7 +130,10 @@ func (h *Hub) CloseAll() {
 	h.mu.Unlock()
 
 	for _, cl := range clients {
-		_ = cl.conn.Close(websocket.StatusGoingAway, "server shutting down")
+		c := cl
+		c.closeOnce.Do(func() {
+			_ = c.conn.Close(code, reason)
+		})
 	}
 }
 
@@ -136,11 +165,24 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	// Register client BEFORE reading snapshot/replay so no live events are lost in the gap.
 	cl := &wsClient{
 		conn: conn,
-		send: make(chan []byte, wsClientBuf),
+		send: make(chan wsOutboundMsg, wsClientBuf),
 		done: make(chan struct{}),
 	}
 	h.addClient(cl)
 	defer h.removeClient(cl)
+
+	// Start draining client control/text frames immediately so Ping/Close are handled during replay.
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		for {
+			_, _, err := conn.Read(ctx)
+			if err != nil {
+				cancel()
+				return
+			}
+		}
+	}()
 
 	// 1. Send sync.snapshot as the very first frame.
 	var snap SyncSnapshotPayload
@@ -210,6 +252,7 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 			}
 			if truncated {
 				payload, _ := json.Marshal(map[string]any{
+					"db_epoch":            snap.DBEpoch,
 					"requested_after_seq": afterSeq,
 					"replayed_count":      replayed,
 					"last_replayed_seq":   lastSentSeq,
@@ -238,20 +281,7 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		lastSentSeq = snap.LatestSeq
 	}
 
-	// 3. Background reader drains client control/text frames and handles client disconnect.
-	readDone := make(chan struct{})
-	go func() {
-		defer close(readDone)
-		for {
-			_, _, err := conn.Read(ctx)
-			if err != nil {
-				cancel()
-				return
-			}
-		}
-	}()
-
-	// 4. Writer loop handles deduplicated live broadcasts + periodic Ping/Pong heartbeat.
+	// 3. Writer loop handles deduplicated live broadcasts + periodic Ping/Pong heartbeat.
 	pingTicker := time.NewTicker(wsPingInterval)
 	defer pingTicker.Stop()
 
@@ -262,18 +292,15 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		case <-readDone:
 			return
 		case msg := <-cl.send:
-			// Deduplicate events already sent during after_seq replay.
-			var hdr struct {
-				Seq int64 `json:"seq"`
-			}
-			if json.Unmarshal(msg, &hdr) == nil && hdr.Seq > 0 && hdr.Seq <= lastSentSeq {
+			// Deduplicate events already sent during after_seq replay without re-unmarshaling JSON.
+			if msg.seq > 0 && msg.seq <= lastSentSeq {
 				continue
 			}
-			if err := writeWSMessage(ctx, conn, msg); err != nil {
+			if err := writeWSMessage(ctx, conn, msg.data); err != nil {
 				return
 			}
-			if hdr.Seq > lastSentSeq {
-				lastSentSeq = hdr.Seq
+			if msg.seq > lastSentSeq {
+				lastSentSeq = msg.seq
 			}
 		case <-pingTicker.C:
 			pingCtx, pingCancel := context.WithTimeout(ctx, wsPingTimeout)

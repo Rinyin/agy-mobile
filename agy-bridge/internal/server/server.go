@@ -31,8 +31,11 @@ import (
 	"agy-bridge/internal/sysproxy"
 )
 
+// BridgeVersion is the agy-bridge runtime version injected at build time via ldflags.
+// Intentionally decoupled from acp.ClientVersion (ToS Red Line 3 honest clientInfo).
+var BridgeVersion = "dev"
+
 const (
-	BridgeVersion         = "1.0.0"
 	maxEmbeddedTextBytes  = 128 * 1024 // 128 KiB inline embeddedContext threshold
 	sessionListSyncMinGap = 5 * time.Second
 )
@@ -82,9 +85,11 @@ type Server struct {
 	tokenMu     sync.RWMutex
 	tokenSHA256 string
 
-	turnsMu        sync.Mutex
-	activeTurns    map[string]*sessionTurnState
-	sessionOpsMu   sync.Mutex
+	turnsMu         sync.Mutex
+	activeTurns     map[string]*sessionTurnState
+	proxyReloading  bool
+	proxyReloadDone chan struct{}
+	sessionOpsMu    sync.Mutex
 	sessionOps     map[string]*sessionOperations
 	acpRewindMu    sync.RWMutex
 	acpDiscoveryMu sync.RWMutex
@@ -129,9 +134,14 @@ type Server struct {
 	hasSyncedOnce bool
 	syncInFlight  *sessionSyncFlight
 	shuttingDown  atomic.Bool
+	acpStarting   atomic.Bool
+	startedAt     time.Time
 
 	proxyMgr            *sysproxy.Manager
+	proxyReloadMu       sync.Mutex
 	proxyMu             sync.Mutex
+	proxyDesiredSeq     uint64
+	proxyAppliedSeq     uint64
 	proxyReloadPending  bool
 	proxyLastReloadedAt time.Time
 
@@ -200,6 +210,7 @@ func New(opts Options) *Server {
 		lastEmittedCommands:    make(map[string]emittedCommands),
 		committedACPIDs:        make(map[string]struct{}),
 		ephemeralACP:           make(map[string]func(*acp.NormalizedUpdate)),
+		startedAt:              time.Now().UTC(),
 		rootCtx:                rootCtx,
 		rootCancel:             rootCancel,
 	}
@@ -213,7 +224,7 @@ func New(opts Options) *Server {
 			ManualNoProxy: opts.Config.Proxy.ManualNoProxy,
 		})
 		if err != nil {
-			logger.Warn("invalid proxy config; falling back to default proxy mode", "err", err)
+			logger.Warn("invalid proxy config; falling back to default proxy mode", "err", sysproxy.RedactText(err.Error()))
 			pm, _ = sysproxy.NewManager(sysproxy.Config{Mode: sysproxy.DefaultMode()})
 		}
 		s.proxyMgr = pm
@@ -424,8 +435,33 @@ func (s *Server) Handler() http.Handler {
 	return s.handler
 }
 
+// IsACPStarting reports whether initial asynchronous ACP initialization is in progress
+// and the standard pool is not yet ready.
+func (s *Server) IsACPStarting() bool {
+	return s.acpStarting.Load() && (s.acpMgr == nil || !s.acpMgr.IsPoolReady(acp.PoolStandard))
+}
+
+// StartACPAsync starts the standard ACP pool in a supervised background goroutine tied to ctx
+// so HTTP listeners and WebSocket endpoints serve SQLite state immediately on cold boot.
+func (s *Server) StartACPAsync(ctx context.Context) {
+	if ctx == nil {
+		ctx = s.rootCtx
+	}
+	s.acpStarting.Store(true)
+	go func() {
+		defer s.acpStarting.Store(false)
+		bootCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		if err := s.StartACP(bootCtx); err != nil && ctx.Err() == nil && !s.shuttingDown.Load() {
+			s.logger.Warn("initial agy acp startup failed (server will still start and retry on demand)", "err", sysproxy.RedactText(err.Error()))
+		}
+	}()
+}
+
 // StartACP initializes the standard `agy acp` pool and kicks off warm-pool seeding and initial session/list sync.
 func (s *Server) StartACP(ctx context.Context) error {
+	s.acpStarting.Store(true)
+	defer s.acpStarting.Store(false)
 	if _, err := s.acpMgr.Start(ctx); err != nil {
 		if s.warmPool != nil && s.warmPool.Enabled() {
 			if acp.IsAuthRequiredError(err) {
@@ -447,11 +483,25 @@ func (s *Server) StartACP(ctx context.Context) error {
 	return nil
 }
 
-// ReloadTokenHash updates the active Bearer token SHA-256 hash safely (e.g., on SIGHUP).
+// PruneResolvedPermissions evicts resolved/cancelled permission records older than olderThan from memory.
+func (s *Server) PruneResolvedPermissions(olderThan time.Duration) int {
+	if s == nil || s.permQueue == nil {
+		return 0
+	}
+	return s.permQueue.PruneResolved(olderThan)
+}
+
+// ReloadTokenHash updates the active Bearer token SHA-256 hash safely (e.g., on SIGHUP or rotation)
+// and disconnects all active WebSocket connections with close code 4401 when the hash changes.
 func (s *Server) ReloadTokenHash(sha256Hex string) {
+	next := strings.ToLower(strings.TrimSpace(sha256Hex))
 	s.tokenMu.Lock()
-	s.tokenSHA256 = strings.ToLower(strings.TrimSpace(sha256Hex))
+	changed := s.tokenSHA256 != next
+	s.tokenSHA256 = next
 	s.tokenMu.Unlock()
+	if changed && s.hub != nil {
+		s.hub.CloseAllWithStatus(WSCloseTokenRotated, "token rotated")
+	}
 }
 
 func (s *Server) currentTokenHash() string {
@@ -518,6 +568,7 @@ func (s *Server) registerRoutes() {
 
 	// System, proxy, permissions, pairing & projects
 	s.mux.Handle("GET /api/v1/info", authed(s.handleInfo))
+	s.mux.Handle("GET /api/v1/diagnostics", authed(s.handleDiagnostics))
 	s.mux.Handle("GET /api/v1/quota", authed(s.handleGetQuota))
 	s.mux.Handle("GET /api/v1/system/proxy", authed(s.handleGetSystemProxy))
 	s.mux.Handle("PUT /api/v1/system/proxy", authed(s.handlePutSystemProxy))
@@ -546,6 +597,9 @@ func (s *Server) registerRoutes() {
 	// Sessions
 	s.mux.Handle("GET /api/v1/sessions", authed(s.handleListSessions))
 	s.mux.Handle("GET /api/v1/sessions/search", authed(s.handleSearchSessions))
+	s.mux.Handle("GET /api/v1/sessions/{id}", authed(s.handleGetSession))
+	s.mux.Handle("POST /api/v1/sessions/{id}/read", authed(s.handleMarkSessionRead))
+	s.mux.Handle("GET /api/v1/sessions/{id}/export", authed(s.handleExportSession))
 	s.mux.Handle("POST /api/v1/sessions", authed(s.handleCreateSession))
 	s.mux.Handle("PATCH /api/v1/sessions/{id}", authed(s.handlePatchSessionMeta))
 	s.mux.Handle("POST /api/v1/sessions/prewarm", authed(s.handlePrewarmSession))
@@ -649,6 +703,7 @@ func (s *Server) buildSnapshot(ctx context.Context) (SyncSnapshotPayload, error)
 		return SyncSnapshotPayload{}, err
 	}
 	s.healStaleSessionStatuses(ctx, sessions)
+	s.enrichSessionsAttention(ctx, sessions)
 	activeCount := 0
 	for _, sess := range sessions {
 		if sess.Status == store.StatusRunning || sess.Status == store.StatusWaitingPermission {
@@ -661,6 +716,7 @@ func (s *Server) buildSnapshot(ctx context.Context) (SyncSnapshotPayload, error)
 		pendingAny = append(pendingAny, p)
 	}
 	return SyncSnapshotPayload{
+		DBEpoch:            s.store.DBEpoch(),
 		LatestSeq:          latestSeq,
 		ActiveTaskCount:    activeCount,
 		PendingPermissions: pendingAny,
@@ -847,10 +903,10 @@ func (s *Server) observeTurnTiming(upd *acp.NormalizedUpdate, at time.Time) {
 	}
 	if tool := upd.ToolRaw; tool != nil && tool.ToolCallID != "" {
 		switch strings.ToLower(strings.TrimSpace(tool.Status)) {
-		case "completed", "failed", "cancelled", "canceled", "rejected", "error":
-			st.timing.SetWaiting("tool:"+tool.ToolCallID, false, at)
-		case "pending", "running", "in_progress", "in-progress", "":
+		case "pending", "running", "in_progress", "in-progress", "queued", "started", "":
 			st.timing.SetWaiting("tool:"+tool.ToolCallID, true, at)
+		default:
+			st.timing.SetWaiting("tool:"+tool.ToolCallID, false, at)
 		}
 	}
 }
@@ -1307,9 +1363,6 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	latestSeq, _ := s.store.LatestSeq(ctx)
-	if sessions, err := s.store.ListSessions(ctx, ""); err == nil {
-		s.healStaleSessionStatuses(ctx, sessions)
-	}
 	activeTasks, _ := s.store.CountActiveSessions(ctx)
 	agyReady, authStatus, agyVersion := s.acpMgr.Status()
 	recentCfg, _ := s.store.GetRecentModelConfig(ctx)
@@ -1317,6 +1370,7 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{
 		"server_name":              s.serverName(),
 		"bridge_version":           BridgeVersion,
+		"db_epoch":                 s.store.DBEpoch(),
 		"agy_version":              agyVersion,
 		"auth_status":              authStatus,
 		"agy_ready":                agyReady,
@@ -1363,7 +1417,7 @@ func (s *Server) isSyncInFlight() bool {
 
 func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 	forceSync := r.URL.Query().Get("sync") == "true"
-	needSync := s.autoDiscoverWorkspaces() && (!s.hasCompletedInitialSync() || s.isSyncInFlight() || forceSync)
+	needSync := !s.IsACPStarting() && s.autoDiscoverWorkspaces() && (!s.hasCompletedInitialSync() || s.isSyncInFlight() || forceSync)
 	timeout := 15 * time.Second
 	if needSync {
 		timeout = 45 * time.Second
@@ -1429,7 +1483,9 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	forceSync := r.URL.Query().Get("sync") == "true"
-	_ = s.syncSessionsFromACP(ctx, forceSync)
+	if !s.IsACPStarting() {
+		_ = s.syncSessionsFromACP(ctx, forceSync)
+	}
 
 	projectID := strings.TrimSpace(r.URL.Query().Get("project_id"))
 	sessions, err := s.store.ListSessionsFiltered(ctx, projectID, includeArchived)
@@ -1438,6 +1494,7 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.healStaleSessionStatuses(ctx, sessions)
+	s.enrichSessionsAttention(ctx, sessions)
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
 }
 
@@ -1475,9 +1532,24 @@ func (s *Server) handleSearchSessions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	role := strings.ToLower(strings.TrimSpace(params.Get("role")))
+	switch role {
+	case "", "user", "assistant":
+	default:
+		writeError(w, http.StatusBadRequest, CodeBadRequest, "invalid role (expected user or assistant)")
+		return
+	}
+	projectID := strings.TrimSpace(params.Get("project_id"))
+
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	hits, truncated, err := s.store.SearchSessions(ctx, query, limit, includeArchived)
+	hits, truncated, err := s.store.SearchSessionsWithOptions(ctx, store.SessionSearchOptions{
+		Query:           query,
+		Limit:           limit,
+		IncludeArchived: includeArchived,
+		ProjectID:       projectID,
+		Role:            role,
+	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
 		return
@@ -1523,6 +1595,7 @@ func (s *Server) handlePatchSessionMeta(w http.ResponseWriter, r *http.Request) 
 		}
 		return
 	}
+	s.enrichSessionAttention(ctx, updated)
 	s.emitEvent(sessionID, "session.updated", map[string]any{"session": updated})
 	writeJSON(w, http.StatusOK, map[string]any{"session": updated})
 }
@@ -1952,6 +2025,10 @@ func (s *Server) handlePrewarmSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	if s.IsACPStarting() {
+		writeAgyStartingError(w)
+		return
+	}
 	var req struct {
 		ProjectID      string   `json:"project_id"`
 		WorktreePath   string   `json:"worktree_path"`
@@ -2099,6 +2176,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	sess.AttentionState = store.ComputeAttentionState(sess.Status, false, 0)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"session":            sess,
 		"session_id":         sess.SessionID,
@@ -2165,6 +2243,10 @@ func (s *Server) applyPreferredSessionConfig(
 }
 
 func (s *Server) handleActivateSession(w http.ResponseWriter, r *http.Request) {
+	if s.IsACPStarting() {
+		writeAgyStartingError(w)
+		return
+	}
 	sessionID := strings.TrimSpace(r.PathValue("id"))
 	if sessionID == "" {
 		writeError(w, http.StatusBadRequest, CodeBadRequest, "session id is required")
@@ -2295,6 +2377,7 @@ func (s *Server) handleActivateSession(w http.ResponseWriter, r *http.Request) {
 		cmds = s.acpMgr.CachedAvailableCommands(sessionID)
 	}
 	s.persistAvailableCommandsTemplate(ctx, sessionID, cmds)
+	s.enrichSessionAttention(ctx, sess)
 	if createdChild {
 		s.emitEvent(sessionID, "session.created", map[string]any{"session": sess})
 	}
@@ -2622,6 +2705,10 @@ func (s *Server) handleGetSessionEvents(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
+	if s.IsACPStarting() {
+		writeAgyStartingError(w)
+		return
+	}
 	sessionID := r.PathValue("id")
 	var req struct {
 		Text          string   `json:"text"`
@@ -2694,7 +2781,7 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 	hasPendingPerm := len(s.permQueue.ListPendingBySession(sessionID)) > 0
 
 	turnCtx, turnCancel := context.WithCancel(context.Background())
-	s.turnsMu.Lock()
+	s.lockTurnsForStart()
 	existing := s.activeTurns[sessionID]
 	switch {
 	case existing == nil:
@@ -2924,7 +3011,7 @@ func (s *Server) startQueuedEntryNow(ctx context.Context, sess *store.Session, e
 		hasPendingPerm := len(s.permQueue.ListPendingBySession(sessionID)) > 0
 		turnCtx, turnCancel := context.WithCancel(context.Background())
 
-		s.turnsMu.Lock()
+		s.lockTurnsForStart()
 		existing := s.activeTurns[sessionID]
 		switch {
 		case existing == nil:
@@ -3125,9 +3212,13 @@ func (s *Server) runTurn(turnCtx context.Context, turnCancel context.CancelFunc,
 	acpID := effectiveACPSessionID(&sess)
 	safeCwd := sess.Cwd
 	if !dirExists(safeCwd) {
-		if def := s.cfg.DefaultWorkspaceDir(); def != "" {
-			_ = os.MkdirAll(def, 0755)
-			safeCwd = def
+		s.cfgMu.RLock()
+		def := s.cfg.DefaultWorkspaceDir()
+		s.cfgMu.RUnlock()
+		if def != "" {
+			if ensured, err := config.EnsureSafeWorkspaceDir(def); err == nil {
+				safeCwd = ensured
+			}
 		}
 	}
 
@@ -3631,20 +3722,28 @@ func (s *Server) handlePatchSessionConfig(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) {
 	sessionID := r.PathValue("id")
-	dbCtx, dbCancel := context.WithTimeout(r.Context(), 10*time.Second)
-	defer dbCancel()
-
-	if _, err := s.store.GetSession(dbCtx, sessionID); errors.Is(err, store.ErrNotFound) {
+	checkCtx, checkCancel := context.WithTimeout(r.Context(), 10*time.Second)
+	_, err := s.store.GetSession(checkCtx, sessionID)
+	checkCancel()
+	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("session %q not found", sessionID))
 		return
 	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
+		return
+	}
 
+	s.cfgMu.RLock()
 	maxBytes := s.cfg.MaxUploadBytes()
+	maxUploadMB := s.cfg.Storage.MaxUploadMB
+	uploadDir := s.cfg.Storage.UploadDir
+	s.cfgMu.RUnlock()
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+2*1024*1024)
 	if err := r.ParseMultipartForm(8 << 20); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			writeError(w, http.StatusRequestEntityTooLarge, CodeFileTooLarge, fmt.Sprintf("attachment exceeds %dMB limit", s.cfg.Storage.MaxUploadMB))
+			writeError(w, http.StatusRequestEntityTooLarge, CodeFileTooLarge, fmt.Sprintf("attachment exceeds %dMB limit", maxUploadMB))
 			return
 		}
 		writeError(w, http.StatusBadRequest, CodeBadRequest, "invalid multipart/form-data upload: "+err.Error())
@@ -3677,7 +3776,7 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 
 	attID := "att_" + randomHex(8)
 	safeName := sanitizeFilename(header.Filename)
-	sessUploadDir := filepath.Join(s.cfg.Storage.UploadDir, sanitizePathSegment(sessionID))
+	sessUploadDir := filepath.Join(uploadDir, sanitizePathSegment(sessionID))
 	if err := os.MkdirAll(sessUploadDir, 0700); err != nil {
 		writeError(w, http.StatusInternalServerError, CodeInternalError, "prepare upload directory failed")
 		return
@@ -3723,7 +3822,7 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 	}
 	if total > maxBytes {
 		_ = os.Remove(diskPath)
-		writeError(w, http.StatusRequestEntityTooLarge, CodeFileTooLarge, fmt.Sprintf("attachment exceeds %dMB limit", s.cfg.Storage.MaxUploadMB))
+		writeError(w, http.StatusRequestEntityTooLarge, CodeFileTooLarge, fmt.Sprintf("attachment exceeds %dMB limit", maxUploadMB))
 		return
 	}
 
@@ -3755,8 +3854,15 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 		DiskPath:     diskPath,
 		CreatedAt:    time.Now().UTC(),
 	}
-	if err := s.store.SaveAttachment(dbCtx, att); err != nil {
+	saveCtx, saveCancel := context.WithTimeout(r.Context(), 10*time.Second)
+	err = s.store.SaveAttachmentIfSessionExists(saveCtx, att)
+	saveCancel()
+	if err != nil {
 		_ = os.Remove(diskPath)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("session %q not found", sessionID))
+			return
+		}
 		writeError(w, http.StatusInternalServerError, CodeInternalError, err.Error())
 		return
 	}
@@ -4021,9 +4127,11 @@ func (s *Server) handleProjectFiles(w http.ResponseWriter, r *http.Request) {
 	}
 	limit = min(limit, fsgit.MaxFileIndexLimit)
 	relPath := r.URL.Query().Get("path")
+	refreshParam := strings.TrimSpace(r.URL.Query().Get("refresh"))
+	refresh := refreshParam == "1" || strings.EqualFold(refreshParam, "true")
 	ctx, cancel := context.WithTimeout(r.Context(), fsgit.DefaultFileIndexTimeout)
 	defer cancel()
-	res, err := fsgit.ListFiles(ctx, proj.Path, relPath, r.URL.Query().Get("q"), limit)
+	res, err := fsgit.ListFilesWithOptions(ctx, proj.Path, relPath, r.URL.Query().Get("q"), limit, refresh)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			writeError(w, http.StatusGatewayTimeout, CodeInternalError, "file index timed out")

@@ -43,7 +43,9 @@ else
   fi
   (
     cd "${REPO_ROOT}"
-    timeout 300 go build -o "${INSTALL_BIN_DIR}/agy-bridge" ./cmd/agy-bridge
+    RAW_VERSION="${VERSION:-$(git -C "${REPO_ROOT}" describe --tags --exact-match 2>/dev/null || git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo dev)}"
+    BRIDGE_VERSION="${RAW_VERSION#v}"
+    timeout 300 go build -trimpath -ldflags="-s -w -X agy-bridge/internal/server.BridgeVersion=${BRIDGE_VERSION}" -o "${INSTALL_BIN_DIR}/agy-bridge" ./cmd/agy-bridge
   )
   chmod 0755 "${INSTALL_BIN_DIR}/agy-bridge"
 fi

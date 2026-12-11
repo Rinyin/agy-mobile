@@ -24,7 +24,8 @@ param(
     [switch]$RunTests,
     [switch]$SkipBridgeBuild,
     [switch]$SkipInstaller,
-    [string]$OutDir = ""
+    [string]$OutDir = "",
+    [string]$Version = ""
 )
 
 Set-StrictMode -Version Latest
@@ -85,9 +86,28 @@ Assert-Tool -Name "node" -Hint "Install Node.js 20+ first."
 Assert-Tool -Name "npm" -Hint "Install npm first."
 Assert-Tool -Name "cargo" -Hint "Install Rust (stable-x86_64-pc-windows-msvc) first."
 
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $Version = $env:VERSION
+}
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $pkgJsonPath = Join-Path $DesktopDir "package.json"
+    if (Test-Path $pkgJsonPath) {
+        $pkgMeta = Get-Content -Path $pkgJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if (-not [string]::IsNullOrWhiteSpace($pkgMeta.version)) {
+            $Version = $pkgMeta.version
+        }
+    }
+}
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $Version = "dev"
+}
+$BridgeVersion = $Version.Trim().TrimStart("v")
+$BridgeLdFlags = "-s -w -X agy-bridge/internal/server.BridgeVersion=$BridgeVersion"
+
 Write-Host "=== Tern Windows Desktop Build ===" -ForegroundColor Cyan
 Write-Host "Repo root : $RepoRoot"
 Write-Host "Out dir   : $OutDir"
+Write-Host "Version   : $BridgeVersion"
 Write-Host "Go        : $(go version)"
 Write-Host "Rust      : $(rustc --version)"
 Write-Host "Node      : $(node --version)"
@@ -102,7 +122,9 @@ if (-not $SkipBridgeBuild) {
     Push-Location $BridgeDir
     try {
         if ($RunTests) {
-            Write-Host "  Running Go tests..."
+            Write-Host "  Running Go vet & tests..."
+            & go vet ./...
+            if ($LASTEXITCODE -ne 0) { throw "go vet failed with exit code $LASTEXITCODE" }
             & go test ./...
             if ($LASTEXITCODE -ne 0) { throw "go test failed with exit code $LASTEXITCODE" }
         }
@@ -113,7 +135,7 @@ if (-not $SkipBridgeBuild) {
             $env:CGO_ENABLED = "0"
             $env:GOOS = "windows"
             $env:GOARCH = "amd64"
-            & go build -trimpath -ldflags="-s -w" -o $SidecarTarget ./cmd/agy-bridge
+            & go build -trimpath -ldflags="$BridgeLdFlags" -o $SidecarTarget ./cmd/agy-bridge
             if ($LASTEXITCODE -ne 0) { throw "go build agy-bridge failed with exit code $LASTEXITCODE" }
         } finally {
             $env:CGO_ENABLED = $prevCgo
@@ -181,6 +203,11 @@ if ($RunTests) {
     }
 }
 
+$NsisDir = Join-Path $TauriDir "target\release\bundle\nsis"
+if (-not $SkipInstaller -and (Test-Path $NsisDir)) {
+    Get-ChildItem -Path $NsisDir -Filter "*-setup.exe" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+}
+
 Write-Host "`n[3/5] Building Tauri v2 Windows release application..." -ForegroundColor Yellow
 Push-Location $DesktopDir
 try {
@@ -210,11 +237,12 @@ $BuiltArtifacts = New-Object System.Collections.Generic.List[string]
 
 if (-not $SkipInstaller) {
     Write-Host "`n[4/5] Collecting NSIS installer into $OutDir..." -ForegroundColor Yellow
-    $NsisDir = Join-Path $TauriDir "target\release\bundle\nsis"
     $Installers = @(Get-ChildItem -Path $NsisDir -Filter "*-setup.exe" -ErrorAction SilentlyContinue)
-    if ($Installers.Count -eq 0) {
-        throw "Expected NSIS setup executable in $NsisDir, but none was found."
+    if ($Installers.Count -ne 1) {
+        $names = ($Installers | ForEach-Object { $_.Name }) -join ", "
+        throw "Expected exactly 1 NSIS setup executable in $NsisDir, found $($Installers.Count) ($names)."
     }
+    Get-ChildItem -Path $OutDir -Filter "*-setup.exe" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
     foreach ($inst in $Installers) {
         $dest = Join-Path $OutDir $inst.Name
         Copy-Item -Path $inst.FullName -Destination $dest -Force
@@ -255,7 +283,7 @@ try {
         Copy-Item -Path $wv2Dll -Destination (Join-Path $StagingDir "WebView2Loader.dll") -Force
     }
 
-    $PortableReadme = @"
+    $PortableReadme = @'
 Tern Desktop (Windows amd64 Portable)
 =====================================
 
@@ -266,7 +294,7 @@ Tern Desktop (Windows amd64 Portable)
    %APPDATA%\agy-desktop\
 
 Note: Keep `agy-bridge.exe` in the same folder as `Tern.exe`.
-"@
+'@
     Set-Content -Path (Join-Path $StagingDir "README.txt") -Value $PortableReadme -Encoding UTF8
 
     if (Test-Path $PortableZip) {

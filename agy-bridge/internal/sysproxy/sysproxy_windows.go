@@ -20,16 +20,22 @@ const (
 
 	winhttpAutoProxyAutoDetect    = 0x00000001
 	winhttpAutoProxyConfigURL     = 0x00000002
-	winhttpAutoDetectTypeDHCP     = 0x00000001
-	winhttpAutoDetectTypeDNSA     = 0x00000002
+	winhttpAutoDetectTypeDHCP = 0x00000001
+	winhttpAutoDetectTypeDNSA = 0x00000002
+
+	winhttpResolveTimeoutMs = 2000
+	winhttpConnectTimeoutMs = 2000
+	winhttpSendTimeoutMs    = 2000
+	winhttpReceiveTimeoutMs = 3000
 )
 
 var (
-	modWinHTTP                                 = windows.NewLazySystemDLL("winhttp.dll")
-	procWinHttpOpen                            = modWinHTTP.NewProc("WinHttpOpen")
-	procWinHttpCloseHandle                     = modWinHTTP.NewProc("WinHttpCloseHandle")
-	procWinHttpGetIEProxyConfigForCurrentUser  = modWinHTTP.NewProc("WinHttpGetIEProxyConfigForCurrentUser")
-	procWinHttpGetProxyForUrl                  = modWinHTTP.NewProc("WinHttpGetProxyForUrl")
+	modWinHTTP                                = windows.NewLazySystemDLL("winhttp.dll")
+	procWinHttpOpen                           = modWinHTTP.NewProc("WinHttpOpen")
+	procWinHttpSetTimeouts                    = modWinHTTP.NewProc("WinHttpSetTimeouts")
+	procWinHttpCloseHandle                    = modWinHTTP.NewProc("WinHttpCloseHandle")
+	procWinHttpGetIEProxyConfigForCurrentUser = modWinHTTP.NewProc("WinHttpGetIEProxyConfigForCurrentUser")
+	procWinHttpGetProxyForUrl                 = modWinHTTP.NewProc("WinHttpGetProxyForUrl")
 
 	modKernel32    = windows.NewLazySystemDLL("kernel32.dll")
 	procGlobalFree = modKernel32.NewProc("GlobalFree")
@@ -172,13 +178,21 @@ func resolveWinHTTPAutoProxy(probeURL, autoConfigURL string, autoDetect bool, ex
 	}
 	defer procWinHttpCloseHandle.Call(hSession)
 
+	_, _, _ = procWinHttpSetTimeouts.Call(
+		hSession,
+		uintptr(winhttpResolveTimeoutMs),
+		uintptr(winhttpConnectTimeoutMs),
+		uintptr(winhttpSendTimeoutMs),
+		uintptr(winhttpReceiveTimeoutMs),
+	)
+
 	urlPtr, err := syscall.UTF16PtrFromString(probeURL)
 	if err != nil {
 		return EffectiveProxy{}, err
 	}
 
 	var opts winhttpAutoProxyOptions
-	opts.AutoLogonIfChallenged = 1
+	opts.AutoLogonIfChallenged = 0
 	source := "winhttp_wpad"
 
 	if autoConfigURL != "" {

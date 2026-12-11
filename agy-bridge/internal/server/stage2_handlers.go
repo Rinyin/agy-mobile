@@ -174,18 +174,19 @@ func looksLikeSwarmWaitTool(tool *acp.ToolRawData) bool {
 		return false
 	}
 	name := strings.ToLower(strings.TrimSpace(tool.ToolName))
+	if idx := strings.LastIndexAny(name, ":/"); idx >= 0 {
+		name = strings.TrimSpace(name[idx+1:])
+	}
 	if name == "swarm_wait" {
 		return true
 	}
-	titleLow := strings.ToLower(tool.Title)
-	if strings.Contains(titleLow, "swarm_wait") || strings.Contains(titleLow, "waiting for a message") {
+	titleLow := strings.ToLower(strings.TrimSpace(tool.Title))
+	if strings.Contains(titleLow, "swarm_wait") {
 		return true
 	}
-	outLow := strings.ToLower(tool.ContentText + " " + string(tool.RawOutput))
-	if strings.Contains(outLow, "waiting for a message") {
-		return true
-	}
-	return false
+	// Never match arbitrary tool stdout/file contents (which falsely triggers on read_file/grep_search).
+	// Only match the structured "waiting for a message" title prefix when no distinct tool name is supplied.
+	return name == "" && strings.HasPrefix(titleLow, "waiting for a message")
 }
 
 // classifyAndTrackToolLifecycle updates openToolCalls/swarmWaitToolIDs on the active turn
@@ -217,10 +218,10 @@ func (s *Server) classifyAndTrackToolLifecycle(sessionID string, tool *acp.ToolR
 			matched = true
 		}
 		switch statusLow {
-		case "completed", "failed", "cancelled", "canceled", "error":
-			delete(st.openToolCalls, tcID)
-		default:
+		case "pending", "running", "in_progress", "in-progress", "queued", "started", "":
 			st.openToolCalls[tcID] = true
+		default:
+			delete(st.openToolCalls, tcID)
 		}
 	}
 	return matched
@@ -556,6 +557,9 @@ func (s *Server) applyInheritedSessionConfig(ctx context.Context, acpSessionID s
 }
 
 func (s *Server) startFreshTurnOnIdleSession(ctx context.Context, sess *store.Session, text string, attSummaries []map[string]any, blocks []acp.PromptBlock) string {
+	if s.shuttingDown.Load() {
+		return ""
+	}
 	turnCtx, turnCancel := context.WithCancel(context.Background())
 	st := &sessionTurnState{
 		gen:              1,
@@ -567,7 +571,12 @@ func (s *Server) startFreshTurnOnIdleSession(ctx context.Context, sess *store.Se
 		cancels:          map[uint64]context.CancelFunc{1: turnCancel},
 		done:             make(chan struct{}),
 	}
-	s.turnsMu.Lock()
+	s.lockTurnsForStart()
+	if s.shuttingDown.Load() {
+		s.turnsMu.Unlock()
+		turnCancel()
+		return ""
+	}
 	s.activeTurns[sess.SessionID] = st
 	s.turnsMu.Unlock()
 
@@ -1019,6 +1028,7 @@ func (s *Server) handleListSessionBranches(w http.ResponseWriter, r *http.Reques
 	}
 
 	s.healStaleSessionStatuses(ctx, branches)
+	s.enrichSessionsAttention(ctx, branches)
 	sort.Slice(branches, func(i, j int) bool {
 		if !branches[i].CreatedAt.Equal(branches[j].CreatedAt) {
 			return branches[i].CreatedAt.Before(branches[j].CreatedAt)
@@ -1037,6 +1047,10 @@ func (s *Server) handleListSessionBranches(w http.ResponseWriter, r *http.Reques
 // Runs a completely ephemeral side-question against a fresh official `agy acp` session
 // without interrupting any active turn or writing any events to the main session.
 func (s *Server) handleBtwSession(w http.ResponseWriter, r *http.Request) {
+	if s.IsACPStarting() {
+		writeAgyStartingError(w)
+		return
+	}
 	sessionID := strings.TrimSpace(r.PathValue("id"))
 	var req struct {
 		Question string `json:"question"`
@@ -1116,6 +1130,11 @@ func (s *Server) handleBtwSession(w http.ResponseWriter, r *http.Request) {
 		s.acpRewindMu.Lock()
 		s.unregisterEphemeralACP(ephemeralID)
 		s.acpRewindMu.Unlock()
+		if ctx.Err() != nil && s.acpMgr != nil {
+			cancelCtx, cancelDone := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = s.acpMgr.Cancel(cancelCtx, ephemeralID)
+			cancelDone()
+		}
 		closeCtx, closeCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		s.disposeSession(closeCtx, ephemeralID, createdPool, createdGen, createdClient, true)
 		closeCancel()

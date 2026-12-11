@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"agy-bridge/internal/config"
@@ -33,6 +34,22 @@ func (s *Server) activeTurnCount() int {
 	n := len(s.activeTurns)
 	s.turnsMu.Unlock()
 	return n
+}
+
+// lockTurnsForStart acquires s.turnsMu only while no idle proxy reload is tearing down ACP pools,
+// eliminating the active-turn start TOCTOU race against applyProxyReload.
+func (s *Server) lockTurnsForStart() {
+	for {
+		s.turnsMu.Lock()
+		if !s.proxyReloading {
+			return
+		}
+		waitCh := s.proxyReloadDone
+		s.turnsMu.Unlock()
+		if waitCh != nil {
+			<-waitCh
+		}
+	}
 }
 
 func (s *Server) isProxyReloadPending() bool {
@@ -73,71 +90,113 @@ func (s *Server) StartProxyWatcher(interval time.Duration) {
 		s.logger.Info("system proxy changed",
 			"source", eff.Source,
 			"enabled", eff.Enabled,
-			"effective_url", eff.PrimaryURL(),
+			"effective_url", sysproxy.RedactProxyURL(eff.PrimaryURL()),
 		)
 		s.applyProxyReload(false)
 	})
 }
 
-// applyProxyReload updates child process proxy env across ACP, quota, and ecosystem services.
+// applyProxyReload serializes updates to child process proxy env across ACP, quota, and ecosystem services.
 // If turns are active and force == false, marks reload_pending=true and defers ACP pool restart
-// until active turns drop to 0; otherwise gracefully closes/restarts idle ACP pools immediately.
+// until active turns drop to 0; otherwise gates new turn starts atomically under turnsMu while
+// gracefully closing/restarting idle ACP pools immediately.
 func (s *Server) applyProxyReload(force bool) (reloaded bool, pending bool) {
-	env := s.effectiveChildEnv()
-	if s.acpMgr != nil {
-		s.acpMgr.SetProxyEnv(env)
-	}
-	if s.quota != nil {
-		s.quota.SetProxyEnv(env)
-		s.quota.InvalidateCache()
-	}
+	s.proxyMu.Lock()
+	s.proxyDesiredSeq++
+	targetSeq := s.proxyDesiredSeq
+	s.proxyMu.Unlock()
 
-	active := s.activeTurnCount()
-	if active > 0 && !force {
+	s.proxyReloadMu.Lock()
+	defer s.proxyReloadMu.Unlock()
+
+	for {
 		s.proxyMu.Lock()
-		s.proxyReloadPending = true
+		if s.proxyDesiredSeq > targetSeq {
+			targetSeq = s.proxyDesiredSeq
+		}
 		s.proxyMu.Unlock()
 
-		s.emitEvent("", "proxy.updated", s.currentProxyStatus())
-		return false, true
-	}
+		env := s.effectiveChildEnv()
+		if s.acpMgr != nil {
+			s.acpMgr.SetProxyEnv(env)
+		}
+		if s.quota != nil {
+			s.quota.SetProxyEnv(env)
+			s.quota.InvalidateCache()
+		}
 
-	if force && active > 0 {
-		s.cancelAllActiveTurns()
-	}
+		// Lock ordering: proxyReloadMu -> turnsMu -> proxyMu.
+		s.turnsMu.Lock()
+		active := len(s.activeTurns)
+		if active > 0 && !force {
+			s.proxyMu.Lock()
+			s.proxyReloadPending = true
+			s.proxyMu.Unlock()
+			s.turnsMu.Unlock()
 
-	if s.acpMgr != nil {
+			s.emitEvent("", "proxy.updated", s.currentProxyStatus())
+			return false, true
+		}
+		doneCh := make(chan struct{})
+		s.proxyReloading = true
+		s.proxyReloadDone = doneCh
+		s.turnsMu.Unlock()
+
 		var reloadEpoch uint64
-		if s.warmPool != nil {
-			relCtx, relCancel := context.WithTimeout(context.Background(), warmBatchCloseTimeout)
-			reloadEpoch = s.warmPool.BeginReload(relCtx)
-			relCancel()
-		}
-		if err := s.acpMgr.ReloadWithProxy(env); err != nil {
-			s.logger.Warn("acp pool reload with updated proxy returned error", "err", err)
-		}
-		if !s.shuttingDown.Load() {
+		func() {
+			defer func() {
+				s.turnsMu.Lock()
+				s.proxyReloading = false
+				s.proxyReloadDone = nil
+				close(doneCh)
+				s.turnsMu.Unlock()
+			}()
+			if force && active > 0 {
+				s.cancelAllActiveTurns()
+			}
+			if s.acpMgr != nil {
+				if s.warmPool != nil {
+					relCtx, relCancel := context.WithTimeout(context.Background(), warmBatchCloseTimeout)
+					reloadEpoch = s.warmPool.BeginReload(relCtx)
+					relCancel()
+				}
+				if err := s.acpMgr.ReloadWithProxy(env); err != nil {
+					s.logger.Warn("acp pool reload with updated proxy returned error", "err", sysproxy.RedactText(err.Error()))
+				}
+			}
+		}()
+
+		if s.acpMgr != nil && !s.shuttingDown.Load() {
 			go func(ep uint64) {
 				ctx, cancel := context.WithTimeout(s.rootCtx, warmStartPoolTimeout)
 				defer cancel()
 				_, err := s.acpMgr.Start(ctx)
 				if err != nil {
-					s.logger.Warn("background acp restart after proxy reload failed (will retry on demand)", "err", err)
+					s.logger.Warn("background acp restart after proxy reload failed (will retry on demand)", "err", sysproxy.RedactText(err.Error()))
 				}
 				if s.warmPool != nil {
 					s.warmPool.FinishReload(ep, err)
 				}
 			}(reloadEpoch)
 		}
+
+		s.proxyMu.Lock()
+		if targetSeq > s.proxyAppliedSeq {
+			s.proxyAppliedSeq = targetSeq
+		}
+		hasNewer := s.proxyAppliedSeq < s.proxyDesiredSeq
+		s.proxyReloadPending = hasNewer
+		s.proxyLastReloadedAt = time.Now().UTC()
+		if hasNewer {
+			targetSeq = s.proxyDesiredSeq
+		}
+		s.proxyMu.Unlock()
+
+		if !hasNewer {
+			s.emitEvent("", "proxy.updated", s.currentProxyStatus())
+			return true, false
+		}
 	}
-
-	s.proxyMu.Lock()
-	s.proxyReloadPending = false
-	s.proxyLastReloadedAt = time.Now().UTC()
-	s.proxyMu.Unlock()
-
-	s.emitEvent("", "proxy.updated", s.currentProxyStatus())
-	return true, false
 }
 
 func (s *Server) cancelAllActiveTurns() {
@@ -165,7 +224,8 @@ func (s *Server) cancelAllActiveTurns() {
 }
 
 func (s *Server) handleGetSystemProxy(w http.ResponseWriter, r *http.Request) {
-	if s.proxyMgr != nil {
+	refreshParam := strings.TrimSpace(r.URL.Query().Get("refresh"))
+	if s.proxyMgr != nil && (refreshParam == "1" || strings.EqualFold(refreshParam, "true")) {
 		_, changed := s.proxyMgr.Refresh()
 		if changed {
 			s.applyProxyReload(false)
@@ -186,9 +246,18 @@ func (s *Server) handlePutSystemProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.cfgMu.RLock()
+	storedManualURL := s.cfg.Proxy.ManualURL
+	s.cfgMu.RUnlock()
+
+	submittedManualURL := req.ManualURL
+	if sysproxy.ShouldPreserveManualURL(submittedManualURL, storedManualURL) {
+		submittedManualURL = storedManualURL
+	}
+
 	newProxyCfg := sysproxy.Config{
 		Mode:          req.Mode,
-		ManualURL:     req.ManualURL,
+		ManualURL:     submittedManualURL,
 		ManualNoProxy: req.ManualNoProxy,
 	}
 	normCfg, err := sysproxy.ValidateAndNormalizeConfig(newProxyCfg)
@@ -239,6 +308,7 @@ func (s *Server) handlePutSystemProxy(w http.ResponseWriter, r *http.Request) {
 			s.quota.InvalidateCache()
 		}
 		s.proxyMu.Lock()
+		s.proxyDesiredSeq++
 		s.proxyReloadPending = true
 		s.proxyMu.Unlock()
 		s.emitEvent("", "proxy.updated", s.currentProxyStatus())

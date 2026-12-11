@@ -67,25 +67,48 @@ func (e EffectiveProxy) Equal(other EffectiveProxy) bool {
 		e.AutoConfig == other.AutoConfig
 }
 
+// Redacted returns a copy of EffectiveProxy with embedded URL passwords and sensitive query params masked.
+func (e EffectiveProxy) Redacted() EffectiveProxy {
+	e.HTTPProxy = RedactProxyURL(e.HTTPProxy)
+	e.HTTPSProxy = RedactProxyURL(e.HTTPSProxy)
+	e.AllProxy = RedactProxyURL(e.AllProxy)
+	e.RawServer = RedactText(RedactProxyURL(e.RawServer))
+	e.AutoConfig = RedactProxyURL(e.AutoConfig)
+	return e
+}
+
 // Status is the JSON schema returned by /api/v1/system/proxy, /api/v1/info (.proxy),
 // and WebSocket `proxy.updated` events.
 type Status struct {
-	Mode           string `json:"mode"`
-	Enabled        bool   `json:"enabled"`
-	Source         string `json:"source"`
-	HTTPProxy      string `json:"http_proxy"`
-	HTTPSProxy     string `json:"https_proxy"`
-	AllProxy       string `json:"all_proxy"`
-	NoProxy        string `json:"no_proxy"`
-	EffectiveURL   string `json:"effective_url"`
-	ManualURL      string `json:"manual_url,omitempty"`
-	ManualNoProxy  string `json:"manual_no_proxy,omitempty"`
-	AutoConfigURL  string `json:"auto_config_url,omitempty"`
-	ReloadPending  bool   `json:"reload_pending"`
-	ActiveTurns    int    `json:"active_turns"`
-	LastUpdatedAt  string `json:"last_updated_at"`
-	LastReloadedAt string `json:"last_reloaded_at,omitempty"`
-	LastError      string `json:"last_error,omitempty"`
+	Mode                 string `json:"mode"`
+	Enabled              bool   `json:"enabled"`
+	Source               string `json:"source"`
+	HTTPProxy            string `json:"http_proxy"`
+	HTTPSProxy           string `json:"https_proxy"`
+	AllProxy             string `json:"all_proxy"`
+	NoProxy              string `json:"no_proxy"`
+	EffectiveURL         string `json:"effective_url"`
+	ManualURL            string `json:"manual_url,omitempty"`
+	ManualHasCredentials bool   `json:"manual_has_credentials"`
+	ManualNoProxy        string `json:"manual_no_proxy,omitempty"`
+	AutoConfigURL        string `json:"auto_config_url,omitempty"`
+	ReloadPending        bool   `json:"reload_pending"`
+	ActiveTurns          int    `json:"active_turns"`
+	LastUpdatedAt        string `json:"last_updated_at"`
+	LastReloadedAt       string `json:"last_reloaded_at,omitempty"`
+	LastError            string `json:"last_error,omitempty"`
+}
+
+// Redacted returns a copy of Status with proxy/PAC credentials and sensitive query parameters masked.
+func (s Status) Redacted() Status {
+	s.HTTPProxy = RedactProxyURL(s.HTTPProxy)
+	s.HTTPSProxy = RedactProxyURL(s.HTTPSProxy)
+	s.AllProxy = RedactProxyURL(s.AllProxy)
+	s.EffectiveURL = RedactProxyURL(s.EffectiveURL)
+	s.ManualURL = RedactProxyURL(s.ManualURL)
+	s.AutoConfigURL = RedactProxyURL(s.AutoConfigURL)
+	s.LastError = RedactText(s.LastError)
+	return s
 }
 
 // DefaultMode returns "system" on Windows and "env" on non-Windows platforms.
@@ -153,7 +176,9 @@ func WithEnvLookup(fn func(string) string) ManagerOption {
 // Manager tracks proxy configuration, computes effective proxy settings, watches OS changes,
 // and builds sanitized child-process environments for official `agy` invocations.
 type Manager struct {
+	updateMu      sync.Mutex
 	mu            sync.RWMutex
+	cfgEpoch      uint64
 	cfg           Config
 	effective     EffectiveProxy
 	lastUpdatedAt time.Time
@@ -200,8 +225,10 @@ func (m *Manager) Effective() EffectiveProxy {
 }
 
 // Refresh re-evaluates the effective proxy and reports whether it changed.
+// Results computed against a superseded configuration epoch are discarded.
 func (m *Manager) Refresh() (EffectiveProxy, bool) {
 	m.mu.RLock()
+	epoch := m.cfgEpoch
 	cfg := m.cfg
 	detectFn := m.detectFn
 	envLookup := m.envLookup
@@ -212,8 +239,11 @@ func (m *Manager) Refresh() (EffectiveProxy, bool) {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.cfgEpoch != epoch {
+		return m.effective, false
+	}
 	if err != nil {
-		m.lastError = err.Error()
+		m.lastError = RedactText(err.Error())
 	} else {
 		m.lastError = ""
 	}
@@ -232,22 +262,26 @@ func (m *Manager) UpdateConfig(cfg Config) (EffectiveProxy, bool, error) {
 		return EffectiveProxy{}, false, err
 	}
 
-	m.mu.RLock()
+	m.updateMu.Lock()
+	defer m.updateMu.Unlock()
+
+	m.mu.Lock()
+	m.cfgEpoch++
+	prev := m.effective
+	prevMode := m.cfg.Mode
+	m.cfg = norm
 	detectFn := m.detectFn
 	envLookup := m.envLookup
 	nowFn := m.nowFn
-	m.mu.RUnlock()
+	m.mu.Unlock()
 
 	eff, derr := resolveEffective(norm, detectFn, envLookup)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	prev := m.effective
-	prevMode := m.cfg.Mode
-	m.cfg = norm
 	m.effective = eff
 	if derr != nil {
-		m.lastError = derr.Error()
+		m.lastError = RedactText(derr.Error())
 	} else {
 		m.lastError = ""
 	}
@@ -278,20 +312,21 @@ func (m *Manager) Status(reloadPending bool, activeTurns int, lastReloadedAt tim
 	m.mu.RUnlock()
 
 	st := Status{
-		Mode:          cfg.Mode,
-		Enabled:       eff.Enabled,
-		Source:        eff.Source,
-		HTTPProxy:     eff.HTTPProxy,
-		HTTPSProxy:    eff.HTTPSProxy,
-		AllProxy:      eff.AllProxy,
-		NoProxy:       eff.NoProxy,
-		EffectiveURL:  eff.PrimaryURL(),
-		ManualURL:     cfg.ManualURL,
-		ManualNoProxy: cfg.ManualNoProxy,
-		AutoConfigURL: eff.AutoConfig,
-		ReloadPending: reloadPending,
-		ActiveTurns:   activeTurns,
-		LastError:     lastErr,
+		Mode:                 cfg.Mode,
+		Enabled:              eff.Enabled,
+		Source:               eff.Source,
+		HTTPProxy:            eff.HTTPProxy,
+		HTTPSProxy:           eff.HTTPSProxy,
+		AllProxy:             eff.AllProxy,
+		NoProxy:              eff.NoProxy,
+		EffectiveURL:         eff.PrimaryURL(),
+		ManualURL:            cfg.ManualURL,
+		ManualHasCredentials: URLHasCredentials(cfg.ManualURL),
+		ManualNoProxy:        cfg.ManualNoProxy,
+		AutoConfigURL:        eff.AutoConfig,
+		ReloadPending:        reloadPending,
+		ActiveTurns:          activeTurns,
+		LastError:            lastErr,
 	}
 	if !updated.IsZero() {
 		st.LastUpdatedAt = updated.UTC().Format(time.RFC3339)
@@ -299,7 +334,7 @@ func (m *Manager) Status(reloadPending bool, activeTurns int, lastReloadedAt tim
 	if !lastReloadedAt.IsZero() {
 		st.LastReloadedAt = lastReloadedAt.UTC().Format(time.RFC3339)
 	}
-	return st
+	return st.Redacted()
 }
 
 // Watch periodically re-checks system proxy state until ctx is cancelled,

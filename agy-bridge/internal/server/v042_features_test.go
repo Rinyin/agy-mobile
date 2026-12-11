@@ -701,7 +701,7 @@ func TestAutoApproveAll_BypassPendingFlushGlobalAndModeReapply(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	// PATCH config with mode="bypass" -> enables auto_approve_all, flushes pending permission using allow_always!
+	// PATCH config with mode="bypass" -> enables auto_approve_all, flushes pending permission using allow_once (least-privilege)!
 	rPatch := doReq(t, "PATCH", ts.URL+"/api/v1/sessions/"+sid1+"/config", token, strings.NewReader(`{"mode":"bypass"}`), "application/json")
 	if rPatch.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(rPatch.Body)
@@ -718,8 +718,8 @@ func TestAutoApproveAll_BypassPendingFlushGlobalAndModeReapply(t *testing.T) {
 	}
 
 	seq1, out1 := waitTurnDone(sid1, 0)
-	if !strings.Contains(out1, "allow_always") {
-		t.Fatalf("expected pending permission flushed with allow_always, got %s", out1)
+	if !strings.Contains(out1, "allow_once") {
+		t.Fatalf("expected pending permission flushed with allow_once, got %s", out1)
 	}
 
 	// 2. Subsequent turn on the same bypass session MUST complete immediately WITHOUT queuing any permission!
@@ -729,8 +729,8 @@ func TestAutoApproveAll_BypassPendingFlushGlobalAndModeReapply(t *testing.T) {
 	}
 	_ = rp2.Body.Close()
 	_, out2 := waitTurnDone(sid1, seq1)
-	if !strings.Contains(out2, "allow_always") {
-		t.Fatalf("expected second turn auto-approved immediately with allow_always, got %s", out2)
+	if !strings.Contains(out2, "allow_once") {
+		t.Fatalf("expected second turn auto-approved immediately with allow_once, got %s", out2)
 	}
 	// Verify zero permission.requested events were emitted during second turn.
 	er2 := doReq(t, "GET", fmt.Sprintf("%s/api/v1/sessions/%s/events?after_seq=%d&limit=100", ts.URL, sid1, seq1), token, nil, "")
@@ -781,8 +781,8 @@ func TestAutoApproveAll_BypassPendingFlushGlobalAndModeReapply(t *testing.T) {
 	}
 	_ = rChildPrompt.Body.Close()
 	_, childOut := waitTurnDone("child-bypass-uuid-1", 0)
-	if !strings.Contains(childOut, "allow_always") {
-		t.Fatalf("expected child of bypass parent auto-approved immediately, got %s", childOut)
+	if !strings.Contains(childOut, "allow_once") {
+		t.Fatalf("expected child of bypass parent auto-approved immediately with allow_once, got %s", childOut)
 	}
 
 	// 3. Switching mode explicitly to "plan" disables auto_approve_all, and activating preserves "plan".

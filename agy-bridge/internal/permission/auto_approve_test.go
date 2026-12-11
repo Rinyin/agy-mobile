@@ -5,23 +5,23 @@ import (
 )
 
 func TestSelectAutoAllowOptionIDAndAutoApproveMatching(t *testing.T) {
-	// 1. Prefer allow_always over allow_once over custom allow.
+	// 1. Prefer allow_once over allow_always over custom allow to avoid persisting global rules.
 	got := SelectAutoAllowOptionID([]Option{
 		{OptionID: "reject_once", Kind: "reject_once"},
-		{OptionID: "allow_once", Kind: "allow_once"},
 		{OptionID: "allow_always", Kind: "allow_always"},
-	})
-	if got != "allow_always" {
-		t.Fatalf("expected allow_always, got %q", got)
-	}
-
-	// 2. Fall back to allow_once when allow_always absent.
-	got = SelectAutoAllowOptionID([]Option{
-		{OptionID: "reject_once", Kind: "reject_once"},
 		{OptionID: "allow_once", Kind: "allow_once"},
 	})
 	if got != "allow_once" {
 		t.Fatalf("expected allow_once, got %q", got)
+	}
+
+	// 2. Fall back to allow_always when allow_once absent.
+	got = SelectAutoAllowOptionID([]Option{
+		{OptionID: "reject_once", Kind: "reject_once"},
+		{OptionID: "allow_always", Kind: "allow_always"},
+	})
+	if got != "allow_always" {
+		t.Fatalf("expected allow_always, got %q", got)
 	}
 
 	// 3. Fall back to first allow-kind option; never select reject/deny options.

@@ -144,7 +144,7 @@ func runServe(args []string) error {
 	if err := os.MkdirAll(cfg.Storage.UploadDir, 0700); err != nil {
 		return fmt.Errorf("create upload_dir: %w", err)
 	}
-	if err := os.MkdirAll(cfg.DefaultWorkspaceDir(), 0755); err != nil {
+	if _, err := config.EnsureSafeWorkspaceDir(cfg.DefaultWorkspaceDir()); err != nil {
 		return fmt.Errorf("create default workspace dir: %w", err)
 	}
 
@@ -163,14 +163,6 @@ func runServe(args []string) error {
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	defer rootCancel()
 
-	st.StartRetentionWorker(rootCtx, store.RetentionOptions{
-		Interval:            store.DefaultRetentionInterval,
-		AttachmentTTL:       time.Duration(cfg.Storage.AttachmentTTLHours) * time.Hour,
-		MaxEventsPerSession: store.DefaultMaxEventsPerSession,
-		UploadDir:           cfg.Storage.UploadDir,
-		Logger:              logger,
-	})
-
 	srv := server.New(server.Options{
 		Config:     cfg,
 		ConfigPath: effectiveCfgPath,
@@ -178,14 +170,20 @@ func runServe(args []string) error {
 		Logger:     logger,
 	})
 
-	// Start Windows/OS system proxy watcher before booting ACP.
-	srv.StartProxyWatcher(sysproxy.DefaultWatchInterval)
-
-	acpBootCtx, acpBootCancel := context.WithTimeout(rootCtx, 30*time.Second)
-	if err := srv.StartACP(acpBootCtx); err != nil {
-		logger.Warn("initial agy acp startup failed (server will still start and retry on demand)", "err", err)
-	}
-	acpBootCancel()
+	st.StartRetentionWorker(rootCtx, store.RetentionOptions{
+		Interval:            store.DefaultRetentionInterval,
+		InitialDelay:        store.DefaultRetentionInitialDelay,
+		CompactMinAge:       store.DefaultCompactMinAge,
+		AttachmentTTL:       time.Duration(cfg.Storage.AttachmentTTLHours) * time.Hour,
+		MaxEventsPerSession: store.DefaultMaxEventsPerSession,
+		UploadDir:           cfg.Storage.UploadDir,
+		Logger:              logger,
+		OnTick: func(context.Context) {
+			if pruned := srv.PruneResolvedPermissions(24 * time.Hour); pruned > 0 {
+				logger.Debug("retention: pruned resolved permissions", "count", pruned)
+			}
+		},
+	})
 
 	httpSrv := &http.Server{
 		Addr:              cfg.Server.Listen,
@@ -294,6 +292,11 @@ func runServe(args []string) error {
 			}
 		}()
 	}
+
+	// Start system proxy watcher and async ACP warm-up only after listeners are bound and serving
+	// so health, info, SQLite reads, and WebSocket snapshot connections respond immediately on cold boot.
+	srv.StartProxyWatcher(sysproxy.DefaultWatchInterval)
+	srv.StartACPAsync(rootCtx)
 
 	shutdownHTTP := func() {
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -566,9 +569,9 @@ func runDoctor(args []string) error {
 	proxyMgr, pErr := sysproxy.NewManager(proxyCfg)
 	var proxyChildEnv []string
 	if pErr != nil {
-		warn("system proxy", pErr.Error())
+		warn("system proxy", sysproxy.RedactText(pErr.Error()))
 	} else {
-		st := proxyMgr.Status(false, 0, time.Time{})
+		st := proxyMgr.Status(false, 0, time.Time{}).Redacted()
 		if st.Enabled {
 			ok("system proxy", fmt.Sprintf("mode=%s source=%s url=%s", st.Mode, st.Source, st.EffectiveURL))
 		} else {

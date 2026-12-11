@@ -28,8 +28,36 @@ const (
 	MaxUntrackedDiffFiles            = 50
 	MaxUntrackedFileBytes      int64 = 256 << 10
 	MaxTotalUntrackedDiffBytes       = 2 << 20
-	MaxGitShowDiffBytes              = 2 << 20
+	MaxGitShowDiffBytes        = 2 << 20
+	maxGitStdoutBytes          = 16 << 20 // 16 MiB stdout safety ceiling
+	maxGitStderrBytes          = 1 << 20  // 1 MiB stderr safety ceiling
 )
+
+type limitedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	origLen := len(p)
+	if l.limit > 0 {
+		rem := l.limit - l.buf.Len()
+		if rem <= 0 {
+			return origLen, nil
+		}
+		if len(p) > rem {
+			p = p[:rem]
+		}
+	}
+	if _, err := l.buf.Write(p); err != nil {
+		return 0, err
+	}
+	return origLen, nil
+}
+
+func (l *limitedBuffer) String() string {
+	return l.buf.String()
+}
 
 // GitFileChange describes a single file entry from GitStatus.
 type GitFileChange struct {
@@ -135,9 +163,10 @@ func runHardenedGit(ctx context.Context, dir string, extraEnv []string, isolateC
 	}
 	cmd.Env = append(cmd.Env, extraEnv...)
 
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := &limitedBuffer{limit: maxGitStdoutBytes}
+	stderr := &limitedBuffer{limit: maxGitStderrBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 
 	err := cmd.Run()
 	if err != nil && ctx.Err() != nil {
@@ -235,6 +264,11 @@ func GitStatus(ctx context.Context, projectRoot string) (*GitStatusResult, error
 				oldPath = tokens[i+1]
 				i++
 			}
+		}
+
+		// Strict RL2 hygiene: exclude any .gemini path (including trailing-dot/space & ADS variants) from status listings.
+		if HasGeminiSegment(filePath) || (oldPath != "" && HasGeminiSegment(oldPath)) {
+			continue
 		}
 
 		dirtyPaths[filePath] = struct{}{}

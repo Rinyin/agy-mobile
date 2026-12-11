@@ -134,10 +134,12 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path ..\agy-desktop\src-tauri\binaries | Out-Null
+          $pkgMeta = Get-Content -Path ..\agy-desktop\package.json -Raw -Encoding UTF8 | ConvertFrom-Json
+          $bridgeVersion = if ($pkgMeta.version) { $pkgMeta.version.Trim().TrimStart('v') } else { 'dev' }
           $env:CGO_ENABLED = '0'
           $env:GOOS = 'windows'
           $env:GOARCH = 'amd64'
-          go build -trimpath -ldflags="-s -w" -o ..\agy-desktop\src-tauri\binaries\agy-bridge-x86_64-pc-windows-msvc.exe ./cmd/agy-bridge
+          go build -trimpath -ldflags="-s -w -X agy-bridge/internal/server.BridgeVersion=$bridgeVersion" -o ..\agy-desktop\src-tauri\binaries\agy-bridge-x86_64-pc-windows-msvc.exe ./cmd/agy-bridge
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run desktop frontend tests & production build

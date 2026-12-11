@@ -79,13 +79,14 @@ func validateCheckpointIDs(sessionID, turnID string) error {
 	return nil
 }
 
-func lockCheckpointSession(ctx context.Context, sessionID string) (func(), error) {
+func lockCheckpointRoot(ctx context.Context, realRoot string) (func(), error) {
+	key := canonicalRootKey(realRoot)
 	checkpointLocks.Lock()
-	entry := checkpointLocks.entries[sessionID]
+	entry := checkpointLocks.entries[key]
 	if entry == nil {
 		entry = &checkpointSessionLock{token: make(chan struct{}, 1)}
 		entry.token <- struct{}{}
-		checkpointLocks.entries[sessionID] = entry
+		checkpointLocks.entries[key] = entry
 	}
 	entry.users++
 	checkpointLocks.Unlock()
@@ -93,7 +94,7 @@ func lockCheckpointSession(ctx context.Context, sessionID string) (func(), error
 		checkpointLocks.Lock()
 		entry.users--
 		if entry.users == 0 {
-			delete(checkpointLocks.entries, sessionID)
+			delete(checkpointLocks.entries, key)
 		}
 		checkpointLocks.Unlock()
 	}
@@ -380,15 +381,15 @@ func CaptureCheckpoint(ctx context.Context, cwd, sessionID, turnID, parentRef, p
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	unlock, err := lockCheckpointSession(ctx, sessionID)
-	if err != nil {
-		return nil, false, err
-	}
-	defer unlock()
 	root, commonDir, err := checkpointRepository(ctx, cwd)
 	if err != nil {
 		return nil, false, err
 	}
+	unlock, err := lockCheckpointRoot(ctx, root)
+	if err != nil {
+		return nil, false, err
+	}
+	defer unlock()
 	return captureCheckpointUnlocked(ctx, root, commonDir, sessionID, turnID, parentRef, phase)
 }
 
@@ -492,6 +493,78 @@ func unchangedCheckpointInfo(turnID, parentRef, parent, phase string) *Checkpoin
 	return &CheckpointInfo{TurnID: turnID, Ref: parentRef, Commit: parent, BaseCommit: parent, CreatedAt: time.Now().UTC().Format(time.RFC3339), Phase: phase}
 }
 
+type checkpointDiffStat struct {
+	files     int
+	additions int
+	deletions int
+}
+
+const checkpointBatchMarker = "__TERN_COMMIT__"
+
+func batchCheckpointFirstParentStats(ctx context.Context, root string, commits []string) (map[string]checkpointDiffStat, error) {
+	stats := make(map[string]checkpointDiffStat, len(commits))
+	if len(commits) == 0 {
+		return stats, nil
+	}
+	for start := 0; start < len(commits); start += 100 {
+		chunk := commits[start:min(start+100, len(commits))]
+		args := []string{
+			"log", "--no-walk=unsorted", "-m", "--first-parent",
+			"--no-ext-diff", "--no-textconv", "--no-renames",
+			"--numstat", "-z",
+			"--format=" + checkpointBatchMarker + "%x00%H",
+		}
+		args = append(args, chunk...)
+		args = append(args, "--")
+		out, err := hardenedGitOutput(ctx, root, args...)
+		if err != nil {
+			return nil, err
+		}
+		tokens := strings.Split(out, "\x00")
+		curCommit := ""
+		for i := 0; i < len(tokens); i++ {
+			tok := tokens[i]
+			if tok == checkpointBatchMarker || strings.TrimLeft(tok, "\r\n") == checkpointBatchMarker {
+				if i+1 < len(tokens) {
+					i++
+					curCommit = strings.TrimSpace(tokens[i])
+					if curCommit != "" {
+						stats[curCommit] = checkpointDiffStat{}
+					}
+				}
+				continue
+			}
+			if tok == "" || curCommit == "" {
+				continue
+			}
+			entry := strings.TrimLeft(tok, "\r\n")
+			fields := strings.SplitN(entry, "\t", 3)
+			if len(fields) != 3 {
+				continue
+			}
+			if HasGeminiSegment(fields[2]) || hasWorktreesSegment(fields[2]) {
+				continue
+			}
+			st := stats[curCommit]
+			st.files++
+			if fields[0] != "-" || fields[1] != "-" {
+				added, err := strconv.Atoi(fields[0])
+				if err != nil {
+					return nil, fmt.Errorf("invalid checkpoint addition count: %w", err)
+				}
+				deleted, err := strconv.Atoi(fields[1])
+				if err != nil {
+					return nil, fmt.Errorf("invalid checkpoint deletion count: %w", err)
+				}
+				st.additions += added
+				st.deletions += deleted
+			}
+			stats[curCommit] = st
+		}
+	}
+	return stats, nil
+}
+
 func ListCheckpoints(ctx context.Context, cwd, sessionID string) ([]CheckpointInfo, error) {
 	result := []CheckpointInfo{}
 	if err := validateCheckpointIDs(sessionID, ""); err != nil {
@@ -499,20 +572,29 @@ func ListCheckpoints(ctx context.Context, cwd, sessionID string) ([]CheckpointIn
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	unlock, err := lockCheckpointSession(ctx, sessionID)
-	if err != nil {
-		return result, err
-	}
-	defer unlock()
 	root, _, err := checkpointRepository(ctx, cwd)
 	if err != nil {
 		return result, err
 	}
+	unlock, err := lockCheckpointRoot(ctx, root)
+	if err != nil {
+		return result, err
+	}
+	defer unlock()
 	prefix := checkpointRefPrefix(sessionID)
 	out, err := hardenedGitOutput(ctx, root, "for-each-ref", "--sort=-refname", "--sort=-creatordate", "--format=%(refname)%00%(objectname)%00%(parent)%00%(creatordate:iso-strict)", prefix)
 	if err != nil {
 		return result, err
 	}
+	type rawCheckpointRef struct {
+		ref         string
+		turnID      string
+		commit      string
+		firstParent string
+		createdAt   string
+	}
+	preCommits := make(map[string]string)
+	entries := make([]rawCheckpointRef, 0)
 	for _, line := range strings.Split(strings.TrimRight(out, "\r\n"), "\n") {
 		if line == "" {
 			continue
@@ -523,20 +605,82 @@ func ListCheckpoints(ctx context.Context, cwd, sessionID string) ([]CheckpointIn
 		}
 		turnID := strings.TrimPrefix(fields[0], prefix)
 		if strings.HasSuffix(turnID, "_pre") {
+			preCommits[strings.TrimSuffix(turnID, "_pre")] = fields[1]
 			continue
 		}
 		if err := validateCheckpointIDs(sessionID, turnID); err != nil || turnID == "" {
 			return result, ErrInvalidCheckpoint
 		}
-		base, err := checkpointBase(ctx, root, sessionID, turnID, fields[1], fields[2])
-		if err != nil {
-			return result, err
-		}
 		created, err := time.Parse(time.RFC3339, fields[3])
 		if err != nil {
 			return result, err
 		}
-		info, err := checkpointInfo(ctx, root, turnID, fields[0], fields[1], base, checkpointPhase(turnID), created.UTC().Format(time.RFC3339))
+		firstParent := ""
+		if pFields := strings.Fields(fields[2]); len(pFields) > 0 {
+			firstParent = pFields[0]
+		}
+		entries = append(entries, rawCheckpointRef{
+			ref:         fields[0],
+			turnID:      turnID,
+			commit:      fields[1],
+			firstParent: firstParent,
+			createdAt:   created.UTC().Format(time.RFC3339),
+		})
+	}
+
+	batchCommits := make([]string, 0, len(entries))
+	seenBatch := make(map[string]struct{}, len(entries))
+	for _, e := range entries {
+		if e.firstParent != "" && e.firstParent != e.commit && !strings.HasPrefix(e.commit, "-") {
+			if _, dup := seenBatch[e.commit]; !dup {
+				seenBatch[e.commit] = struct{}{}
+				batchCommits = append(batchCommits, e.commit)
+			}
+		}
+	}
+	batchedStats, err := batchCheckpointFirstParentStats(ctx, root, batchCommits)
+	if err != nil {
+		return result, err
+	}
+
+	result = make([]CheckpointInfo, 0, len(entries))
+	for _, e := range entries {
+		base := e.firstParent
+		if base == "" {
+			if pre, ok := preCommits[e.turnID]; ok {
+				base = pre
+			} else {
+				base = e.commit
+			}
+		}
+		if base == e.commit {
+			result = append(result, CheckpointInfo{
+				TurnID:     e.turnID,
+				Ref:        e.ref,
+				Commit:     e.commit,
+				BaseCommit: base,
+				CreatedAt:  e.createdAt,
+				Phase:      checkpointPhase(e.turnID),
+			})
+			continue
+		}
+		if base == e.firstParent {
+			if st, ok := batchedStats[e.commit]; ok {
+				result = append(result, CheckpointInfo{
+					TurnID:       e.turnID,
+					Ref:          e.ref,
+					Commit:       e.commit,
+					BaseCommit:   base,
+					FilesChanged: st.files,
+					Additions:    st.additions,
+					Deletions:    st.deletions,
+					CreatedAt:    e.createdAt,
+					Phase:        checkpointPhase(e.turnID),
+				})
+				continue
+			}
+		}
+		info, err := checkpointInfo(ctx, root, e.turnID, e.ref, e.commit, base, checkpointPhase(e.turnID), e.createdAt)
 		if err != nil {
 			return result, err
 		}
@@ -551,15 +695,15 @@ func GetCheckpointDiff(ctx context.Context, cwd, sessionID, turnID, relPath stri
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	unlock, err := lockCheckpointSession(ctx, sessionID)
-	if err != nil {
-		return nil, err
-	}
-	defer unlock()
 	root, _, err := checkpointRepository(ctx, cwd)
 	if err != nil {
 		return nil, err
 	}
+	unlock, err := lockCheckpointRoot(ctx, root)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	commit, exists, err := resolveCheckpointCommit(ctx, root, checkpointRefPrefix(sessionID)+turnID)
 	if err != nil {
 		return nil, err
@@ -630,15 +774,15 @@ func RestoreCheckpoint(ctx context.Context, cwd, sessionID, turnID string) (*Che
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	unlock, err := lockCheckpointSession(ctx, sessionID)
-	if err != nil {
-		return nil, err
-	}
-	defer unlock()
 	root, commonDir, err := checkpointRepository(ctx, cwd)
 	if err != nil {
 		return nil, err
 	}
+	unlock, err := lockCheckpointRoot(ctx, root)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	commit, exists, err := resolveCheckpointCommit(ctx, root, checkpointRefPrefix(sessionID)+turnID)
 	if err != nil {
 		return nil, err
@@ -672,6 +816,7 @@ func RestoreCheckpoint(ctx context.Context, cwd, sessionID, turnID string) (*Che
 	if _, err := checkpointGitOutput(ctx, root, env, "read-tree", "--reset", "-u", commit); err != nil {
 		return nil, err
 	}
+	InvalidateFileIndexCache(root)
 	return &CheckpointRestoreResult{RestoredTurnID: turnID, UndoTurnID: undoTurnID, Commit: commit}, nil
 }
 
@@ -681,15 +826,15 @@ func CleanupSessionCheckpointIndex(ctx context.Context, cwd, sessionID string) e
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	unlock, err := lockCheckpointSession(ctx, sessionID)
+	root, commonDir, err := checkpointRepository(ctx, cwd)
+	if err != nil {
+		return err
+	}
+	unlock, err := lockCheckpointRoot(ctx, root)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	_, commonDir, err := checkpointRepository(ctx, cwd)
-	if err != nil {
-		return err
-	}
 	index, err := checkpointIndexPath(commonDir, sessionID, false)
 	if err != nil {
 		return err

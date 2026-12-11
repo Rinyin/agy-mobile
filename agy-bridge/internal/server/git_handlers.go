@@ -73,6 +73,7 @@ func (s *Server) handleCreateProjectWorktree(w http.ResponseWriter, r *http.Requ
 		s.writeFSGitError(w, err)
 		return
 	}
+	fsgit.InvalidateFileIndexCache(dir)
 	writeJSON(w, http.StatusCreated, map[string]any{"worktree": wt})
 }
 
@@ -138,6 +139,8 @@ func (s *Server) handleDeleteProjectWorktree(w http.ResponseWriter, r *http.Requ
 		s.writeFSGitError(w, err)
 		return
 	}
+	fsgit.InvalidateFileIndexCache(dir)
+	fsgit.InvalidateFileIndexCache(target)
 	writeJSON(w, http.StatusOK, map[string]any{"removed": true, "path": target})
 }
 
@@ -178,6 +181,7 @@ func (s *Server) handleProjectGitCheckout(w http.ResponseWriter, r *http.Request
 		s.writeFSGitError(w, err)
 		return
 	}
+	fsgit.InvalidateFileIndexCache(dir)
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -212,6 +216,7 @@ func (s *Server) handleProjectGitIndex(w http.ResponseWriter, r *http.Request, o
 		s.writeFSGitError(w, err)
 		return
 	}
+	fsgit.InvalidateFileIndexCache(dir)
 	writeJSON(w, http.StatusOK, map[string]any{"status": status})
 }
 
@@ -236,6 +241,7 @@ func (s *Server) handleProjectGitDiscard(w http.ResponseWriter, r *http.Request)
 		s.writeFSGitError(w, err)
 		return
 	}
+	fsgit.InvalidateFileIndexCache(dir)
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -259,6 +265,7 @@ func (s *Server) handleProjectGitCommit(w http.ResponseWriter, r *http.Request) 
 		s.writeFSGitError(w, err)
 		return
 	}
+	fsgit.InvalidateFileIndexCache(dir)
 	writeJSON(w, http.StatusCreated, res)
 }
 
@@ -357,6 +364,10 @@ func (s *Server) handleRestoreSessionCheckpoint(w http.ResponseWriter, r *http.R
 		writeError(w, http.StatusConflict, CodeSessionBusy, "session has an active turn")
 		return
 	}
+	if s.hasSiblingActiveTurnForCwd(ctx, sessionID, cwd) {
+		writeError(w, http.StatusConflict, CodeSessionBusy, "another session in this workspace has an active turn")
+		return
+	}
 	if len(s.permQueue.ListPendingBySession(sessionID)) > 0 {
 		writeError(w, http.StatusConflict, CodeSessionBusy, "session has a pending permission")
 		return
@@ -366,6 +377,7 @@ func (s *Server) handleRestoreSessionCheckpoint(w http.ResponseWriter, r *http.R
 		s.writeFSGitError(w, err)
 		return
 	}
+	fsgit.InvalidateFileIndexCache(cwd)
 	s.emitEvent(sessionID, "turn.checkpoint", map[string]any{
 		"turn_id": res.RestoredTurnID, "ref": "refs/tern/checkpoints/" + sessionID + "/" + res.RestoredTurnID,
 		"commit": res.Commit, "base_commit": "", "files_changed": 0, "additions": 0, "deletions": 0,

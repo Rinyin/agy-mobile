@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"strings"
 	"unicode/utf8"
+
+	"agy-bridge/internal/config"
 )
 
 // RiskLevel indicates the security risk classification for an ACP permission request.
@@ -272,6 +274,27 @@ var sensitiveDirSegments = map[string]struct{}{
 	".aws":    {},
 	".kube":   {},
 	".docker": {},
+	".codex":  {},
+	".claude": {},
+	".cursor": {},
+	".gcloud": {},
+}
+
+var safeToolNamespaces = map[string]struct{}{
+	"builtin":     {},
+	"fs":          {},
+	"file":        {},
+	"files":       {},
+	"workspace":   {},
+	"repo":        {},
+	"git":         {},
+	"search":      {},
+	"code":        {},
+	"ide":         {},
+	"default_api": {},
+	"default":     {},
+	"tools":       {},
+	"tool":        {},
 }
 
 var sensitiveExactNames = map[string]struct{}{
@@ -561,13 +584,16 @@ func ClassifyMap(payload map[string]any, projectRoot string) Classification {
 		}
 	} else if category == "read" {
 		// Workspace-scoped read-only tool without an explicit path (e.g., grep_search/git_status)
-		// still requires a valid projectRoot context.
-		if strings.TrimSpace(projectRoot) != "" {
-			if _, err := resolveProjectRoot(projectRoot); err != nil {
-				res.RiskLevel = RiskHigh
-				res.Reason = "invalid project root whitelist (fail-closed)"
-				return res
-			}
+		// must fail closed unless confined to a valid projectRoot directory.
+		if strings.TrimSpace(projectRoot) == "" {
+			res.RiskLevel = RiskHigh
+			res.Reason = "missing project root whitelist (fail-closed)"
+			return res
+		}
+		if _, err := resolveProjectRoot(projectRoot); err != nil {
+			res.RiskLevel = RiskHigh
+			res.Reason = "invalid project root whitelist (fail-closed)"
+			return res
 		}
 	}
 
@@ -876,14 +902,13 @@ func isSensitiveRawPath(rawPath string, isWrite bool) bool {
 	if err != nil {
 		return true
 	}
-	slashPath := filepath.ToSlash(p)
+	slashPath := strings.ReplaceAll(p, `\`, "/")
 	lower := strings.ToLower(slashPath)
 
 	// Explicit home-relative sensitive directories even before expansion.
-	if strings.HasPrefix(lower, "~/.gemini") || strings.Contains(lower, "/.gemini/") || strings.HasSuffix(lower, "/.gemini") || lower == ".gemini" {
-		return true
-	}
-	if strings.HasPrefix(lower, "~/.ssh") || strings.Contains(lower, "/.ssh/") || strings.HasSuffix(lower, "/.ssh") || lower == ".ssh" {
+	if config.HasGeminiSegment(slashPath) ||
+		strings.HasPrefix(lower, "~/.ssh") || strings.HasPrefix(lower, "%userprofile%/.ssh") ||
+		strings.Contains(lower, "/.ssh/") || strings.HasSuffix(lower, "/.ssh") || lower == ".ssh" {
 		return true
 	}
 	return checkPathSegmentsAndName(slashPath, isWrite)
@@ -911,10 +936,19 @@ func isSensitiveResolvedPath(resolvedTarget, resolvedRoot string, isWrite bool) 
 	return false
 }
 
+func normalizeSensitiveSegment(seg string) string {
+	return strings.ToLower(config.StripWindowsADSAndTrailing(seg))
+}
+
 func checkPathSegmentsAndName(slashPath string, isWrite bool) bool {
-	parts := strings.Split(slashPath, "/")
+	normalizedSlash := strings.ReplaceAll(slashPath, `\`, "/")
+	parts := strings.Split(normalizedSlash, "/")
+	rawBase := ""
 	for i, seg := range parts {
-		lseg := strings.ToLower(seg)
+		if seg != "" && seg != "." {
+			rawBase = seg
+		}
+		lseg := normalizeSensitiveSegment(seg)
 		if lseg == "" || lseg == "." {
 			continue
 		}
@@ -928,7 +962,7 @@ func checkPathSegmentsAndName(slashPath string, isWrite bool) bool {
 				return true
 			}
 			if i+1 < len(parts) {
-				next := strings.ToLower(parts[i+1])
+				next := normalizeSensitiveSegment(parts[i+1])
 				if next == "config" || next == "hooks" || strings.Contains(next, "credential") {
 					return true
 				}
@@ -936,7 +970,7 @@ func checkPathSegmentsAndName(slashPath string, isWrite bool) bool {
 		}
 		// ~/.config/agy-bridge, ~/.config/systemd, ~/.config/gcloud, ~/.config/gh
 		if lseg == ".config" && i+1 < len(parts) {
-			next := strings.ToLower(parts[i+1])
+			next := normalizeSensitiveSegment(parts[i+1])
 			switch next {
 			case "agy-bridge", "systemd", "gcloud", "gh", "git":
 				return true
@@ -948,7 +982,7 @@ func checkPathSegmentsAndName(slashPath string, isWrite bool) bool {
 		}
 	}
 
-	base := strings.ToLower(filepath.Base(slashPath))
+	base := normalizeSensitiveSegment(rawBase)
 	if base == "" || base == "." || base == "/" {
 		return false
 	}
@@ -987,15 +1021,34 @@ func checkPathSegmentsAndName(slashPath string, isWrite bool) bool {
 
 func normalizeToolName(name string) string {
 	s := strings.TrimSpace(name)
-	// Strip namespace prefixes like "mcp__server__tool" or "builtin:read_file" or "fs/read_file".
+	// Only strip namespace prefixes (e.g. "builtin:read_file", "fs/read_file") when every
+	// prefix segment belongs to safeToolNamespaces; otherwise retain the full flattened name
+	// so names like "shell_exec:read_file" or untrusted prefixes cannot downgrade to allowlisted tools.
 	if idx := strings.LastIndexAny(s, ":/"); idx >= 0 {
-		s = s[idx+1:]
+		prefix := s[:idx]
+		allSafe := prefix != ""
+		if allSafe {
+			for _, part := range strings.FieldsFunc(prefix, func(r rune) bool { return r == ':' || r == '/' }) {
+				np := normalizeSnakeIdent(part)
+				if _, ok := safeToolNamespaces[np]; !ok || hasHighRiskToken(np) {
+					allSafe = false
+					break
+				}
+			}
+		}
+		if allSafe {
+			s = s[idx+1:]
+		}
 	}
+	return normalizeSnakeIdent(s)
+}
+
+func normalizeSnakeIdent(s string) string {
 	// Convert camelCase to snake_case before lowercasing.
 	var b strings.Builder
 	b.Grow(len(s) + 4)
 	for i, r := range s {
-		if r == '-' || r == '.' || r == ' ' {
+		if r == '-' || r == '.' || r == ' ' || r == ':' || r == '/' {
 			b.WriteByte('_')
 			continue
 		}
@@ -1041,7 +1094,7 @@ func titleSuggestsHighRisk(title string) bool {
 	})
 	for _, w := range words {
 		switch w {
-		case "delete", "remove", "rm", "rmdir", "unlink", "shell", "bash", "terminal", "execute", "exec", "command", "sudo", "chmod", "chown":
+		case "delete", "remove", "rm", "rmdir", "unlink", "shell", "bash", "powershell", "pwsh", "terminal", "execute", "exec", "command", "run", "spawn", "curl", "wget", "drop", "wipe", "truncate", "kill", "push", "reset", "rebase", "sudo", "chmod", "chown":
 			return true
 		}
 	}
@@ -1049,7 +1102,11 @@ func titleSuggestsHighRisk(title string) bool {
 }
 
 func hasDestructiveFlag(m map[string]any) bool {
-	if m == nil {
+	return hasDestructiveFlagDepth(m, 0)
+}
+
+func hasDestructiveFlagDepth(m map[string]any, depth int) bool {
+	if m == nil || depth > 4 {
 		return false
 	}
 	for k, v := range m {
@@ -1057,6 +1114,18 @@ func hasDestructiveFlag(m map[string]any) bool {
 		if nk == "delete" || nk == "remove" || nk == "force_delete" || nk == "truncate" {
 			if b, ok := v.(bool); ok && b {
 				return true
+			}
+		}
+		switch nested := v.(type) {
+		case map[string]any:
+			if hasDestructiveFlagDepth(nested, depth+1) {
+				return true
+			}
+		case []any:
+			for _, item := range nested {
+				if sub, ok := item.(map[string]any); ok && hasDestructiveFlagDepth(sub, depth+1) {
+					return true
+				}
 			}
 		}
 	}
