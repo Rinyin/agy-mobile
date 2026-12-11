@@ -198,3 +198,10 @@ cd agy-mobile
 | **Emdash** | [generalaction/emdash](https://github.com/generalaction/emdash) | Apache-2.0 | `ba9adf09` | `agy-desktop`：`agy-desktop/src/lib/fuzzy.ts` & `agy-desktop/src/lib/mentionSearch.ts`（零依赖 5 段式模糊匹配与高亮索引计算）、`agy-desktop/src/lib/keybindings.ts` & `agy-desktop/src/lib/ime.ts`（`event.code` 位置键规范化与 IME 组合输入防护）、`agy-desktop/src/components/modals/WorktreeModal.tsx`（Worktree Git 执行计划前端对接）；`agy-mobile`：`agy-mobile/app/src/main/java/com/agymobile/model/FileMentionMatcher.kt`（多级路径/文件名模糊排序）；`agy-bridge`：`agy-bridge/internal/fsgit/fs.go`、`agy-bridge/internal/fsgit/git.go`、`agy-bridge/internal/fsgit/worktree.go` & `agy-bridge/internal/fsgit/git_write.go`（Worktree 路径规范化与 `-` 前缀 ref/分支参数注入拦截）。 |
 
 > **Google Antigravity ToS 合规重申**：上述借鉴与适配严格限定于客户端交互体验、本地/工作树纯 Git 编排以及标准 ACP 协议展示层；本项目始终仅通过标准 stdio JSON-RPC 2.0 与官方 CLI 子命令驱动未修改的官方 `agy` 二进制，**绝不读取 `~/.gemini/` 凭证、绝不伪造 `clientInfo`、绝不复用第三方 OAuth Client ID、也绝不提供原始模型推理代理或外部自驱动循环**。
+
+---
+
+## 许可证
+
+本项目基于 MIT 协议开源，完整条款见 [LICENSE](LICENSE)。
+部分适配自上游开源项目的代码与交互逻辑均保留其原始 MIT / Apache-2.0 归属声明（详见上方「开源致谢与引用声明」表格）。
