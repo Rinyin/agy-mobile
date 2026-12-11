@@ -11,12 +11,88 @@ on:
         required: false
         default: ""
 
+concurrency:
+  group: release-${{ github.workflow }}-${{ inputs.release_tag || github.ref }}
+  cancel-in-progress: false
+
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  verify-version:
+    name: Verify Release Version Consistency
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      bridge_version: ${{ steps.check.outputs.bridge_version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate tag matches all app manifests
+        id: check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, sys
+
+          with open("agy-desktop/package.json", encoding="utf-8") as f:
+              pkg_ver = json.load(f)["version"]
+          with open("agy-desktop/src-tauri/tauri.conf.json", encoding="utf-8") as f:
+              tauri_ver = json.load(f)["version"]
+          with open("agy-desktop/src-tauri/Cargo.toml", encoding="utf-8") as f:
+              cargo_text = f.read()
+          pkg_block = re.search(r"(?ms)^\[package\]\s*(.*?)(?:^\[|\Z)", cargo_text)
+          cargo_match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pkg_block.group(1)) if pkg_block else None
+          if not cargo_match:
+              sys.exit("Error: unable to parse [package].version in agy-desktop/src-tauri/Cargo.toml")
+          cargo_ver = cargo_match.group(1)
+
+          with open("agy-mobile/app/build.gradle.kts", encoding="utf-8") as f:
+              gradle_text = f.read()
+          vn_match = re.search(r'(?m)^\s*versionName\s*=\s*"([^"]+)"', gradle_text)
+          vc_match = re.search(r'(?m)^\s*versionCode\s*=\s*(\d+)', gradle_text)
+          if not vn_match or not vc_match or int(vc_match.group(1)) <= 0:
+              sys.exit("Error: unable to parse valid versionName/versionCode in agy-mobile/app/build.gradle.kts")
+          gradle_ver = vn_match.group(1)
+
+          versions = {
+              "agy-desktop/package.json": pkg_ver,
+              "agy-desktop/src-tauri/Cargo.toml": cargo_ver,
+              "agy-desktop/src-tauri/tauri.conf.json": tauri_ver,
+              "agy-mobile/app/build.gradle.kts": gradle_ver,
+          }
+          print("Manifest versions:", versions, "versionCode=", vc_match.group(1))
+
+          event_name = os.environ["EVENT_NAME"]
+          tag = os.environ["INPUT_TAG"].strip() if event_name == "workflow_dispatch" else os.environ["REF_NAME"].strip()
+          if len(set(versions.values())) != 1:
+              sys.exit(f"Error: manifest version mismatch: {versions}")
+          if tag:
+              expected = tag.lstrip("v")
+              if pkg_ver != expected:
+                  sys.exit(f"Error: release tag {tag!r} expects version {expected!r}, but manifests declare {pkg_ver!r}")
+              bridge_version = expected
+          else:
+              bridge_version = pkg_ver
+
+          with open("agy-bridge/internal/acp/types.go", encoding="utf-8") as f:
+              acp_types = f.read()
+          if 'ClientName    = "agy-mobile-bridge"' not in acp_types or 'ClientVersion = "1.0.0"' not in acp_types:
+              sys.exit("Error: ToS Red Line 3 check failed; acp.ClientName/ClientVersion must stay agy-mobile-bridge / 1.0.0")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"bridge_version={bridge_version}\n")
+          PY
+
   build-bridge:
     name: Build Bridge Release Binaries
+    needs:
+      - verify-version
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -29,15 +105,16 @@ jobs:
           go-version: "1.23"
           cache-dependency-path: agy-bridge/go.sum
 
-      - name: Run Go tests
+      - name: Vet & run Go tests
         working-directory: agy-bridge
         run: |
           set -euo pipefail
+          timeout -k 15 180 go vet ./...
           timeout -k 15 240 go test -race -timeout 180s ./...
 
       - name: Cross-compile linux/amd64, linux/arm64, and windows/amd64 binaries
         env:
-          VERSION: ${{ inputs.release_tag || github.ref_name }}
+          VERSION: ${{ needs.verify-version.outputs.bridge_version }}
         run: |
           set -euo pipefail
           chmod +x scripts/build-bridge.sh
@@ -58,6 +135,8 @@ jobs:
 
   build-desktop-windows:
     name: Build Windows Desktop Installer & Portable ZIP
+    needs:
+      - verify-version
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
@@ -97,6 +176,8 @@ jobs:
 
       - name: Run tests and package Windows NSIS installer + Portable ZIP
         shell: pwsh
+        env:
+          VERSION: ${{ needs.verify-version.outputs.bridge_version }}
         run: |
           $ErrorActionPreference = 'Stop'
           .\scripts\build-desktop.ps1 -RunTests
@@ -114,6 +195,8 @@ jobs:
 
   build-android:
     name: Build Android Release APK
+    needs:
+      - verify-version
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     outputs:
@@ -208,7 +291,10 @@ jobs:
 
   publish-release:
     name: Package Checksums & Publish GitHub Release
+    permissions:
+      contents: write
     needs:
+      - verify-version
       - build-bridge
       - build-android
       - build-desktop-windows
@@ -238,19 +324,42 @@ jobs:
           set -euo pipefail
           cd dist
           shopt -s nullglob
-          ARTIFACTS=(
+          BRIDGE_FILES=(
             agy-bridge-linux-amd64
             agy-bridge-linux-arm64
             agy-bridge-windows-amd64.exe
-            agy-mobile-*.apk
-            *-setup.exe
-            agy-desktop-windows-amd64-portable.zip
           )
-          if [[ "${#ARTIFACTS[@]}" -lt 6 ]]; then
-            echo "Error: expected at least 6 release artifacts, found ${#ARTIFACTS[@]}: ${ARTIFACTS[*]}" >&2
+          for bf in "${BRIDGE_FILES[@]}"; do
+            if [[ ! -s "${bf}" ]]; then
+              echo "Error: missing or empty bridge release binary: ${bf}" >&2
+              ls -la
+              exit 1
+            fi
+          done
+          APK_FILES=(agy-mobile-*.apk)
+          if [[ "${#APK_FILES[@]}" -lt 1 ]]; then
+            echo "Error: expected at least 1 Android APK artifact, found 0" >&2
             ls -la
             exit 1
           fi
+          INSTALLER_FILES=(*-setup.exe)
+          if [[ "${#INSTALLER_FILES[@]}" -ne 1 ]]; then
+            echo "Error: expected exactly 1 Windows NSIS installer (*-setup.exe), found ${#INSTALLER_FILES[@]}: ${INSTALLER_FILES[*]}" >&2
+            ls -la
+            exit 1
+          fi
+          PORTABLE_FILES=(agy-desktop-windows-amd64-portable.zip)
+          if [[ "${#PORTABLE_FILES[@]}" -ne 1 || ! -s "${PORTABLE_FILES[0]}" ]]; then
+            echo "Error: expected exactly 1 non-empty portable desktop ZIP, found ${#PORTABLE_FILES[@]}" >&2
+            ls -la
+            exit 1
+          fi
+          ARTIFACTS=(
+            "${BRIDGE_FILES[@]}"
+            "${APK_FILES[@]}"
+            "${INSTALLER_FILES[@]}"
+            "${PORTABLE_FILES[@]}"
+          )
           sha256sum "${ARTIFACTS[@]}" > SHA256SUMS
           sha256sum -c SHA256SUMS
           cat SHA256SUMS

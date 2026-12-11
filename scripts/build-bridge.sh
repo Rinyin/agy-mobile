@@ -62,15 +62,19 @@ if [[ ! -f "${BRIDGE_DIR}/go.mod" ]]; then
 fi
 
 GO_VER="$(go env GOVERSION 2>/dev/null || go version | awk '{print $3}')"
-echo "Using Go: ${GO_VER}"
+RAW_VERSION="${VERSION:-$(git -C "${REPO_ROOT}" describe --tags --exact-match 2>/dev/null || git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo dev)}"
+BRIDGE_VERSION="${RAW_VERSION#v}"
+LDFLAGS="-s -w -X agy-bridge/internal/server.BridgeVersion=${BRIDGE_VERSION}"
+echo "Using Go: ${GO_VER} (BridgeVersion=${BRIDGE_VERSION})"
 
 mkdir -p "${OUT_DIR}"
 OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 
 if [[ "${RUN_TESTS}" == "true" ]]; then
-  echo "[1/3] Running Go tests with race detector..."
+  echo "[1/3] Running Go vet & tests with race detector..."
   (
     cd "${BRIDGE_DIR}"
+    timeout -k 15 180 go vet ./...
     timeout -k 15 240 go test -race -timeout 180s ./...
   )
 fi
@@ -89,7 +93,7 @@ build_target() {
     CGO_ENABLED=0 GOOS="${goos}" GOARCH="${arch}" \
       timeout -k 15 300 go build \
       -trimpath \
-      -ldflags="-s -w" \
+      -ldflags="${LDFLAGS}" \
       -o "${out_file}" \
       ./cmd/agy-bridge
   )

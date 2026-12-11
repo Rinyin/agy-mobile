@@ -10,6 +10,7 @@ Cross-compiles agy-bridge for linux/amd64, linux/arm64, and windows/amd64 with S
 param(
     [switch]$Test,
     [string]$OutDir = "",
+    [string]$Version = "",
     [switch]$WindowsOnly
 )
 
@@ -37,7 +38,23 @@ if (-not (Test-Path (Join-Path $BridgeDir "go.mod"))) {
 }
 
 $GoVer = (& go env GOVERSION).Trim()
-Write-Host "Using Go: $GoVer"
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $Version = $env:VERSION
+}
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $gitVer = (& git -C $RepoRoot describe --tags --exact-match 2>$null)
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($gitVer)) {
+        $gitVer = (& git -C $RepoRoot rev-parse --short HEAD 2>$null)
+    }
+    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($gitVer)) {
+        $Version = ($gitVer | Select-Object -First 1).Trim()
+    } else {
+        $Version = "dev"
+    }
+}
+$BridgeVersion = $Version.Trim().TrimStart("v")
+$LdFlags = "-s -w -X agy-bridge/internal/server.BridgeVersion=$BridgeVersion"
+Write-Host "Using Go: $GoVer (BridgeVersion=$BridgeVersion)"
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $OutDir = (Resolve-Path $OutDir).Path
@@ -74,7 +91,7 @@ try {
             $env:CGO_ENABLED = "0"
             $env:GOOS = $t.GOOS
             $env:GOARCH = $t.GOARCH
-            & go build -trimpath -ldflags="-s -w" -o $outPath ./cmd/agy-bridge
+            & go build -trimpath -ldflags="$LdFlags" -o $outPath ./cmd/agy-bridge
             if ($LASTEXITCODE -ne 0) {
                 throw ("go build failed for {0}/{1} (exit {2})" -f $t.GOOS, $t.GOARCH, $LASTEXITCODE)
             }
