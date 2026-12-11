@@ -332,7 +332,8 @@ func (s *Store) DBEpoch() string {
 	return s.dbEpoch
 }
 
-// Close closes the underlying reader and writer database pools.
+// Close closes the underlying reader and writer database pools and waits briefly
+// for any in-flight connections to release OS file handles (important on Windows).
 func (s *Store) Close() error {
 	if s == nil {
 		return nil
@@ -347,6 +348,20 @@ func (s *Store) Close() error {
 		if err := s.db.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		open := 0
+		if s.roDB != nil && s.roDB != s.db {
+			open += s.roDB.Stats().OpenConnections
+		}
+		if s.db != nil {
+			open += s.db.Stats().OpenConnections
+		}
+		if open == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	return firstErr
 }

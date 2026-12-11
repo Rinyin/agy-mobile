@@ -138,6 +138,9 @@ type Server struct {
 	lastListSync  time.Time
 	hasSyncedOnce bool
 	syncInFlight  *sessionSyncFlight
+	bgMu          sync.Mutex
+	bgWG          sync.WaitGroup
+	bgClosed      bool
 	shuttingDown  atomic.Bool
 	acpStarting   atomic.Bool
 	startedAt     time.Time
@@ -452,19 +455,37 @@ func (s *Server) IsACPStarting() bool {
 
 // StartACPAsync starts the standard ACP pool in a supervised background goroutine tied to ctx
 // so HTTP listeners and WebSocket endpoints serve SQLite state immediately on cold boot.
+func (s *Server) startBackground(fn func()) bool {
+	s.bgMu.Lock()
+	if s.bgClosed || s.shuttingDown.Load() {
+		s.bgMu.Unlock()
+		return false
+	}
+	s.bgWG.Add(1)
+	s.bgMu.Unlock()
+	go func() {
+		defer s.bgWG.Done()
+		fn()
+	}()
+	return true
+}
+
 func (s *Server) StartACPAsync(ctx context.Context) {
 	if ctx == nil {
 		ctx = s.rootCtx
 	}
 	s.acpStarting.Store(true)
-	go func() {
+	started := s.startBackground(func() {
 		defer s.acpStarting.Store(false)
 		bootCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		if err := s.StartACP(bootCtx); err != nil && ctx.Err() == nil && !s.shuttingDown.Load() {
 			s.logger.Warn("initial agy acp startup failed (server will still start and retry on demand)", "err", sysproxy.RedactText(err.Error()))
 		}
-	}()
+	})
+	if !started {
+		s.acpStarting.Store(false)
+	}
 }
 
 // StartACP initializes the standard `agy acp` pool and kicks off warm-pool seeding and initial session/list sync.
@@ -484,11 +505,11 @@ func (s *Server) StartACP(ctx context.Context) error {
 	if s.warmPool != nil {
 		s.warmPool.SeedStartup()
 	}
-	go func() {
+	s.startBackground(func() {
 		syncCtx, cancel := context.WithTimeout(s.rootCtx, 45*time.Second)
 		defer cancel()
 		_ = s.syncSessionsFromACP(syncCtx, true)
-	}()
+	})
 	return nil
 }
 
@@ -549,6 +570,9 @@ func (s *Server) Shutdown() {
 	s.createOpsClosed = true
 	s.shuttingDown.Store(true)
 	s.createOpsMu.Unlock()
+	s.bgMu.Lock()
+	s.bgClosed = true
+	s.bgMu.Unlock()
 	if s.rootCancel != nil {
 		s.rootCancel()
 	}
@@ -572,6 +596,7 @@ func (s *Server) Shutdown() {
 	_ = s.acpMgr.Stop()
 	s.createOpsWG.Wait()
 	_ = s.acpMgr.Close()
+	s.bgWG.Wait()
 	s.cleanupMu.Lock()
 	s.cleanupSealed = true
 	s.cleanupMu.Unlock()
@@ -1655,7 +1680,7 @@ func (s *Server) syncSessionsFromACP(ctx context.Context, force bool) error {
 	s.syncInFlight = fl
 	s.syncMu.Unlock()
 
-	go func() {
+	if !s.startBackground(func() {
 		runCtx, cancel := context.WithTimeout(s.rootCtx, 45*time.Second)
 		defer cancel()
 
@@ -1689,7 +1714,16 @@ func (s *Server) syncSessionsFromACP(ctx context.Context, force bool) error {
 		if err == nil && changed && !s.shuttingDown.Load() {
 			s.broadcastSyncSnapshot()
 		}
-	}()
+	}) {
+		s.syncMu.Lock()
+		fl.err = context.Canceled
+		if s.syncInFlight == fl {
+			s.syncInFlight = nil
+		}
+		close(fl.done)
+		s.syncMu.Unlock()
+		return context.Canceled
+	}
 
 	select {
 	case <-fl.done:
@@ -1984,6 +2018,9 @@ func (s *Server) broadcastSyncSnapshot() {
 	}
 	s.eventMu.Lock()
 	defer s.eventMu.Unlock()
+	if s.shuttingDown.Load() {
+		return
+	}
 	ctx, cancel := context.WithTimeout(s.rootCtx, 5*time.Second)
 	defer cancel()
 	snap, err := s.buildSnapshot(ctx)

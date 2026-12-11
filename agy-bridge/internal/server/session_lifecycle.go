@@ -167,14 +167,11 @@ func (s *Server) scheduleSyncAfterSessionCreate(observedEpoch uint64) {
 }
 
 func (s *Server) launchDeferredSessionSync() {
-	if s.shuttingDown.Load() {
-		return
-	}
-	go func() {
+	s.startBackground(func() {
 		ctx, cancel := context.WithTimeout(s.rootCtx, 45*time.Second)
 		defer cancel()
 		_ = s.syncSessionsFromACP(ctx, true)
-	}()
+	})
 }
 
 // onACPSessionCreated immediately guards newly returned ACP session IDs in warmACPIDs
