@@ -4,7 +4,7 @@ version = "0.7.2"
 description = "Antigravity Desktop — Windows client & multi-device remote control hub for official agy acp"
 authors = ["Antigravity Desktop Contributors"]
 edition = "2021"
-rust-version = "1.77"
+rust-version = "1.77.2"
 
 [lib]
 name = "agy_desktop_lib"

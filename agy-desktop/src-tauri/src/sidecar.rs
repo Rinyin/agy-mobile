@@ -11,7 +11,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::security::{app_data_dir, detect_all_private_ips, validate_listen_addr};
+use crate::security::{
+    app_data_dir, detect_all_private_ips, validate_listen_addr, validate_safe_user_path,
+};
+use crate::sysproxy::redact_urls_in_text;
 use crate::vault::{atomic_write, load_vault, save_vault};
 
 const DEFAULT_REMOTE_PORT: u16 = 8787;
@@ -59,6 +62,8 @@ struct BridgeConfigYaml {
     storage: BridgeStorageYaml,
     #[serde(default)]
     projects: Vec<serde_yaml::Value>,
+    #[serde(default, flatten)]
+    extra: BTreeMap<String, serde_yaml::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +75,8 @@ struct BridgeServerYaml {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     local_listen: String,
     token_sha256: String,
+    #[serde(default, flatten)]
+    extra: BTreeMap<String, serde_yaml::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +87,8 @@ struct BridgeProxyYaml {
     manual_url: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     manual_no_proxy: String,
+    #[serde(default, flatten)]
+    extra: BTreeMap<String, serde_yaml::Value>,
 }
 
 impl Default for BridgeProxyYaml {
@@ -88,6 +97,7 @@ impl Default for BridgeProxyYaml {
             mode: default_proxy_mode(),
             manual_url: String::new(),
             manual_no_proxy: String::new(),
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -127,7 +137,11 @@ struct BridgeAgyYaml {
     #[serde(default)]
     disable_telemetry: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_approve_all: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warm_pool: Option<BridgeWarmPoolYaml>,
+    #[serde(default, flatten)]
+    extra: BTreeMap<String, serde_yaml::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,6 +154,8 @@ struct BridgeStorageYaml {
     max_upload_mb: i32,
     #[serde(default = "default_attachment_ttl_hours")]
     attachment_ttl_hours: i32,
+    #[serde(default, flatten)]
+    extra: BTreeMap<String, serde_yaml::Value>,
 }
 
 impl Default for BridgeStorageYaml {
@@ -149,6 +165,7 @@ impl Default for BridgeStorageYaml {
             upload_dir: String::new(),
             max_upload_mb: default_max_upload_mb(),
             attachment_ttl_hours: default_attachment_ttl_hours(),
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -178,7 +195,7 @@ struct RotateTokenResponse {
 /// Ensures `agy-bridge.exe` and any spawned `agy.exe` children are automatically terminated
 /// when the app exits or crashes.
 #[cfg(windows)]
-struct JobObjectGuard {
+pub(crate) struct JobObjectGuard {
     handle: windows_sys::Win32::Foundation::HANDLE,
 }
 
@@ -187,8 +204,35 @@ unsafe impl Send for JobObjectGuard {}
 
 #[cfg(windows)]
 impl JobObjectGuard {
-    fn create_and_assign(child: &Child) -> Result<Self, String> {
+    pub(crate) fn create_and_assign(child: &Child) -> Result<Self, String> {
         use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        Self::create_and_assign_raw(child.as_raw_handle() as HANDLE)
+    }
+
+    pub(crate) fn create_and_assign_pid(pid: u32) -> Result<Self, String> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+        };
+
+        let proc_handle = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
+        if proc_handle.is_null() {
+            return Err(format!(
+                "OpenProcess({pid}) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let result = Self::create_and_assign_raw(proc_handle);
+        unsafe {
+            CloseHandle(proc_handle);
+        }
+        result
+    }
+
+    fn create_and_assign_raw(
+        proc_handle: windows_sys::Win32::Foundation::HANDLE,
+    ) -> Result<Self, String> {
         use std::ptr;
         use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
         use windows_sys::Win32::System::JobObjects::{
@@ -224,7 +268,6 @@ impl JobObjectGuard {
             return Err(format!("SetInformationJobObject failed: {err}"));
         }
 
-        let proc_handle = child.as_raw_handle() as HANDLE;
         let assigned = unsafe { AssignProcessToJobObject(job, proc_handle) };
         if assigned == 0 {
             let err = std::io::Error::last_os_error();
@@ -417,12 +460,13 @@ impl SidecarManager {
             }
         };
 
-        // Drain stdout & stderr so child pipes never block
+        // Drain stdout & stderr so child pipes never block (redacting embedded URL secrets).
         if let Some(stdout) = child.stdout.take() {
             std::thread::spawn(move || {
                 let reader = BufReader::new(stdout);
                 for line in reader.lines().map_while(Result::ok) {
-                    tracing::debug!(target: "agy_bridge_stdout", "{line}");
+                    let safe_line = redact_urls_in_text(&line);
+                    tracing::debug!(target: "agy_bridge_stdout", "{safe_line}");
                 }
             });
         }
@@ -431,12 +475,13 @@ impl SidecarManager {
             std::thread::spawn(move || {
                 let reader = BufReader::new(stderr);
                 for line in reader.lines().map_while(Result::ok) {
-                    tracing::info!(target: "agy_bridge_stderr", "{line}");
+                    let safe_line = redact_urls_in_text(&line);
+                    tracing::info!(target: "agy_bridge_stderr", "{safe_line}");
                     if let Ok(mut buf) = ring.lock() {
                         if buf.len() >= 12 {
                             buf.remove(0);
                         }
-                        buf.push(line);
+                        buf.push(safe_line);
                     }
                 }
             });
@@ -530,6 +575,7 @@ impl SidecarManager {
     }
 
     pub async fn rotate_token(&self) -> Result<LocalBridgeInfo, String> {
+        let _guard = self.lifecycle_lock.lock().await;
         let info = self.current_info();
         if info.status != "running" || info.local_url.is_empty() || info.token.is_empty() {
             return Err("Local agy-bridge is not running.".to_string());
@@ -783,7 +829,8 @@ fn prepare_config_and_token() -> Result<PreparedSidecarSetup, String> {
         &default_cwd,
     );
 
-    let effective_default_cwd = PathBuf::from(&cfg.agy.default_cwd);
+    let effective_default_cwd = validate_safe_user_path(&cfg.agy.default_cwd)
+        .map_err(|e| format!("Invalid agy.default_cwd in {CONFIG_FILE_NAME}: {e}"))?;
     fs::create_dir_all(&effective_default_cwd)
         .map_err(|e| format!("Create effective default_cwd failed: {e}"))?;
 
@@ -825,6 +872,7 @@ fn build_or_migrate_bridge_config(
             extra_listen: extra_listen.clone(),
             local_listen: local_listen.to_string(),
             token_sha256: token_sha256.to_string(),
+            extra: BTreeMap::new(),
         },
         proxy: BridgeProxyYaml::default(),
         agy: BridgeAgyYaml {
@@ -835,15 +883,19 @@ fn build_or_migrate_bridge_config(
             auto_discover_workspaces: Some(true),
             extra_env: Vec::new(),
             disable_telemetry: false,
+            auto_approve_all: None,
             warm_pool: None,
+            extra: BTreeMap::new(),
         },
         storage: BridgeStorageYaml {
             data_dir: data_dir.to_string_lossy().into_owned(),
             upload_dir: upload_dir.to_string_lossy().into_owned(),
             max_upload_mb: default_max_upload_mb(),
             attachment_ttl_hours: default_attachment_ttl_hours(),
+            extra: BTreeMap::new(),
         },
         projects: Vec::new(),
+        extra: BTreeMap::new(),
     });
 
     if cfg.server.name.trim().is_empty() {
@@ -1016,39 +1068,42 @@ pub fn locate_sidecar_binary() -> Result<PathBuf, String> {
         }
     }
 
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    #[cfg(windows)]
+    #[cfg(debug_assertions)]
     {
-        candidates.push(
-            manifest_dir
-                .join("binaries")
-                .join("agy-bridge-x86_64-pc-windows-msvc.exe"),
-        );
-        candidates.push(
-            manifest_dir
-                .join("..")
-                .join("..")
-                .join("dist")
-                .join("agy-bridge-windows-amd64.exe"),
-        );
-        candidates.push(
-            manifest_dir
-                .join("..")
-                .join("..")
-                .join("agy-bridge")
-                .join("agy-bridge.exe"),
-        );
-    }
-    #[cfg(not(windows))]
-    {
-        candidates.push(manifest_dir.join("binaries").join("agy-bridge"));
-        candidates.push(
-            manifest_dir
-                .join("..")
-                .join("..")
-                .join("dist")
-                .join("agy-bridge-linux-amd64"),
-        );
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        #[cfg(windows)]
+        {
+            candidates.push(
+                manifest_dir
+                    .join("binaries")
+                    .join("agy-bridge-x86_64-pc-windows-msvc.exe"),
+            );
+            candidates.push(
+                manifest_dir
+                    .join("..")
+                    .join("..")
+                    .join("dist")
+                    .join("agy-bridge-windows-amd64.exe"),
+            );
+            candidates.push(
+                manifest_dir
+                    .join("..")
+                    .join("..")
+                    .join("agy-bridge")
+                    .join("agy-bridge.exe"),
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            candidates.push(manifest_dir.join("binaries").join("agy-bridge"));
+            candidates.push(
+                manifest_dir
+                    .join("..")
+                    .join("..")
+                    .join("dist")
+                    .join("agy-bridge-linux-amd64"),
+            );
+        }
     }
 
     for cand in &candidates {
@@ -1302,5 +1357,80 @@ agy:
             wp.extra.get("custom_hint"),
             Some(&serde_yaml::Value::String("keep".to_string()))
         );
+    }
+
+    #[test]
+    fn preserves_auto_approve_all_and_unknown_yaml_keys_across_roundtrip() {
+        let yaml_with_extras = r#"
+server:
+  name: "Extra-PC"
+  listen: "127.0.0.1:8787"
+  token_sha256: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  allow_all_interfaces: false
+  custom_server_flag: "srv-keep"
+proxy:
+  mode: "system"
+  custom_proxy_opt: 42
+agy:
+  app_data_dir: "antigravity"
+  auto_discover_workspaces: true
+  auto_approve_all: true
+  future_agy_setting:
+    nested: true
+storage:
+  data_dir: "C:\\data"
+  upload_dir: "C:\\uploads"
+  retention_days: 30
+future_top_level: "top-keep"
+"#;
+        let parsed: BridgeConfigYaml =
+            serde_yaml::from_str(yaml_with_extras).expect("parse yaml with extra keys");
+        assert_eq!(parsed.agy.auto_approve_all, Some(true));
+
+        let migrated = build_or_migrate_bridge_config(
+            Some(parsed),
+            "127.0.0.1:8787",
+            Vec::new(),
+            "127.0.0.1:8790",
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            Path::new("C:\\data"),
+            Path::new("C:\\uploads"),
+            Path::new("C:\\workspace"),
+        );
+        let serialized = serde_yaml::to_string(&migrated).expect("serialize migrated yaml");
+        assert!(serialized.contains("auto_approve_all: true"));
+        assert!(!serialized.contains("extra:"));
+
+        let reparsed: BridgeConfigYaml =
+            serde_yaml::from_str(&serialized).expect("reparse migrated yaml");
+        assert_eq!(reparsed.agy.auto_approve_all, Some(true));
+        assert_eq!(
+            reparsed.server.extra.get("custom_server_flag"),
+            Some(&serde_yaml::Value::String("srv-keep".to_string()))
+        );
+        assert_eq!(
+            reparsed.server.extra.get("allow_all_interfaces"),
+            Some(&serde_yaml::Value::Bool(false))
+        );
+        assert_eq!(
+            reparsed.proxy.extra.get("custom_proxy_opt"),
+            Some(&serde_yaml::Value::Number(serde_yaml::Number::from(42)))
+        );
+        assert!(reparsed.agy.extra.contains_key("future_agy_setting"));
+        assert_eq!(
+            reparsed.storage.extra.get("retention_days"),
+            Some(&serde_yaml::Value::Number(serde_yaml::Number::from(30)))
+        );
+        assert_eq!(
+            reparsed.extra.get("future_top_level"),
+            Some(&serde_yaml::Value::String("top-keep".to_string()))
+        );
+    }
+
+    #[test]
+    fn rejects_gemini_default_cwd_from_config() {
+        assert!(validate_safe_user_path(r"C:\Users\Alice\.gemini").is_err());
+        assert!(validate_safe_user_path(r"\\.\C:\Users\Alice\.gemini.").is_err());
+        assert!(validate_safe_user_path(r"C:\Users\Alice\.gemini:$DATA").is_err());
     }
 }

@@ -643,20 +643,32 @@ mod win32 {
         }
 
         // 3. CF_DIBV5 then CF_DIB (Snipping Tool Win+Shift+S, Snipaste, WeChat/QQ screenshots)
+        let mut last_dib_err: Option<String> = None;
         for fmt in [CF_DIBV5, CF_DIB] {
             if unsafe { IsClipboardFormatAvailable(fmt) } != 0 {
                 let handle = unsafe { GetClipboardData(fmt) };
                 if !handle.is_null() {
-                    let lock = GlobalLockGuard::lock(handle as HGLOBAL)?;
-                    let png_bytes = parse_dib_to_png(lock.as_slice())?;
-                    return Ok(vec![ClipboardAttachment {
-                        file_name: timestamped_pasted_image_name("png"),
-                        mime_type: "image/png".to_string(),
-                        base64_data: base64::engine::general_purpose::STANDARD.encode(&png_bytes),
-                        file_path: None,
-                    }]);
+                    match GlobalLockGuard::lock(handle as HGLOBAL)
+                        .and_then(|lock| parse_dib_to_png(lock.as_slice()))
+                    {
+                        Ok(png_bytes) => {
+                            return Ok(vec![ClipboardAttachment {
+                                file_name: timestamped_pasted_image_name("png"),
+                                mime_type: "image/png".to_string(),
+                                base64_data: base64::engine::general_purpose::STANDARD
+                                    .encode(&png_bytes),
+                                file_path: None,
+                            }]);
+                        }
+                        Err(err) => {
+                            last_dib_err = Some(err);
+                        }
+                    }
                 }
             }
+        }
+        if let Some(err) = last_dib_err {
+            return Err(err);
         }
 
         Ok(Vec::new())

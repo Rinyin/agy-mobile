@@ -19,6 +19,13 @@ use url::Url;
 
 use crate::security::validate_safe_user_path;
 
+/// Maximum local file or decoded upload payload accepted by the desktop host (22 MiB,
+/// matching the bridge's 20 MiB upload default plus framing headroom).
+pub const MAX_UPLOAD_BYTES: u64 = 22 * 1024 * 1024;
+
+/// Maximum HTTP response body buffered into memory from the bridge (32 MiB).
+pub const MAX_HTTP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct BridgeHttpRequest {
     pub method: String,
@@ -149,10 +156,7 @@ pub async fn execute_http_request(
         .unwrap_or("")
         .to_string();
 
-    let raw_bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading bridge HTTP body: {e}"))?;
+    let raw_bytes = read_bounded_response_bytes(resp, MAX_HTTP_RESPONSE_BYTES).await?;
 
     // If binary (e.g. downloaded image attachment), return base64; otherwise UTF-8 text.
     let is_binary_ct = content_type.starts_with("image/")
@@ -162,9 +166,9 @@ pub async fn execute_http_request(
     let body = if is_binary_ct {
         base64::engine::general_purpose::STANDARD.encode(&raw_bytes)
     } else {
-        match String::from_utf8(raw_bytes.to_vec()) {
+        match String::from_utf8(raw_bytes) {
             Ok(s) => s,
-            Err(_) => base64::engine::general_purpose::STANDARD.encode(&raw_bytes),
+            Err(err) => base64::engine::general_purpose::STANDARD.encode(err.into_bytes()),
         }
     };
 
@@ -188,8 +192,12 @@ pub async fn execute_upload_file(
 
     let (bytes, inferred_name) = if let Some(ref raw_path) = req.file_path {
         let safe_path = validate_safe_user_path(raw_path)?;
-        let data = fs::read(&safe_path)
-            .map_err(|e| format!("Failed to read file {}: {e}", safe_path.display()))?;
+        let path_for_read = safe_path.clone();
+        let data = tokio::task::spawn_blocking(move || {
+            read_bounded_file(&path_for_read, MAX_UPLOAD_BYTES)
+        })
+        .await
+        .map_err(|e| format!("Upload file read task failed: {e}"))??;
         let fname = safe_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -197,10 +205,24 @@ pub async fn execute_upload_file(
             .to_string();
         (data, fname)
     } else if let Some(ref b64) = req.base64_data {
-        let cleaned = strip_data_url_prefix(b64);
+        let trimmed_b64 = strip_data_url_prefix(b64).trim();
+        let max_b64_len = (MAX_UPLOAD_BYTES as usize).div_ceil(3).saturating_mul(4);
+        if trimmed_b64.len() > max_b64_len {
+            return Err(format!(
+                "Base64 upload payload exceeds maximum allowed upload size of {} bytes.",
+                MAX_UPLOAD_BYTES
+            ));
+        }
         let data = base64::engine::general_purpose::STANDARD
-            .decode(cleaned.trim())
+            .decode(trimmed_b64)
             .map_err(|e| format!("Invalid base64 upload payload: {e}"))?;
+        if data.len() as u64 > MAX_UPLOAD_BYTES {
+            return Err(format!(
+                "Upload payload exceeds maximum allowed upload size of {} bytes ({} bytes).",
+                MAX_UPLOAD_BYTES,
+                data.len()
+            ));
+        }
         (data, "upload.bin".to_string())
     } else {
         return Err("Upload requires either file_path or base64_data.".to_string());
@@ -246,12 +268,82 @@ pub async fn execute_upload_file(
         .await
         .map_err(|e| format!("Bridge file upload failed: {e}"))?;
     let status = resp.status().as_u16();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| format!("Failed reading upload response body: {e}"))?;
+    let raw_body = read_bounded_response_bytes(resp, MAX_HTTP_RESPONSE_BYTES).await?;
+    let body = String::from_utf8_lossy(&raw_body).into_owned();
 
     Ok(BridgeUploadResponse { status, body })
+}
+
+fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+
+    let file =
+        fs::File::open(path).map_err(|e| format!("Failed to open file {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed to inspect file {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "Upload path is not a regular file: {}",
+            path.display()
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "File {} exceeds maximum allowed upload size of {} bytes ({} bytes).",
+            path.display(),
+            max_bytes,
+            meta.len()
+        ));
+    }
+    let cap = meta.len().min(max_bytes) as usize;
+    let mut data = Vec::with_capacity(cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut data)
+        .map_err(|e| format!("Failed to read file {}: {e}", path.display()))?;
+    if data.len() as u64 > max_bytes {
+        return Err(format!(
+            "File {} grew beyond maximum allowed upload size of {} bytes while reading.",
+            path.display(),
+            max_bytes
+        ));
+    }
+    Ok(data)
+}
+
+async fn read_bounded_response_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(content_len) = resp.content_length() {
+        if content_len > max_bytes as u64 {
+            return Err(format!(
+                "Bridge HTTP response body exceeds maximum allowed size of {} bytes (Content-Length: {} bytes).",
+                max_bytes, content_len
+            ));
+        }
+    }
+
+    let initial_cap = resp
+        .content_length()
+        .map(|n| (n as usize).min(max_bytes))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed reading bridge HTTP body: {e}"))?
+    {
+        let slice: &[u8] = &chunk;
+        if buf.len().saturating_add(slice.len()) > max_bytes {
+            return Err(format!(
+                "Bridge HTTP response body exceeds maximum allowed size of {} bytes.",
+                max_bytes
+            ));
+        }
+        buf.extend_from_slice(slice);
+    }
+    Ok(buf)
 }
 
 fn strip_data_url_prefix(raw: &str) -> &str {
@@ -338,8 +430,21 @@ impl WsManager {
             };
 
             if !token.is_empty() {
-                if let Ok(val) = HeaderValue::from_str(&format!("Bearer {token}")) {
-                    client_req.headers_mut().insert("Authorization", val);
+                match HeaderValue::from_str(&format!("Bearer {token}")) {
+                    Ok(val) => {
+                        client_req.headers_mut().insert("Authorization", val);
+                    }
+                    Err(_) => {
+                        if manager.finish_if_current(&server_id, generation) {
+                            emit_ws_state(
+                                &app,
+                                &server_id,
+                                "error",
+                                Some("Invalid WebSocket Authorization header.".to_string()),
+                            );
+                        }
+                        return;
+                    }
                 }
             }
 
@@ -616,5 +721,70 @@ mod tests {
 
         let ok2 = r_false.expect("direct request must stay direct even if bypass_proxy=Some(false)");
         assert_eq!(ok2.status, 200);
+    }
+
+    #[test]
+    fn bounded_file_read_enforces_size_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_path = dir.path().join("payload.bin");
+        fs::write(&file_path, vec![b'x'; 16]).expect("write test payload");
+
+        let ok = read_bounded_file(&file_path, 16).expect("file matching limit should succeed");
+        assert_eq!(ok.len(), 16);
+
+        let err = read_bounded_file(&file_path, 15).expect_err("file exceeding limit must fail");
+        assert!(err.contains("exceeds maximum allowed upload size"));
+    }
+
+    #[tokio::test]
+    async fn bounded_http_response_enforces_size_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local test server");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server_task = tokio::spawn(async move {
+            let responses = [
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{}",
+                    "a".repeat(64)
+                ),
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{}",
+                    "b".repeat(64)
+                ),
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{}",
+                    "c".repeat(16)
+                ),
+            ];
+            for resp_text in responses {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(resp_text.as_bytes()).await;
+                }
+            }
+        });
+
+        let clients = HttpClients::new();
+        let url = format!("http://{addr}/blob");
+
+        let resp_stream = clients.client(true).get(&url).send().await.expect("send 1");
+        assert!(read_bounded_response_bytes(resp_stream, 32).await.is_err());
+
+        let resp_cl = clients.client(true).get(&url).send().await.expect("send 2");
+        assert!(read_bounded_response_bytes(resp_cl, 32).await.is_err());
+
+        let resp_ok = clients.client(true).get(&url).send().await.expect("send 3");
+        let bytes = read_bounded_response_bytes(resp_ok, 32)
+            .await
+            .expect("body within cap should succeed");
+        assert_eq!(bytes.len(), 16);
+
+        let _ = server_task.await;
     }
 }

@@ -55,8 +55,10 @@ pub struct PtyExitPayload {
 
 struct PtySession {
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
+    #[cfg(windows)]
+    _job: Option<crate::sidecar::JobObjectGuard>,
 }
 
 pub struct PtyManager {
@@ -149,6 +151,26 @@ impl PtyManager {
             .map_err(|e| format!("Failed to spawn shell {shell_program:?}: {e}"))?;
         drop(pair.slave);
 
+        #[cfg(windows)]
+        let job = match child.process_id() {
+            Some(pid) => match crate::sidecar::JobObjectGuard::create_and_assign_pid(pid) {
+                Ok(guard) => Some(guard),
+                Err(err) => {
+                    tracing::warn!(
+                        pid,
+                        "Could not assign ConPTY child to Windows Job Object: {err}"
+                    );
+                    None
+                }
+            },
+            None => {
+                tracing::warn!(
+                    "Spawned ConPTY child exposed no PID; skipping Windows Job Object assignment"
+                );
+                None
+            }
+        };
+
         let mut reader = match pair.master.try_clone_reader() {
             Ok(reader) => reader,
             Err(e) => {
@@ -188,8 +210,10 @@ impl PtyManager {
                 pty_id.clone(),
                 PtySession {
                     master: pair.master,
-                    writer,
+                    writer: Arc::new(Mutex::new(writer)),
                     child: Arc::clone(&child_arc),
+                    #[cfg(windows)]
+                    _job: job,
                 },
             );
             child_arc
@@ -244,16 +268,22 @@ impl PtyManager {
     }
 
     pub fn write(&self, req: &PtyWriteRequest) -> Result<(), String> {
-        let mut map = self
-            .sessions
+        let writer = {
+            let map = self
+                .sessions
+                .lock()
+                .map_err(|_| "PTY session registry lock poisoned".to_string())?;
+            let sess = map
+                .get(&req.pty_id)
+                .ok_or_else(|| format!("PTY session {:?} not found.", req.pty_id))?;
+            Arc::clone(&sess.writer)
+        };
+        let mut writer_guard = writer
             .lock()
-            .map_err(|_| "PTY session registry lock poisoned".to_string())?;
-        let sess = map
-            .get_mut(&req.pty_id)
-            .ok_or_else(|| format!("PTY session {:?} not found.", req.pty_id))?;
-        sess.writer
+            .map_err(|_| "PTY writer lock poisoned".to_string())?;
+        writer_guard
             .write_all(req.data.as_bytes())
-            .and_then(|_| sess.writer.flush())
+            .and_then(|_| writer_guard.flush())
             .map_err(|e| format!("Failed writing to PTY: {e}"))
     }
 
@@ -312,34 +342,47 @@ impl Drop for PtyManager {
     }
 }
 
-/// Extracts the longest valid UTF-8 prefix from `buf`, retaining any trailing incomplete
-/// multi-byte UTF-8 sequence for the next read chunk.
+/// Extracts the longest valid UTF-8 prefix from `buf`, replacing invalid byte sequences
+/// with U+FFFD and retaining any trailing incomplete multi-byte UTF-8 sequence for the
+/// next read chunk. Runs iteratively in O(N) time with a single trailing drain.
 fn drain_valid_utf8(buf: &mut Vec<u8>) -> String {
-    match std::str::from_utf8(buf) {
-        Ok(s) => {
-            let out = s.to_string();
-            buf.clear();
-            out
-        }
-        Err(err) => {
-            let valid_up_to = err.valid_up_to();
-            let mut out = String::new();
-            if valid_up_to > 0 {
-                out.push_str(
-                    std::str::from_utf8(&buf[..valid_up_to]).unwrap_or_default(),
-                );
+    if buf.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(buf.len());
+    let mut cursor = 0usize;
+
+    while cursor < buf.len() {
+        match std::str::from_utf8(&buf[cursor..]) {
+            Ok(valid) => {
+                out.push_str(valid);
+                cursor = buf.len();
             }
-            if let Some(invalid_len) = err.error_len() {
-                out.push('\u{FFFD}');
-                buf.drain(..valid_up_to + invalid_len);
-                out.push_str(&drain_valid_utf8(buf));
-            } else {
-                // Incomplete multi-byte sequence at the end; keep trailing bytes for next chunk
-                buf.drain(..valid_up_to);
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    if let Ok(valid) = std::str::from_utf8(&buf[cursor..cursor + valid_up_to]) {
+                        out.push_str(valid);
+                    }
+                    cursor += valid_up_to;
+                }
+                if let Some(invalid_len) = err.error_len() {
+                    out.push('\u{FFFD}');
+                    cursor += invalid_len;
+                } else {
+                    // Incomplete multi-byte sequence at the end; retain trailing bytes for next chunk
+                    break;
+                }
             }
-            out
         }
     }
+
+    if cursor == buf.len() {
+        buf.clear();
+    } else if cursor > 0 {
+        buf.drain(..cursor);
+    }
+    out
 }
 
 fn resolve_shell(requested: Option<&str>) -> (String, Vec<String>) {
@@ -524,5 +567,32 @@ mod tests {
         let part2 = drain_valid_utf8(&mut buf);
         assert_eq!(part2, "好🚀");
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn drain_valid_utf8_handles_ascii_invalid_bytes_and_large_200kb_slice() {
+        let mut empty = Vec::new();
+        assert_eq!(drain_valid_utf8(&mut empty), "");
+        assert!(empty.is_empty());
+
+        let mut ascii = b"hello terminal 123".to_vec();
+        assert_eq!(drain_valid_utf8(&mut ascii), "hello terminal 123");
+        assert!(ascii.is_empty());
+
+        // Mix ASCII, invalid standalone bytes, and a truncated 3-byte UTF-8 lead ("你" = E4 BD A0).
+        let mut mixed = vec![b'a', 0xFF, b'b', 0xFE, 0xE4, 0xBD];
+        assert_eq!(drain_valid_utf8(&mut mixed), "a\u{FFFD}b\u{FFFD}");
+        assert_eq!(mixed, vec![0xE4, 0xBD]);
+        mixed.push(0xA0);
+        assert_eq!(drain_valid_utf8(&mut mixed), "你");
+        assert!(mixed.is_empty());
+
+        // Large 200 KiB invalid payload must drain iteratively without stack overflow.
+        let size = 200 * 1024;
+        let mut large_invalid = vec![0xFFu8; size];
+        let drained_invalid = drain_valid_utf8(&mut large_invalid);
+        assert!(large_invalid.is_empty());
+        assert_eq!(drained_invalid.chars().count(), size);
+        assert!(drained_invalid.chars().all(|c| c == '\u{FFFD}'));
     }
 }

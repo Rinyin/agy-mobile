@@ -131,8 +131,10 @@ pub fn bridge_ws_disconnect(
 // --- Windows System Proxy Status ---
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn get_windows_proxy_status() -> WindowsProxyStatus {
-    read_windows_proxy_status()
+pub async fn get_windows_proxy_status() -> Result<WindowsProxyStatus, String> {
+    tauri::async_runtime::spawn_blocking(read_windows_proxy_status)
+        .await
+        .map_err(|e| format!("Windows proxy status task failed: {e}"))
 }
 
 // --- Native File / Folder Dialogs (strictly rejecting ~/.gemini) ---

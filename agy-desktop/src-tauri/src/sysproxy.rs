@@ -34,6 +34,196 @@ impl Default for WindowsProxyStatus {
     }
 }
 
+const SENSITIVE_QUERY_KEYS: &[&str] = &[
+    "token",
+    "key",
+    "password",
+    "pass",
+    "auth",
+    "secret",
+    "sig",
+    "signature",
+];
+
+fn is_sensitive_query_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    SENSITIVE_QUERY_KEYS.contains(&lower.as_str())
+}
+
+/// Masks embedded URL userinfo passwords (`http://user:***@host:port` or
+/// `http://***@host:port` when password-only) and sensitive query parameter values
+/// (`token`, `key`, `password`, `pass`, `auth`, `secret`, `sig`, `signature` -> `***`).
+pub fn redact_proxy_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let (scheme_prefix, rest) = match trimmed.find("://") {
+        Some(idx) => (&trimmed[..idx + 3], &trimmed[idx + 3..]),
+        None => ("", trimmed),
+    };
+
+    let (before_frag, frag_suffix) = match rest.find('#') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+
+    let (authority_and_path, query_opt) = match before_frag.find('?') {
+        Some(idx) => (&before_frag[..idx], Some(&before_frag[idx + 1..])),
+        None => (before_frag, None),
+    };
+
+    let (authority, path_suffix) = match authority_and_path.find('/') {
+        Some(idx) => (&authority_and_path[..idx], &authority_and_path[idx..]),
+        None => (authority_and_path, ""),
+    };
+
+    // Split on the rightmost '@' so unencoded '@' characters in passwords stay redacted.
+    let redacted_authority = match authority.rfind('@') {
+        Some(at_idx) => {
+            let userinfo = &authority[..at_idx];
+            let host = &authority[at_idx + 1..];
+            if let Some(colon_idx) = userinfo.find(':') {
+                let user = &userinfo[..colon_idx];
+                if user.is_empty() {
+                    format!("***@{host}")
+                } else {
+                    format!("{user}:***@{host}")
+                }
+            } else {
+                authority.to_string()
+            }
+        }
+        None => authority.to_string(),
+    };
+
+    let mut out = String::with_capacity(trimmed.len() + 8);
+    out.push_str(scheme_prefix);
+    out.push_str(&redacted_authority);
+    out.push_str(path_suffix);
+
+    if let Some(query) = query_opt {
+        out.push('?');
+        for (i, pair) in query.split('&').enumerate() {
+            if i > 0 {
+                out.push('&');
+            }
+            if let Some((k, _v)) = pair.split_once('=') {
+                let decoded_key = url::form_urlencoded::parse(k.as_bytes())
+                    .next()
+                    .map(|(dk, _)| dk.into_owned())
+                    .unwrap_or_else(|| k.to_string());
+                if is_sensitive_query_key(&decoded_key) {
+                    out.push_str(k);
+                    out.push_str("=***");
+                } else {
+                    out.push_str(pair);
+                }
+            } else {
+                out.push_str(pair);
+            }
+        }
+    }
+
+    out.push_str(frag_suffix);
+    out
+}
+
+fn find_kv_separator(seg: &str) -> Option<usize> {
+    seg.find('=').filter(|&i| {
+        let prefix = &seg[..i];
+        !prefix.contains("://") && !prefix.contains('?') && !prefix.contains(char::is_whitespace)
+    })
+}
+
+/// Redacts proxy credentials inside single URLs, WinINET `k=v;...` lists, or WinHTTP PAC chains.
+pub fn redact_proxy_server_list(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = trimmed
+        .split(';')
+        .map(|entry| {
+            let seg = entry.trim();
+            if seg.is_empty() {
+                return String::new();
+            }
+            if let Some(eq_idx) = find_kv_separator(seg) {
+                let key_eq = &seg[..eq_idx + 1];
+                let val = &seg[eq_idx + 1..];
+                return format!("{key_eq}{}", redact_proxy_url(val));
+            }
+            let mut ws = seg.split_whitespace();
+            if let (Some(kind), Some(target)) = (ws.next(), ws.next()) {
+                let mut rebuilt = format!("{kind} {}", redact_proxy_url(target));
+                for extra in ws {
+                    rebuilt.push(' ');
+                    rebuilt.push_str(&redact_proxy_url(extra));
+                }
+                return rebuilt;
+            }
+            redact_proxy_url(seg)
+        })
+        .collect();
+    parts.join("; ")
+}
+
+/// Redacts embedded URL credentials and sensitive query parameter values in arbitrary log text.
+pub(crate) fn redact_urls_in_text(text: &str) -> String {
+    if !text.contains("://") {
+        return text.to_string();
+    }
+    let redact_token = |tok: &str, out: &mut String| {
+        if !tok.contains("://") {
+            out.push_str(tok);
+        } else if let Some(eq_idx) = find_kv_separator(tok) {
+            out.push_str(&tok[..eq_idx + 1]);
+            out.push_str(&redact_proxy_url(&tok[eq_idx + 1..]));
+        } else {
+            out.push_str(&redact_proxy_url(tok));
+        }
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut token_start: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        let is_delim = ch.is_whitespace()
+            || matches!(
+                ch,
+                '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';'
+            );
+        if is_delim {
+            if let Some(start) = token_start.take() {
+                redact_token(&text[start..idx], &mut out);
+            }
+            out.push(ch);
+        } else if token_start.is_none() {
+            token_start = Some(idx);
+        }
+    }
+    if let Some(start) = token_start {
+        redact_token(&text[start..], &mut out);
+    }
+    out
+}
+
+impl WindowsProxyStatus {
+    /// Returns a copy of this status with all proxy and PAC URLs redacted for safe IPC/logging.
+    pub fn redacted(&self) -> Self {
+        Self {
+            enabled: self.enabled,
+            server: redact_proxy_server_list(&self.server),
+            override_list: self.override_list.clone(),
+            auto_config_url: redact_proxy_url(&self.auto_config_url),
+            resolved_http: redact_proxy_url(&self.resolved_http),
+            resolved_https: redact_proxy_url(&self.resolved_https),
+            resolved_no_proxy: self.resolved_no_proxy.clone(),
+            source: self.source.clone(),
+        }
+    }
+}
+
 /// Parses WinINET `ProxyServer` or WinHTTP proxy strings into `(http_url, https_url)`.
 ///
 /// Supported formats:
@@ -48,35 +238,11 @@ pub fn parse_proxy_server(raw: &str) -> (String, String) {
         return (String::new(), String::new());
     }
 
-    // Handle WinHTTP PAC format: "PROXY host:port; SOCKS host:port; DIRECT"
-    let upper = trimmed.to_ascii_uppercase();
-    if upper.starts_with("PROXY ")
-        || upper.starts_with("HTTPS ")
-        || upper.starts_with("SOCKS ")
-        || upper.starts_with("SOCKS5 ")
-        || upper == "DIRECT"
-    {
-        for entry in trimmed.split(';') {
-            let e = entry.trim();
-            if e.is_empty() || e.eq_ignore_ascii_case("DIRECT") {
-                continue;
-            }
-            let mut parts = e.split_whitespace();
-            if let (Some(kind), Some(addr)) = (parts.next(), parts.next()) {
-                let url = match kind.to_ascii_uppercase().as_str() {
-                    "PROXY" | "HTTP" => ensure_scheme(addr, "http"),
-                    "HTTPS" => ensure_scheme(addr, "https"),
-                    "SOCKS" | "SOCKS4" | "SOCKS5" => ensure_scheme(addr, "socks5"),
-                    _ => ensure_scheme(addr, "http"),
-                };
-                return (url.clone(), url);
-            }
-        }
-        return (String::new(), String::new());
-    }
-
     // Key=Value semicolon format: "http=a:1;https=b:2;socks=c:3"
-    if trimmed.contains('=') {
+    let is_kv = trimmed
+        .split(';')
+        .any(|part| find_kv_separator(part.trim()).is_some());
+    if is_kv {
         let mut http_url = String::new();
         let mut https_url = String::new();
         let mut socks_url = String::new();
@@ -86,9 +252,9 @@ pub fn parse_proxy_server(raw: &str) -> (String, String) {
             if p.is_empty() {
                 continue;
             }
-            if let Some((k, v)) = p.split_once('=') {
-                let key = k.trim().to_ascii_lowercase();
-                let val = v.trim();
+            if let Some(eq_idx) = find_kv_separator(p) {
+                let key = p[..eq_idx].trim().to_ascii_lowercase();
+                let val = p[eq_idx + 1..].trim();
                 if val.is_empty() {
                     continue;
                 }
@@ -96,6 +262,8 @@ pub fn parse_proxy_server(raw: &str) -> (String, String) {
                     "http" => http_url = ensure_scheme(val, "http"),
                     "https" => https_url = ensure_scheme(val, "http"),
                     "socks" | "socks5" => socks_url = ensure_scheme(val, "socks5"),
+                    "socks5h" => socks_url = ensure_scheme(val, "socks5h"),
+                    "socks4" | "socks4a" => socks_url = ensure_scheme(val, "socks4"),
                     _ => {}
                 }
             }
@@ -117,13 +285,44 @@ pub fn parse_proxy_server(raw: &str) -> (String, String) {
         return (http_url, https_url);
     }
 
-    // Single host:port (or already with scheme)
-    let first = trimmed.split(';').next().unwrap_or(trimmed).trim();
-    if first.is_empty() {
-        return (String::new(), String::new());
+    // Handle WinHTTP PAC directive chains ("DIRECT; PROXY host:port", "PROXY host:port; DIRECT",
+    // "HTTP ...", "HTTPS ...", "SOCKS/SOCKS4/SOCKS4A/SOCKS5/SOCKS5H ...") as well as single host:port.
+    for entry in trimmed.split(';') {
+        let e = entry.trim();
+        if e.is_empty() {
+            continue;
+        }
+        let mut parts = e.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        let head = first.to_ascii_uppercase();
+        if head == "DIRECT" {
+            // Respect DIRECT when it precedes any proxy directive.
+            return (String::new(), String::new());
+        }
+        if let Some(addr) = parts.next() {
+            let url = match head.as_str() {
+                "PROXY" | "HTTP" => ensure_scheme(addr, "http"),
+                "HTTPS" => ensure_scheme(addr, "https"),
+                "SOCKS" | "SOCKS5" => ensure_scheme(addr, "socks5"),
+                "SOCKS5H" => ensure_scheme(addr, "socks5h"),
+                "SOCKS4" | "SOCKS4A" => ensure_scheme(addr, "socks4"),
+                _ => continue,
+            };
+            return (url.clone(), url);
+        }
+        if matches!(
+            head.as_str(),
+            "PROXY" | "HTTP" | "HTTPS" | "SOCKS" | "SOCKS4" | "SOCKS4A" | "SOCKS5" | "SOCKS5H"
+        ) {
+            continue;
+        }
+        let url = ensure_scheme(first, "http");
+        return (url.clone(), url);
     }
-    let url = ensure_scheme(first, "http");
-    (url.clone(), url)
+
+    (String::new(), String::new())
 }
 
 fn ensure_scheme(addr: &str, default_scheme: &str) -> String {
@@ -190,9 +389,16 @@ pub fn parse_proxy_override(raw: &str) -> String {
     entries.join(",")
 }
 
-/// Reads current Windows WinINET Registry & WinHTTP PAC proxy configuration.
-#[cfg(windows)]
+/// Reads current system proxy status with embedded userinfo passwords and sensitive
+/// query parameter values redacted for safe display, IPC responses, events, and logging.
 pub fn read_windows_proxy_status() -> WindowsProxyStatus {
+    read_windows_proxy_status_raw().redacted()
+}
+
+/// Reads unredacted Windows WinINET Registry & WinHTTP PAC proxy configuration strictly
+/// for internal change detection and injecting env vars into the official `agy` child process.
+#[cfg(windows)]
+pub(crate) fn read_windows_proxy_status_raw() -> WindowsProxyStatus {
     let reg = read_wininet_registry();
     let no_proxy = parse_proxy_override(&reg.override_list);
 
@@ -246,7 +452,7 @@ pub fn read_windows_proxy_status() -> WindowsProxyStatus {
 }
 
 #[cfg(not(windows))]
-pub fn read_windows_proxy_status() -> WindowsProxyStatus {
+pub(crate) fn read_windows_proxy_status_raw() -> WindowsProxyStatus {
     let http = std::env::var("HTTP_PROXY")
         .or_else(|_| std::env::var("http_proxy"))
         .unwrap_or_default();
@@ -402,9 +608,10 @@ fn resolve_winhttp_pac(known_pac_url: &str) -> Option<(String, String, String)> 
     use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::Networking::WinHttp::{
         WinHttpCloseHandle, WinHttpGetIEProxyConfigForCurrentUser, WinHttpGetProxyForUrl,
-        WinHttpOpen, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_AUTOPROXY_AUTO_DETECT,
-        WINHTTP_AUTOPROXY_CONFIG_URL, WINHTTP_AUTOPROXY_OPTIONS, WINHTTP_AUTO_DETECT_TYPE_DHCP,
-        WINHTTP_AUTO_DETECT_TYPE_DNS_A, WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WINHTTP_PROXY_INFO,
+        WinHttpOpen, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_NO_PROXY,
+        WINHTTP_AUTOPROXY_AUTO_DETECT, WINHTTP_AUTOPROXY_CONFIG_URL, WINHTTP_AUTOPROXY_OPTIONS,
+        WINHTTP_AUTO_DETECT_TYPE_DHCP, WINHTTP_AUTO_DETECT_TYPE_DNS_A,
+        WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WINHTTP_PROXY_INFO,
     };
 
     let mut ie_cfg: WINHTTP_CURRENT_USER_IE_PROXY_CONFIG = unsafe { std::mem::zeroed() };
@@ -456,6 +663,11 @@ fn resolve_winhttp_pac(known_pac_url: &str) -> Option<(String, String, String)> 
         return None;
     }
 
+    // Bound DNS resolve, connect, send, and receive timeouts (ms) for WPAD/PAC lookups.
+    if unsafe { WinHttpSetTimeouts(session, 2_000, 2_000, 2_000, 3_000) } == 0 {
+        tracing::debug!("WinHttpSetTimeouts failed during PAC lookup");
+    }
+
     let target_url = to_wide_null("https://daily-cloudcode-pa.googleapis.com");
     let pac_wide = if !effective_pac.is_empty() {
         Some(to_wide_null(&effective_pac))
@@ -473,7 +685,7 @@ fn resolve_winhttp_pac(known_pac_url: &str) -> Option<(String, String, String)> 
         opts.dwAutoDetectFlags = WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A;
         "wpad".to_string()
     };
-    opts.fAutoLogonIfChallenged = 1;
+    opts.fAutoLogonIfChallenged = 0;
 
     let mut proxy_info: WINHTTP_PROXY_INFO = unsafe { std::mem::zeroed() };
     let ok =
@@ -514,7 +726,7 @@ pub fn spawn_windows_proxy_watcher(
     std::thread::Builder::new()
         .name("windows-proxy-watcher".to_string())
         .spawn(move || {
-            let mut last = read_windows_proxy_status();
+            let mut last = read_windows_proxy_status_raw();
 
             #[cfg(windows)]
             {
@@ -611,18 +823,20 @@ fn check_and_notify_proxy_change(
     sidecar: &Arc<SidecarManager>,
     last: &mut WindowsProxyStatus,
 ) {
-    let current = read_windows_proxy_status();
+    let current = read_windows_proxy_status_raw();
     if current == *last {
         return;
     }
+    let redacted = current.redacted();
     tracing::info!(
-        enabled = current.enabled,
-        source = %current.source,
-        https = %current.resolved_https,
+        enabled = redacted.enabled,
+        source = %redacted.source,
+        https = %redacted.resolved_https,
+        pac = %redacted.auto_config_url,
         "Windows system proxy changed"
     );
-    *last = current.clone();
-    let _ = app.emit("windows-proxy-changed", &current);
+    *last = current;
+    let _ = app.emit("windows-proxy-changed", &redacted);
 
     let sidecar_clone = Arc::clone(sidecar);
     tauri::async_runtime::spawn(async move {
@@ -691,6 +905,103 @@ mod tests {
         assert_eq!(
             parse_proxy_override(""),
             "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,*.local"
+        );
+    }
+
+    #[test]
+    fn parses_pac_direct_precedence_and_extended_schemes() {
+        assert_eq!(
+            parse_proxy_server("DIRECT; PROXY 127.0.0.1:7897"),
+            (String::new(), String::new())
+        );
+        assert_eq!(
+            parse_proxy_server("direct ; HTTPS proxy.example:443"),
+            (String::new(), String::new())
+        );
+        assert_eq!(
+            parse_proxy_server("; DIRECT; PROXY 127.0.0.1:7897"),
+            (String::new(), String::new())
+        );
+        assert_eq!(
+            parse_proxy_server("HTTP 127.0.0.1:8080; DIRECT"),
+            (
+                "http://127.0.0.1:8080".to_string(),
+                "http://127.0.0.1:8080".to_string()
+            )
+        );
+        assert_eq!(
+            parse_proxy_server("HTTPS proxy.example:443; DIRECT"),
+            (
+                "https://proxy.example:443".to_string(),
+                "https://proxy.example:443".to_string()
+            )
+        );
+        assert_eq!(
+            parse_proxy_server("SOCKS4 127.0.0.1:1080"),
+            (
+                "socks4://127.0.0.1:1080".to_string(),
+                "socks4://127.0.0.1:1080".to_string()
+            )
+        );
+        assert_eq!(
+            parse_proxy_server("SOCKS5H 127.0.0.1:1081"),
+            (
+                "socks5h://127.0.0.1:1081".to_string(),
+                "socks5h://127.0.0.1:1081".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn redacts_proxy_userinfo_passwords_and_sensitive_query_params() {
+        assert_eq!(
+            redact_proxy_url("http://alice:s3cr3t@proxy.example:8080"),
+            "http://alice:***@proxy.example:8080"
+        );
+        assert_eq!(
+            redact_proxy_url("http://alice:p@ss:word@proxy.example:8080"),
+            "http://alice:***@proxy.example:8080"
+        );
+        assert_eq!(
+            redact_proxy_url("http://:onlysecret@proxy.example:8080"),
+            "http://***@proxy.example:8080"
+        );
+        assert_eq!(
+            redact_proxy_url(
+                "https://alice:pw@pac.example/proxy.pac?token=t1&key=k1&password=p1&pass=p2&auth=a1&secret=s1&sig=g1&Signature=g2&env=prod#top"
+            ),
+            "https://alice:***@pac.example/proxy.pac?token=***&key=***&password=***&pass=***&auth=***&secret=***&sig=***&Signature=***&env=prod#top"
+        );
+        assert_eq!(
+            redact_proxy_url("http://127.0.0.1:7897"),
+            "http://127.0.0.1:7897"
+        );
+
+        let status = WindowsProxyStatus {
+            enabled: true,
+            server: "http=alice:pw1@127.0.0.1:8080;https=bob:pw2@127.0.0.1:8443".to_string(),
+            override_list: "localhost".to_string(),
+            auto_config_url: "https://pac.example/wpad.dat?token=secret123&v=2".to_string(),
+            resolved_http: "http://alice:pw1@127.0.0.1:8080".to_string(),
+            resolved_https: "http://:pw2@127.0.0.1:8443".to_string(),
+            resolved_no_proxy: "localhost".to_string(),
+            source: "wininet_manual".to_string(),
+        };
+        let redacted = status.redacted();
+        assert_eq!(
+            redacted.server,
+            "http=alice:***@127.0.0.1:8080; https=bob:***@127.0.0.1:8443"
+        );
+        assert_eq!(
+            redacted.auto_config_url,
+            "https://pac.example/wpad.dat?token=***&v=2"
+        );
+        assert_eq!(redacted.resolved_http, "http://alice:***@127.0.0.1:8080");
+        assert_eq!(redacted.resolved_https, "http://***@127.0.0.1:8443");
+
+        assert_eq!(
+            redact_urls_in_text("proxy updated HTTPS_PROXY=http://u:secret@10.0.0.2:7897 ok"),
+            "proxy updated HTTPS_PROXY=http://u:***@10.0.0.2:7897 ok"
         );
     }
 

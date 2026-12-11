@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::security::{user_home_dir, validate_safe_user_path};
-use crate::sysproxy::{read_windows_proxy_status, WindowsProxyStatus};
+use crate::sysproxy::{read_windows_proxy_status_raw, WindowsProxyStatus};
 
 pub fn open_in_explorer(raw_path: &str) -> Result<(), String> {
     let safe_path = validate_safe_user_path(raw_path)?;
@@ -229,7 +229,7 @@ pub fn encode_powershell_command(script: &str) -> String {
 /// succeeds without TUN mode. NEVER touches `~/.gemini` directly.
 pub fn launch_agy_login() -> Result<(), String> {
     let agy_bin = resolve_official_agy_binary()?;
-    let proxy = read_windows_proxy_status();
+    let proxy = read_windows_proxy_status_raw();
 
     #[cfg(windows)]
     {
@@ -302,11 +302,15 @@ pub fn resolve_official_agy_binary() -> Result<PathBuf, String> {
         if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
             let trimmed = local_app.trim();
             if !trimmed.is_empty() {
-                candidates.push(PathBuf::from(trimmed).join("agy").join("bin").join("agy.exe"));
+                let local_base = PathBuf::from(trimmed);
+                candidates.push(local_base.join("agy").join("bin").join("agy.exe"));
+                candidates.push(local_base.join("Programs").join("agy").join("agy.exe"));
             }
         }
         if let Some(home) = user_home_dir() {
-            candidates.push(home.join("AppData").join("Local").join("agy").join("bin").join("agy.exe"));
+            let local_base = home.join("AppData").join("Local");
+            candidates.push(local_base.join("agy").join("bin").join("agy.exe"));
+            candidates.push(local_base.join("Programs").join("agy").join("agy.exe"));
             candidates.push(home.join(".local").join("bin").join("agy.exe"));
         }
         for cand in candidates {
@@ -314,7 +318,7 @@ pub fn resolve_official_agy_binary() -> Result<PathBuf, String> {
                 return Ok(cand);
             }
         }
-        Err("Official `agy.exe` binary not found in PATH or %LOCALAPPDATA%\\agy\\bin\\agy.exe.".to_string())
+        Err("Official `agy.exe` binary not found in PATH, %LOCALAPPDATA%\\agy\\bin\\agy.exe, or %LOCALAPPDATA%\\Programs\\agy\\agy.exe.".to_string())
     }
     #[cfg(not(windows))]
     {

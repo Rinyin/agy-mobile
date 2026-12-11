@@ -55,25 +55,23 @@ impl TrayState {
 
 pub fn format_tray_status(running_count: u32, pending_permissions: u32) -> String {
     match (running_count, pending_permissions) {
-        (0, 0) => "Idle".to_string(),
-        (r, 0) => format!("{r} Running"),
-        (0, 1) => "1 Pending Approval".to_string(),
-        (0, p) => format!("{p} Pending Approvals"),
-        (r, 1) => format!("{r} Running · 1 Pending Approval"),
-        (r, p) => format!("{r} Running · {p} Pending Approvals"),
+        (0, 0) => "空闲".to_string(),
+        (r, 0) => format!("{r} 个会话运行中"),
+        (0, p) => format!("{p} 项待审批"),
+        (r, p) => format!("{r} 个会话运行中 · {p} 项待审批"),
     }
 }
 
 pub fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
-    let show_hide = MenuItem::with_id(app, MENU_SHOW_HIDE, "Show / Hide Tern", true, None::<&str>)
+    let show_hide = MenuItem::with_id(app, MENU_SHOW_HIDE, "显示 / 隐藏 Tern", true, None::<&str>)
         .map_err(|e| format!("Tray show/hide item: {e}"))?;
-    let status_item = MenuItem::with_id(app, MENU_STATUS, "Idle", false, None::<&str>)
+    let status_item = MenuItem::with_id(app, MENU_STATUS, "空闲", false, None::<&str>)
         .map_err(|e| format!("Tray status item: {e}"))?;
     let sep1 = PredefinedMenuItem::separator(app).map_err(|e| format!("Tray sep1: {e}"))?;
-    let open_pairing = MenuItem::with_id(app, MENU_PAIRING, "Open Local Pairing QR", true, None::<&str>)
+    let open_pairing = MenuItem::with_id(app, MENU_PAIRING, "打开本地配对二维码", true, None::<&str>)
         .map_err(|e| format!("Tray pairing item: {e}"))?;
     let sep2 = PredefinedMenuItem::separator(app).map_err(|e| format!("Tray sep2: {e}"))?;
-    let quit = MenuItem::with_id(app, MENU_QUIT, "Quit Tern", true, None::<&str>)
+    let quit = MenuItem::with_id(app, MENU_QUIT, "退出 Tern", true, None::<&str>)
         .map_err(|e| format!("Tray quit item: {e}"))?;
 
     let menu = MenuBuilder::new(app)
@@ -86,7 +84,7 @@ pub fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
 
     let tray = TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
-        .tooltip("Tern — Idle")
+        .tooltip("Tern — 空闲")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
@@ -152,11 +150,11 @@ mod tests {
 
     #[test]
     fn formats_tray_badge_labels_cleanly() {
-        assert_eq!(format_tray_status(0, 0), "Idle");
-        assert_eq!(format_tray_status(2, 0), "2 Running");
-        assert_eq!(format_tray_status(0, 1), "1 Pending Approval");
-        assert_eq!(format_tray_status(0, 3), "3 Pending Approvals");
-        assert_eq!(format_tray_status(2, 1), "2 Running · 1 Pending Approval");
-        assert_eq!(format_tray_status(4, 2), "4 Running · 2 Pending Approvals");
+        assert_eq!(format_tray_status(0, 0), "空闲");
+        assert_eq!(format_tray_status(2, 0), "2 个会话运行中");
+        assert_eq!(format_tray_status(0, 1), "1 项待审批");
+        assert_eq!(format_tray_status(0, 3), "3 项待审批");
+        assert_eq!(format_tray_status(2, 1), "2 个会话运行中 · 1 项待审批");
+        assert_eq!(format_tray_status(4, 2), "4 个会话运行中 · 2 项待审批");
     }
 }
