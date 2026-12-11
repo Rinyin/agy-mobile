@@ -82,6 +82,39 @@ object SyntaxHighlighter {
         }
     }
 
+    const val MAX_SYNC_HIGHLIGHT_CHARS = 20_000
+    private const val HIGHLIGHT_CACHE_MAX_ENTRIES = 128
+    private const val HIGHLIGHT_CACHE_MAX_TOTAL_CHARS = 512_000
+
+    private data class HighlightCacheKey(
+        val code: String,
+        val language: String,
+        val keyword: Long,
+        val string: Long,
+        val comment: Long,
+        val number: Long,
+        val type: Long,
+        val annotation: Long,
+        val defaultText: Long
+    )
+
+    private val cacheLock = Any()
+    private var cachedTotalChars = 0
+    private val highlightCache = LinkedHashMap<HighlightCacheKey, AnnotatedString>(
+        HIGHLIGHT_CACHE_MAX_ENTRIES + 1,
+        0.75f,
+        true
+    )
+
+    internal fun cacheSizeForTest(): Int = synchronized(cacheLock) { highlightCache.size }
+
+    internal fun clearCacheForTest() {
+        synchronized(cacheLock) {
+            highlightCache.clear()
+            cachedTotalChars = 0
+        }
+    }
+
     fun highlight(
         code: String,
         language: String,
@@ -89,7 +122,48 @@ object SyntaxHighlighter {
         defaultTextColor: Color
     ): AnnotatedString {
         if (code.isEmpty()) return AnnotatedString("")
+        if (code.length > MAX_SYNC_HIGHLIGHT_CHARS) return AnnotatedString(code)
         val lang = language.trim().lowercase()
+        val cacheKey = HighlightCacheKey(
+            code = code,
+            language = lang,
+            keyword = colors.syntaxKeyword.value.toLong(),
+            string = colors.syntaxString.value.toLong(),
+            comment = colors.syntaxComment.value.toLong(),
+            number = colors.syntaxNumber.value.toLong(),
+            type = colors.syntaxType.value.toLong(),
+            annotation = colors.syntaxAnnotation.value.toLong(),
+            defaultText = defaultTextColor.value.toLong()
+        )
+        synchronized(cacheLock) {
+            highlightCache[cacheKey]?.let { return it }
+        }
+        val computed = computeHighlighted(code, lang, colors, defaultTextColor)
+        synchronized(cacheLock) {
+            val previous = highlightCache.put(cacheKey, computed)
+            if (previous == null) {
+                cachedTotalChars += code.length
+            }
+            val iterator = highlightCache.entries.iterator()
+            while (
+                (highlightCache.size > HIGHLIGHT_CACHE_MAX_ENTRIES ||
+                    cachedTotalChars > HIGHLIGHT_CACHE_MAX_TOTAL_CHARS) &&
+                iterator.hasNext()
+            ) {
+                val eldest = iterator.next()
+                cachedTotalChars = (cachedTotalChars - eldest.key.code.length).coerceAtLeast(0)
+                iterator.remove()
+            }
+        }
+        return computed
+    }
+
+    private fun computeHighlighted(
+        code: String,
+        lang: String,
+        colors: AgySemanticColors,
+        defaultTextColor: Color
+    ): AnnotatedString {
         val supportsHashComment = lang in hashCommentLangs || lang.isEmpty()
         val supportsSqlComment = lang in sqlCommentLangs
         val isJson = lang == "json" || lang == "jsonl"

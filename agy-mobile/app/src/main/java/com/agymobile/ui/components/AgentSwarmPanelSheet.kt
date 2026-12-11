@@ -495,11 +495,11 @@ private fun AgentOverviewTab(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            items(
+            itemsIndexed(
                 items = swarm.threads,
-                key = { t -> "thread_${t.id.ifBlank { t.title }}" },
-                contentType = { "swarm_thread" }
-            ) { thread ->
+                key = { idx, t -> "thread_${idx}_${t.id.ifBlank { t.title }}" },
+                contentType = { _, _ -> "swarm_thread" }
+            ) { _, thread ->
                 SwarmThreadCard(thread = thread)
             }
         }
@@ -515,7 +515,7 @@ private fun AgentOverviewTab(
             }
             itemsIndexed(
                 items = swarm.members,
-                key = { idx, m -> "member_${m.name.ifBlank { idx.toString() }}_${m.conversationId.trim()}" },
+                key = { idx, m -> "member_${idx}_${m.name}_${m.conversationId.trim()}" },
                 contentType = { _, _ -> "swarm_member" }
             ) { _, member ->
                 val cleanConversationId = member.conversationId.trim()
@@ -623,7 +623,7 @@ private fun SwarmMemberCard(
         "waiting" -> agyColors.online to "等待中"
         "completed", "done", "success" -> agyColors.online to "已完成"
         "stopped" -> agyColors.warning to "已停止"
-        "killed" -> agyColors.offline to "已结束"
+        "killed" -> agyColors.offline to "已终止"
         else -> agyColors.offline to member.state.ifBlank { "未知" }
     }
 
@@ -917,11 +917,11 @@ private fun SwarmBoardTab(
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            items(
+            itemsIndexed(
                 items = messages,
-                key = { msg -> "board_${msg.seq}_${msg.agent}_${msg.time}" },
-                contentType = { "board_msg" }
-            ) { msg ->
+                key = { idx, msg -> "board_${idx}_${msg.seq}_${msg.agent}_${msg.time}" },
+                contentType = { _, _ -> "board_msg" }
+            ) { _, msg ->
                 SwarmBoardMessageCard(message = msg)
             }
             item(key = "board_bottom_pad", contentType = "spacer") {

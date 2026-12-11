@@ -1,6 +1,10 @@
 package com.agymobile
 
 import android.app.Application
+import coil.ImageLoader
+import coil.ImageLoaderFactory
+import com.agymobile.data.local.ComposerDraftStore
+import com.agymobile.data.local.SharedPrefsComposerDraftStore
 import com.agymobile.data.remote.BridgeRestClient
 import com.agymobile.data.repository.AgyRepository
 import com.agymobile.data.repository.AgyRepositoryContract
@@ -11,7 +15,7 @@ import java.net.Proxy
 /**
  * Application entry point holding the lightweight manual DI graph.
  */
-class AgyMobileApplication : Application() {
+class AgyMobileApplication : Application(), ImageLoaderFactory {
 
     lateinit var container: AppContainer
         private set
@@ -21,6 +25,10 @@ class AgyMobileApplication : Application() {
         NotificationHelper.ensureChannels(this)
         container = AppContainer(this)
     }
+
+    override fun newImageLoader(): ImageLoader = ImageLoader.Builder(this)
+        .okHttpClient { container.directHttpClient }
+        .build()
 }
 
 /**
@@ -37,4 +45,6 @@ class AppContainer(application: Application) {
         application = application,
         baseHttpClient = directHttpClient
     )
+
+    val composerDraftStore: ComposerDraftStore = SharedPrefsComposerDraftStore.create(application)
 }

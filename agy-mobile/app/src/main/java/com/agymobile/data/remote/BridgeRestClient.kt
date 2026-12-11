@@ -19,6 +19,9 @@ import com.agymobile.model.CheckpointListResponse
 import com.agymobile.model.CheckpointRestoreResponse
 import com.agymobile.model.CreateSessionRequest
 import com.agymobile.model.CreateSessionResponse
+import com.agymobile.model.CreateWorktreeRequest
+import com.agymobile.model.CreateWorktreeResponse
+import com.agymobile.model.DiagnosticsSnapshot
 import com.agymobile.model.EventEnvelope
 import com.agymobile.model.EventsListResponse
 import com.agymobile.model.FileContentResponse
@@ -40,6 +43,8 @@ import com.agymobile.model.GitPathsStatusResponse
 import com.agymobile.model.GitShowResponse
 import com.agymobile.model.GitStatusResponse
 import com.agymobile.model.InstallPluginRequest
+import com.agymobile.model.MarkSessionReadRequest
+import com.agymobile.model.MarkSessionReadResponse
 import com.agymobile.model.McpListResponse
 import com.agymobile.model.PatchSessionConfigRequest
 import com.agymobile.model.PatchSessionMetaRequest
@@ -67,17 +72,22 @@ import com.agymobile.model.ServerInfo
 import com.agymobile.model.SessionActivityResponse
 import com.agymobile.model.SessionBranchesResponse
 import com.agymobile.model.SessionCommandsResponse
+import com.agymobile.model.SessionExportResponse
 import com.agymobile.model.SessionSearchResponse
 import com.agymobile.model.SessionSummary
 import com.agymobile.model.SessionsListResponse
 import com.agymobile.model.SlashCommandItem
 import com.agymobile.model.SystemPermissionsStatus
 import com.agymobile.model.UpdateProxyRequest
+import com.agymobile.model.WorktreesListResponse
 import com.agymobile.model.isUnsupportedEndpoint
 import com.agymobile.state.PROJECT_FILTER_NONE
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -238,7 +248,8 @@ class BridgeRestClient(
         val normalizedRequest = request.copy(
             projectId = normalizeSessionProjectId(request.projectId),
             model = request.model?.trim()?.ifBlank { null },
-            thinkingLevel = request.thinkingLevel?.trim()?.ifBlank { null }
+            thinkingLevel = request.thinkingLevel?.trim()?.ifBlank { null },
+            worktreePath = request.worktreePath?.trim()?.ifBlank { null }
         )
         val payload = AgyJson.encodeToString(CreateSessionRequest.serializer(), normalizedRequest)
         val body = executeJsonRequest(
@@ -1348,6 +1359,158 @@ class BridgeRestClient(
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Wave 1 Additive Read Cursor, Export, Diagnostics & Git Worktrees
+    // -------------------------------------------------------------------------
+
+    suspend fun markSessionRead(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+        seq: Long? = null
+    ): BridgeOptionalResult<MarkSessionReadResponse> = executeOptional {
+        val url = buildUrl(baseUrl, "api", "v1", "sessions", sessionId, "read")
+        val payload = AgyJson.encodeToString(
+            MarkSessionReadRequest.serializer(),
+            MarkSessionReadRequest(seq = seq?.takeIf { it > 0L })
+        )
+        val body = executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build()
+        )
+        if (body.isBlank()) {
+            MarkSessionReadResponse(sessionId = sessionId, lastReadSeq = seq ?: 0L)
+        } else {
+            AgyJson.decodeFromString(MarkSessionReadResponse.serializer(), body)
+        }
+    }
+
+    suspend fun exportSession(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+        format: String = "markdown"
+    ): BridgeOptionalResult<SessionExportResponse> = executeOptional {
+        val normalizedFormat = format.trim().lowercase().ifBlank { "markdown" }
+        val url = buildUrl(baseUrl, "api", "v1", "sessions", sessionId, "export") {
+            addQueryParameter("format", normalizedFormat)
+        }
+        val accept = if (normalizedFormat == "json") {
+            "application/json"
+        } else {
+            "text/markdown, text/plain, */*"
+        }
+        val request = Request.Builder()
+            .url(url)
+            .get()
+            .header("Authorization", "Bearer $token")
+            .header("Accept", accept)
+            .build()
+        withContext(Dispatchers.IO) {
+            val response = try {
+                client.newCall(request).execute()
+            } catch (e: IOException) {
+                throw IOException("网络连接失败：${e.message}", e)
+            }
+            response.use { resp ->
+                val rawBody = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    throw parseApiError(resp.code, rawBody)
+                }
+                val disposition = resp.header("Content-Disposition").orEmpty()
+                val filename = Regex("""filename="?([^";]+)"?""", RegexOption.IGNORE_CASE)
+                    .find(disposition)
+                    ?.groupValues
+                    ?.getOrNull(1)
+                    ?.trim()
+                    .orEmpty()
+                SessionExportResponse(
+                    sessionId = sessionId,
+                    format = normalizedFormat,
+                    content = rawBody,
+                    contentType = resp.header("Content-Type").orEmpty(),
+                    filename = filename
+                )
+            }
+        }
+    }
+
+    suspend fun getDiagnostics(
+        baseUrl: String,
+        token: String
+    ): BridgeOptionalResult<DiagnosticsSnapshot> = executeOptional {
+        val url = buildUrl(baseUrl, "api", "v1", "diagnostics")
+        val body = executeJsonRequest(
+            Request.Builder().url(url).get().bearer(token).build()
+        )
+        if (body.isBlank()) {
+            DiagnosticsSnapshot()
+        } else {
+            AgyJson.decodeFromString(DiagnosticsSnapshot.serializer(), body)
+        }
+    }
+
+    suspend fun listWorktrees(
+        baseUrl: String,
+        token: String,
+        projectId: String
+    ): BridgeOptionalResult<WorktreesListResponse> = executeOptional {
+        val url = buildUrl(baseUrl, "api", "v1", "projects", projectId, "worktrees")
+        val body = executeJsonRequest(
+            Request.Builder().url(url).get().bearer(token).build()
+        )
+        if (body.isBlank()) {
+            WorktreesListResponse(projectId = projectId)
+        } else {
+            AgyJson.decodeFromString(WorktreesListResponse.serializer(), body)
+        }
+    }
+
+    suspend fun createWorktree(
+        baseUrl: String,
+        token: String,
+        projectId: String,
+        request: CreateWorktreeRequest
+    ): BridgeOptionalResult<CreateWorktreeResponse> = executeOptional {
+        val url = buildUrl(baseUrl, "api", "v1", "projects", projectId, "worktrees")
+        val payload = AgyJson.encodeToString(CreateWorktreeRequest.serializer(), request)
+        val body = executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .bearer(token)
+                .build()
+        )
+        AgyJson.decodeFromString(CreateWorktreeResponse.serializer(), body)
+    }
+
+    suspend fun deleteWorktree(
+        baseUrl: String,
+        token: String,
+        projectId: String,
+        path: String,
+        force: Boolean = false,
+        deleteBranch: Boolean = false
+    ): BridgeOptionalResult<Unit> = executeOptional {
+        val cleanPath = path.trim()
+        require(cleanPath.isNotEmpty()) { "worktree 路径不能为空" }
+        val url = buildUrl(baseUrl, "api", "v1", "projects", projectId, "worktrees") {
+            addQueryParameter("path", cleanPath)
+            if (force) addQueryParameter("force", "true")
+            if (deleteBranch) addQueryParameter("delete_branch", "true")
+        }
+        executeJsonRequest(
+            Request.Builder()
+                .url(url)
+                .delete()
+                .bearer(token)
+                .build()
+        )
+    }
+
     private suspend inline fun <T> executeOptional(
         crossinline block: suspend () -> T
     ): BridgeOptionalResult<T> = try {
@@ -1382,6 +1545,14 @@ class BridgeRestClient(
         val parsed = runCatching {
             AgyJson.decodeFromString(ApiErrorEnvelope.serializer(), rawBody).error
         }.getOrNull()
+        val flatObj = if (parsed == null) {
+            runCatching { AgyJson.decodeFromString(JsonObject.serializer(), rawBody) }.getOrNull()
+        } else {
+            null
+        }
+        val flatCode = (flatObj?.get("code") as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        val flatMessage = (flatObj?.get("error") as? JsonPrimitive)?.contentOrNull?.trim()
+            ?: (flatObj?.get("message") as? JsonPrimitive)?.contentOrNull?.trim()
 
         val fallbackCode = when (httpStatus) {
             401, 403 -> ApiErrorCode.UNAUTHORIZED
@@ -1389,8 +1560,11 @@ class BridgeRestClient(
             409 -> ApiErrorCode.SESSION_BUSY
             else -> ApiErrorCode.INTERNAL_ERROR
         }
-        val code = parsed?.code?.ifBlank { fallbackCode } ?: fallbackCode
+        val code = parsed?.code?.ifBlank { null }
+            ?: flatCode.ifBlank { null }
+            ?: fallbackCode
         val message = parsed?.message?.ifBlank { null }
+            ?: flatMessage?.ifBlank { null }
             ?: rawBody.takeIf { it.isNotBlank() && it.length < 300 }
             ?: "HTTP $httpStatus ($code)"
         return BridgeApiException(httpStatus = httpStatus, errorCode = code, message = message)

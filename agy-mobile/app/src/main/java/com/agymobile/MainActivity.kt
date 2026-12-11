@@ -14,13 +14,18 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: AgyMainViewModel by viewModels {
         val app = application as AgyMobileApplication
-        AgyMainViewModel.provideFactory(app.container.repository)
+        AgyMainViewModel.provideFactory(
+            repository = app.container.repository,
+            draftStore = app.container.composerDraftStore
+        )
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        handleIncomingIntent(intent)
+        if (savedInstanceState == null) {
+            handleIncomingIntent(intent)
+        }
         setContent {
             AgyMobileApp(viewModel = viewModel)
         }
@@ -34,11 +39,13 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
 
         val extraReqId = intent.getStringExtra(AgyIntentExtras.EXTRA_PERMISSION_REQ_ID)
         if (!extraReqId.isNullOrBlank()) {
             val serverId = intent.getStringExtra(AgyIntentExtras.EXTRA_SERVER_ID)
             val sessionId = intent.getStringExtra(AgyIntentExtras.EXTRA_SESSION_ID)
+            clearConsumedIntentPayload(intent)
             viewModel.openPermissionById(
                 reqId = extraReqId,
                 serverId = serverId,
@@ -50,6 +57,7 @@ class MainActivity : ComponentActivity() {
         val extraSessionId = intent.getStringExtra(AgyIntentExtras.EXTRA_SESSION_ID)
         if (!extraSessionId.isNullOrBlank()) {
             val serverId = intent.getStringExtra(AgyIntentExtras.EXTRA_SERVER_ID)
+            clearConsumedIntentPayload(intent)
             viewModel.openSession(serverId = serverId, sessionId = extraSessionId)
             return
         }
@@ -57,6 +65,7 @@ class MainActivity : ComponentActivity() {
         val data = intent.data ?: return
         when (data.scheme?.lowercase()) {
             "agybridge" -> {
+                clearConsumedIntentPayload(intent)
                 viewModel.pairFromUri(data.toString())
             }
             "agymobile" -> {
@@ -64,6 +73,7 @@ class MainActivity : ComponentActivity() {
                     val reqId = data.lastPathSegment
                     val serverId = data.getQueryParameter("server_id")
                     val sessionId = data.getQueryParameter("session_id")
+                    clearConsumedIntentPayload(intent)
                     if (!reqId.isNullOrBlank()) {
                         viewModel.openPermissionById(
                             reqId = reqId,
@@ -74,5 +84,12 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    private fun clearConsumedIntentPayload(intent: Intent) {
+        intent.removeExtra(AgyIntentExtras.EXTRA_PERMISSION_REQ_ID)
+        intent.removeExtra(AgyIntentExtras.EXTRA_SERVER_ID)
+        intent.removeExtra(AgyIntentExtras.EXTRA_SESSION_ID)
+        intent.data = null
     }
 }

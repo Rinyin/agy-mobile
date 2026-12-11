@@ -45,7 +45,7 @@ import com.agymobile.model.SessionSummary
 import com.agymobile.state.PROJECT_FILTER_NONE
 import com.agymobile.ui.theme.AgyTheme
 
-const val NO_PROJECT_DISPLAY_LABEL = "无项目 / No Project"
+const val NO_PROJECT_DISPLAY_LABEL = "无项目"
 
 /**
  * Resolved workspace target displayed on the composer project selector pill and matched
@@ -324,7 +324,8 @@ fun ProjectSelectorBottomSheet(
 
                 items(
                     items = projects,
-                    key = { it.id }
+                    key = { it.id },
+                    contentType = { "project_option" }
                 ) { project ->
                     ProjectSelectorOptionRow(
                         title = project.name.ifBlank { project.id },
@@ -338,9 +339,9 @@ fun ProjectSelectorBottomSheet(
                 }
 
                 if (projects.isEmpty()) {
-                    item(key = "empty_projects_hint") {
+                    item(key = "empty_projects_hint", contentType = "empty_hint") {
                         Text(
-                            text = "当前服务器尚未配置白名单项目，可直接以「无项目 / No Project」开始对话。",
+                            text = "当前服务器尚未配置白名单项目，可直接以「无项目」开始对话。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)

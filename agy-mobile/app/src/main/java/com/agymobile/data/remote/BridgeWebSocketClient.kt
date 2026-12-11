@@ -1,8 +1,11 @@
 package com.agymobile.data.remote
 
+import android.util.Log
+import com.agymobile.BuildConfig
 import com.agymobile.model.AgyJson
 import com.agymobile.model.ConnectionState
 import com.agymobile.model.EventEnvelope
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -17,6 +20,7 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -28,19 +32,28 @@ import java.net.Proxy
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.roundToLong
 
 /**
  * Exponential backoff policy strictly following DESIGN_SPEC Section 7.3:
- * 1s -> 2s -> 4s -> 8s -> 30s (capped at 30s).
+ * 1s -> 2s -> 4s -> 8s -> 30s (capped at 30s) with optional symmetric jitter (default ±20%).
  */
 class ExponentialBackoffPolicy(
-    private val scheduleMs: List<Long> = DEFAULT_SCHEDULE_MS
+    private val scheduleMs: List<Long> = DEFAULT_SCHEDULE_MS,
+    private val jitterFraction: Double = DEFAULT_JITTER_FRACTION,
+    private val randomProvider: () -> Double = { Math.random() }
 ) {
     private val attemptCounter = AtomicInteger(0)
 
     fun nextDelayMs(): Long {
         val idx = attemptCounter.getAndIncrement()
-        return scheduleMs[idx.coerceAtMost(scheduleMs.lastIndex)]
+        val base = scheduleMs[idx.coerceAtMost(scheduleMs.lastIndex)]
+        val safeJitter = jitterFraction.coerceIn(0.0, 1.0)
+        if (safeJitter == 0.0) return base
+        val sample = randomProvider().coerceIn(0.0, 1.0)
+        val multiplier = 1.0 + (sample * 2.0 - 1.0) * safeJitter
+        return (base * multiplier).roundToLong().coerceAtLeast(1L)
     }
 
     fun peekDelayMs(attemptIndex: Int): Long {
@@ -55,6 +68,7 @@ class ExponentialBackoffPolicy(
     fun currentAttempt(): Int = attemptCounter.get()
 
     companion object {
+        const val DEFAULT_JITTER_FRACTION = 0.20
         val DEFAULT_SCHEDULE_MS = listOf(1_000L, 2_000L, 4_000L, 8_000L, 30_000L)
     }
 }
@@ -73,7 +87,8 @@ class BridgeWebSocketClient(
     private val scope: CoroutineScope,
     baseHttpClient: OkHttpClient = BridgeRestClient.defaultHttpClient(),
     private val backoff: ExponentialBackoffPolicy = ExponentialBackoffPolicy(),
-    pingIntervalSeconds: Long = 20L
+    pingIntervalSeconds: Long = 20L,
+    private val onTokenRotated: (() -> Unit)? = null
 ) {
     internal val wsClient: OkHttpClient = baseHttpClient.newBuilder()
         .proxy(Proxy.NO_PROXY)
@@ -96,6 +111,13 @@ class BridgeWebSocketClient(
 
     private val started = AtomicBoolean(false)
     private val generation = AtomicInteger(0)
+    private val generationCancelSignal = AtomicReference(CompletableDeferred<Unit>())
+
+    private fun rotateGenerationCancelSignal(): CompletableDeferred<Unit> {
+        val fresh = CompletableDeferred<Unit>()
+        generationCancelSignal.getAndSet(fresh).complete(Unit)
+        return fresh
+    }
 
     @Volatile
     private var activeSocket: WebSocket? = null
@@ -136,10 +158,23 @@ class BridgeWebSocketClient(
     fun stop() {
         started.set(false)
         generation.incrementAndGet()
+        rotateGenerationCancelSignal()
         reconnectJob?.cancel()
         reconnectJob = null
         closeSocketQuietly()
         _connectionState.value = ConnectionState.DISCONNECTED
+    }
+
+    @Synchronized
+    private fun haltForTokenRotation(socketGen: Int): Boolean {
+        if (!generation.compareAndSet(socketGen, socketGen + 1)) return false
+        started.set(false)
+        rotateGenerationCancelSignal()
+        reconnectJob?.cancel()
+        reconnectJob = null
+        activeSocket = null
+        _connectionState.value = ConnectionState.AUTH_ERROR
+        return true
     }
 
     @Synchronized
@@ -151,6 +186,7 @@ class BridgeWebSocketClient(
             if (!generation.compareAndSet(replaceGeneration, replaceGeneration + 1)) return
             replaceGeneration + 1
         }
+        val currentCancelSignal = rotateGenerationCancelSignal()
         reconnectJob?.cancel()
 
         reconnectJob = scope.launch {
@@ -169,7 +205,13 @@ class BridgeWebSocketClient(
 
             val afterSeq = runCatching { lastAckedSeqProvider() }.getOrDefault(0L)
             if (!isActive || !started.get() || generation.get() != currentGen) return@launch
-            val request = buildWebSocketRequest(baseUrl = baseUrl, token = token, afterSeq = afterSeq)
+            val request = runCatching {
+                buildWebSocketRequest(baseUrl = baseUrl, token = token, afterSeq = afterSeq)
+            }.getOrElse { err ->
+                Log.w(TAG, "Failed to build WebSocket request for server $serverId: ${err.message}")
+                _connectionState.value = ConnectionState.UNREACHABLE
+                return@launch
+            }
 
             synchronized(this@BridgeWebSocketClient) {
                 if (!isActive || !started.get() || generation.get() != currentGen) return@synchronized
@@ -179,12 +221,17 @@ class BridgeWebSocketClient(
                     ConnectionState.RECONNECTING
                 }
                 closeSocketQuietly()
-                activeSocket = wsClient.newWebSocket(request, createListener(currentGen))
+                activeSocket = wsClient.newWebSocket(request, createListener(currentGen, currentCancelSignal))
             }
         }
     }
 
-    private fun createListener(socketGen: Int): WebSocketListener = object : WebSocketListener() {
+    private fun createListener(
+        socketGen: Int,
+        cancelSignal: CompletableDeferred<Unit>
+    ): WebSocketListener = object : WebSocketListener() {
+        private val sawTokenRotatedClose = AtomicBoolean(false)
+
         override fun onOpen(webSocket: WebSocket, response: Response) {
             if (generation.get() != socketGen) {
                 webSocket.close(1000, "superseded")
@@ -198,9 +245,14 @@ class BridgeWebSocketClient(
             if (generation.get() != socketGen) return
             val envelope = runCatching {
                 AgyJson.decodeFromString(EventEnvelope.serializer(), text)
+            }.onFailure { err ->
+                if (BuildConfig.DEBUG) {
+                    Log.w(TAG, "Ignoring malformed WS frame for server $serverId: ${err.message}")
+                }
             }.getOrNull() ?: return
             val event = IncomingEvent(socketGen, envelope)
-            if (incoming.trySend(event).isFailure && !waitForConsumer(event)) {
+            if (incoming.trySend(event).isFailure && !waitForConsumer(event, cancelSignal)) {
+                if (!started.get() || generation.get() != socketGen) return
                 // Invalidate these queued frames before accepting another socket. The bridge
                 // will replay them, including the rejected frame, from the committed cursor.
                 connectInternal(immediate = false, replaceGeneration = socketGen)
@@ -209,11 +261,20 @@ class BridgeWebSocketClient(
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            if (code == CLOSE_CODE_TOKEN_ROTATED) {
+                sawTokenRotatedClose.set(true)
+            }
             webSocket.close(1000, null)
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
             if (generation.get() != socketGen) return
+            if (code == CLOSE_CODE_TOKEN_ROTATED || sawTokenRotatedClose.get()) {
+                if (haltForTokenRotation(socketGen)) {
+                    onTokenRotated?.invoke()
+                }
+                return
+            }
             if (started.get()) {
                 connectInternal(immediate = false, replaceGeneration = socketGen)
             } else {
@@ -223,6 +284,12 @@ class BridgeWebSocketClient(
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             if (generation.get() != socketGen) return
+            if (sawTokenRotatedClose.get()) {
+                if (haltForTokenRotation(socketGen)) {
+                    onTokenRotated?.invoke()
+                }
+                return
+            }
             val statusCode = response?.code
             if (statusCode == 401 || statusCode == 403) {
                 _connectionState.value = ConnectionState.AUTH_ERROR
@@ -236,10 +303,21 @@ class BridgeWebSocketClient(
         }
     }
 
-    private fun waitForConsumer(event: IncomingEvent): Boolean = runBlocking {
-        // Backpressure the socket reader during bursts, but give up on a stalled consumer
-        // so a fresh connection can replay the remaining bytes from the durable cursor.
-        withTimeoutOrNull(1_000L) { incoming.send(event) } != null
+    private fun waitForConsumer(
+        event: IncomingEvent,
+        cancelSignal: CompletableDeferred<Unit>
+    ): Boolean = runBlocking {
+        if (!started.get() || generation.get() != event.generation || cancelSignal.isCompleted) {
+            return@runBlocking false
+        }
+        // Backpressure the socket reader during bursts, aborting immediately on stop()/reconnect
+        // or after 1s on a stalled consumer so a fresh connection can replay from the durable cursor.
+        withTimeoutOrNull(1_000L) {
+            select<Boolean> {
+                cancelSignal.onAwait { false }
+                incoming.onSend(event) { true }
+            }
+        } == true
     }
 
     private fun closeSocketQuietly() {
@@ -249,6 +327,9 @@ class BridgeWebSocketClient(
     }
 
     companion object {
+        private const val TAG = "BridgeWebSocketClient"
+        const val CLOSE_CODE_TOKEN_ROTATED = 4401
+
         /**
          * Builds the WebSocket upgrade request pointing at `/api/v1/ws?after_seq=<afterSeq>`
          * with Bearer authorization header.

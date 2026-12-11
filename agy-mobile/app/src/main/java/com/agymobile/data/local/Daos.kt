@@ -27,6 +27,12 @@ interface ServerDao {
     @Query("UPDATE servers SET last_acked_seq = :seq WHERE id = :serverId AND last_acked_seq < :seq")
     suspend fun advanceLastAckedSeq(serverId: String, seq: Long)
 
+    @Query("UPDATE servers SET last_acked_seq = :seq WHERE id = :serverId")
+    suspend fun setLastAckedSeq(serverId: String, seq: Long)
+
+    @Query("UPDATE servers SET auth_status = :authStatus, agy_ready = :agyReady WHERE id = :serverId")
+    suspend fun updateAuthStatus(serverId: String, authStatus: String, agyReady: Boolean)
+
     @Query("SELECT last_acked_seq FROM servers WHERE id = :serverId LIMIT 1")
     suspend fun getLastAckedSeq(serverId: String): Long?
 
@@ -269,7 +275,7 @@ interface SessionDao {
         }
     }
 
-    @Query("SELECT COUNT(*) FROM sessions WHERE status IN ('running', 'waiting_permission')")
+    @Query("SELECT COUNT(*) FROM sessions WHERE status IN ('running', 'waiting_permission', 'waiting-permission')")
     fun observeGlobalActiveTaskCount(): Flow<Int>
 
     @Query("SELECT COUNT(*) FROM sessions WHERE status = 'running'")
@@ -304,4 +310,28 @@ interface CachedEventDao {
 
     @Query("DELETE FROM cached_events WHERE server_id = :serverId")
     suspend fun deleteByServer(serverId: String)
+
+    @Query(
+        """
+        DELETE FROM cached_events
+        WHERE server_id = :serverId
+          AND session_id NOT IN (SELECT session_id FROM sessions WHERE server_id = :serverId)
+        """
+    )
+    suspend fun deleteOrphanedForServer(serverId: String)
+
+    @Query(
+        """
+        DELETE FROM cached_events
+        WHERE server_id = :serverId
+          AND session_id = :sessionId
+          AND seq NOT IN (
+              SELECT seq FROM cached_events
+              WHERE server_id = :serverId AND session_id = :sessionId
+              ORDER BY seq DESC
+              LIMIT :maxKeep
+          )
+        """
+    )
+    suspend fun trimSessionEvents(serverId: String, sessionId: String, maxKeep: Int)
 }

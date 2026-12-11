@@ -101,48 +101,56 @@ object NotificationHelper {
 
     const val MONITOR_NOTIFICATION_ID = 1001
 
+    @Volatile
+    private var channelsInitialized = false
+
     fun ensureChannels(context: Context) {
-        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (channelsInitialized) return
+        synchronized(this) {
+            if (channelsInitialized) return
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
-        val monitorChannel = NotificationChannel(
-            PermissionNotificationPolicy.CHANNEL_MONITOR,
-            context.getString(R.string.channel_monitor_name),
-            NotificationManager.IMPORTANCE_LOW
-        ).apply {
-            description = context.getString(R.string.channel_monitor_desc)
-            setShowBadge(false)
+            val monitorChannel = NotificationChannel(
+                PermissionNotificationPolicy.CHANNEL_MONITOR,
+                context.getString(R.string.channel_monitor_name),
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = context.getString(R.string.channel_monitor_desc)
+                setShowBadge(false)
+            }
+
+            val lowPermChannel = NotificationChannel(
+                PermissionNotificationPolicy.CHANNEL_PERM_LOW,
+                context.getString(R.string.channel_perm_low_name),
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = context.getString(R.string.channel_perm_low_desc)
+                enableVibration(true)
+            }
+
+            val highPermChannel = NotificationChannel(
+                PermissionNotificationPolicy.CHANNEL_PERM_HIGH,
+                context.getString(R.string.channel_perm_high_name),
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = context.getString(R.string.channel_perm_high_desc)
+                enableVibration(true)
+                lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+            }
+
+            val doneChannel = NotificationChannel(
+                PermissionNotificationPolicy.CHANNEL_TASK_DONE,
+                context.getString(R.string.channel_task_done_name),
+                NotificationManager.IMPORTANCE_DEFAULT
+            ).apply {
+                description = context.getString(R.string.channel_task_done_desc)
+            }
+
+            manager.createNotificationChannels(
+                listOf(monitorChannel, lowPermChannel, highPermChannel, doneChannel)
+            )
+            channelsInitialized = true
         }
-
-        val lowPermChannel = NotificationChannel(
-            PermissionNotificationPolicy.CHANNEL_PERM_LOW,
-            context.getString(R.string.channel_perm_low_name),
-            NotificationManager.IMPORTANCE_HIGH
-        ).apply {
-            description = context.getString(R.string.channel_perm_low_desc)
-            enableVibration(true)
-        }
-
-        val highPermChannel = NotificationChannel(
-            PermissionNotificationPolicy.CHANNEL_PERM_HIGH,
-            context.getString(R.string.channel_perm_high_name),
-            NotificationManager.IMPORTANCE_HIGH
-        ).apply {
-            description = context.getString(R.string.channel_perm_high_desc)
-            enableVibration(true)
-            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
-        }
-
-        val doneChannel = NotificationChannel(
-            PermissionNotificationPolicy.CHANNEL_TASK_DONE,
-            context.getString(R.string.channel_task_done_name),
-            NotificationManager.IMPORTANCE_DEFAULT
-        ).apply {
-            description = context.getString(R.string.channel_task_done_desc)
-        }
-
-        manager.createNotificationChannels(
-            listOf(monitorChannel, lowPermChannel, highPermChannel, doneChannel)
-        )
     }
 
     fun buildMonitorNotification(
@@ -195,7 +203,8 @@ object NotificationHelper {
         ensureChannels(context)
 
         val plan = PermissionNotificationPolicy.plan(permission, hideLowRiskOnLockscreen)
-        val notifId = permissionNotificationId(permission.reqId)
+        val tag = permission.serverId.ifBlank { null }
+        val notifId = permissionNotificationId(permission.serverId, permission.reqId)
         val openReviewIntent = createOpenPermissionPendingIntent(context, permission, notifId)
 
         val publicFallback = NotificationCompat.Builder(context, plan.channelId)
@@ -242,7 +251,7 @@ object NotificationHelper {
             builder.addAction(0, "打开 App 审阅", openReviewIntent)
         }
 
-        NotificationManagerCompat.from(context).notify(notifId, builder.build())
+        NotificationManagerCompat.from(context).notify(tag, notifId, builder.build())
     }
 
     @SuppressLint("MissingPermission")
@@ -253,7 +262,8 @@ object NotificationHelper {
     ) {
         if (!canPostNotifications(context)) return
         ensureChannels(context)
-        val notifId = permissionNotificationId(permission.reqId)
+        val tag = permission.serverId.ifBlank { null }
+        val notifId = permissionNotificationId(permission.serverId, permission.reqId)
         val openReviewIntent = createOpenPermissionPendingIntent(context, permission, notifId)
 
         val notification = NotificationCompat.Builder(context, PermissionNotificationPolicy.CHANNEL_PERM_HIGH)
@@ -266,11 +276,17 @@ object NotificationHelper {
             .addAction(0, "打开 App 审阅", openReviewIntent)
             .build()
 
-        NotificationManagerCompat.from(context).notify(notifId, notification)
+        NotificationManagerCompat.from(context).notify(tag, notifId, notification)
     }
 
-    fun cancelPermissionNotification(context: Context, reqId: String) {
-        NotificationManagerCompat.from(context).cancel(permissionNotificationId(reqId))
+    fun cancelPermissionNotification(context: Context, reqId: String, serverId: String? = null) {
+        val manager = NotificationManagerCompat.from(context)
+        val tag = serverId?.ifBlank { null }
+        if (tag != null) {
+            manager.cancel(tag, permissionNotificationId(tag, reqId))
+        } else {
+            manager.cancel(permissionNotificationId(reqId))
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -290,7 +306,8 @@ object NotificationHelper {
             putExtra(AgyIntentExtras.EXTRA_SERVER_ID, serverId)
             putExtra(AgyIntentExtras.EXTRA_SESSION_ID, sessionId)
         }
-        val notifId = 50_000 + (sessionId.hashCode() and 0x7FFF)
+        val tag = serverId.ifBlank { null }
+        val notifId = taskCompletedNotificationId(serverId, sessionId)
         val pi = PendingIntent.getActivity(
             context,
             notifId,
@@ -308,11 +325,18 @@ object NotificationHelper {
             .setContentIntent(pi)
             .build()
 
-        NotificationManagerCompat.from(context).notify(notifId, notification)
+        NotificationManagerCompat.from(context).notify(tag, notifId, notification)
     }
 
     fun permissionNotificationId(reqId: String): Int =
         20_000 + (reqId.hashCode() and 0x7FFF)
+
+    fun permissionNotificationId(serverId: String, reqId: String): Int =
+        if (serverId.isBlank()) permissionNotificationId(reqId)
+        else 20_000 + ("$serverId::$reqId".hashCode() and 0x7FFF)
+
+    fun taskCompletedNotificationId(serverId: String, sessionId: String): Int =
+        50_000 + ("$serverId::$sessionId".hashCode() and 0x7FFF)
 
     private fun createOpenPermissionPendingIntent(
         context: Context,

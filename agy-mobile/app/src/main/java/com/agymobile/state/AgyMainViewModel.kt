@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.agymobile.data.local.ComposerDraftStore
 import com.agymobile.data.repository.AgyRepositoryContract
 import com.agymobile.data.repository.ChatEventAccumulator
 import com.agymobile.data.repository.RecentSessionConfigHelper
@@ -17,6 +18,7 @@ import com.agymobile.model.BridgeOptionalResult
 import com.agymobile.model.ChatItem
 import com.agymobile.model.ConnectionState
 import com.agymobile.model.FileMentionMatcher
+import com.agymobile.model.FormattedDiffContext
 import com.agymobile.model.GitCheckoutRequest
 import com.agymobile.model.GitCommitRequest
 import com.agymobile.model.GitDiscardRequest
@@ -31,9 +33,12 @@ import com.agymobile.model.SessionConfigOptions
 import com.agymobile.model.SessionStatus
 import com.agymobile.model.SlashCommandMatcher
 import com.agymobile.model.UpdateProxyRequest
+import com.agymobile.model.VirtualMentionKind
 import com.agymobile.ui.components.FileLinkResolution
 import com.agymobile.ui.components.FileLinkResolver
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -46,6 +51,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 /**
@@ -53,11 +59,18 @@ import java.util.UUID
  * Exposes a single immutable [uiState] stream and stable action methods for `android-ui`.
  */
 class AgyMainViewModel(
-    private val repository: AgyRepositoryContract
+    private val repository: AgyRepositoryContract,
+    private val draftStore: ComposerDraftStore? = null,
+    private val draftIoDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(AgyUiState())
     val uiState: StateFlow<AgyUiState> = _uiState.asStateFlow()
+
+    // Dedicated hot timeline stream collected directly inside ChatScreen so 40ms token frames
+    // do not recompose unrelated chrome in AgyMobileApp (drawer, top controls, bottom sheets).
+    private val _activeChatItems = MutableStateFlow<List<ChatItem>>(emptyList())
+    val activeChatItems: StateFlow<List<ChatItem>> = _activeChatItems.asStateFlow()
 
     private var projectsJob: Job? = null
     private var sessionsJob: Job? = null
@@ -89,6 +102,8 @@ class AgyMainViewModel(
     private var draftPrewarmJob: Job? = null
     private var mentionSearchJob: Job? = null
     private var drawerSearchJob: Job? = null
+    private var openPermissionJob: Job? = null
+    private var draftPersistJob: Job? = null
     private var mentionRequestAttempt = 0L
     private var drawerSearchAttempt = 0L
     private val inFlightThumbnailIds = mutableSetOf<String>()
@@ -103,12 +118,47 @@ class AgyMainViewModel(
     )
 
     private val draftsBySessionKey = mutableMapOf<String, SessionDraft>()
+    private val clearedDraftKeys = mutableSetOf<String>()
+    private val removedDraftServerPrefixes = mutableSetOf<String>()
 
     init {
+        hydratePersistedDrafts()
         observeGlobalState()
         viewModelScope.launch {
             repository.startMonitoringAllServers()
         }
+    }
+
+    private fun hydratePersistedDrafts() {
+        val store = draftStore ?: return
+        viewModelScope.launch {
+            val loaded = withContext(draftIoDispatcher) { store.loadAll() }
+            if (loaded.isEmpty()) return@launch
+            for ((key, text) in loaded) {
+                if (text.isEmpty() || key in clearedDraftKeys) continue
+                if (removedDraftServerPrefixes.any { key.startsWith(it) }) continue
+                val existing = draftsBySessionKey[key]
+                if (existing == null) {
+                    draftsBySessionKey[key] = SessionDraft(composerText = text)
+                } else if (existing.composerText.isEmpty()) {
+                    draftsBySessionKey[key] = existing.copy(composerText = text)
+                }
+            }
+            val activeKey = currentDraftKey()
+            if (activeKey != null && _uiState.value.composerText.isEmpty()) {
+                val restored = draftsBySessionKey[activeKey]?.composerText.orEmpty()
+                if (restored.isNotEmpty()) {
+                    _uiState.update { it.copy(composerText = restored) }
+                }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        draftPersistJob?.cancel()
+        draftPersistJob = null
+        draftStore?.flush()
+        super.onCleared()
     }
 
     private fun observeGlobalState() {
@@ -422,15 +472,16 @@ class AgyMainViewModel(
                     } else {
                         state.lastProjectByServer
                     }
+                    if (nextSession == currentSession && !nextActiveStatus.isActive) {
+                        val settled = ChatEventAccumulator.reconcileItemsForIdle(_activeChatItems.value)
+                        if (settled !== _activeChatItems.value) {
+                            _activeChatItems.value = settled
+                        }
+                    }
                     state.copy(
                         sessions = sessions,
                         activeSessionId = nextSession,
                         lastProjectByServer = updatedLastProject,
-                        chatItems = if (nextSession == currentSession && !nextActiveStatus.isActive) {
-                            ChatEventAccumulator.reconcileItemsForIdle(state.chatItems)
-                        } else {
-                            state.chatItems
-                        },
                         activeAgentActivity = if (nextSession == currentSession) {
                             state.activeAgentActivity?.reconciledForSessionStatus(nextActiveStatus)
                         } else {
@@ -456,9 +507,9 @@ class AgyMainViewModel(
                     commandsJob?.cancel()
                     activityJob?.cancel()
                     queueJob?.cancel()
+                    _activeChatItems.value = emptyList()
                     _uiState.update {
                         it.copy(
-                            chatItems = emptyList(),
                             availableCommands = repository.observeServerDraftCommands(serverId).value,
                             activeAgentActivity = null,
                             queuedPrompts = emptyList(),
@@ -556,6 +607,7 @@ class AgyMainViewModel(
         btwJob = null
         inFlightThumbnailIds.clear()
         failedThumbnailIds.clear()
+        _activeChatItems.value = emptyList()
         _uiState.update {
             it.copy(
                 projects = emptyList(),
@@ -580,7 +632,6 @@ class AgyMainViewModel(
                 isLoadingBranches = false,
                 isMutatingSessionBranch = false,
                 btwCard = null,
-                chatItems = emptyList(),
                 queuedPrompts = emptyList(),
                 attachmentPreview = null,
                 fileLinkPreview = null,
@@ -714,7 +765,7 @@ class AgyMainViewModel(
                 } else {
                     ChatEventAccumulator.reconcileItemsForIdle(items)
                 }
-                _uiState.update { it.copy(chatItems = resolved) }
+                _activeChatItems.value = resolved
                 prefetchRemoteImageThumbnails(serverId, sessionId, resolved)
             }
         }
@@ -834,6 +885,7 @@ class AgyMainViewModel(
         btwJob?.cancel()
         btwJob = null
         failedThumbnailIds.clear()
+        _activeChatItems.value = emptyList()
         _uiState.update {
             it.copy(
                 activeServerId = serverId,
@@ -857,7 +909,6 @@ class AgyMainViewModel(
                 isLoadingBranches = false,
                 isMutatingSessionBranch = false,
                 btwCard = null,
-                chatItems = emptyList(),
                 attachmentPreview = null,
                 fileLinkPreview = null,
                 diffFiles = emptyList(),
@@ -999,7 +1050,10 @@ class AgyMainViewModel(
             switchDraftScope(fromKey = fromKey, toKey = null, clearFrom = true)
         }
         val prefix = "$serverId::"
+        removedDraftServerPrefixes.add(prefix)
         draftsBySessionKey.keys.removeAll { it.startsWith(prefix) }
+        draftStore?.removeByPrefix(prefix)
+        flushDraftStoreNow()
         viewModelScope.launch {
             repository.removeServer(serverId)
             _uiState.update { it.copy(snackbarMessage = "已移除服务器") }
@@ -1146,6 +1200,7 @@ class AgyMainViewModel(
         cancelWave3Jobs()
         btwJob?.cancel()
         btwJob = null
+        _activeChatItems.value = emptyList()
         _uiState.update {
             it.copy(
                 activeSessionId = null,
@@ -1158,7 +1213,6 @@ class AgyMainViewModel(
                 draftMode = null,
                 draftAutoApproveAll = false,
                 draftModelManuallySelected = false,
-                chatItems = emptyList(),
                 availableCommands = serverId?.let { repository.observeServerDraftCommands(it).value }.orEmpty(),
                 activeAgentActivity = null,
                 queuedPrompts = emptyList(),
@@ -1498,6 +1552,25 @@ class AgyMainViewModel(
                     sandbox = sandbox,
                     title = title.ifBlank { null }
                 ).onSuccess { session ->
+                    if (_uiState.value.activeServerId != serverId) {
+                        _uiState.update {
+                            it.copy(
+                                lastProjectByServer = it.lastProjectByServer + (
+                                    serverId to session.projectId.ifBlank { PROJECT_FILTER_NONE }
+                                    ),
+                                snackbarMessage = "已在后台服务器创建会话：${session.displayTitle}"
+                            )
+                        }
+                        if (wasDraft) {
+                            applyDraftModeToCreatedSession(
+                                serverId = serverId,
+                                sessionId = session.sessionId,
+                                draftMode = pendingDraftMode,
+                                draftAutoApproveAll = pendingDraftAutoApproveAll
+                            )
+                        }
+                        return@onSuccess
+                    }
                     inExplicitDraftMode = false
                     clearPendingDraftPrompt()
                     switchDraftScope(
@@ -1507,7 +1580,7 @@ class AgyMainViewModel(
                     val label = when {
                         sandbox && session.isProjectless -> "已创建无项目沙箱会话"
                         sandbox -> "已创建沙箱会话"
-                        session.isProjectless -> "已创建无项目 (No Project) 会话"
+                        session.isProjectless -> "已创建无项目会话"
                         else -> "已创建新会话"
                     }
                     _uiState.update {
@@ -1541,7 +1614,7 @@ class AgyMainViewModel(
                         )
                     }
                 }.onFailure { err ->
-                    if (wasDraft && _uiState.value.activeSessionId == null) {
+                    if (wasDraft && _uiState.value.activeServerId == serverId && _uiState.value.activeSessionId == null) {
                         inExplicitDraftMode = prevExplicitDraftMode
                     }
                     _uiState.update {
@@ -1561,7 +1634,7 @@ class AgyMainViewModel(
             repository.deleteSession(serverId, sessionId)
                 .onSuccess {
                     if (deletedKey != null) {
-                        draftsBySessionKey.remove(deletedKey)
+                        removeDraftForKey(deletedKey)
                     }
                     _uiState.update { state ->
                         if (state.activeServerId == serverId && state.activeSessionId == sessionId) {
@@ -1968,6 +2041,52 @@ class AgyMainViewModel(
         } else {
             val existing = draftsBySessionKey[cleanKey] ?: SessionDraft()
             persistDraftForKey(cleanKey, existing.copy(composerText = text))
+        }
+        flushDraftStoreNow()
+    }
+
+    /**
+     * Records live composer typing into memory and schedules a debounced write to [draftStore]
+     * without writing back to `uiState.composerText` (preventing cursor jumps and recomposition).
+     */
+    fun persistTypingDraft(sessionKey: String, text: String) {
+        val cleanKey = sessionKey.trim()
+        if (cleanKey.isEmpty() || cleanKey.startsWith("::")) return
+        val attachments = if (cleanKey == currentDraftKey()) {
+            _uiState.value.stagedAttachments
+        } else {
+            draftsBySessionKey[cleanKey]?.stagedAttachments.orEmpty()
+        }
+        persistDraftForKey(cleanKey, SessionDraft(composerText = text, stagedAttachments = attachments))
+    }
+
+    /**
+     * Resolves a pinned virtual `@diff` / `@staged` mention using `GET .../git/diff`,
+     * forwarding the active session's `worktree_path`, stripping `.gemini` sections, and capping output.
+     */
+    suspend fun resolveVirtualDiffMention(
+        projectId: String,
+        kind: VirtualMentionKind
+    ): Result<FormattedDiffContext?> {
+        val state = _uiState.value
+        val serverId = state.activeServerId
+            ?: return Result.failure(IllegalStateException("未选择服务器"))
+        val cleanProjectId = projectId.trim().takeUnless {
+            it.isEmpty() || it == PROJECT_FILTER_NONE
+        } ?: return Result.failure(IllegalStateException("当前会话未绑定项目"))
+        val worktreePath = state.activeSessionWorktreePath
+        return repository.fetchGitDiff(
+            serverId = serverId,
+            projectId = cleanProjectId,
+            path = null,
+            staged = kind.staged,
+            worktreePath = worktreePath
+        ).map { resp ->
+            FileMentionMatcher.formatDiffContextBlock(
+                kind = kind,
+                rawDiff = resp.unifiedDiff,
+                bridgeTruncated = resp.truncated
+            )
         }
     }
 
@@ -2416,27 +2535,30 @@ class AgyMainViewModel(
         val cleanText = text.trim()
         val attachments = state.stagedAttachments
 
-        // Intercept `/btw <question>` cleanly as an isolated side-question without interrupting
-        // any active turn or polluting the main conversation timeline!
-        if (attachments.isEmpty()) {
-            val btwQuestion = SlashCommandMatcher.parseBtwQuestion(cleanText)
-            if (btwQuestion != null) {
-                val originKey = sessionDraftKey(serverId, state.activeSessionId)
-                when {
-                    btwQuestion.isBlank() -> restoreRejectedSlashInput(
-                        targetKey = originKey,
-                        text = text,
-                        snackbarMessage = "请输入侧边提问内容，例如：/btw 这段代码做什么？"
-                    )
-                    state.activeSessionId.isNullOrBlank() -> restoreRejectedSlashInput(
-                        targetKey = originKey,
-                        text = text,
-                        snackbarMessage = "请先在已有会话中使用 /btw 侧边提问"
-                    )
-                    else -> askSessionBtw(btwQuestion)
-                }
-                return
+        // Intercept `/btw <question>` BEFORE checking `attachments.isEmpty()` so attaching media
+        // cannot silently bypass side-question handling and send `/btw` into the main chat turn.
+        val btwQuestion = SlashCommandMatcher.parseBtwQuestion(cleanText)
+        if (btwQuestion != null) {
+            val originKey = sessionDraftKey(serverId, state.activeSessionId)
+            when {
+                attachments.isNotEmpty() -> restoreRejectedSlashInput(
+                    targetKey = originKey,
+                    text = text,
+                    snackbarMessage = "侧边提问 /btw 暂不支持附件"
+                )
+                btwQuestion.isBlank() -> restoreRejectedSlashInput(
+                    targetKey = originKey,
+                    text = text,
+                    snackbarMessage = "请输入侧边提问内容，例如：/btw 这段代码做什么？"
+                )
+                state.activeSessionId.isNullOrBlank() -> restoreRejectedSlashInput(
+                    targetKey = originKey,
+                    text = text,
+                    snackbarMessage = "请先在已有会话中使用 /btw 侧边提问"
+                )
+                else -> askSessionBtw(btwQuestion)
             }
+            return
         }
 
         if (cleanText.isBlank() && attachments.isEmpty()) return
@@ -2497,11 +2619,11 @@ class AgyMainViewModel(
                         return@launch
                     }
                     val created = createRes.getOrThrow()
-                    inExplicitDraftMode = false
-                    repository.markDraftConfigManuallySelected(serverId, false)
-                    originDraftKey?.let { draftsBySessionKey.remove(it) }
+                    originDraftKey?.let { removeDraftForKey(it) }
                     targetDraftKey = sessionDraftKey(serverId, created.sessionId)
                     if (currentDraftKey() == originDraftKey) {
+                        inExplicitDraftMode = false
+                        repository.markDraftConfigManuallySelected(serverId, false)
                         _uiState.update {
                             it.copy(
                                 activeSessionId = created.sessionId,
@@ -2606,7 +2728,7 @@ class AgyMainViewModel(
                     }
                 }
 
-                targetDraftKey?.let { draftsBySessionKey.remove(it) }
+                targetDraftKey?.let { removeDraftForKey(it) }
                 if (targetDraftKey == null || currentDraftKey() == targetDraftKey) {
                     _uiState.update {
                         it.copy(
@@ -2751,23 +2873,68 @@ class AgyMainViewModel(
         sessionDraftKey(_uiState.value.activeServerId, _uiState.value.activeSessionId)
 
     private fun persistDraftForKey(key: String, draft: SessionDraft) {
+        val serverPrefix = key.substringBefore("::") + "::"
         if (draft.composerText.isEmpty() && draft.stagedAttachments.isEmpty()) {
+            clearedDraftKeys.add(key)
             draftsBySessionKey.remove(key)
         } else {
+            removedDraftServerPrefixes.remove(serverPrefix)
+            if (draft.composerText.isEmpty()) {
+                clearedDraftKeys.add(key)
+            } else {
+                clearedDraftKeys.remove(key)
+            }
             draftsBySessionKey[key] = draft
+        }
+        if (draftStore != null) {
+            if (draft.composerText.isEmpty()) {
+                draftStore.remove(key)
+            } else {
+                draftStore.put(key, draft.composerText)
+            }
+            scheduleDraftFlush()
+        }
+    }
+
+    private fun removeDraftForKey(key: String) {
+        clearedDraftKeys.add(key)
+        draftsBySessionKey.remove(key)
+        if (draftStore != null) {
+            draftStore.remove(key)
+            flushDraftStoreNow()
+        }
+    }
+
+    private fun scheduleDraftFlush() {
+        val store = draftStore ?: return
+        draftPersistJob?.cancel()
+        draftPersistJob = viewModelScope.launch {
+            delay(DRAFT_PERSIST_DEBOUNCE_MS)
+            withContext(draftIoDispatcher) { store.flush() }
+        }
+    }
+
+    private fun flushDraftStoreNow() {
+        val store = draftStore ?: return
+        draftPersistJob?.cancel()
+        draftPersistJob = viewModelScope.launch {
+            withContext(draftIoDispatcher) { store.flush() }
         }
     }
 
     private fun switchDraftScope(fromKey: String?, toKey: String?, clearFrom: Boolean = false) {
         if (fromKey != null) {
             if (clearFrom) {
-                draftsBySessionKey.remove(fromKey)
+                removeDraftForKey(fromKey)
             } else if (fromKey != toKey) {
                 val cur = _uiState.value
+                val effectiveText = cur.composerText.ifEmpty {
+                    draftsBySessionKey[fromKey]?.composerText.orEmpty()
+                }
                 persistDraftForKey(
                     fromKey,
                     SessionDraft(
-                        composerText = cur.composerText,
+                        composerText = effectiveText,
                         stagedAttachments = cur.stagedAttachments
                     )
                 )
@@ -3183,28 +3350,36 @@ class AgyMainViewModel(
     }
 
     fun openPermissionById(reqId: String, serverId: String? = null, sessionId: String? = null) {
-        val existing = _uiState.value.allPendingPermissions.firstOrNull { it.reqId == reqId }
+        openPermissionJob?.cancel()
+        openPermissionJob = null
+        val requestedServerId = serverId?.trim()?.ifBlank { null }
+        val existing = _uiState.value.allPendingPermissions.firstOrNull {
+            it.reqId == reqId && (requestedServerId == null || it.serverId == requestedServerId)
+        }
         if (existing != null) {
             openPermissionSheet(existing)
             return
         }
-        viewModelScope.launch {
-            if (!serverId.isNullOrBlank()) {
-                selectServer(serverId)
-                repository.markServerConnected(serverId)
-                repository.refreshServer(serverId)
-            } else {
-                _uiState.value.activeServerId?.let { repository.refreshServer(it) }
+        openPermissionJob = viewModelScope.launch {
+            val targetServer = requestedServerId ?: _uiState.value.activeServerId
+            if (requestedServerId != null) {
+                selectServer(requestedServerId)
+                repository.markServerConnected(requestedServerId)
+                repository.refreshServer(requestedServerId)
+            } else if (targetServer != null) {
+                repository.refreshServer(targetServer)
             }
-            val refreshed = repository.allPendingPermissions.value.firstOrNull { it.reqId == reqId }
+            if (!isActive) return@launch
+            if (targetServer != null && _uiState.value.activeServerId != targetServer) {
+                return@launch
+            }
+            val refreshed = repository.allPendingPermissions.value.firstOrNull {
+                it.reqId == reqId && (requestedServerId == null || it.serverId == requestedServerId)
+            }
             if (refreshed != null) {
                 openPermissionSheet(refreshed)
-            } else if (!sessionId.isNullOrBlank()) {
-                val targetServer = serverId ?: _uiState.value.activeServerId
-                if (targetServer != null) {
-                    _uiState.update { it.copy(activeSessionId = sessionId, selectedTab = WorkspaceTab.CHAT) }
-                    bindActiveSession(targetServer, sessionId)
-                }
+            } else if (!sessionId.isNullOrBlank() && targetServer != null) {
+                openSession(serverId = targetServer, sessionId = sessionId)
                 _uiState.update { it.copy(snackbarMessage = "该审批请求已处理或已取消") }
             }
         }
@@ -4549,17 +4724,23 @@ class AgyMainViewModel(
         /** Debounce window before searching workspace files for `@` mentions (OpenCode pattern). */
         internal const val FILE_MENTION_DEBOUNCE_MS = 150L
 
+        /** Debounce window before flushing composer text drafts to persistent storage. */
+        internal const val DRAFT_PERSIST_DEBOUNCE_MS = 300L
+
         /** Debounce window before querying cross-session transcript matches in the drawer. */
         internal const val SESSION_SEARCH_DEBOUNCE_MS = 200L
 
-        fun provideFactory(repository: AgyRepositoryContract): ViewModelProvider.Factory =
+        fun provideFactory(
+            repository: AgyRepositoryContract,
+            draftStore: ComposerDraftStore? = null
+        ): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
                     require(modelClass.isAssignableFrom(AgyMainViewModel::class.java)) {
                         "Unknown ViewModel class: ${modelClass.name}"
                     }
-                    return AgyMainViewModel(repository) as T
+                    return AgyMainViewModel(repository = repository, draftStore = draftStore) as T
                 }
             }
     }

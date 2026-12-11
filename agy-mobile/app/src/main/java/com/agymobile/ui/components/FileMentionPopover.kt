@@ -18,6 +18,7 @@ import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.AlternateEmail
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.outlined.Difference
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -37,8 +38,10 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.agymobile.model.FileMentionMatcher
 import com.agymobile.model.IndexedFile
 import com.agymobile.model.IndexedFileMatch
+import com.agymobile.model.VirtualMentionKind
 import com.agymobile.state.FileMentionState
 import com.agymobile.state.MentionSearchStatus
 import com.agymobile.ui.theme.AgyTheme
@@ -53,7 +56,8 @@ fun FileMentionPopover(
     state: FileMentionState,
     onSelect: (IndexedFile) -> Unit,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onSelectVirtual: ((VirtualMentionKind) -> Unit)? = null
 ) {
     if (!state.isOpen) return
 
@@ -61,6 +65,13 @@ fun FileMentionPopover(
     val isFetching = state.status == MentionSearchStatus.DEBOUNCING ||
         state.status == MentionSearchStatus.LOADING
     val isStale = state.isStale
+    val virtualMentions = remember(state.activeQuery, onSelectVirtual) {
+        if (onSelectVirtual != null) {
+            FileMentionMatcher.filterVirtualMentions(state.activeQuery)
+        } else {
+            emptyList()
+        }
+    }
 
     Surface(
         shape = RoundedCornerShape(18.dp),
@@ -139,7 +150,7 @@ fun FileMentionPopover(
             )
 
             when {
-                state.error != null && state.items.isEmpty() -> {
+                state.error != null && state.items.isEmpty() && virtualMentions.isEmpty() -> {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -152,7 +163,7 @@ fun FileMentionPopover(
                         )
                     }
                 }
-                state.items.isEmpty() && isFetching -> {
+                state.items.isEmpty() && virtualMentions.isEmpty() && isFetching -> {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -172,7 +183,7 @@ fun FileMentionPopover(
                         )
                     }
                 }
-                state.items.isEmpty() -> {
+                state.items.isEmpty() && virtualMentions.isEmpty() -> {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -194,28 +205,88 @@ fun FileMentionPopover(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(max = 220.dp)
-                            .alpha(if (isStale) 0.55f else 1f)
                             .padding(horizontal = 6.dp, vertical = 6.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
+                        if (virtualMentions.isNotEmpty() && onSelectVirtual != null) {
+                            items(
+                                items = virtualMentions,
+                                key = { "virtual_${it.trigger}" },
+                                contentType = { "virtual_mention" }
+                            ) { virtual ->
+                                VirtualMentionRow(
+                                    kind = virtual,
+                                    onClick = { onSelectVirtual(virtual) }
+                                )
+                            }
+                            if (state.items.isNotEmpty()) {
+                                item(key = "virtual_divider", contentType = "divider") {
+                                    HorizontalDivider(
+                                        thickness = 0.5.dp,
+                                        color = MaterialTheme.colorScheme.outlineVariant,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                        }
                         items(
                             items = state.items,
-                            key = { it.file.path }
+                            key = { it.file.path },
+                            contentType = { "file_mention" }
                         ) { match ->
-                            FileMentionRow(
-                                match = match,
-                                enabled = !isStale,
-                                onClick = {
-                                    if (!isStale) {
-                                        onSelect(match.file)
+                            Box(modifier = Modifier.alpha(if (isStale) 0.55f else 1f)) {
+                                FileMentionRow(
+                                    match = match,
+                                    enabled = !isStale,
+                                    onClick = {
+                                        if (!isStale) {
+                                            onSelect(match.file)
+                                        }
                                     }
-                                }
-                            )
+                                )
+                            }
                         }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun VirtualMentionRow(
+    kind: VirtualMentionKind,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(9.dp)
+    ) {
+        Icon(
+            imageVector = Icons.Outlined.Difference,
+            contentDescription = null,
+            modifier = Modifier.size(16.dp),
+            tint = MaterialTheme.colorScheme.primary
+        )
+        Text(
+            text = kind.label,
+            style = AgyTheme.codeTypography.inlineCode.copy(fontWeight = FontWeight.SemiBold),
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1
+        )
+        Text(
+            text = kind.description,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
     }
 }
 

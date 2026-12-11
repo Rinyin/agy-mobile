@@ -16,7 +16,7 @@ class BackoffAndGraceTimerTest {
 
     @Test
     fun `exponential backoff follows exact 1s, 2s, 4s, 8s, 30s progression and resets cleanly`() {
-        val backoff = ExponentialBackoffPolicy()
+        val backoff = ExponentialBackoffPolicy(jitterFraction = 0.0)
 
         assertEquals(1_000L, backoff.nextDelayMs())
         assertEquals(2_000L, backoff.nextDelayMs())

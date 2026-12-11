@@ -56,7 +56,10 @@ data class SyncTruncatedPayload(
     @JsonNames("latestSeq")
     val latestSeq: Long = 0L,
     @SerialName("reason")
-    val reason: String = ""
+    val reason: String = "",
+    @SerialName("db_epoch")
+    @JsonNames("dbEpoch")
+    val dbEpoch: String = ""
 )
 
 object EventType {
@@ -70,6 +73,7 @@ object EventType {
     const val SESSION_UPDATED = "session.updated"
     const val SESSION_CREATED = "session.created"
     const val SESSION_DELETED = "session.deleted"
+    const val SESSION_READ = "session.read"
     const val PERMISSION_REQUESTED = "permission.requested"
     const val PERMISSION_RESOLVED = "permission.resolved"
     const val TURN_COMPLETED = "turn.completed"

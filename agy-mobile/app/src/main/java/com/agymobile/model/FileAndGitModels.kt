@@ -442,6 +442,62 @@ data class GitLogResponse(
     val entries: List<GitLogEntry> = emptyList()
 )
 
+@Immutable
+@Serializable
+data class WorktreeInfo(
+    @SerialName("path")
+    val path: String = "",
+    @SerialName("slug")
+    val slug: String = "",
+    @SerialName("branch")
+    val branch: String = "",
+    @SerialName("head")
+    val head: String = "",
+    @SerialName("is_main")
+    @JsonNames("isMain")
+    val isMain: Boolean = false,
+    @SerialName("managed")
+    val managed: Boolean = false,
+    @SerialName("locked")
+    val locked: Boolean = false,
+    @SerialName("dirty")
+    val dirty: Boolean = false,
+    @SerialName("dirty_count")
+    @JsonNames("dirtyCount")
+    val dirtyCount: Int = 0
+)
+
+@Immutable
+@Serializable
+data class WorktreesListResponse(
+    @SerialName("project_id")
+    @JsonNames("projectId")
+    val projectId: String = "",
+    @SerialName("worktrees")
+    val worktrees: List<WorktreeInfo> = emptyList()
+)
+
+@Serializable
+data class CreateWorktreeRequest(
+    @SerialName("name")
+    val name: String,
+    @SerialName("branch")
+    val branch: String = "",
+    @SerialName("base_ref")
+    @JsonNames("baseRef")
+    val baseRef: String = "",
+    @SerialName("create_branch")
+    @JsonNames("createBranch")
+    val createBranch: Boolean = true
+)
+
+@Immutable
+@Serializable
+data class CreateWorktreeResponse(
+    @SerialName("worktree")
+    val worktree: WorktreeInfo
+)
+
 /**
  * Lightweight Unified Diff parser producing file-grouped hunks and old/new line numbers
  * for the Diff tab and permission diff preview.

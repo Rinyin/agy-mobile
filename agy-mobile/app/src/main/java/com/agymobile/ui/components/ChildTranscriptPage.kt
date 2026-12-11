@@ -541,7 +541,7 @@ private fun childStatusVisual(
         "waiting" -> doneColor to "等待中"
         "failed", "error" -> errorColor to "失败"
         "stopped" -> warnColor to "已停止"
-        "killed", "cancelled" -> idleColor to "已结束"
+        "killed", "cancelled" -> idleColor to "已终止"
         "" -> idleColor to "空闲"
         else -> idleColor to rawState
     }

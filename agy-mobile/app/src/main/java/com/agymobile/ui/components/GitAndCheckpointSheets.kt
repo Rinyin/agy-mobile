@@ -656,7 +656,8 @@ fun GitBranchSwitcherSheet(
                     ) {
                         items(
                             items = filteredBranches,
-                            key = { it.name }
+                            key = { it.name },
+                            contentType = { "git_branch" }
                         ) { branch ->
                             Row(
                                 modifier = Modifier
@@ -874,7 +875,8 @@ fun CheckpointsSheet(
                     ) {
                         items(
                             items = checkpoints,
-                            key = { "${it.turnId}_${it.ref}" }
+                            key = { "${it.turnId}_${it.ref}" },
+                            contentType = { "checkpoint_row" }
                         ) { cp ->
                             val isSelected = selectedTurnId == cp.turnId
                             val isPreRestore = cp.phase.equals("pre_restore", ignoreCase = true) ||
