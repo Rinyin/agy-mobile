@@ -79,6 +79,17 @@ func validateCheckpointIDs(sessionID, turnID string) error {
 	return nil
 }
 
+func resolveCheckpointLockRoot(cwd string) (string, error) {
+	safeRoot, err := config.ResolveSafeWorkspacePath(cwd)
+	if err != nil {
+		return "", err
+	}
+	if realRoot, err := filepath.EvalSymlinks(safeRoot); err == nil {
+		return filepath.Clean(realRoot), nil
+	}
+	return filepath.Clean(safeRoot), nil
+}
+
 func lockCheckpointRoot(ctx context.Context, realRoot string) (func(), error) {
 	key := canonicalRootKey(realRoot)
 	checkpointLocks.Lock()
@@ -381,15 +392,19 @@ func CaptureCheckpoint(ctx context.Context, cwd, sessionID, turnID, parentRef, p
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	root, commonDir, err := checkpointRepository(ctx, cwd)
+	lockRoot, err := resolveCheckpointLockRoot(cwd)
 	if err != nil {
 		return nil, false, err
 	}
-	unlock, err := lockCheckpointRoot(ctx, root)
+	unlock, err := lockCheckpointRoot(ctx, lockRoot)
 	if err != nil {
 		return nil, false, err
 	}
 	defer unlock()
+	root, commonDir, err := checkpointRepository(ctx, cwd)
+	if err != nil {
+		return nil, false, err
+	}
 	return captureCheckpointUnlocked(ctx, root, commonDir, sessionID, turnID, parentRef, phase)
 }
 
@@ -572,15 +587,19 @@ func ListCheckpoints(ctx context.Context, cwd, sessionID string) ([]CheckpointIn
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	root, _, err := checkpointRepository(ctx, cwd)
+	lockRoot, err := resolveCheckpointLockRoot(cwd)
 	if err != nil {
 		return result, err
 	}
-	unlock, err := lockCheckpointRoot(ctx, root)
+	unlock, err := lockCheckpointRoot(ctx, lockRoot)
 	if err != nil {
 		return result, err
 	}
 	defer unlock()
+	root, _, err := checkpointRepository(ctx, cwd)
+	if err != nil {
+		return result, err
+	}
 	prefix := checkpointRefPrefix(sessionID)
 	out, err := hardenedGitOutput(ctx, root, "for-each-ref", "--sort=-refname", "--sort=-creatordate", "--format=%(refname)%00%(objectname)%00%(parent)%00%(creatordate:iso-strict)", prefix)
 	if err != nil {
@@ -695,15 +714,19 @@ func GetCheckpointDiff(ctx context.Context, cwd, sessionID, turnID, relPath stri
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	root, _, err := checkpointRepository(ctx, cwd)
+	lockRoot, err := resolveCheckpointLockRoot(cwd)
 	if err != nil {
 		return nil, err
 	}
-	unlock, err := lockCheckpointRoot(ctx, root)
+	unlock, err := lockCheckpointRoot(ctx, lockRoot)
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
+	root, _, err := checkpointRepository(ctx, cwd)
+	if err != nil {
+		return nil, err
+	}
 	commit, exists, err := resolveCheckpointCommit(ctx, root, checkpointRefPrefix(sessionID)+turnID)
 	if err != nil {
 		return nil, err
@@ -774,15 +797,19 @@ func RestoreCheckpoint(ctx context.Context, cwd, sessionID, turnID string) (*Che
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	root, commonDir, err := checkpointRepository(ctx, cwd)
+	lockRoot, err := resolveCheckpointLockRoot(cwd)
 	if err != nil {
 		return nil, err
 	}
-	unlock, err := lockCheckpointRoot(ctx, root)
+	unlock, err := lockCheckpointRoot(ctx, lockRoot)
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
+	root, commonDir, err := checkpointRepository(ctx, cwd)
+	if err != nil {
+		return nil, err
+	}
 	commit, exists, err := resolveCheckpointCommit(ctx, root, checkpointRefPrefix(sessionID)+turnID)
 	if err != nil {
 		return nil, err
@@ -826,15 +853,19 @@ func CleanupSessionCheckpointIndex(ctx context.Context, cwd, sessionID string) e
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	root, commonDir, err := checkpointRepository(ctx, cwd)
+	lockRoot, err := resolveCheckpointLockRoot(cwd)
 	if err != nil {
 		return err
 	}
-	unlock, err := lockCheckpointRoot(ctx, root)
+	unlock, err := lockCheckpointRoot(ctx, lockRoot)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	_, commonDir, err := checkpointRepository(ctx, cwd)
+	if err != nil {
+		return err
+	}
 	index, err := checkpointIndexPath(commonDir, sessionID, false)
 	if err != nil {
 		return err

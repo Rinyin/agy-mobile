@@ -292,8 +292,8 @@ func TestWSClientCloseSlowIsIdempotent(t *testing.T) {
 
 	// An undrained client queue makes every broadcast take the slow-consumer path.
 	hub := NewHub(nil, nil, nil)
-	cl := &wsClient{conn: serverClient.conn, send: make(chan []byte, 1), done: make(chan struct{})}
-	cl.send <- nil
+	cl := &wsClient{conn: serverClient.conn, send: make(chan wsOutboundMsg, 1), done: make(chan struct{})}
+	cl.send <- wsOutboundMsg{}
 	hub.addClient(cl)
 	defer hub.removeClient(cl)
 	var callers sync.WaitGroup

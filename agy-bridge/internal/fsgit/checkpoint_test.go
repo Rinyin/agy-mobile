@@ -697,14 +697,18 @@ func TestCleanupSessionCheckpointIndex(t *testing.T) {
 
 func TestCheckpointOperationsRespectSessionLockDeadline(t *testing.T) {
 	const session = "session-lock-deadline"
-	unlock, err := lockCheckpointSession(context.Background(), session)
+	// A non-repository directory ensures the operation must stop while waiting
+	// for the canonical-root lock, before attempting any Git subprocess or filesystem writes.
+	root := t.TempDir()
+	lockRoot, err := resolveCheckpointLockRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := lockCheckpointRoot(context.Background(), lockRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer unlock()
-	// A non-repository directory ensures the operation must stop while waiting
-	// for the lock, before attempting any Git subprocess or filesystem writes.
-	root := t.TempDir()
 	for _, tc := range []struct {
 		name string
 		call func(context.Context) error
