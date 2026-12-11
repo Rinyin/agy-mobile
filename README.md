@@ -4,6 +4,16 @@
 
 ---
 
+## v0.8.0 核心更新亮点
+
+- **异步 ACP 冷启动与稳定性加固 (`agy-bridge` + Rust Sidecar)**：Bridge 监听端口先行就绪后再异步初始化 `agy acp`（启动中请求返回 `503 agy_starting` + `Retry-After`）；重构 SQLite WAL 读写分离连接池、退出清理与窗口重启句柄回收，补齐 ACP 发现隔离、令牌轮换并发互斥、附件读取大小/路径防放大、AgentViz 状态有界裁剪、私网监听地址约束及 Windows Job Object 强校验。
+- **零泄密安全与 ToS 强门禁**：全链路统一脱敏代理 URL 凭证（日志、`/info`、`/diagnostics` 与事件流不再泄露代理密码，更新保留已保存凭据）；Token 轮换主动以 WebSocket `4401` 断连并驱动客户端安全重连；Go/Rust 统一强化 `.gemini`（含 NTFS ADS、尾点/空格与符号链接）拦截，绝不在校验无关路径时探测 `~/.gemini`；`release.yml` 新增清单版本一致性与 RL3 `clientInfo` 门禁及 `BridgeVersion` `ldflags` 注入。
+- **跨设备已读同步、规范导出与脱敏系统诊断**：新增 `POST /api/v1/sessions/{id}/read` 与 `session.read` 实时广播（桌面端与手机端联动消除未读红点并展示 `attention_state` 优先级徽章）、服务端规范化会话导出 `GET /api/v1/sessions/{id}/export?format=markdown|json`（兼容旧版 Bridge 自动降级），以及自动脱敏的系统诊断面板 `GET /api/v1/diagnostics`（一键复制 JSON）。
+- **Windows 桌面端 33Hz 流式性能、全面中文统一与可访问性**：消除流式输出期间的非必要全局重渲染与深拷贝、默认收起右侧检视面板、支持可持久化折叠侧边栏项目组、严格原样展示 ACP 动态思考强度标签；桌面端全部视图与弹窗完成统一中文文案（命令面板保留中英双语关键词检索），并在弹窗层引入嵌套焦点陷阱栈（`useFocusTrap`）与已完成回合的 `content-visibility: auto` 长会话滚动优化。
+- **Android 移动端旗舰对齐体验**：补齐 Worktree 增删与会话创建、常用提示词片段（Snippets）、队列项编辑与折叠、会话内查找栏（匹配计数与上下跳转）、可折叠项目分组与 `待处理` / 排序筛选、Swarm 面板状态筛选与一键复制最新回复、词级行内 Diff 高亮、应用内浅色/深色/跟随系统主题切换、工作区项目与配对二维码/Token 轮换管理，以及流式上传上限与大文本高亮性能优化。
+
+---
+
 ## 核心组件与特性概览
 
 ### 1. Windows 桌面端（`agy-desktop` · Tauri v2 + React + Rust）
@@ -91,8 +101,8 @@
 3. **代理说明**：只需照常开启 Clash / Mihomo / v2rayN 的「系统代理」或 PAC，**无需开启 TUN 模式**；桌面端会自动将系统代理注入 `agy` 子进程，同时保持本地/Tailscale 连接直连不绕路。
 
 #### 安装与运行
-- **安装包方式**：从 GitHub Releases 下载 `Antigravity_<version>_x64-setup.exe`（NSIS 当前用户安装器，无需管理员权限），安装后直接启动。
-- **便携免安装方式**：下载 `agy-desktop-windows-amd64-portable.zip`，解压后保持 `Antigravity.exe` 与 `agy-bridge.exe` 同目录，双击 `Antigravity.exe` 运行。
+- **安装包方式**：从 GitHub Releases 下载 `Tern_<version>_x64-setup.exe`（NSIS 当前用户安装器，无需管理员权限），安装后直接启动。
+- **便携免安装方式**：下载 `agy-desktop-windows-amd64-portable.zip`，解压后保持 `Tern.exe` 与 `agy-bridge.exe` 同目录，双击 `Tern.exe` 运行。
 - **手机扫码控制本机 Windows**：打开桌面端右上角 **Pair Mobile**，用 Android `agy-mobile` 扫描二维码即可通过 Tailscale/局域网远程控制本机正在运行的 Antigravity 会话。
 
 #### 本地开发与打包（Windows PowerShell）
@@ -107,7 +117,7 @@
 ```
 
 产物输出至 `dist/`：
-- `dist/Antigravity_*_x64-setup.exe`（Windows NSIS 安装器，内含真实 `agy-bridge` sidecar）
+- `dist/Tern_*_x64-setup.exe`（Windows NSIS 安装器，内含真实 `agy-bridge` sidecar）
 - `dist/agy-desktop-windows-amd64-portable.zip`（Windows 便携压缩包）
 - `dist/SHA256SUMS-desktop.txt`
 
